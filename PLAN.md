@@ -1,6 +1,7 @@
 # rdpkit: a Remote Desktop Protocol client, built from the specifications
 
-Status: **plan, unsequenced (tier 0, wave 0).** Written 2026-12-02. No code, by rule (`AGENTS.md`).
+Status: **unsequenced (tier 0, wave 0); a Rust codec crate scaffolded 2026-12-02** at the owner's request, which
+overrides the earlier plan-only rule (`AGENTS.md`). Only the X.224 Connection Request and Confirm are implemented.
 
 ## The idea
 
@@ -61,25 +62,11 @@ Each rung ends in something that runs against a real guest, and the next rung st
 
 ## Obligations
 
-| Id | Spec | Status | Where | Evidence | Rung |
-|---|---|---|---|---|---|
-| `rdp.transport` | none official found; `docs/sources.md` | [ ] | `transport` | `tests/test_transport.py::test_stream_reaches_active_session_over_hv_socket` (to be written) | 0 |
-| `rdp.x224` | ITU-T X.224; MS-RDPBCGR | [ ] | `x224` | `tests/test_x224.py::test_connection_request_round_trips` (to be written) | 1 |
-| `rdp.mcs` | ITU-T T.125; MS-RDPBCGR | [ ] | `mcs` | `tests/test_mcs.py::test_connect_initial_and_response_round_trip` (to be written) | 1 |
-| `rdp.credssp` | MS-CSSP; MS-NLMP; MS-KILE; MS-SPNG | [ ] | `security` | `tests/test_credssp.py::test_negotiate_with_ntlm_against_recorded_server` (to be written) | 1 |
-| `rdp.capabilities` | MS-RDPBCGR | [ ] | `caps` | `tests/test_caps.py::test_capability_sets_round_trip` (to be written) | 1 |
-| `rdp.no-credential-leak` | this document | [ ] | `security` | `tests/test_credssp.py::test_no_credential_in_logs_or_exceptions` (to be written) | 1 |
-| `rdp.input` | MS-RDPBCGR | [ ] | `input` | `tests/test_input.py::test_key_and_pointer_events_encode` (to be written) | 2 |
-| `rdp.screenshot` | MS-RDPBCGR; MS-RDPNSC; MS-RDPRFX; MS-RDPEGFX | [ ] | `display` | `tests/test_display.py::test_framebuffer_matches_recorded_session` (to be written) | 2 |
-| `rdp.untrusted-screen` | this document | [ ] | `display` | review: a screenshot is returned as data with its provenance, never as an instruction | 2 |
-| `rdp.dvc` | MS-RDPEDYC | [ ] | `dvc` | `tests/test_dvc.py::test_channel_create_data_close` (to be written) | 3 |
-| `rdp.clipboard` | MS-RDPECLIP | [ ] | `clip` | `tests/test_clip.py::test_format_list_and_data_exchange` (to be written) | 3 |
-| `rdp.webauthn` | MS-RDPEWA | [ ] | `webauthn` | `tests/test_webauthn.py::test_request_is_answered_from_a_virtual_authenticator` (to be written) | 4 |
-| `rdp.usb` | MS-RDPEUSB | [ ] | `usb` | `tests/test_usb.py::test_device_announced_and_requests_forwarded` (to be written) | 5 |
-
-The `Spec` cells name documents, not sections: no section is cited until it has been read through `primarysource`, and
-the cell is then filled in the same change as the entry in `docs/sources.md`. No test exists for any row, because this
-directory holds no code; each Evidence name is the test that would close it, marked `(to be written)`.
+The matrix is in [ROADMAP.md](ROADMAP.md), in the `Status | Obligation | Anchor | Test` grammar the Rust siblings use.
+The crate is a sans-I/O codec core: encode and decode with exact layouts and round-trip tests. The rungs above that
+need a live guest (0, and the end of 1 to 5) are exercised by a caller that owns the transport, outside this crate. The
+rows `rdp.transport`, `rdp.credssp` and `rdp.screenshot` therefore name the codec parts a core can own and leave the
+exchange to the layer above. A section is cited in an Anchor only after it was read (`docs/sources.md`).
 
 ## Non-goals
 

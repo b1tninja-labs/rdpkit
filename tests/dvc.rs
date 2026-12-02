@@ -1,0 +1,8 @@
+//! Row `rdp.dvc`: not implemented. The test is named so the row has an anchor; it is ignored until
+//! the code exists, and must be filled in, not deleted.
+
+#[test]
+#[ignore = "not implemented: rdp.dvc"]
+fn channel_create_data_close() {
+    unimplemented!("rdp.dvc");
+}

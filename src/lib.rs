@@ -1,0 +1,16 @@
+//! Offline RDP codec built from the published specifications: X.224, MCS, MS-RDPBCGR PDUs.
+//!
+//! `rdpkit` is *sans-I/O*: it encodes and decodes PDUs and owns no socket, timer or thread.
+//! Transport (including the Hyper-V socket route, which no official document describes) stays
+//! outside the core. Every layout is read from the specification through `primarysource` and
+//! recorded in `docs/sources.md`; no specification text is held here.
+#![no_std]
+
+extern crate alloc;
+
+pub mod mcs;
+pub mod x224;
+
+mod error;
+
+pub use error::Error;

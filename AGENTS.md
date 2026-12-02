@@ -1,29 +1,50 @@
 # Instructions for coding agents
 
-**Plan only. No code, no package, no runnable command in this directory.** Do not scaffold one: this project is
-unsequenced (`PORTFOLIO.md` section 5), and a `pyproject.toml` or a source tree ahead of its wave turns a plan into a
-shell nobody maintains.
+`rdpkit` is a Rust library crate (edition 2024, MSRV 1.85): a sans-I/O codec for the Remote Desktop Protocol, built from
+the published specifications. `PLAN.md` is the design and the ladder, `ROADMAP.md` the obligation matrix and the open
+owner decisions, `docs/sources.md` the specification spine. This file takes precedence over `D:\code\AGENTS.md` for work
+in this project. Read `docs/layout.md` before adding modules.
 
-## Read in this order
+The directory was plan-only until 2026-12-02, when the owner asked for a correctly scaffolded Rust crate; that
+overrides the earlier "plan only, no scaffold" rule. The crate is a no-I/O core: PDU encode and decode with exact
+layouts and round-trip tests. Transport, sockets, TLS, CredSSP exchanges and timers stay out of the core.
 
-`PLAN.md` in full, then `docs/sources.md`, then `ROADMAP.md` for the owner decisions that are still open.
+## Commands
 
-## Specification discipline
+Run from this directory, never from `D:\code`:
 
-Never state a section number, field layout or normative wording from memory. Read it through `primarysource`:
-`openspecs_*` for Microsoft Open Specifications, `fido_*`, `w3c_*`, `itu_*` and `iso_*` for the other bodies, `rfc_*` for
-RFCs. If the tools are not offered in your session, the collection is not enabled on the MCP server; use the
-`primarysource` command line against `$PRIMARYSOURCE_HOME` (`D:\reference`) and say so. `docs/sources.md` is the spine:
-every document the plan rests on, what it is used for, and where it was read. Add to it in the same change as any new
-citation, and mark a claim you could not read as unverified.
+    cargo fmt --check
+    cargo clippy --all-targets -- -D warnings
+    cargo test
+    cargo doc --no-deps          # with RUSTDOCFLAGS=-D warnings
+    cargo build                  # the no_std build
 
-`ROADMAP.md` holds follow-ups and owner decisions as prose. Do not turn it into a table with `Id` and `Status`
-columns: the planning tools would then read that file as the obligation matrix instead of `PLAN.md`.
+`python -m projecthub shells verify --rust D:/code/rdpkit` runs the gate set in one pass. CI also builds on Rust 1.85.
+
+## Invariants
+
+1. **The matrix and the code agree.** `ROADMAP.md` rows are `Status | Obligation | Anchor | Test` (the Rust grammar
+   `projecthub sync` reads). A row is `[ok]` only when the test it names exists and would fail if the behaviour
+   regressed. Tests for unbuilt rows exist as `#[ignore]` stubs under `tests/`; fill them in, never delete them.
+2. **No layout, field value or section number from memory.** Read it through `primarysource` (`openspecs_*` for
+   MS-RDPBCGR and the other Microsoft documents, `itu_*` for X.224, T.123-T.128, `iso_*`, `rfc_*`) and cite it in
+   `docs/sources.md` in the same change. A claim you could not read is marked unverified. If a tool does not know the
+   document (the running `itu_*` server knew only the X.68x/X.690 family on 2026-12-02), read the pinned PDF under
+   `D:\reference` with `pdftotext` and say so in `docs/sources.md`.
+3. **Specification text is not held here.** Cite by reference; test vectors taken from a specification's own examples are
+   cited by section.
+4. **Third-party implementations are not wrapped and are not copied from** (owner, 2026-12-02). Reading one to find a bug
+   in our reading of a specification is allowed; the specification stays the source of truth.
+5. **No credential in a log or an error message.** Credentials arrive per connection from the caller (`ROADMAP.md`, D3).
+6. **`unsafe` is forbidden** by the lint table; the crate is `no_std` with `alloc`.
+7. **The name is not cleared to publish.** `publish = false` stays until `ROADMAP.md` D1 is decided.
 
 ## Rules
 
-- Third-party implementations are not wrapped and are not copied from. The owner decided on 2026-12-02 that these kits
-  are built from the published specifications. Reading another implementation to find a bug in our reading of a
-  specification is allowed; the source of truth stays the specification.
-- Nothing here holds specification text. Cite by reference and let the reader fetch it.
-- The name is not cleared to publish; see `ROADMAP.md`.
+- Never run `cargo fmt` or `cargo clippy --fix` outside this directory.
+- Do not raise `rust-version` without updating `clippy.toml`, `docs/msrv.md` and CI together.
+- Do not add a dependency without reading its licence and saying why in the commit message. There is none today.
+- `ROADMAP.md` carries the matrix; keep the owner decisions below it as prose, not as table rows.
+- Write scratch output outside the repository; `git add -A` will commit it.
+- A test that cannot fail is not a test: break the code once, watch it fail, revert.
+- Commit messages carry no AI attribution trailer.

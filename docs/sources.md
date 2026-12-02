@@ -1,17 +1,18 @@
 # rdpkit sources: the specification spine
 
-Written 2026-12-02. **Read** means the text was read through `primarysource` or on the publisher's page; **catalogued** means
-the document is in `primarysource`'s catalogue but its text has not been read for this project; **unverified** means a
-secondary source said so. Nothing here quotes a specification.
+Updated 2026-12-02. **Read** means the text was read through `primarysource` (or, where noted, from the pinned PDF under
+`D:\reference`) for this project; **catalogued** means the document is in `primarysource` but its text has not been read
+here; **unverified** means a secondary source said so. Nothing here quotes a specification.
 
 | Document | Used for | State |
 |---|---|---|
-| ITU-T X.224 (11/1995) | Connection-oriented transport, below RDP's connection request | `itu` collection, merged in `primarysource` PR 1; fetched, size-matched to ITU's listing, digest pinned and indexed 2026-12-02 (517 clauses). **Read in part:** §13.3 (Connection Request (CR) TPDU) was found by search 'CR TPDU' and its first sentences read; the figure of the CR-TPDU structure (§13.3.1) is not extracted, so read it in the PDF. Its front matter says the identical text is published as ISO/IEC 8073; **not compared** with the `iso` collection |
-| ITU-T T.123 (01/2007), T.124 (01/2007), T.125 (02/1998), T.128 (06/2008) | Network stack, conference control, the multipoint channel layer | same; indexed 2026-12-02 (103, 210, 226 and 152 clauses). **Read in part:** T.125 §11.1 (Connect-Initial, from search 'connect-initial'), first sentences only; the ASN.1 of MCSPDUs sits in T.125 clause 8 and is not parsed. The rest not read |
-| ISO/IEC 8073 | The ISO twin of X.224 | in `primarysource`'s `iso` collection (`iso:8073@1997`); not compared with X.224 |
-| MS-RDPBCGR | Connection sequence, capabilities, input, output | stored and indexed in `openspecs` 2026-12-02 (623 of 623 pages); not read |
+| ITU-T T.123 (01/2007) | TPKT, the packet header that delimits TPDUs | **Read:** clause 8 and its Figure 11 (version octet, reserved octet, 16-bit length covering header and TPDU, minimum and maximum). Read with `pdftotext` on `D:\reference\itu\corpus\T.123-2007-01.pdf`, because the `itu_*` tool running on 2026-12-02 knew only the X.68x/X.690 family (`unknown edition 'T.123'`). Not read: the rest of the document. Implemented in `src/x224.rs` |
+| ITU-T X.224 (11/1995) | Connection-oriented transport, the CR and CC TPDUs | **Read, same method:** 13.2.1 (length indicator), 13.3.1 to 13.3.3 (CR fixed part: code, CDT, DST-REF, SRC-REF, class and option) and 13.4.1 to 13.4.3 (CC fixed part). The structure figures are not extracted by the PDF reader as figures; their layout was taken from the text of 13.3.3, 13.4.3 and from the MS-RDPBCGR dump. **Not read:** 13.3.4 (variable part parameters), the other TPDUs, the procedures. Its front matter says the identical text is published as ISO/IEC 8073; **not compared** with the `iso` collection |
+| ITU-T T.124 (01/2007), T.125 (02/1998), T.128 (06/2008) | Conference control, the multipoint channel layer | indexed 2026-12-02. **Read in part:** T.125 §11.1 (Connect-Initial), first sentences only. The ASN.1 of MCSPDUs (T.125 clause 8) is not read; no code depends on it yet |
+| ISO/IEC 8073 | The ISO twin of X.224 | in `primarysource`'s `iso` collection (`iso:8073@1997`); **not compared** with X.224 |
+| MS-RDPBCGR | Connection sequence, capabilities, input, output | stored and indexed 2026-12-02 (623 of 623 pages). **Read:** 2.2.1.1 (Client X.224 Connection Request PDU: field list, cookie, routing token, correlation info), 2.2.1.1.1 (`RDP_NEG_REQ`: type, flags, length, `requestedProtocols`), 2.2.1.2 (Server X.224 Connection Confirm PDU: field list only), 4.1.1 (annotated dump, used as the test vector in `tests/x224.rs`). **Not read:** 2.2.1.1.2 (correlation info), 2.2.1.2.1 and 2.2.1.2.2 (negotiation response and failure), and everything else |
 | MS-CSSP, MS-NLMP, MS-KILE, MS-SPNG | Network-level authentication | stored and indexed 2026-12-02; not read |
-| MS-RDPEDYC, MS-RDPEMT, MS-RDPEUDP, MS-RDPEUDP2 | Dynamic channels and multitransport | stored and indexed 2026-12-02; revision table read (21.0) |
+| MS-RDPEDYC, MS-RDPEMT, MS-RDPEUDP, MS-RDPEUDP2 | Dynamic channels and multitransport | stored and indexed 2026-12-02; revision table read (MS-RDPEDYC 21.0) |
 | MS-RDPEWA | WebAuthn redirection | stored and indexed 2026-12-02; revision table read (3.0, 2026-03-30) |
 | MS-RDPEUSB | USB redirection | stored and indexed 2026-12-02; revision table read (19.0) |
 | MS-RDPECLIP | Clipboard | stored and indexed 2026-12-02; not read |
@@ -20,6 +21,10 @@ secondary source said so. Nothing here quotes a specification.
 | MS-HVRS | Its title and scope have not been read for this project | stored and indexed 2026-12-02; **not shown to be relevant** |
 
 The same sync also stored `MS-RDPEPS` and `MS-RDSOD`. Their scope has not been read, and they are not in the spine.
+
+Things the codec fixes that were observed rather than looked up as a rule: `RDP_NEG_REQ` multi-octet fields
+(`length`, `requestedProtocols`) are little-endian, as the 4.1.1 dump shows (`08 00`); TPKT and X.224 fields are
+big-endian. The 4.1.1 page does not say so in words, so this is taken from the example.
 
 ## Not found
 
