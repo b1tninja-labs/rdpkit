@@ -6,18 +6,20 @@ secondary source said so. Nothing here quotes a specification.
 
 | Document | Used for | State |
 |---|---|---|
-| ITU-T X.224 | Connection-oriented transport, below RDP's connection request | catalogued after the `itu` widening (`primarysource` branch `claude/rdp-collections`); not read |
+| ITU-T X.224 | Connection-oriented transport, below RDP's connection request | in the widened `itu` collection (`primarysource` branch `claude/rdp-collections`); T.123, T.124, T.125, T.128 and X.224 fetched, pinned and indexed 2026-12-02; not read |
 | ITU-T T.123, T.124, T.125, T.128 | Network stack, conference control, the multipoint channel layer | same |
 | ISO/IEC 8073 | The ISO twin of X.224 | in `primarysource`'s `iso` collection (`iso:8073@1997`); not compared with X.224 |
-| MS-RDPBCGR | Connection sequence, capabilities, input, output | catalogued in `openspecs`; sync requested 2026-12-02; not read |
-| MS-CSSP, MS-NLMP, MS-KILE, MS-SPNG | Network-level authentication | catalogued; sync requested; not read |
-| MS-RDPEDYC, MS-RDPEMT, MS-RDPEUDP, MS-RDPEUDP2 | Dynamic channels and multitransport | catalogued; revision table of MS-RDPEDYC read (21.0) |
-| MS-RDPEWA | WebAuthn redirection | catalogued; revision table read (3.0, 2026-03-30) |
-| MS-RDPEUSB | USB redirection | catalogued; revision table read (19.0) |
-| MS-RDPECLIP | Clipboard | catalogued; not read |
-| MS-RDPNSC, MS-RDPRFX, MS-RDPEGDI, MS-RDPEGFX | Graphics codecs and the graphics pipeline | catalogued; not read |
-| MS-RDPEI, MS-RDPEDISP | Touch and display control | catalogued; not read |
-| MS-HVRS | Its title and scope have not been read for this project | catalogued; **not shown to be relevant** |
+| MS-RDPBCGR | Connection sequence, capabilities, input, output | stored and indexed in `openspecs` 2026-12-02 (623 of 623 pages); not read |
+| MS-CSSP, MS-NLMP, MS-KILE, MS-SPNG | Network-level authentication | stored and indexed 2026-12-02; not read |
+| MS-RDPEDYC, MS-RDPEMT, MS-RDPEUDP, MS-RDPEUDP2 | Dynamic channels and multitransport | stored and indexed 2026-12-02; revision table read (21.0) |
+| MS-RDPEWA | WebAuthn redirection | stored and indexed 2026-12-02; revision table read (3.0, 2026-03-30) |
+| MS-RDPEUSB | USB redirection | stored and indexed 2026-12-02; revision table read (19.0) |
+| MS-RDPECLIP | Clipboard | stored and indexed 2026-12-02; not read |
+| MS-RDPNSC, MS-RDPRFX, MS-RDPEGDI, MS-RDPEGFX | Graphics codecs and the graphics pipeline | stored and indexed 2026-12-02; not read |
+| MS-RDPEI, MS-RDPEDISP | Touch and display control | stored and indexed 2026-12-02; not read |
+| MS-HVRS | Its title and scope have not been read for this project | stored and indexed 2026-12-02; **not shown to be relevant** |
+
+The same sync also stored `MS-RDPEPS` and `MS-RDSOD`. Their scope has not been read, and they are not in the spine.
 
 ## Not found
 
