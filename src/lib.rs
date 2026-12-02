@@ -8,6 +8,8 @@
 
 extern crate alloc;
 
+pub mod caps;
+pub mod input;
 pub mod mcs;
 pub mod x224;
 
