@@ -1,7 +1,7 @@
 # rdpkit: a Remote Desktop Protocol client, built from the specifications
 
 Status: **unsequenced (tier 0, wave 0); a Rust codec crate scaffolded 2026-12-02** at the owner's request, which
-overrides the earlier plan-only rule (`AGENTS.md`). Only the X.224 Connection Request and Confirm are implemented.
+overrides the earlier plan-only rule (`AGENTS.md`). Implemented so far: the X.224 Connection Request and Confirm, MCS Connect-Initial and Response, capability sets and input events (`ROADMAP.md`).
 
 ## The idea
 

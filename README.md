@@ -2,8 +2,9 @@
 
 Offline RDP codec built from the published specifications: X.224, MCS, MS-RDPBCGR PDUs.
 
-Status: early. TPKT framing and the X.224 class 0 Connection Request and Confirm are implemented; every other
-row of `ROADMAP.md` is open. `publish = false`: the name is not cleared (`ROADMAP.md`, D1). Sans-I/O, `no_std` with `alloc`.
+Status: early. Implemented: TPKT and the X.224 Connection Request and Confirm with negotiation structures, MCS
+Connect-Initial and Response, capability sets, and client input events. Every other row of `ROADMAP.md` is open.
+`publish = false`: the name is not cleared (`ROADMAP.md`, D1). Sans-I/O, `no_std` with `alloc`.
 
 ## Develop
 

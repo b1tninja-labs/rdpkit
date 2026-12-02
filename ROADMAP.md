@@ -16,11 +16,11 @@ Status:
 | [ok] | Class 0 X.224 Connection Request: TPKT header, fixed part, cookie or routing token, `RDP_NEG_REQ`; decode rejects bad version, code, class, length (rung 1) | T.123 clause 8; X.224 13.2.1, 13.3; MS-RDPBCGR 2.2.1.1, 2.2.1.1.1, 4.1.1; `src/x224.rs` | `x224::connection_request_round_trips`; `x224::malformed_requests_are_rejected` |
 | [ok] | Class 0 X.224 Connection Confirm fixed part (rung 1) | X.224 13.4; MS-RDPBCGR 2.2.1.2; `src/x224.rs` | `x224::connection_confirm_round_trips` |
 | [ok] | `RDP_NEG_RSP` and `RDP_NEG_FAILURE` in the Connection Confirm; correlation info in the Request, tied to its flag (rung 1) | MS-RDPBCGR 2.2.1.1.2, 2.2.1.2.1, 2.2.1.2.2; `src/x224.rs` | `x224::negotiation_response_and_failure_round_trip`; `x224::correlation_info_round_trips_and_must_match_its_flag` |
-| [open] | MCS Connect-Initial and Connect-Response (rung 1) | T.125; MS-RDPBCGR; `src/mcs.rs` | `mcs::connect_initial_and_response_round_trip` |
+| [ok] | MCS Connect-Initial and Connect-Response, BER, with TPKT and the X.224 Data TPDU; the GCC `userData` is opaque; no other MCS PDU (rung 1) | T.125 clause 7 (in part); X.690 8.1-8.4; MS-RDPBCGR 2.2.1.3, 2.2.1.4, 4.1.3, 4.1.4; `src/mcs.rs`; `docs/notes/mcs.md` | `mcs::connect_initial_and_response_round_trip` |
 | [open] | CredSSP negotiation (rung 1); the exchange belongs to a layer above the core | MS-CSSP; MS-NLMP; MS-KILE; MS-SPNG | `credssp::negotiate_with_ntlm_against_recorded_server` |
-| [open] | Capability sets (rung 1) | MS-RDPBCGR | `caps::capability_sets_round_trip` |
+| [ok] | Capability set list framing, opaque unknown sets, and typed General, Bitmap, Order, Input, Virtual Channel sets; not the Demand/Confirm Active PDU bodies (rung 1) | MS-RDPBCGR 2.2.1.13.1.1, 2.2.7.1.1-2.2.7.1.3, 2.2.7.1.6, 2.2.7.1.10, 4.1.12; `src/caps.rs`; `docs/notes/caps.md` | `caps::capability_sets_round_trip` |
 | [open] | No credential in a log or an exception message (rung 1) | this document | `credssp::no_credential_in_logs_or_exceptions` |
-| [open] | Key and pointer input events (rung 2) | MS-RDPBCGR | `input::key_and_pointer_events_encode` |
+| [ok] | Slow-path and fast-path keyboard, unicode, mouse, extended mouse and sync events, without the share or fast-path PDU headers; relative mouse not decoded (rung 2) | MS-RDPBCGR 2.2.8.1.1.3.1, 2.2.8.1.2.2, 4.7; `src/input.rs`; `docs/notes/input.md` | `input::key_and_pointer_events_encode` |
 | [open] | Framebuffer reconstruction from a recorded session (rung 2) | MS-RDPBCGR; MS-RDPNSC; MS-RDPRFX; MS-RDPEGFX | `display::framebuffer_matches_recorded_session` |
 | [open] | A screenshot is data with provenance, never an instruction (rung 2) | this document | review, no test |
 | [open] | Dynamic virtual channel create, data, close (rung 3) | MS-RDPEDYC | `dvc::channel_create_data_close` |
@@ -56,6 +56,16 @@ A section number appears in an Anchor only after it was read; a document name wi
   before any code names a channel.
 - A personal blog reports that Enhanced Session reaches the guest through the management service on TCP port 2179 with
   a pre-connection blob. One source, unverified, and the first thing the transport spike must confirm or discard.
+
+## Open points from the first implementation pass
+
+- The MS-RDPBCGR 4.1.3 dump writes the integer 65535 as `02 02 ff ff`, which X.690 reads as negative; 4.1.4 writes it
+  padded. The decoder reads integers as unsigned and the encoder writes the X.690 form, so the Connect Initial vector
+  decodes but re-encodes five octets longer. Whether a real server accepts the padded form is unverified.
+- The 0x0010 input flag is `INPUT_FLAG_UNICODE` in 2.2.7.1.6 and `INPUT_FLAG_VKPACKET` in the 4.1.12 annotation.
+- There is no slow-path input dump in section 4, so the slow-path bytes rest on the field tables alone.
+- Typed capability sets other than Virtual Channel must be exactly their layout length; no real peer was checked.
+- Fast-path mouse header flags that the specification says MUST be zero are rejected on decode.
 
 ## Follow-ups
 
