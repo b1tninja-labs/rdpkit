@@ -1,9 +1,8 @@
 //! TPKT framing and the X.224 class 0 Connection Request / Confirm TPDUs, as RDP uses them.
 //!
 //! Layouts: ITU-T T.123 clause 8 (TPKT), ITU-T X.224 clauses 13.2.1, 13.3 and 13.4 (fixed part),
-//! MS-RDPBCGR 2.2.1.1 and 2.2.1.1.1 (cookie, `RDP_NEG_REQ`). See `docs/sources.md`. The
-//! Connection Confirm's `rdpNegData` and the correlation-info structure are not read yet and are
-//! not decoded.
+//! MS-RDPBCGR 2.2.1.1, 2.2.1.1.1, 2.2.1.1.2 (cookie, `RDP_NEG_REQ`, correlation info) and
+//! 2.2.1.2.1, 2.2.1.2.2 (`RDP_NEG_RSP`, `RDP_NEG_FAILURE`). See `docs/sources.md`.
 
 use alloc::vec::Vec;
 
@@ -17,7 +16,13 @@ const CC_CODE: u8 = 0xD0;
 /// Fixed part after the length indicator: code, DST-REF, SRC-REF, class/option.
 const FIXED_AFTER_LI: usize = 6;
 const NEG_REQ_TYPE: u8 = 0x01;
-const NEG_REQ_LEN: usize = 8;
+const NEG_RSP_TYPE: u8 = 0x02;
+const NEG_FAILURE_TYPE: u8 = 0x03;
+const CORRELATION_TYPE: u8 = 0x06;
+const NEG_LEN: usize = 8;
+const CORRELATION_LEN: usize = 36;
+/// `CORRELATION_INFO_PRESENT` in the `RDP_NEG_REQ` flags (MS-RDPBCGR 2.2.1.1.1).
+pub const CORRELATION_INFO_PRESENT: u8 = 0x08;
 /// X.224 13.3: the CR-TPDU shall not exceed 128 octets.
 const CR_MAX: usize = 128;
 
@@ -59,7 +64,7 @@ pub struct NegReq {
     pub requested_protocols: u32,
 }
 
-/// A Client X.224 Connection Request PDU (MS-RDPBCGR 2.2.1.1), without correlation info.
+/// A Client X.224 Connection Request PDU (MS-RDPBCGR 2.2.1.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionRequest {
     /// SRC-REF (DST-REF is always zero).
@@ -68,24 +73,31 @@ pub struct ConnectionRequest {
     pub routing: Vec<u8>,
     /// The optional negotiation request.
     pub neg_req: Option<NegReq>,
+    /// The 16-octet `correlationId`; present exactly when `neg_req` carries
+    /// [`CORRELATION_INFO_PRESENT`] (MS-RDPBCGR 2.2.1.1).
+    pub correlation_id: Option<[u8; 16]>,
 }
 
 impl ConnectionRequest {
     /// Encode the PDU: TPKT header, class 0 CR TPDU, routing text, negotiation request.
     ///
     /// # Errors
-    /// [`Error::Invalid`] if `routing` does not end in CR LF; [`Error::TooLong`] if the TPDU
-    /// exceeds the 128-octet CR limit.
+    /// [`Error::Invalid`] if `routing` does not end in CR LF, or if `correlation_id` and the
+    /// `CORRELATION_INFO_PRESENT` flag disagree; [`Error::TooLong`] if the TPDU exceeds the
+    /// 128-octet CR limit.
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
         if !self.routing.is_empty() && !self.routing.ends_with(b"\r\n") {
             return Err(Error::Invalid("routing text terminator"));
         }
+        let flagged = self
+            .neg_req
+            .is_some_and(|n| n.flags & CORRELATION_INFO_PRESENT != 0);
+        if flagged != self.correlation_id.is_some() {
+            return Err(Error::Invalid("correlation info against its flag"));
+        }
         let var = self.routing.len()
-            + if self.neg_req.is_some() {
-                NEG_REQ_LEN
-            } else {
-                0
-            };
+            + if self.neg_req.is_some() { NEG_LEN } else { 0 }
+            + if flagged { CORRELATION_LEN } else { 0 };
         let li = FIXED_AFTER_LI + var;
         if li + 1 > CR_MAX {
             return Err(Error::TooLong("CR TPDU"));
@@ -102,53 +114,156 @@ impl ConnectionRequest {
             out.extend_from_slice(&[NEG_REQ_TYPE, n.flags, 8, 0]);
             out.extend_from_slice(&n.requested_protocols.to_le_bytes());
         }
+        if let Some(id) = self.correlation_id {
+            out.extend_from_slice(&[CORRELATION_TYPE, 0, 36, 0]);
+            out.extend_from_slice(&id);
+            out.extend_from_slice(&[0; 16]);
+        }
         Ok(out)
     }
 
     /// Decode a complete PDU (the buffer must be exactly one TPKT).
     ///
     /// # Errors
-    /// [`Error::Truncated`], [`Error::Invalid`], or [`Error::Unsupported`] for variable-part
-    /// content other than routing text followed by an 8-octet `RDP_NEG_REQ` (correlation info).
+    /// [`Error::Truncated`] or [`Error::Invalid`], including a correlation structure that
+    /// disagrees with the `CORRELATION_INFO_PRESENT` flag or has a nonzero reserved field.
     pub fn decode(buf: &[u8]) -> Result<Self, Error> {
         let tpdu = tpdu_of(buf)?;
         let (src_ref, var) = fixed_part(tpdu, CR_CODE)?;
-        let routing_end = var
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .map_or(0, |i| i + 2);
+        // Routing text is whatever precedes its CR LF, unless the variable part is already a
+        // negotiation request: its octets (a correlation id may hold 0x0D) must not be scanned.
+        let starts_neg = matches!(var, [NEG_REQ_TYPE, _, 8, 0, ..])
+            && (var.len() == NEG_LEN
+                || (var.len() == NEG_LEN + CORRELATION_LEN && var[NEG_LEN] == CORRELATION_TYPE));
+        let routing_end = if starts_neg {
+            0
+        } else {
+            var.windows(2)
+                .position(|w| w == b"\r\n")
+                .map_or(0, |i| i + 2)
+        };
         let (routing, rest) = var.split_at(routing_end);
-        let neg_req = match rest {
-            [] => None,
-            [NEG_REQ_TYPE, flags, 8, 0, p @ ..] if p.len() == 4 => Some(NegReq {
-                flags: *flags,
-                requested_protocols: u32::from_le_bytes([p[0], p[1], p[2], p[3]]),
-            }),
-            [NEG_REQ_TYPE, ..] if rest.len() > NEG_REQ_LEN => {
-                return Err(Error::Unsupported("correlation info"));
-            }
+        let (neg_req, corr) = match rest {
+            [] => (None, &[][..]),
+            [NEG_REQ_TYPE, flags, 8, 0, p0, p1, p2, p3, corr @ ..] => (
+                Some(NegReq {
+                    flags: *flags,
+                    requested_protocols: u32::from_le_bytes([*p0, *p1, *p2, *p3]),
+                }),
+                corr,
+            ),
             _ => return Err(Error::Invalid("variable part")),
+        };
+        let flagged = neg_req.is_some_and(|n| n.flags & CORRELATION_INFO_PRESENT != 0);
+        let correlation_id = match corr {
+            [] if !flagged => None,
+            [CORRELATION_TYPE, 0, 36, 0, tail @ ..] if flagged && tail.len() == 32 => {
+                if tail[16..].iter().any(|&b| b != 0) {
+                    return Err(Error::Invalid("correlation info reserved field"));
+                }
+                let mut id = [0; 16];
+                id.copy_from_slice(&tail[..16]);
+                Some(id)
+            }
+            _ => return Err(Error::Invalid("correlation info against its flag")),
         };
         Ok(Self {
             src_ref,
             routing: routing.to_vec(),
             neg_req,
+            correlation_id,
         })
     }
 }
 
-/// A Server X.224 Connection Confirm PDU (MS-RDPBCGR 2.2.1.2); `rdpNegData` is kept opaque.
+/// The negotiation structure of a Connection Confirm (MS-RDPBCGR 2.2.1.2.1, 2.2.1.2.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NegData {
+    /// `RDP_NEG_RSP`: the server's selection.
+    Response {
+        /// The `flags` octet (for example `EXTENDED_CLIENT_DATA_SUPPORTED`, 0x01).
+        flags: u8,
+        /// `selectedProtocol`.
+        selected_protocol: u32,
+    },
+    /// `RDP_NEG_FAILURE`: the server refused.
+    Failure {
+        /// `failureCode`.
+        failure_code: u32,
+    },
+}
+
+impl NegData {
+    /// The 8 octets this structure occupies in a Connection Confirm.
+    #[must_use]
+    pub fn to_bytes(self) -> [u8; NEG_LEN] {
+        let (kind, flags, value) = match self {
+            Self::Response {
+                flags,
+                selected_protocol,
+            } => (NEG_RSP_TYPE, flags, selected_protocol),
+            Self::Failure { failure_code } => (NEG_FAILURE_TYPE, 0, failure_code),
+        };
+        let [v0, v1, v2, v3] = value.to_le_bytes();
+        [kind, flags, 8, 0, v0, v1, v2, v3]
+    }
+
+    /// Decode the 8-octet structure.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] for a wrong length or type, or a nonzero `flags` in a failure.
+    pub fn from_bytes(data: &[u8]) -> Result<Self, Error> {
+        let [kind, flags, 8, 0, v0, v1, v2, v3] = *data else {
+            return Err(Error::Invalid("rdpNegData"));
+        };
+        let value = u32::from_le_bytes([v0, v1, v2, v3]);
+        match kind {
+            NEG_RSP_TYPE => Ok(Self::Response {
+                flags,
+                selected_protocol: value,
+            }),
+            NEG_FAILURE_TYPE if flags == 0 => Ok(Self::Failure {
+                failure_code: value,
+            }),
+            _ => Err(Error::Invalid("rdpNegData type")),
+        }
+    }
+}
+
+/// A Server X.224 Connection Confirm PDU (MS-RDPBCGR 2.2.1.2); see [`Self::neg_data`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionConfirm {
     /// DST-REF.
     pub dst_ref: u16,
     /// SRC-REF.
     pub src_ref: u16,
-    /// The raw variable part (the 8-octet `rdpNegData`, or empty); not yet decoded.
+    /// The raw variable part (the 8-octet `rdpNegData`, or empty).
     pub variable: Vec<u8>,
 }
 
 impl ConnectionConfirm {
+    /// Build a confirm carrying `neg`.
+    #[must_use]
+    pub fn with_neg_data(dst_ref: u16, src_ref: u16, neg: NegData) -> Self {
+        Self {
+            dst_ref,
+            src_ref,
+            variable: neg.to_bytes().to_vec(),
+        }
+    }
+
+    /// Decode the `rdpNegData`, if any.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] if the variable part is neither empty nor one valid structure.
+    pub fn neg_data(&self) -> Result<Option<NegData>, Error> {
+        if self.variable.is_empty() {
+            Ok(None)
+        } else {
+            NegData::from_bytes(&self.variable).map(Some)
+        }
+    }
+
     /// Encode the PDU.
     ///
     /// # Errors

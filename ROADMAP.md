@@ -14,8 +14,8 @@ Status:
 | Status | Obligation | Anchor | Test |
 |---|---|---|---|
 | [ok] | Class 0 X.224 Connection Request: TPKT header, fixed part, cookie or routing token, `RDP_NEG_REQ`; decode rejects bad version, code, class, length (rung 1) | T.123 clause 8; X.224 13.2.1, 13.3; MS-RDPBCGR 2.2.1.1, 2.2.1.1.1, 4.1.1; `src/x224.rs` | `x224::connection_request_round_trips`; `x224::malformed_requests_are_rejected` |
-| [ok] | Class 0 X.224 Connection Confirm fixed part; `rdpNegData` kept opaque (rung 1) | X.224 13.4; MS-RDPBCGR 2.2.1.2; `src/x224.rs` | `x224::connection_confirm_round_trips` |
-| [open] | Decode and encode `RDP_NEG_RSP` and `RDP_NEG_FAILURE` (rung 1) | MS-RDPBCGR 2.2.1.2.1, 2.2.1.2.2 (not read) | none yet |
+| [ok] | Class 0 X.224 Connection Confirm fixed part (rung 1) | X.224 13.4; MS-RDPBCGR 2.2.1.2; `src/x224.rs` | `x224::connection_confirm_round_trips` |
+| [ok] | `RDP_NEG_RSP` and `RDP_NEG_FAILURE` in the Connection Confirm; correlation info in the Request, tied to its flag (rung 1) | MS-RDPBCGR 2.2.1.1.2, 2.2.1.2.1, 2.2.1.2.2; `src/x224.rs` | `x224::negotiation_response_and_failure_round_trip`; `x224::correlation_info_round_trips_and_must_match_its_flag` |
 | [open] | MCS Connect-Initial and Connect-Response (rung 1) | T.125; MS-RDPBCGR; `src/mcs.rs` | `mcs::connect_initial_and_response_round_trip` |
 | [open] | CredSSP negotiation (rung 1); the exchange belongs to a layer above the core | MS-CSSP; MS-NLMP; MS-KILE; MS-SPNG | `credssp::negotiate_with_ntlm_against_recorded_server` |
 | [open] | Capability sets (rung 1) | MS-RDPBCGR | `caps::capability_sets_round_trip` |
