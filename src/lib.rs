@@ -48,7 +48,7 @@
 //! |---|---|
 //! | Transport framing | [`preconnect`], [`x224`], [`mcs`], [`gcc`] |
 //! | Connection PDUs | [`share`], [`info`], [`caps`], [`redirect`] |
-//! | Standard RDP Security | [`security`] |
+//! | Standard RDP Security | [`security`], [`x509`] |
 //! | Session driver | [`session`] |
 //! | Updates | [`fastpath`], [`update`], [`orders`], [`display`], [`input`], [`touch`] |
 //! | Codecs | [`nscodec`], [`rfx`], [`clearcodec`], [`bulk`], [`egfx`] |
@@ -193,6 +193,7 @@ pub mod update;
 pub mod usb;
 pub mod webauthn;
 pub mod x224;
+pub mod x509;
 
 mod error;
 
