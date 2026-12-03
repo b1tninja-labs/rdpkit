@@ -21,7 +21,7 @@ The list grows with the matrix; the crate documentation in `src/lib.rs` is the m
 | Standard RDP Security | `security`, `x509` |
 | Session driver | `session` |
 | Updates | `fastpath`, `update`, `orders`, `display`, `input`, `touch` |
-| Codecs | `nscodec`, `rfx`, `progressive`, `clearcodec`, `bulk`, `egfx` |
+| Codecs | `nscodec`, `planar`, `rfx`, `progressive`, `clearcodec`, `bulk`, `egfx` |
 | Channels | `channel`, `dvc`, `dvc_manager`, `egfx_client`, `clip`, `clip_session`, `disp`, `webauthn`, `usb` |
 | Authentication | `credssp`, `credssp_server`, `spnego`, `kerberos` |
 | Support | `error` (private; `Error` is re-exported), `provenance`, `screen` |

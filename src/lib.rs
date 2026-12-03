@@ -27,7 +27,7 @@
 //! * **Session driver:** [`session`], a client state machine that reassembles TPKT frames from
 //!   any split of the stream and drives the basic connection sequence to `Active`.
 //! * **Updates and graphics:** [`fastpath`], [`update`], [`orders`] and [`display`] frame and
-//!   decode what the server draws; the codecs are [`nscodec`], [`rfx`], [`clearcodec`], [`bulk`]
+//!   decode what the server draws; the codecs are [`nscodec`], [`planar`], [`rfx`], [`clearcodec`], [`bulk`]
 //!   (RDP 8.0 bulk decompression) and [`egfx`] (the graphics pipeline PDUs). [`input`] carries
 //!   what the client sends, and [`touch`] the touch and pen extension of it.
 //! * **Channels:** [`channel`] (static virtual channels), [`dvc`] (dynamic virtual channels)
@@ -54,7 +54,7 @@
 //! | Standard RDP Security | [`security`], [`x509`] |
 //! | Session driver | [`session`] |
 //! | Updates | [`fastpath`], [`update`], [`orders`], [`display`], [`input`], [`touch`] |
-//! | Codecs | [`nscodec`], [`rfx`], [`progressive`], [`clearcodec`], [`bulk`], [`egfx`] |
+//! | Codecs | [`nscodec`], [`planar`], [`rfx`], [`progressive`], [`clearcodec`], [`bulk`], [`egfx`] |
 //! | Channels | [`channel`], [`dvc`], [`egfx_client`], [`clip`], [`clip_session`], [`disp`], [`webauthn`], [`usb`] |
 //! | Authentication | [`credssp`], [`spnego`], [`kerberos`] |
 //! | Support | [`provenance`], [`screen`], [`trace`] |
@@ -186,6 +186,7 @@ pub mod kerberos;
 pub mod mcs;
 pub mod nscodec;
 pub mod orders;
+pub mod planar;
 pub mod preconnect;
 pub mod progressive;
 pub mod provenance;
