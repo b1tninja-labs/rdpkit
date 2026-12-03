@@ -15,8 +15,8 @@ into `CredSsp`. What was read, by reference. No specification text is held here.
 | RFC 3962 3 to 7, Appendix A, Appendix B | read (through `format='html'`; `rfc_read` in text form failed in this session) | PBKDF2-HMAC-SHA1 then `DK(tkey, "kerberos")`, default 4096 iterations, parameter is 4 octets big-endian, 0 means 2^32; CTS layout; 96-bit HMAC; `m` is 1; etypes 17 and 18, checksum types 15 and 16; all string-to-key and CTS vectors |
 | RFC 3962 8 | not read | security considerations (iteration-count limits) |
 | RFC 4757 2 to 5 | read | `String2Key` is MD4 of UTF-16LE; message-type table (`T`); checksum `CHKSUM`; `ENCRYPT`/`DECRYPT` pseudo-code; `String2Key("foo")` value. RFC 4757 is HISTORIC |
-| RFC 4757 errata | **not read**: `rfc_errata` failed in this session ("cannot import name 'errata'"). The index lists 8 verified errata; the RC4-HMAC code is unchecked against them |
-| RFC 4757 7 (GSS tokens for RC4-HMAC) | not read, not built | |
+| RFC 4757 errata | read from the `errata` table of `D:\reference\rfc\rfclib.db` (read-only): verified 1372, 1646, 1647, 1651, 1674, 1675, 2562, 2628; rejected 1648 and 2067 (2067: the padding is already part of the data, as 1674 covers). 1372, 1674 and 1675 are applied to the GSS tokens; 2562 is the `Rc4Usage9` policy; 2628 and the `CHKSUM`/`ENCRYPT` code were not re-checked here |
+| RFC 4757 7 (GSS tokens for RC4-HMAC) | read (mirror text), built | 7.1 (sequence number big-endian), 7.2 (MIC), 7.3 (Wrap) with the errata above; MS-KILE 3.4.5.4.1 and 4.5 (page JSON) |
 | RFC 4121 1, 2, 3, 4.1, 4.1.1, 4.1.1.1, 4.1.1.2, 4.2.1 to 4.2.6.2, 4.3, 4.4 | read | authenticator checksum 0x8003 layout (`Lgth`, `Bnd`, `Flags`), flag values, `TOK_ID`s, key usages 22 to 25, base-key choice, MIC and Wrap layouts, EC, RRC rotation, the checksum inputs (data then header; EC and RRC zero) |
 | RFC 4121 5 onward | not read | |
 | RFC 4178 Appendix D | read (see `spnego.md`) | the Kerberos V5 mechanism OID content octets, reused from `spnego::OID_KERBEROS_V5` |
@@ -67,6 +67,12 @@ Derived (hand-derived or built by an independent small DER writer, **not** speci
 `kerberos_rc4_encrypt_structure_matches_rfc4757_5`, `kerberos_gss_framing`, `kerberos_gss_token_layouts_derived`,
 `kerberos_gss_key_usages_are_the_numbers_of_rfc4121_2`.
 
+RC4-HMAC GSS tokens: `kerberos_rc4_gss_wrap_matches_ms_kile_4_5` is a **specification vector** (MS-KILE 4.5, all 45 signature octets and
+the 16 data octets, and the decode back to the plaintext); the others are behaviour tests:
+`kerberos_rc4_gss_round_trips_with_the_padding_boundary` (lengths 0 to 64, sealed and not), `kerberos_rc4_gss_mic_layout_and_direction`,
+`kerberos_rc4_gss_rejects_tampering_replay_reflection`, `kerberos_rc4_gss_limits_and_oids`, `kerberos_rc4_gss_debug_does_not_leak_the_key`.
+Mutation check: setting the Wrap checksum salt to 15 fails the 4.5 vector.
+
 Self-consistency against a test KDC and acceptor built from this crate's own primitives (a misreading shared by client
 and test peer would pass): `kerberos_as_exchange_all_types`, `kerberos_as_exchange_with_a_key_instead_of_a_password`,
 `kerberos_as_rep_checks_fail_when_they_should`, `kerberos_preauth_uses_the_salt_and_iteration_count_the_kdc_gave`,
@@ -97,7 +103,7 @@ GSS authenticator checksum. AES decryption is verified only by the CTS vectors (
   read 2026-12-02) corrects it to `T=9`. MS-KILE 3.1.5.9 only adds usages 16 and 17 and does not settle it, so the
   sources conflict and the choice is a policy, `Rc4Usage9`, set per key with `EncryptionKey::with_rc4_usage9`. The
   default is the RFC text (`T=8`); `Erratum2562` selects `T=9`. Which one a given KDC expects is unverified here;
-  tests pin both. The table has no entry for the RFC 4121 usages 22 to 25 (RC4 GSS tokens are not built).
+  tests pin both. The table has no entry for the RFC 4121 usages 22 to 25; RC4 GSS tokens do not use key usages (RFC 4757 7 derives its own keys).
 - RFC 4121 2: the Wrap usage values (24 initiator, 22 acceptor) are used for every Wrap token, "even if the Wrap token
   does not provide for confidentiality". Only MIC tokens use 25 and 23. Before 2026-12-02 an unsealed Wrap used the MIC
   values; that was wrong on the wire, and `kerberos_gss_key_usages_are_the_numbers_of_rfc4121_2` (which had pinned the
@@ -147,8 +153,8 @@ GSS authenticator checksum. AES decryption is verified only by the CTS vectors (
 
 - Wiring into `CredSsp` (a `with_kerberos` path, the SPNEGO `mechListMIC` over a Kerberos MIC token, `pubKeyAuth` sealed
   with `GssContext::wrap`). SPNEGO server side, mechanism fallback, a CredSSP server side.
-- RFC 4757 section 7 GSS tokens, so no MIC or Wrap over an RC4-HMAC session key; DES and 3DES types (1, 2, 3, 16);
-  the SHA-2 AES types of RFC 8009; export-grade RC4 (type 24).
+- The exportable ("fortybits") variant of the RFC 4757 section 7 tokens, `SEAL_ALG` 00 00 (DES) and the MS-RPCE length
+  convention for Wrap; DES and 3DES types (1, 2, 3, 16); the SHA-2 AES types of RFC 8009; export-grade RC4 (type 24).
 - Delegation (`KRB-CRED`, `GSS_C_DELEG_FLAG` is refused), `KRB-SAFE`, `KRB-PRIV`, `EncTicketPart` (a client cannot open a
   ticket), referral handling, renew, validate, user-to-user, S4U, PKINIT, FAST armor, KDC proxying
   (MS-KKDCP), `PA-PAC-REQUEST` and PAC parsing, `PA-FOR-USER`, KDC discovery, retry and `KDC_ERR_RESPONSE_TOO_BIG` handling,
@@ -174,13 +180,12 @@ case fold, the CBT element in `build_ap_req`, and the OID acceptance each made t
 | 8 (KRB-ERROR) | yes | `KrbError::{classify, kerb_error_data, kerb_ext_error, skew_retry_time}`, `ErrorKind`, `KerbErrorData`, `KerbExtError`, constants 6, 7, 52, 68, `CredSsp::kerberos_error`. Never retries. The `KERB-EXT-ERROR` octet layout (three little-endian words) is unverified: the page gives a C `typedef`. RFC 6806 7 says both "crealm" and "the realm field" for the referral; `crealm` is used and both are exposed. `kerberos_krb_error_*` tests |
 | 9 (case-insensitive names) | yes | `names_eq`, `principals_eq` (BMP characters by single-character lower case, nothing outside the BMP folded, no normalization: a reading of "surrogates MUST NOT be supported"); used in `process_as_rep`, `process_tgs_rep(_for)`, `open_kdc_rep`. `name_type` is still compared exactly |
 | 10 (`PA-PAC-REQUEST`, error constants) | yes | `PaData::pac_request`, `AsClient::with_pac_request` (off by default, after `PA-ENC-TIMESTAMP`). `kerberos_pa_pac_request_exact_bytes_derived` (DERIVED) |
-| 12 (RC4 GSS tokens) | **no** | The specification text and a Python reproduction of MS-KILE 4.5 (all 45 signature octets and the 16 data octets, with salt 13, one continuing MD5, big-endian sequence in the data key, initiator `00 00 00 00` and acceptor `ff ff ff ff`) were read and checked; the Rust implementation was not written before the wrap-up. `GssContext::new` still refuses RC4 keys. The `credssp` confounder for RC4 would be the first 8 of 16 octets |
+| 12 (RC4 GSS tokens) | yes | `GssContext::new` accepts RC4-HMAC keys; `get_mic`, `verify_mic`, `wrap`, `unwrap`, `unwrap_sealed` then build and read the RFC 4757 7.2 and 7.3 tokens inside the RFC 2743 3.1 framing (`60 len 06 09 <Kerberos OID> TOK_ID ...`; the length covers the data; the Microsoft OID is accepted on receipt). Readings: Wrap checksum salt 13 (erratum 1372), MIC salt 15, one MD5 over `salt | header | confounder | padded data` (not two digests), confounder and data one RC4 stream (1674), `SND_SEQ` = `be32(seq)` then `00 00 00 00` from the initiator and `ff ff ff ff` from the acceptor (1675), sequence big-endian in the data key (RFC 4757 7.1 and the 4.5 vector). Padding is always one octet `01` (sealed or not); the receiver accepts 1 to 8 equal octets. The Wrap `confounder` argument must be 8 octets even when not sealing (the checksum covers it). The sequence number is 32 bits; sending past `u32::MAX` is an `Error`. Sequence checking is strict, direction is checked, nothing is consumed on failure. The 4.5 vector (`kerberos_rc4_gss_wrap_matches_ms_kile_4_5`) passes. Not built: export ("fortybits") keys, DES `SEAL_ALG`, the MS-RPCE length convention. Not tested against a live Windows peer |
 | 13 (`AD-AUTH-DATA-AP-OPTIONS`) | yes | `ap_options_authorization_data`, `build_ap_req_with`, `ApOptionsAd`; `build_ap_req` now adds the CBT element when `channel_bindings` is not all zero. `kerberos_ap_options_authorization_data_exact_bytes_derived` (DERIVED) |
-| 14 (vectors) | V1 yes | `kerberos_string_to_key_ms_kile_4_4_aes128_with_1000_iterations`; the 4.5 vector waits for item 12 |
+| 14 (vectors) | V1 yes | `kerberos_string_to_key_ms_kile_4_4_aes128_with_1000_iterations`; V2 `kerberos_rc4_gss_wrap_matches_ms_kile_4_5` |
 
 Not done from the table: 4 (default OID; an owner decision), 5 (`SeqPolicy::LearnFirst`), 11 (ticket lifetime check and
-`TgsParams::for_service`), 12 (RC4 tokens), 15 (referral loop), 16 (`KerberosConfig::validate` flags). The 4.5 vector and the
-RC4 mutation check go with item 12.
+`TgsParams::for_service`), 15 (referral loop), 16 (`KerberosConfig::validate` flags).
 
 Existing assertions changed: `kerberos_credssp_other_acceptor_answers_fail` and
 `kerberos_credssp_mic_is_still_required_where_rfc4178_requires_it` now use the NTLM OID, not the other Kerberos OID, as the

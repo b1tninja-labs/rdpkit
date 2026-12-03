@@ -1984,9 +1984,16 @@ fn kerberos_gss_rejects_tampering_replay_reflection() {
 
 #[test]
 fn kerberos_gss_context_limits() {
-    assert_eq!(
-        GssContext::new(key_of(ETYPE_RC4_HMAC, 1), true, false, 0, 0).unwrap_err(),
-        Error::Unsupported("GSS tokens for RC4-HMAC")
+    assert!(GssContext::new(key_of(ETYPE_RC4_HMAC, 1), true, false, 0, 0).is_ok());
+    assert!(
+        GssContext::new(
+            EncryptionKey::new(ETYPE_RC4_HMAC, vec![0; 3]),
+            true,
+            false,
+            0,
+            0
+        )
+        .is_err()
     );
     assert!(GssContext::new(EncryptionKey::new(18, vec![0; 3]), true, false, 0, 0).is_err());
     let (mut ini, _) = contexts(18);
@@ -2877,4 +2884,186 @@ fn kerberos_tgs_rep_usage9_trial_reports_which_reading_opened_it() {
     let n = rep.len();
     rep[n - 1] ^= 0x40;
     assert!(process_tgs_rep_probing_usage9(&rep, &tgt, &p).is_err());
+}
+
+// --- RC4-HMAC GSS tokens (RFC 4757 7 with the verified errata; MS-KILE 4.5) ---------------------
+
+const KILE45_KEY: &str = "81 a2 cb 90 af 7f c2 d1 95 54 a1 50 d8 18 53 59";
+const KILE45_PLAIN: &str = "11 22 33 44 55 66 77 88 99 aa bb cc dd ee ff";
+const KILE45_CONF: &str = "52 56 f3 fb 63 0c f1 2a";
+const KILE45_DATA: &str = "8e d6 3f 0a c8 38 15 33 5b 72 e2 93 ba e1 f6 60";
+const KILE45_SIG: &str = "60 3b 06 09 2a 86 48 86 f7 12 01 02 02 02 01 11 00 10 00 ff ff \
+    e2 9e 8b bc 63 48 e7 40 eb aa 61 92 44 a1 56 a1 3b 5c f6 5e 3c 21 b9 aa";
+
+fn rc4_pair(seed: u8, ini_seq: u64, acc_seq: u64) -> (GssContext, GssContext) {
+    let key = key_of(ETYPE_RC4_HMAC, seed);
+    (
+        GssContext::new(key.clone(), true, false, ini_seq, acc_seq).unwrap(),
+        GssContext::new(key, false, false, acc_seq, ini_seq).unwrap(),
+    )
+}
+
+/// MS-KILE 4.5: the initiator seals 15 octets with sequence number 0x60cbacd3. The signature
+/// (45 octets) followed by the data (16 octets) is exactly what the page prints.
+#[test]
+fn kerberos_rc4_gss_wrap_matches_ms_kile_4_5() {
+    let key = EncryptionKey::new(ETYPE_RC4_HMAC, hex(KILE45_KEY));
+    let seq = 0x60cb_acd3;
+    let mut ini = GssContext::new(key.clone(), true, false, seq, 1).unwrap();
+    let token = ini
+        .wrap(&hex(KILE45_PLAIN), true, &hex(KILE45_CONF))
+        .unwrap();
+    let mut want = hex(KILE45_SIG);
+    want.extend(hex(KILE45_DATA));
+    assert_eq!(to_hex(&token), to_hex(&want));
+    // The acceptor recovers the plaintext.
+    let mut acc = GssContext::new(key, false, false, 1, seq).unwrap();
+    assert_eq!(acc.unwrap_sealed(&token).unwrap(), hex(KILE45_PLAIN));
+}
+
+#[test]
+fn kerberos_rc4_gss_round_trips_with_the_padding_boundary() {
+    for len in 0..=64usize {
+        let msg: Vec<u8> = (0..len)
+            .map(|i| u8::try_from((i * 5 + 1) % 251).unwrap())
+            .collect();
+        for seal in [true, false] {
+            let (mut ini, mut acc) = rc4_pair(31, 7, 9);
+            let conf = conf_for(ETYPE_RC4_HMAC, 3);
+            let t = ini.wrap(&msg, seal, &conf).unwrap();
+            // Framing (tag and one length octet), OID 11, header 32, data, one pad octet.
+            assert_eq!(t.len(), 2 + 11 + 32 + len + 1, "len {len}");
+            assert_eq!(acc.unwrap(&t).unwrap(), msg, "len {len} seal {seal}");
+            // Back the other way, and a MIC after it.
+            let r = acc.wrap(&msg, seal, &conf).unwrap();
+            assert_eq!(ini.unwrap(&r).unwrap(), msg);
+            let m = ini.get_mic(&msg).unwrap();
+            acc.verify_mic(&m, &msg).unwrap();
+            if len >= 8 {
+                let visible = t.windows(len).any(|w| w == msg.as_slice());
+                assert_eq!(visible, !seal, "len {len}");
+            }
+        }
+    }
+}
+
+#[test]
+fn kerberos_rc4_gss_mic_layout_and_direction() {
+    let (mut ini, mut acc) = rc4_pair(40, 0, 0);
+    let m = ini.get_mic(b"hello").unwrap();
+    // 60 23 | 06 09 oid | 01 01 11 00 ff ff ff ff | SND_SEQ | SGN_CKSUM
+    assert_eq!(m.len(), 37);
+    assert_eq!(&m[..2], &[0x60, 0x23]);
+    assert_eq!(&m[2..13], &hex("06 09 2a 86 48 86 f7 12 01 02 02")[..]);
+    assert_eq!(&m[13..21], &hex("01 01 11 00 ff ff ff ff")[..]);
+    acc.verify_mic(&m, b"hello").unwrap();
+    // The two directions produce different tokens for the same sequence number.
+    let r = acc.get_mic(b"hello").unwrap();
+    assert_ne!(m[21..], r[21..]);
+    ini.verify_mic(&r, b"hello").unwrap();
+}
+
+#[test]
+fn kerberos_rc4_gss_rejects_tampering_replay_reflection() {
+    let msg = b"integrity matters".to_vec();
+    let (mut ini, mut acc) = rc4_pair(50, 100, 200);
+    let mic = ini.get_mic(&msg).unwrap();
+    for i in 0..mic.len() {
+        let mut bad = mic.clone();
+        bad[i] ^= 1;
+        assert!(acc.verify_mic(&bad, &msg).is_err(), "mic octet {i}");
+    }
+    assert!(acc.verify_mic(&mic, b"integrity matterz").is_err());
+    assert!(acc.verify_mic(&mic[..mic.len() - 1], &msg).is_err());
+    acc.verify_mic(&mic, &msg).unwrap();
+    assert_eq!(
+        acc.verify_mic(&mic, &msg),
+        Err(Error::Invalid("sequence number"))
+    );
+    // Reflection: the initiator's own token is refused by the initiator.
+    let again = ini.get_mic(&msg).unwrap();
+    assert_eq!(
+        ini.verify_mic(&again, &msg),
+        Err(Error::Invalid("token direction"))
+    );
+    // A lost token: strict sequence.
+    let _lost = ini.get_mic(&msg).unwrap();
+    let next = ini.get_mic(&msg).unwrap();
+    assert_eq!(
+        acc.verify_mic(&next, &msg),
+        Err(Error::Invalid("sequence number"))
+    );
+
+    for seal in [true, false] {
+        let (mut ini, mut acc) = rc4_pair(51, 100, 200);
+        let conf = conf_for(ETYPE_RC4_HMAC, 2);
+        let w = ini.wrap(&msg, seal, &conf).unwrap();
+        for i in 0..w.len() {
+            let mut bad = w.clone();
+            bad[i] ^= 1;
+            assert!(acc.unwrap(&bad).is_err(), "seal {seal} octet {i}");
+        }
+        assert!(acc.unwrap(&w[..w.len() - 1]).is_err());
+        assert!(acc.unwrap(&w[..20]).is_err());
+        // Failures consumed nothing.
+        assert_eq!(acc.unwrap(&w).unwrap(), msg);
+        assert_eq!(acc.unwrap(&w), Err(Error::Invalid("sequence number")));
+        // Reflection of a Wrap token.
+        let w2 = ini.wrap(&msg, seal, &conf).unwrap();
+        assert_eq!(ini.unwrap(&w2), Err(Error::Invalid("token direction")));
+    }
+
+    // Wrong key, MIC versus Wrap confusion, and sealing demanded of an unsealed token.
+    let (mut ini, mut acc) = rc4_pair(52, 0, 0);
+    let mut other = GssContext::new(key_of(ETYPE_RC4_HMAC, 53), false, false, 0, 0).unwrap();
+    let w = ini.wrap(b"x", false, &conf_for(ETYPE_RC4_HMAC, 1)).unwrap();
+    assert!(other.unwrap(&w).is_err());
+    assert_eq!(
+        acc.unwrap_sealed(&w),
+        Err(Error::Invalid("Wrap token is not sealed"))
+    );
+    let mic = ini.get_mic(b"x").unwrap();
+    assert!(acc.unwrap(&mic).is_err());
+    assert!(acc.verify_mic(&w, b"x").is_err());
+    assert_eq!(acc.unwrap(&w).unwrap(), b"x");
+}
+
+#[test]
+fn kerberos_rc4_gss_limits_and_oids() {
+    let (mut ini, mut acc) = rc4_pair(60, 0, 0);
+    assert!(ini.wrap(b"x", true, &[0; 7]).is_err(), "confounder length");
+    assert!(ini.wrap(b"x", false, &[]).is_err(), "confounder length");
+    // The 32-bit sequence counter is not exceeded.
+    let mut end = GssContext::new(
+        key_of(ETYPE_RC4_HMAC, 1),
+        true,
+        false,
+        u64::from(u32::MAX),
+        0,
+    )
+    .unwrap();
+    end.get_mic(b"x").unwrap();
+    assert!(end.get_mic(b"x").is_err());
+    // The Microsoft form of the OID (fourth arc 82 f7 instead of 86 f7) is accepted on receipt.
+    let w = ini
+        .wrap(b"abc", true, &conf_for(ETYPE_RC4_HMAC, 4))
+        .unwrap();
+    let mut ms = w.clone();
+    assert_eq!(ms[7], 0x86);
+    ms[7] = 0x82;
+    assert_eq!(acc.unwrap(&ms).unwrap(), b"abc");
+    // Not a GSS token at all.
+    assert!(acc.unwrap(&[0x05; 60]).is_err());
+    assert!(acc.unwrap(&[]).is_err());
+}
+
+#[test]
+fn kerberos_rc4_gss_debug_does_not_leak_the_key() {
+    let key = EncryptionKey::new(ETYPE_RC4_HMAC, hex(KILE45_KEY));
+    let ctx = GssContext::new(key, true, false, 1, 1).unwrap();
+    let dbg = format!("{ctx:?}");
+    assert!(dbg.contains("redacted"));
+    for needle in ["81a2cb90", "81, 162", "a2cb90af", "129, 162"] {
+        assert!(!dbg.to_lowercase().contains(needle), "{dbg}");
+    }
 }

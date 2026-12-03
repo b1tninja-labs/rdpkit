@@ -3954,7 +3954,7 @@ pub enum WrapStyle {
 
 /// RFC 4121 per-message tokens (4.2) over an AES key: `GSS_GetMIC`, `GSS_VerifyMIC`, `GSS_Wrap`
 /// and `GSS_Unwrap`. Sequence numbers are checked strictly: a token must carry exactly the next
-/// number. RC4-HMAC session keys use the different RFC 4757 7 tokens, which are not built.
+/// number. RC4-HMAC session keys use the RFC 4757 7 tokens instead (see [`GssContext::new`]).
 pub struct GssContext {
     key: EncryptionKey,
     initiator: bool,
@@ -3982,7 +3982,12 @@ impl GssContext {
     ///
     /// # Errors
     ///
-    /// [`Error::Unsupported`] unless `key` is an AES key.
+    /// [`Error::Unsupported`] unless `key` is an AES or RC4-HMAC key. With an RC4-HMAC key the
+    /// context speaks the RFC 4757 7 tokens (with the verified errata and the MS-KILE 4.5 reading
+    /// of them; see `docs/notes/kerberos.md`): each token is framed as RFC 2743 3.1 with the
+    /// Kerberos OID, the sequence number is 32 bits and goes out big-endian, and the Wrap
+    /// `confounder` must be 8 octets whether or not the data is sealed. `acceptor_subkey` and
+    /// [`WrapStyle`] have no meaning for RC4.
     pub fn new(
         key: EncryptionKey,
         initiator: bool,
@@ -3991,7 +3996,7 @@ impl GssContext {
         recv_seq: u64,
     ) -> Result<Self, Error> {
         match key.enc_type()? {
-            EncType::Aes128 | EncType::Aes256 => Ok(Self {
+            EncType::Aes128 | EncType::Aes256 | EncType::Rc4Hmac => Ok(Self {
                 key,
                 initiator,
                 acceptor_subkey,
@@ -3999,8 +4004,11 @@ impl GssContext {
                 recv_seq,
                 style: WrapStyle::default(),
             }),
-            EncType::Rc4Hmac => Err(Error::Unsupported("GSS tokens for RC4-HMAC")),
         }
+    }
+
+    fn is_rc4(&self) -> bool {
+        self.key.keytype == ETYPE_RC4_HMAC
     }
 
     /// Choose how this side rotates the Wrap tokens it sends; see [`WrapStyle`]. Receiving is
@@ -4059,6 +4067,9 @@ impl GssContext {
         if data.len() > MAX_MESSAGE {
             return Err(Error::TooLong("message"));
         }
+        if self.is_rc4() {
+            return self.rc4_get_mic(data);
+        }
         let seq = self.next_send()?;
         let mut tok = vec![0x04, 0x04, self.flags(false), 0xff, 0xff, 0xff, 0xff, 0xff];
         tok.extend_from_slice(&seq.to_be_bytes());
@@ -4076,6 +4087,9 @@ impl GssContext {
     pub fn verify_mic(&mut self, token: &[u8], data: &[u8]) -> Result<(), Error> {
         if data.len() > MAX_MESSAGE {
             return Err(Error::TooLong("message"));
+        }
+        if self.is_rc4() {
+            return self.rc4_verify_mic(token, data);
         }
         if token.len() < 16 + crypto::AES_MAC_LEN {
             return Err(Error::Truncated);
@@ -4124,6 +4138,9 @@ impl GssContext {
     pub fn wrap(&mut self, data: &[u8], seal: bool, confounder: &[u8]) -> Result<Vec<u8>, Error> {
         if data.len() > MAX_MESSAGE {
             return Err(Error::TooLong("message"));
+        }
+        if self.is_rc4() {
+            return self.rc4_wrap(data, seal, confounder);
         }
         if seal && confounder.len() != 16 {
             return Err(Error::Invalid("confounder length"));
@@ -4192,6 +4209,9 @@ impl GssContext {
     }
 
     fn unwrap_checked(&mut self, token: &[u8], require_sealed: bool) -> Result<Vec<u8>, Error> {
+        if self.is_rc4() {
+            return self.rc4_unwrap(token, require_sealed);
+        }
         if token.len() < 16 {
             return Err(Error::Truncated);
         }
@@ -4273,4 +4293,265 @@ fn seq_of_header(hdr: &[u8]) -> u64 {
     let mut b = [0u8; 8];
     b.copy_from_slice(&hdr[8..16]);
     u64::from_be_bytes(b)
+}
+
+// ---------------------------------------------------------------------------------------------
+// RC4-HMAC per-message tokens (RFC 4757 7.2 and 7.3)
+// ---------------------------------------------------------------------------------------------
+//
+// The pseudo-code of RFC 4757 7.3 is read with the verified errata 1372 (the Wrap checksum salt is
+// 13), 1674 (the confounder and the data are one RC4 stream), 1675 (the initiator's direction
+// octets are 00 and the acceptor's ff) and 1646/1647/1651 (editorial or export-only). Two more
+// readings are not in the errata and are settled by the MS-KILE 4.5 vector, which reproduces
+// byte for byte: `Sgn_Cksum += MD5(data)` continues one MD5 over salt, header, confounder and
+// padded data rather than appending a second digest, and the sequence number enters the data-key
+// derivation big-endian (RFC 4757 7.1: the sequence number is always big-endian). The exportable
+// (56-bit, "fortybits") variant is not built: SEAL_ALG 00 00 (DES) and export keys are refused.
+
+/// RFC 4757 7.2 key derivation salt for the MIC checksum.
+const RC4_SALT_MIC: u32 = 15;
+/// Salt for the Wrap checksum (verified erratum 1372).
+const RC4_SALT_WRAP: u32 = 13;
+/// Octets of a MIC token after the framing (`TOK_ID` to `SGN_CKSUM`).
+const RC4_MIC_LEN: usize = 24;
+/// Octets of a Wrap token header after the framing (`TOK_ID` to `Confounder`).
+const RC4_WRAP_LEN: usize = 32;
+
+fn rc4_ksign(kss: &[u8]) -> Scratch {
+    // The key string includes its terminating null (RFC 4757 7.2).
+    Scratch(hmac_md5(kss, b"signaturekey\0").to_vec())
+}
+
+/// The first 8 octets of the checksum: `HMAC(Ksign, MD5(salt | header | confounder | data))`.
+fn rc4_checksum(kss: &[u8], salt: u32, header: &[u8], confounder: &[u8], data: &[u8]) -> [u8; 8] {
+    let mut m = Scratch(Vec::with_capacity(
+        4 + header.len() + confounder.len() + data.len(),
+    ));
+    m.0.extend_from_slice(&salt.to_le_bytes());
+    m.0.extend_from_slice(header);
+    m.0.extend_from_slice(confounder);
+    m.0.extend_from_slice(data);
+    let digest = Scratch(md5(&m.0).to_vec());
+    let full = hmac_md5(&rc4_ksign(kss).0, &digest.0);
+    let mut out = [0u8; 8];
+    out.copy_from_slice(&full[..8]);
+    out
+}
+
+/// `Kseq`, the key for the encrypted sequence number, from the checksum.
+fn rc4_seq_key(kss: &[u8], cksum: &[u8]) -> Scratch {
+    let k0 = Scratch(hmac_md5(kss, &0u32.to_le_bytes()).to_vec());
+    Scratch(hmac_md5(&k0.0, cksum).to_vec())
+}
+
+/// `Kcrypt`, the key for the Wrap confounder and data, salted with the sequence number.
+fn rc4_data_key(kss: &[u8], seq: u32) -> Scratch {
+    let klocal = Scratch(kss.iter().map(|b| b ^ 0xf0).collect());
+    let k0 = Scratch(hmac_md5(&klocal.0, &0u32.to_le_bytes()).to_vec());
+    Scratch(hmac_md5(&k0.0, &seq.to_be_bytes()).to_vec())
+}
+
+/// The direction octets of `SND_SEQ[4..8]`: 00 from the initiator, ff from the acceptor
+/// (verified erratum 1675).
+fn rc4_direction(from_initiator: bool) -> u8 {
+    if from_initiator { 0x00 } else { 0xff }
+}
+
+/// `06 09` and the Kerberos mechanism OID.
+fn rc4_oid_tlv() -> Result<Vec<u8>, Error> {
+    tlv(0x06, crate::spnego::OID_KERBEROS_V5)
+}
+
+/// `[APPLICATION 0]` around the OID and `body` (RFC 2743 3.1; the length covers the data too).
+fn rc4_frame(body: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut inner = rc4_oid_tlv()?;
+    inner.extend_from_slice(body);
+    tlv(0x60, &inner)
+}
+
+/// Strip the framing and return what follows the OID. Either Kerberos OID is accepted, and the
+/// length must be exact.
+fn rc4_unframe(token: &[u8]) -> Result<&[u8], Error> {
+    let (&tag, rest) = token.split_first().ok_or(Error::Truncated)?;
+    if tag != 0x60 {
+        return Err(Error::Invalid("GSS token tag"));
+    }
+    let (&first, rest) = rest.split_first().ok_or(Error::Truncated)?;
+    let (len, rest) = if first < 0x80 {
+        (usize::from(first), rest)
+    } else {
+        let n = usize::from(first & 0x7f);
+        if n == 0 || n > 3 || rest.len() < n {
+            return Err(Error::Invalid("GSS token length"));
+        }
+        let (l, rest) = rest.split_at(n);
+        (
+            l.iter().fold(0usize, |a, &b| (a << 8) | usize::from(b)),
+            rest,
+        )
+    };
+    if len != rest.len() {
+        return Err(Error::Invalid("GSS token length"));
+    }
+    let oid = rc4_oid_tlv()?;
+    let ms_oid = tlv(0x06, OID_MS_KERBEROS_V5)?;
+    if rest.starts_with(&oid) {
+        Ok(&rest[oid.len()..])
+    } else if rest.starts_with(&ms_oid) {
+        Ok(&rest[ms_oid.len()..])
+    } else {
+        Err(Error::Invalid("mechanism OID"))
+    }
+}
+
+impl GssContext {
+    fn rc4_send_seq(&self) -> Result<u32, Error> {
+        u32::try_from(self.send_seq).map_err(|_| Error::Invalid("sequence number"))
+    }
+
+    /// `SND_SEQ` encrypted under the key derived from the checksum.
+    fn rc4_snd_seq(&self, seq: u32, cksum: [u8; 8]) -> Vec<u8> {
+        let mut plain = [rc4_direction(self.initiator); 8];
+        plain[..4].copy_from_slice(&seq.to_be_bytes());
+        rc4(&rc4_seq_key(&self.key.value, &cksum).0, &plain)
+    }
+
+    /// Decrypt `SND_SEQ`; the sequence number and the direction octet it carries.
+    fn rc4_open_seq(&self, enc: &[u8], cksum: &[u8]) -> Result<(u32, u8), Error> {
+        let plain = Scratch(rc4(&rc4_seq_key(&self.key.value, cksum).0, enc));
+        if plain.0.len() != 8 || plain.0[4..].iter().any(|&b| b != plain.0[4]) {
+            return Err(Error::Invalid("token direction"));
+        }
+        Ok((
+            u32::from_be_bytes([plain.0[0], plain.0[1], plain.0[2], plain.0[3]]),
+            plain.0[4],
+        ))
+    }
+
+    fn rc4_check_direction(&self, dir: u8) -> Result<(), Error> {
+        // The peer is the initiator when this side is not.
+        if dir == rc4_direction(!self.initiator) {
+            Ok(())
+        } else {
+            Err(Error::Invalid("token direction"))
+        }
+    }
+
+    fn rc4_get_mic(&mut self, data: &[u8]) -> Result<Vec<u8>, Error> {
+        let seq = self.rc4_send_seq()?;
+        let hdr = [0x01, 0x01, 0x11, 0x00, 0xff, 0xff, 0xff, 0xff];
+        let ck = rc4_checksum(&self.key.value, RC4_SALT_MIC, &hdr, &[], data);
+        let mut tok = hdr.to_vec();
+        tok.extend_from_slice(&self.rc4_snd_seq(seq, ck));
+        tok.extend_from_slice(&ck);
+        let framed = rc4_frame(&tok)?;
+        self.next_send()?;
+        Ok(framed)
+    }
+
+    fn rc4_verify_mic(&mut self, token: &[u8], data: &[u8]) -> Result<(), Error> {
+        let body = rc4_unframe(token)?;
+        if body.len() < RC4_MIC_LEN {
+            return Err(Error::Truncated);
+        }
+        if body.len() != RC4_MIC_LEN {
+            return Err(Error::Invalid("MIC token length"));
+        }
+        let hdr = &body[..8];
+        if hdr != [0x01, 0x01, 0x11, 0x00, 0xff, 0xff, 0xff, 0xff] {
+            return Err(Error::Invalid("MIC token header"));
+        }
+        let ck = &body[16..24];
+        let want = rc4_checksum(&self.key.value, RC4_SALT_MIC, hdr, &[], data);
+        if !ct_eq(&want, ck) {
+            return Err(Error::Invalid("MIC checksum"));
+        }
+        let (seq, dir) = self.rc4_open_seq(&body[8..16], ck)?;
+        self.rc4_check_direction(dir)?;
+        self.check_recv(u64::from(seq))
+    }
+
+    /// Sealed or not, the data is padded with one octet `01` (RFC 4757 7.3: padding is rounded
+    /// to one octet) and sent after the 32-octet token header.
+    fn rc4_wrap(&mut self, data: &[u8], seal: bool, confounder: &[u8]) -> Result<Vec<u8>, Error> {
+        if confounder.len() != 8 {
+            return Err(Error::Invalid("confounder length"));
+        }
+        let seq = self.rc4_send_seq()?;
+        let seal_alg: [u8; 2] = if seal { [0x10, 0x00] } else { [0xff, 0xff] };
+        let hdr = [0x02, 0x01, 0x11, 0x00, seal_alg[0], seal_alg[1], 0xff, 0xff];
+        let mut padded = Scratch(Vec::with_capacity(data.len() + 1));
+        padded.0.extend_from_slice(data);
+        padded.0.push(0x01);
+        let ck = rc4_checksum(&self.key.value, RC4_SALT_WRAP, &hdr, confounder, &padded.0);
+        let mut tok = hdr.to_vec();
+        tok.extend_from_slice(&self.rc4_snd_seq(seq, ck));
+        tok.extend_from_slice(&ck);
+        if seal {
+            let mut stream = Scratch(Vec::with_capacity(8 + padded.0.len()));
+            stream.0.extend_from_slice(confounder);
+            stream.0.extend_from_slice(&padded.0);
+            tok.extend_from_slice(&rc4(&rc4_data_key(&self.key.value, seq).0, &stream.0));
+        } else {
+            tok.extend_from_slice(confounder);
+            tok.extend_from_slice(&padded.0);
+        }
+        let framed = rc4_frame(&tok)?;
+        self.next_send()?;
+        Ok(framed)
+    }
+
+    fn rc4_unwrap(&mut self, token: &[u8], require_sealed: bool) -> Result<Vec<u8>, Error> {
+        if token.len() > MAX_MESSAGE + 128 {
+            return Err(Error::TooLong("token"));
+        }
+        let body = rc4_unframe(token)?;
+        if body.len() <= RC4_WRAP_LEN {
+            return Err(Error::Truncated);
+        }
+        let hdr = &body[..8];
+        if hdr[..4] != [0x02, 0x01, 0x11, 0x00] || hdr[6..] != [0xff, 0xff] {
+            return Err(Error::Invalid("Wrap token header"));
+        }
+        let sealed = match [hdr[4], hdr[5]] {
+            [0x10, 0x00] => true,
+            [0xff, 0xff] => false,
+            _ => {
+                return Err(Error::Unsupported(
+                    "RC4-HMAC SEAL_ALG other than RC4 or none",
+                ));
+            }
+        };
+        if require_sealed && !sealed {
+            return Err(Error::Invalid("Wrap token is not sealed"));
+        }
+        let ck = &body[16..24];
+        // The sequence number that keys the data is inside the encrypted `SND_SEQ`.
+        let (seq, dir) = self.rc4_open_seq(&body[8..16], ck)?;
+        let tail = &body[24..];
+        let plain = if sealed {
+            Scratch(rc4(&rc4_data_key(&self.key.value, seq).0, tail))
+        } else {
+            Scratch(tail.to_vec())
+        };
+        let (conf, padded) = plain.0.split_at(8);
+        let want = rc4_checksum(&self.key.value, RC4_SALT_WRAP, hdr, conf, padded);
+        if !ct_eq(&want, ck) {
+            return Err(Error::Invalid("Wrap token checksum"));
+        }
+        self.rc4_check_direction(dir)?;
+        let pad = usize::from(*padded.last().ok_or(Error::Truncated)?);
+        if pad == 0
+            || pad > 8
+            || pad > padded.len()
+            || padded[padded.len() - pad..]
+                .iter()
+                .any(|&b| usize::from(b) != pad)
+        {
+            return Err(Error::Invalid("Wrap token padding"));
+        }
+        let data = padded[..padded.len() - pad].to_vec();
+        self.check_recv(u64::from(seq))?;
+        Ok(data)
+    }
 }
