@@ -1,1 +1,3446 @@
-//! kerberos: placeholder, filled in by a parallel work item.
+//! A sans-I/O Kerberos 5 client: the pieces `CredSSP` needs to authenticate with a ticket instead of
+//! NTLM.
+//!
+//! Layers, each usable without the next:
+//!
+//! * [`crypto`]: AES-128 and AES-256 (block functions, CBC with ciphertext stealing), PBKDF2 with
+//!   HMAC-SHA-1, `n-fold`, the RFC 3961 simplified-profile key derivation (`DK`), the RFC 3962
+//!   encryption types 17 and 18, and RC4-HMAC (RFC 4757, type 23), all by hand. Not constant time
+//!   in the block cipher; the MAC comparisons are.
+//! * DER messages of RFC 4120 Appendix A: [`KdcReq`], [`KdcRep`], [`EncKdcRepPart`], [`Ticket`],
+//!   [`ApReq`], [`Authenticator`], [`ApRep`], [`EncApRepPart`], [`KrbError`] and the pre-
+//!   authentication payloads. Decoding is strict DER (definite minimal lengths, field order, no
+//!   repeats), bounded, and never panics.
+//! * The client exchanges: [`AsClient`] (AS-REQ, KRB-ERROR with pre-authentication hints, AS-REP),
+//!   [`build_tgs_req`] and [`process_tgs_rep`], [`build_ap_req`] and [`process_ap_rep`], with the
+//!   GSS-API framing and the RFC 4121 authenticator checksum.
+//! * [`GssContext`]: RFC 4121 per-message tokens (MIC and Wrap) over the AES encryption types.
+//!
+//! Time, nonces and confounders are inputs; nothing here reads a clock or a random source.
+//!
+//! Secrets: [`EncryptionKey`], [`ClientSecret`] and every struct that holds one print
+//! `<redacted>` for the key and are wiped on drop (best effort, as in `credssp`). The module's only
+//! error type is the crate's [`Error`], whose payloads are `&'static str`, so no error path can
+//! carry a password or a key.
+//!
+//! Not here: sockets, KDC discovery, MS-KKDCP, PKINIT, referrals, delegation (KRB-CRED), the
+//! RFC 4757 GSS tokens for RC4 session keys, the server side. See `docs/notes/kerberos.md`.
+
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt;
+
+use crate::Error;
+use crate::credssp::crypto::{hmac_md5, md4, md5, rc4};
+use crate::credssp::{Reader, tlv};
+
+/// Largest message or encrypted blob this module decodes or produces, in octets.
+pub const MAX_MESSAGE: usize = 1 << 20;
+/// Most elements accepted in any one `SEQUENCE OF`.
+const MAX_ELEMENTS: usize = 64;
+/// Longest `KerberosString` accepted, in octets.
+const MAX_STRING: usize = 1024;
+/// Most iterations of PBKDF2 this client will run. RFC 3962 4 says a limit, if any, SHOULD be at
+/// least 50 000.
+pub const MAX_S2K_ITERATIONS: u32 = 1_000_000;
+
+/// `etype` 17, RFC 3962 7.
+pub const ETYPE_AES128_CTS_HMAC_SHA1_96: i32 = 17;
+/// `etype` 18, RFC 3962 7.
+pub const ETYPE_AES256_CTS_HMAC_SHA1_96: i32 = 18;
+/// `etype` 23, RFC 4757 5.
+pub const ETYPE_RC4_HMAC: i32 = 23;
+
+/// Checksum type of `hmac-sha1-96-aes128`, RFC 3962 7.
+pub const CKSUM_HMAC_SHA1_96_AES128: i32 = 15;
+/// Checksum type of `hmac-sha1-96-aes256`, RFC 3962 7.
+pub const CKSUM_HMAC_SHA1_96_AES256: i32 = 16;
+/// `KERB_CHECKSUM_HMAC_MD5`, RFC 4757 4.
+pub const CKSUM_HMAC_MD5: i32 = -138;
+/// The GSS-API authenticator checksum type, RFC 4121 4.1.1.
+pub const CKSUM_GSS: i32 = 0x8003;
+
+/// Key usage numbers, RFC 4120 7.5.1 and RFC 4121 2.
+pub mod usage {
+    /// AS-REQ `PA-ENC-TIMESTAMP`.
+    pub const AS_REQ_PA_ENC_TIMESTAMP: u32 = 1;
+    /// AS-REP encrypted part, under the client key.
+    pub const AS_REP_ENC_PART: u32 = 3;
+    /// TGS-REQ `PA-TGS-REQ` authenticator checksum, under the TGS session key.
+    pub const TGS_REQ_AUTH_CKSUM: u32 = 6;
+    /// TGS-REQ `PA-TGS-REQ` authenticator, under the TGS session key.
+    pub const TGS_REQ_AUTH: u32 = 7;
+    /// TGS-REP encrypted part, under the TGS session key.
+    pub const TGS_REP_ENC_PART_SESSION: u32 = 8;
+    /// TGS-REP encrypted part, under the authenticator subkey.
+    pub const TGS_REP_ENC_PART_SUBKEY: u32 = 9;
+    /// AP-REQ authenticator, under the application session key.
+    pub const AP_REQ_AUTH: u32 = 11;
+    /// AP-REP encrypted part.
+    pub const AP_REP_ENC_PART: u32 = 12;
+    /// RFC 4121 `KG-USAGE-ACCEPTOR-SEAL`.
+    pub const ACCEPTOR_SEAL: u32 = 22;
+    /// RFC 4121 `KG-USAGE-ACCEPTOR-SIGN`.
+    pub const ACCEPTOR_SIGN: u32 = 23;
+    /// RFC 4121 `KG-USAGE-INITIATOR-SEAL`.
+    pub const INITIATOR_SEAL: u32 = 24;
+    /// RFC 4121 `KG-USAGE-INITIATOR-SIGN`.
+    pub const INITIATOR_SIGN: u32 = 25;
+}
+
+fn wipe(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        *b = 0;
+    }
+    core::hint::black_box(&*buf);
+}
+
+/// Equality without an early exit.
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        diff |= x ^ y;
+    }
+    core::hint::black_box(diff) == 0
+}
+
+/// Octets that are wiped when dropped. Private scratch for derived keys.
+struct Scratch(Vec<u8>);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Crypto
+// ---------------------------------------------------------------------------------------------
+
+/// The primitives under the encryption types. Public so the vectors can be checked from outside.
+pub mod crypto {
+    use alloc::vec::Vec;
+
+    use super::{Scratch, wipe};
+    use crate::Error;
+    use crate::security::hmac_sha1;
+
+    const fn xtime(x: u8) -> u8 {
+        (x << 1) ^ if x & 0x80 != 0 { 0x1b } else { 0 }
+    }
+
+    /// GF(2^8) multiplication modulo x^8 + x^4 + x^3 + x + 1 (FIPS 197 4.2).
+    const fn gmul(mut a: u8, mut b: u8) -> u8 {
+        let mut p = 0u8;
+        let mut i = 0;
+        while i < 8 {
+            if b & 1 != 0 {
+                p ^= a;
+            }
+            a = xtime(a);
+            b >>= 1;
+            i += 1;
+        }
+        p
+    }
+
+    /// The S-box, built from the field inverse and the affine map instead of typed in, so a typo
+    /// cannot hide in a table. The tests check the whole cipher against RFC 3962 vectors.
+    #[allow(clippy::cast_possible_truncation)] // x < 256 by the loop bound
+    const fn build_sbox() -> [u8; 256] {
+        let mut sbox = [0u8; 256];
+        let mut x = 0usize;
+        while x < 256 {
+            // Inverse by exponentiation: a^254 in GF(2^8); 0 maps to 0.
+            let a = x as u8;
+            let mut inv = 1u8;
+            let mut base = a;
+            let mut e = 254u32;
+            while e > 0 {
+                if e & 1 != 0 {
+                    inv = gmul(inv, base);
+                }
+                base = gmul(base, base);
+                e >>= 1;
+            }
+            if a == 0 {
+                inv = 0;
+            }
+            let s = inv
+                ^ inv.rotate_left(1)
+                ^ inv.rotate_left(2)
+                ^ inv.rotate_left(3)
+                ^ inv.rotate_left(4)
+                ^ 0x63;
+            sbox[x] = s;
+            x += 1;
+        }
+        sbox
+    }
+
+    #[allow(clippy::cast_possible_truncation)] // i < 256 by the loop bound
+    const fn invert(sbox: &[u8; 256]) -> [u8; 256] {
+        let mut inv = [0u8; 256];
+        let mut i = 0usize;
+        while i < 256 {
+            inv[sbox[i] as usize] = i as u8;
+            i += 1;
+        }
+        inv
+    }
+
+    static SBOX: [u8; 256] = build_sbox();
+    static INV_SBOX: [u8; 256] = invert(&build_sbox());
+
+    /// AES with a 128-bit or 256-bit key (FIPS 197). Table lookups: not constant time.
+    #[derive(Clone)]
+    pub struct Aes {
+        round_keys: [[u8; 16]; 15],
+        rounds: usize,
+    }
+
+    impl core::fmt::Debug for Aes {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("Aes(<redacted>)")
+        }
+    }
+
+    impl Drop for Aes {
+        fn drop(&mut self) {
+            for k in &mut self.round_keys {
+                wipe(k);
+            }
+        }
+    }
+
+    fn sub_word(w: [u8; 4]) -> [u8; 4] {
+        w.map(|b| SBOX[usize::from(b)])
+    }
+
+    impl Aes {
+        /// Expand `key`.
+        ///
+        /// # Errors
+        ///
+        /// [`Error::Invalid`] unless `key` is 16 or 32 octets.
+        pub fn new(key: &[u8]) -> Result<Self, Error> {
+            let nk = match key.len() {
+                16 => 4,
+                32 => 8,
+                _ => return Err(Error::Invalid("AES key length")),
+            };
+            let rounds = nk + 6;
+            let total = 4 * (rounds + 1);
+            let mut w: Vec<[u8; 4]> = Vec::with_capacity(total);
+            for c in key.chunks_exact(4) {
+                w.push([c[0], c[1], c[2], c[3]]);
+            }
+            let mut rcon = 1u8;
+            for i in nk..total {
+                let mut t = w[i - 1];
+                if i % nk == 0 {
+                    t = sub_word([t[1], t[2], t[3], t[0]]);
+                    t[0] ^= rcon;
+                    rcon = xtime(rcon);
+                } else if nk > 6 && i % nk == 4 {
+                    t = sub_word(t);
+                }
+                let p = w[i - nk];
+                w.push([p[0] ^ t[0], p[1] ^ t[1], p[2] ^ t[2], p[3] ^ t[3]]);
+            }
+            let mut round_keys = [[0u8; 16]; 15];
+            for (r, rk) in round_keys.iter_mut().enumerate().take(rounds + 1) {
+                for c in 0..4 {
+                    rk[4 * c..4 * c + 4].copy_from_slice(&w[4 * r + c]);
+                }
+            }
+            for word in &mut w {
+                wipe(word);
+            }
+            Ok(Self { round_keys, rounds })
+        }
+
+        fn add_round_key(state: &mut [u8; 16], rk: &[u8; 16]) {
+            for (s, k) in state.iter_mut().zip(rk) {
+                *s ^= k;
+            }
+        }
+
+        /// Encrypt one block.
+        #[must_use]
+        pub fn encrypt_block(&self, block: &[u8; 16]) -> [u8; 16] {
+            let mut s = *block;
+            Self::add_round_key(&mut s, &self.round_keys[0]);
+            for round in 1..=self.rounds {
+                for b in &mut s {
+                    *b = SBOX[usize::from(*b)];
+                }
+                // ShiftRows: row r of column c comes from column c + r.
+                let t = s;
+                for c in 0..4 {
+                    for r in 0..4 {
+                        s[4 * c + r] = t[4 * ((c + r) % 4) + r];
+                    }
+                }
+                if round != self.rounds {
+                    for c in 0..4 {
+                        let col = [s[4 * c], s[4 * c + 1], s[4 * c + 2], s[4 * c + 3]];
+                        s[4 * c] = xtime(col[0]) ^ (xtime(col[1]) ^ col[1]) ^ col[2] ^ col[3];
+                        s[4 * c + 1] = col[0] ^ xtime(col[1]) ^ (xtime(col[2]) ^ col[2]) ^ col[3];
+                        s[4 * c + 2] = col[0] ^ col[1] ^ xtime(col[2]) ^ (xtime(col[3]) ^ col[3]);
+                        s[4 * c + 3] = (xtime(col[0]) ^ col[0]) ^ col[1] ^ col[2] ^ xtime(col[3]);
+                    }
+                }
+                Self::add_round_key(&mut s, &self.round_keys[round]);
+            }
+            s
+        }
+
+        /// Decrypt one block.
+        #[must_use]
+        pub fn decrypt_block(&self, block: &[u8; 16]) -> [u8; 16] {
+            let mut s = *block;
+            Self::add_round_key(&mut s, &self.round_keys[self.rounds]);
+            for round in (0..self.rounds).rev() {
+                let t = s;
+                for c in 0..4 {
+                    for r in 0..4 {
+                        s[4 * ((c + r) % 4) + r] = t[4 * c + r];
+                    }
+                }
+                for b in &mut s {
+                    *b = INV_SBOX[usize::from(*b)];
+                }
+                Self::add_round_key(&mut s, &self.round_keys[round]);
+                if round != 0 {
+                    for c in 0..4 {
+                        let a = [s[4 * c], s[4 * c + 1], s[4 * c + 2], s[4 * c + 3]];
+                        for r in 0..4 {
+                            s[4 * c + r] = gmul(a[r], 14)
+                                ^ gmul(a[(r + 1) % 4], 11)
+                                ^ gmul(a[(r + 2) % 4], 13)
+                                ^ gmul(a[(r + 3) % 4], 9);
+                        }
+                    }
+                }
+            }
+            s
+        }
+    }
+
+    fn xor16(a: &[u8], b: &[u8; 16]) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        for i in 0..16 {
+            out[i] = a[i] ^ b[i];
+        }
+        out
+    }
+
+    /// AES-CBC with ciphertext stealing and a zero initial vector (RFC 3962 5; the layout is the
+    /// one of RFC 2040 CTS with the last two blocks swapped). `data` must be at least one block.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a bad key length or for input shorter than 16 octets.
+    pub fn cts_encrypt(key: &[u8], data: &[u8]) -> Result<Vec<u8>, Error> {
+        let aes = Aes::new(key)?;
+        if data.len() < 16 {
+            return Err(Error::Invalid("CTS input shorter than a block"));
+        }
+        if data.len() == 16 {
+            let mut b = [0u8; 16];
+            b.copy_from_slice(data);
+            return Ok(aes.encrypt_block(&b).to_vec());
+        }
+        let tail = match data.len() % 16 {
+            0 => 16,
+            d => d,
+        };
+        let full = (data.len() - tail) / 16;
+        let mut out = Vec::with_capacity(data.len());
+        let mut prev = [0u8; 16];
+        for chunk in data[..full * 16].chunks_exact(16) {
+            prev = aes.encrypt_block(&xor16(chunk, &prev));
+            out.extend_from_slice(&prev);
+        }
+        // `prev` is C(n-1) (or the zero IV when n is 1, which data.len() > 16 excludes).
+        let mut last = [0u8; 16];
+        last[..tail].copy_from_slice(&data[full * 16..]);
+        let c_n = aes.encrypt_block(&xor16(&last, &prev));
+        // Output: C1..C(n-2), C(n), C(n-1) truncated; `out` holds C1..C(n-1) so drop C(n-1).
+        out.truncate(full * 16 - 16);
+        out.extend_from_slice(&c_n);
+        out.extend_from_slice(&prev[..tail]);
+        Ok(out)
+    }
+
+    /// Inverse of [`cts_encrypt`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a bad key length or for input shorter than 16 octets.
+    pub fn cts_decrypt(key: &[u8], data: &[u8]) -> Result<Vec<u8>, Error> {
+        let aes = Aes::new(key)?;
+        if data.len() < 16 {
+            return Err(Error::Invalid("CTS input shorter than a block"));
+        }
+        if data.len() == 16 {
+            let mut b = [0u8; 16];
+            b.copy_from_slice(data);
+            return Ok(aes.decrypt_block(&b).to_vec());
+        }
+        let tail = match data.len() % 16 {
+            0 => 16,
+            d => d,
+        };
+        let head = data.len() - tail - 16; // C1..C(n-2)
+        let mut out = Vec::with_capacity(data.len());
+        let mut prev = [0u8; 16];
+        for chunk in data[..head].chunks_exact(16) {
+            let mut b = [0u8; 16];
+            b.copy_from_slice(chunk);
+            let p = aes.decrypt_block(&b);
+            out.extend_from_slice(&xor16(&p, &prev));
+            prev = b;
+        }
+        let mut c_n = [0u8; 16];
+        c_n.copy_from_slice(&data[head..head + 16]);
+        let y = &data[head + 16..];
+        let d = aes.decrypt_block(&c_n);
+        // C(n-1) is the truncated block followed by the tail of D.
+        let mut c_prev = [0u8; 16];
+        c_prev[..tail].copy_from_slice(y);
+        c_prev[tail..].copy_from_slice(&d[tail..]);
+        let p_prev = aes.decrypt_block(&c_prev);
+        out.extend_from_slice(&xor16(&p_prev, &prev));
+        for i in 0..tail {
+            out.push(d[i] ^ y[i]);
+        }
+        Ok(out)
+    }
+
+    /// PBKDF2 with HMAC-SHA-1 as the pseudo-random function (RFC 2898 5.2; RFC 3962 4).
+    ///
+    /// `iterations` of 0 yields an empty vector: the caller decides what 2^32 means.
+    #[must_use]
+    pub fn pbkdf2_hmac_sha1(password: &[u8], salt: &[u8], iterations: u32, len: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len + 20);
+        if iterations == 0 {
+            return out;
+        }
+        let mut block = 1u32;
+        while out.len() < len {
+            let mut msg = salt.to_vec();
+            msg.extend_from_slice(&block.to_be_bytes());
+            let mut u = hmac_sha1(password, &msg);
+            let mut t = u;
+            for _ in 1..iterations {
+                u = hmac_sha1(password, &u);
+                for (a, b) in t.iter_mut().zip(&u) {
+                    *a ^= b;
+                }
+            }
+            out.extend_from_slice(&t);
+            block += 1;
+        }
+        out.truncate(len);
+        out
+    }
+
+    /// `n-fold` of RFC 3961 5.1: stretch or fold `input` to `out_len` octets.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `input` is empty or `out_len` is zero.
+    #[must_use]
+    pub fn n_fold(input: &[u8], out_len: usize) -> Vec<u8> {
+        assert!(!input.is_empty() && out_len > 0, "n_fold of nothing");
+        let in_len = input.len();
+        let (mut a, mut b) = (in_len, out_len);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        let lcm = in_len / a * out_len;
+        let in_bits = in_len * 8;
+        // Copy k of the input, rotated right by 13k bits; the copies are laid end to end.
+        let mut long = Vec::with_capacity(lcm);
+        for k in 0..lcm / in_len {
+            let rot = (13 * k) % in_bits;
+            for byte in 0..in_len {
+                let mut v = 0u8;
+                for bit in 0..8 {
+                    let dst = byte * 8 + bit;
+                    let src = (dst + in_bits - rot) % in_bits;
+                    let sbit = (input[src / 8] >> (7 - src % 8)) & 1;
+                    v |= sbit << (7 - bit);
+                }
+                long.push(v);
+            }
+        }
+        let mut acc = alloc::vec![0u8; out_len];
+        for chunk in long.chunks_exact(out_len) {
+            let mut carry = 0u16;
+            for i in (0..out_len).rev() {
+                let s = u16::from(acc[i]) + u16::from(chunk[i]) + carry;
+                acc[i] = s.to_be_bytes()[1];
+                carry = s >> 8;
+            }
+            // End-around carry.
+            while carry != 0 {
+                for i in (0..out_len).rev() {
+                    let s = u16::from(acc[i]) + carry;
+                    acc[i] = s.to_be_bytes()[1];
+                    carry = s >> 8;
+                }
+            }
+        }
+        acc
+    }
+
+    /// `DK(key, constant)` for AES keys (RFC 3961 5.1): repeated one-block encryption of the
+    /// 16-octet `n-fold` of `constant`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a bad key length or a constant over 16 octets.
+    pub fn derive_key(key: &[u8], constant: &[u8]) -> Result<Vec<u8>, Error> {
+        if constant.is_empty() || constant.len() > 16 {
+            return Err(Error::Invalid("DK constant length"));
+        }
+        let aes = Aes::new(key)?;
+        let mut block = [0u8; 16];
+        block.copy_from_slice(&n_fold(constant, 16));
+        let mut out = Vec::with_capacity(key.len() + 16);
+        while out.len() < key.len() {
+            block = aes.encrypt_block(&block);
+            out.extend_from_slice(&block);
+        }
+        out.truncate(key.len());
+        Ok(out)
+    }
+
+    /// The three keys of the simplified profile for one key usage (RFC 3961 5.3).
+    pub(super) struct UsageKeys {
+        pub kc: Scratch,
+        pub ke: Scratch,
+        pub ki: Scratch,
+    }
+
+    pub(super) fn usage_keys(base: &[u8], usage: u32) -> Result<UsageKeys, Error> {
+        let mut constant = [0u8; 5];
+        constant[..4].copy_from_slice(&usage.to_be_bytes());
+        let mut one = |tag: u8| -> Result<Scratch, Error> {
+            constant[4] = tag;
+            derive_key(base, &constant).map(Scratch)
+        };
+        Ok(UsageKeys {
+            kc: one(0x99)?,
+            ke: one(0xaa)?,
+            ki: one(0x55)?,
+        })
+    }
+
+    /// Length of the truncated HMAC in the AES encryption types (RFC 3962 6: 96 bits).
+    pub const AES_MAC_LEN: usize = 12;
+
+    /// `HMAC-SHA1-96`.
+    #[must_use]
+    pub fn hmac_sha1_96(key: &[u8], data: &[u8]) -> [u8; AES_MAC_LEN] {
+        let full = hmac_sha1(key, data);
+        let mut out = [0u8; AES_MAC_LEN];
+        out.copy_from_slice(&full[..AES_MAC_LEN]);
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Encryption types and keys
+// ---------------------------------------------------------------------------------------------
+
+/// The encryption types this module implements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncType {
+    /// `aes128-cts-hmac-sha1-96` (17).
+    Aes128,
+    /// `aes256-cts-hmac-sha1-96` (18).
+    Aes256,
+    /// `rc4-hmac` (23). RFC 4757 is HISTORIC; kept because Active Directory still issues it.
+    Rc4Hmac,
+}
+
+impl EncType {
+    /// The type for an `etype` number, if implemented.
+    #[must_use]
+    pub fn from_code(code: i32) -> Option<Self> {
+        match code {
+            ETYPE_AES128_CTS_HMAC_SHA1_96 => Some(Self::Aes128),
+            ETYPE_AES256_CTS_HMAC_SHA1_96 => Some(Self::Aes256),
+            ETYPE_RC4_HMAC => Some(Self::Rc4Hmac),
+            _ => None,
+        }
+    }
+
+    /// The `etype` number.
+    #[must_use]
+    pub const fn code(self) -> i32 {
+        match self {
+            Self::Aes128 => ETYPE_AES128_CTS_HMAC_SHA1_96,
+            Self::Aes256 => ETYPE_AES256_CTS_HMAC_SHA1_96,
+            Self::Rc4Hmac => ETYPE_RC4_HMAC,
+        }
+    }
+
+    /// Key length in octets.
+    #[must_use]
+    pub const fn key_len(self) -> usize {
+        match self {
+            Self::Aes128 | Self::Rc4Hmac => 16,
+            Self::Aes256 => 32,
+        }
+    }
+
+    /// Confounder length in octets (the cipher block size `c` for AES; 8 for RC4-HMAC).
+    #[must_use]
+    pub const fn confounder_len(self) -> usize {
+        match self {
+            Self::Aes128 | Self::Aes256 => 16,
+            Self::Rc4Hmac => 8,
+        }
+    }
+
+    /// The checksum type that goes with this encryption type.
+    #[must_use]
+    pub const fn checksum_type(self) -> i32 {
+        match self {
+            Self::Aes128 => CKSUM_HMAC_SHA1_96_AES128,
+            Self::Aes256 => CKSUM_HMAC_SHA1_96_AES256,
+            Self::Rc4Hmac => CKSUM_HMAC_MD5,
+        }
+    }
+
+    /// Length of the checksum in octets.
+    #[must_use]
+    pub const fn checksum_len(self) -> usize {
+        match self {
+            Self::Aes128 | Self::Aes256 => crypto::AES_MAC_LEN,
+            Self::Rc4Hmac => 16,
+        }
+    }
+}
+
+/// A protocol key with its encryption type (`EncryptionKey`, RFC 4120 5.2.9). The octets never
+/// appear in `Debug`; they are wiped on drop.
+#[derive(Clone)]
+pub struct EncryptionKey {
+    /// `keytype`: an `etype` number.
+    pub keytype: i32,
+    value: Vec<u8>,
+}
+
+impl EncryptionKey {
+    /// A key from its octets. Nothing is checked until the key is used.
+    #[must_use]
+    pub fn new(keytype: i32, value: Vec<u8>) -> Self {
+        Self { keytype, value }
+    }
+
+    /// The key octets. Do not log them.
+    #[must_use]
+    pub fn expose_value(&self) -> &[u8] {
+        &self.value
+    }
+
+    /// The implemented type of this key.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] for an unknown `keytype`; [`Error::Invalid`] for a wrong length.
+    pub fn enc_type(&self) -> Result<EncType, Error> {
+        let t = EncType::from_code(self.keytype).ok_or(Error::Unsupported("encryption type"))?;
+        if self.value.len() == t.key_len() {
+            Ok(t)
+        } else {
+            Err(Error::Invalid("key length"))
+        }
+    }
+
+    /// `encrypt` of RFC 3961 5.3 (or RFC 4757 5), with the caller's confounder.
+    ///
+    /// The output is the ciphertext as it goes into `EncryptedData.cipher`: for AES the CTS
+    /// ciphertext of `confounder | plaintext` then a 96-bit HMAC; for RC4-HMAC the 16-octet
+    /// checksum then the RC4 output of `confounder | plaintext`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] if the confounder length is not [`EncType::confounder_len`] or the key is
+    /// malformed; [`Error::TooLong`] over [`MAX_MESSAGE`].
+    pub fn encrypt(
+        &self,
+        usage: u32,
+        confounder: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        let t = self.enc_type()?;
+        if confounder.len() != t.confounder_len() {
+            return Err(Error::Invalid("confounder length"));
+        }
+        if plaintext.len() > MAX_MESSAGE {
+            return Err(Error::TooLong("plaintext"));
+        }
+        let mut msg = Scratch(Vec::with_capacity(confounder.len() + plaintext.len()));
+        msg.0.extend_from_slice(confounder);
+        msg.0.extend_from_slice(plaintext);
+        match t {
+            EncType::Aes128 | EncType::Aes256 => {
+                let keys = crypto::usage_keys(&self.value, usage)?;
+                let mut out = crypto::cts_encrypt(&keys.ke.0, &msg.0)?;
+                out.extend_from_slice(&crypto::hmac_sha1_96(&keys.ki.0, &msg.0));
+                Ok(out)
+            }
+            EncType::Rc4Hmac => {
+                let k1 = Scratch(rc4_usage_key(&self.value, usage).to_vec());
+                let checksum = hmac_md5(&k1.0, &msg.0);
+                let k3 = Scratch(hmac_md5(&k1.0, &checksum).to_vec());
+                let mut out = checksum.to_vec();
+                out.extend_from_slice(&rc4(&k3.0, &msg.0));
+                Ok(out)
+            }
+        }
+    }
+
+    /// `decrypt`: verify the integrity check, then return the plaintext without the confounder.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] if the input is too short or the check fails (the message does not say
+    /// which, and nothing derived from the key is in it).
+    pub fn decrypt(&self, usage: u32, cipher: &[u8]) -> Result<Vec<u8>, Error> {
+        let t = self.enc_type()?;
+        if cipher.len() > MAX_MESSAGE + 64 {
+            return Err(Error::TooLong("ciphertext"));
+        }
+        match t {
+            EncType::Aes128 | EncType::Aes256 => {
+                if cipher.len() < 16 + crypto::AES_MAC_LEN {
+                    return Err(Error::Invalid("ciphertext length"));
+                }
+                let (body, mac) = cipher.split_at(cipher.len() - crypto::AES_MAC_LEN);
+                let keys = crypto::usage_keys(&self.value, usage)?;
+                let plain = Scratch(crypto::cts_decrypt(&keys.ke.0, body)?);
+                if !ct_eq(&crypto::hmac_sha1_96(&keys.ki.0, &plain.0), mac) {
+                    return Err(Error::Invalid("integrity check"));
+                }
+                Ok(plain.0[16..].to_vec())
+            }
+            EncType::Rc4Hmac => {
+                if cipher.len() < 24 {
+                    return Err(Error::Invalid("ciphertext length"));
+                }
+                let (checksum, body) = cipher.split_at(16);
+                let k1 = Scratch(rc4_usage_key(&self.value, usage).to_vec());
+                let k3 = Scratch(hmac_md5(&k1.0, checksum).to_vec());
+                let plain = Scratch(rc4(&k3.0, body));
+                if !ct_eq(&hmac_md5(&k1.0, &plain.0), checksum) {
+                    return Err(Error::Invalid("integrity check"));
+                }
+                Ok(plain.0[8..].to_vec())
+            }
+        }
+    }
+
+    /// `get_mic` of the checksum profile: `HMAC(Kc, data)[1..96]` for AES (RFC 3961 5.4), the
+    /// RFC 4757 4 `CHKSUM` for RC4-HMAC.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a malformed key.
+    pub fn checksum(&self, usage: u32, data: &[u8]) -> Result<Vec<u8>, Error> {
+        match self.enc_type()? {
+            EncType::Aes128 | EncType::Aes256 => {
+                let keys = crypto::usage_keys(&self.value, usage)?;
+                Ok(crypto::hmac_sha1_96(&keys.kc.0, data).to_vec())
+            }
+            EncType::Rc4Hmac => {
+                let ksign = Scratch(hmac_md5(&self.value, b"signaturekey\0").to_vec());
+                let mut m = rc4_usage(usage).to_le_bytes().to_vec();
+                m.extend_from_slice(data);
+                Ok(hmac_md5(&ksign.0, &md5(&m)).to_vec())
+            }
+        }
+    }
+
+    /// Recompute [`EncryptionKey::checksum`] and compare without an early exit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] on a mismatch.
+    pub fn verify_checksum(&self, usage: u32, data: &[u8], checksum: &[u8]) -> Result<(), Error> {
+        if ct_eq(&self.checksum(usage, data)?, checksum) {
+            Ok(())
+        } else {
+            Err(Error::Invalid("checksum"))
+        }
+    }
+}
+
+/// RFC 4757 3 lists the message type `T` for each use; AS-REP (3) and TGS-REP under a subkey (9)
+/// both map to 8.
+fn rc4_usage(usage: u32) -> u32 {
+    match usage {
+        3 | 9 => 8,
+        u => u,
+    }
+}
+
+fn rc4_usage_key(key: &[u8], usage: u32) -> [u8; 16] {
+    hmac_md5(key, &rc4_usage(usage).to_le_bytes())
+}
+
+impl Drop for EncryptionKey {
+    fn drop(&mut self) {
+        wipe(&mut self.value);
+    }
+}
+
+impl PartialEq for EncryptionKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.keytype == other.keytype && ct_eq(&self.value, &other.value)
+    }
+}
+
+impl Eq for EncryptionKey {}
+
+impl fmt::Debug for EncryptionKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "EncryptionKey {{ keytype: {}, value: <redacted {} octets> }}",
+            self.keytype,
+            self.value.len()
+        )
+    }
+}
+
+/// `string-to-key` (RFC 3961 / RFC 3962 4 / RFC 4757 2).
+///
+/// `params` is the `s2kparams` of `ETYPE-INFO2`: four octets, big-endian iteration count for the
+/// AES types (absent means 4096, RFC 3962 4). A count of zero means 2^32 and is refused, as is
+/// anything over [`MAX_S2K_ITERATIONS`]. RC4-HMAC ignores `salt` and `params` and needs a UTF-8
+/// password.
+///
+/// # Errors
+///
+/// [`Error::Unsupported`] for an unknown `etype`; [`Error::Invalid`] for malformed parameters or a
+/// non-UTF-8 password with RC4-HMAC; [`Error::TooLong`] for an iteration count over the limit.
+pub fn string_to_key(
+    etype: i32,
+    password: &[u8],
+    salt: &[u8],
+    params: Option<&[u8]>,
+) -> Result<EncryptionKey, Error> {
+    let t = EncType::from_code(etype).ok_or(Error::Unsupported("encryption type"))?;
+    match t {
+        EncType::Aes128 | EncType::Aes256 => {
+            let iterations = match params {
+                None => 4096,
+                Some(p) => {
+                    let b: [u8; 4] = p.try_into().map_err(|_| Error::Invalid("s2kparams"))?;
+                    u32::from_be_bytes(b)
+                }
+            };
+            if iterations == 0 || iterations > MAX_S2K_ITERATIONS {
+                return Err(Error::TooLong("string-to-key iteration count"));
+            }
+            let tkey = Scratch(crypto::pbkdf2_hmac_sha1(
+                password,
+                salt,
+                iterations,
+                t.key_len(),
+            ));
+            let key = crypto::derive_key(&tkey.0, b"kerberos")?;
+            Ok(EncryptionKey::new(etype, key))
+        }
+        EncType::Rc4Hmac => {
+            let s = core::str::from_utf8(password).map_err(|_| Error::Invalid("password"))?;
+            let mut units = Scratch(Vec::with_capacity(password.len() * 2));
+            for u in s.encode_utf16() {
+                units.0.extend_from_slice(&u.to_le_bytes());
+            }
+            Ok(EncryptionKey::new(etype, md4(&units.0).to_vec()))
+        }
+    }
+}
+
+/// The default salt of RFC 4120 4: the realm followed by the name components, no separators.
+#[must_use]
+pub fn default_salt(realm: &str, name: &PrincipalName) -> Vec<u8> {
+    let mut s = realm.as_bytes().to_vec();
+    for c in &name.name_string {
+        s.extend_from_slice(c.as_bytes());
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------------------------
+// DER helpers
+// ---------------------------------------------------------------------------------------------
+
+const TAG_INTEGER: u8 = 0x02;
+const TAG_BIT_STRING: u8 = 0x03;
+const TAG_OCTET_STRING: u8 = 0x04;
+const TAG_GENERAL_STRING: u8 = 0x1b;
+const TAG_GENERALIZED_TIME: u8 = 0x18;
+const TAG_SEQUENCE: u8 = 0x30;
+
+/// `[APPLICATION n]`, constructed, `n` below 31.
+const fn app(n: u8) -> u8 {
+    0x60 | n
+}
+
+/// `[n]`, context-specific, constructed, `n` below 31.
+const fn ctx(n: u8) -> u8 {
+    0xa0 | n
+}
+
+fn der_int(v: i64) -> Result<Vec<u8>, Error> {
+    let bytes = v.to_be_bytes();
+    let mut start = 0;
+    while start < 7
+        && ((bytes[start] == 0x00 && bytes[start + 1] & 0x80 == 0)
+            || (bytes[start] == 0xff && bytes[start + 1] & 0x80 != 0))
+    {
+        start += 1;
+    }
+    tlv(TAG_INTEGER, &bytes[start..])
+}
+
+fn der_octets(data: &[u8]) -> Result<Vec<u8>, Error> {
+    tlv(TAG_OCTET_STRING, data)
+}
+
+fn der_string(s: &str) -> Result<Vec<u8>, Error> {
+    if s.len() > MAX_STRING {
+        return Err(Error::TooLong("KerberosString"));
+    }
+    tlv(TAG_GENERAL_STRING, s.as_bytes())
+}
+
+fn der_seq(parts: &[Vec<u8>]) -> Result<Vec<u8>, Error> {
+    tlv(TAG_SEQUENCE, &parts.concat())
+}
+
+fn field(n: u8, inner: &[u8]) -> Result<Vec<u8>, Error> {
+    tlv(ctx(n), inner)
+}
+
+fn der_flags(v: u32) -> Result<Vec<u8>, Error> {
+    let mut body = vec![0u8];
+    body.extend_from_slice(&v.to_be_bytes());
+    tlv(TAG_BIT_STRING, &body)
+}
+
+fn der_seq_of<T>(
+    items: &[T],
+    enc: impl Fn(&T) -> Result<Vec<u8>, Error>,
+) -> Result<Vec<u8>, Error> {
+    if items.len() > MAX_ELEMENTS {
+        return Err(Error::TooLong("SEQUENCE OF"));
+    }
+    let mut body = Vec::new();
+    for i in items {
+        body.extend_from_slice(&enc(i)?);
+    }
+    tlv(TAG_SEQUENCE, &body)
+}
+
+/// An optional field: appended only when present.
+fn push_opt(
+    parts: &mut Vec<Vec<u8>>,
+    n: u8,
+    v: Option<Result<Vec<u8>, Error>>,
+) -> Result<(), Error> {
+    if let Some(v) = v {
+        parts.push(field(n, &v?)?);
+    }
+    Ok(())
+}
+
+/// Cursor over the context-tagged fields of one `SEQUENCE` body.
+struct Fields<'a> {
+    r: Reader<'a>,
+}
+
+impl<'a> Fields<'a> {
+    fn new(body: &'a [u8]) -> Self {
+        Self {
+            r: Reader::new(body),
+        }
+    }
+
+    /// The content of field `[n]` (the one explicit TLV inside it) if it comes next. A field
+    /// with a lower number than `n`, or a tag that is not context-specific, is an error: fields
+    /// must come in ascending order.
+    fn opt(&mut self, n: u8) -> Result<Option<&'a [u8]>, Error> {
+        let Some(tag) = self.r.peek() else {
+            return Ok(None);
+        };
+        if tag & 0xe0 != 0xa0 {
+            return Err(Error::Invalid("field tag"));
+        }
+        let got = tag & 0x1f;
+        if got == 0x1f {
+            return Err(Error::Unsupported("high tag number"));
+        }
+        if got < n {
+            return Err(Error::Invalid("field order"));
+        }
+        if got > n {
+            return Ok(None);
+        }
+        let (_, body) = self.r.take_tlv()?;
+        Ok(Some(body))
+    }
+
+    fn req(&mut self, n: u8) -> Result<&'a [u8], Error> {
+        self.opt(n)?.ok_or(Error::Invalid("missing field"))
+    }
+
+    /// Skip trailing fields with numbers above those this module knows (extensions of later
+    /// RFCs), still demanding well-formed, ascending context-tagged TLVs.
+    fn finish(mut self, last_known: u8) -> Result<(), Error> {
+        let mut prev = last_known;
+        while let Some(tag) = self.r.peek() {
+            if tag & 0xe0 != 0xa0 || tag & 0x1f <= prev || tag & 0x1f == 0x1f {
+                return Err(Error::Invalid("trailing field"));
+            }
+            prev = tag & 0x1f;
+            self.r.take_tlv()?;
+        }
+        Ok(())
+    }
+}
+
+fn one<'a>(inner: &'a [u8], tag: u8, what: &'static str) -> Result<&'a [u8], Error> {
+    let mut r = Reader::new(inner);
+    let body = r.take(tag, what)?;
+    r.finish()?;
+    Ok(body)
+}
+
+fn parse_int(body: &[u8]) -> Result<i64, Error> {
+    if body.is_empty() || body.len() > 8 {
+        return Err(Error::Invalid("INTEGER length"));
+    }
+    if body.len() > 1
+        && ((body[0] == 0x00 && body[1] & 0x80 == 0) || (body[0] == 0xff && body[1] & 0x80 != 0))
+    {
+        return Err(Error::Invalid("INTEGER not minimal"));
+    }
+    let mut v = i64::from(i8::from_ne_bytes([body[0]]));
+    for &b in &body[1..] {
+        v = (v << 8) | i64::from(b);
+    }
+    Ok(v)
+}
+
+fn int64(inner: &[u8]) -> Result<i64, Error> {
+    parse_int(one(inner, TAG_INTEGER, "INTEGER")?)
+}
+
+fn int32(inner: &[u8]) -> Result<i32, Error> {
+    i32::try_from(int64(inner)?).map_err(|_| Error::Invalid("Int32 range"))
+}
+
+fn uint32(inner: &[u8]) -> Result<u32, Error> {
+    u32::try_from(int64(inner)?).map_err(|_| Error::Invalid("UInt32 range"))
+}
+
+fn micros(inner: &[u8]) -> Result<u32, Error> {
+    let v = uint32(inner)?;
+    if v > 999_999 {
+        return Err(Error::Invalid("Microseconds range"));
+    }
+    Ok(v)
+}
+
+fn octets(inner: &[u8]) -> Result<Vec<u8>, Error> {
+    let b = one(inner, TAG_OCTET_STRING, "OCTET STRING")?;
+    if b.len() > MAX_MESSAGE {
+        return Err(Error::TooLong("OCTET STRING"));
+    }
+    Ok(b.to_vec())
+}
+
+fn string(inner: &[u8]) -> Result<String, Error> {
+    let b = one(inner, TAG_GENERAL_STRING, "KerberosString")?;
+    if b.len() > MAX_STRING {
+        return Err(Error::TooLong("KerberosString"));
+    }
+    core::str::from_utf8(b)
+        .map(String::from)
+        .map_err(|_| Error::Invalid("KerberosString"))
+}
+
+fn flags(inner: &[u8]) -> Result<u32, Error> {
+    let b = one(inner, TAG_BIT_STRING, "KerberosFlags")?;
+    let (&unused, bits) = b.split_first().ok_or(Error::Invalid("KerberosFlags"))?;
+    if unused > 7 || (bits.is_empty() && unused != 0) {
+        return Err(Error::Invalid("KerberosFlags"));
+    }
+    if let Some(&last) = bits.last() {
+        if unused != 0 && last & ((1u8 << unused) - 1) != 0 {
+            return Err(Error::Invalid("KerberosFlags padding"));
+        }
+    }
+    // RFC 4120 5.2.8: at least 32 bits are sent, but a lenient reader may take fewer.
+    let mut v = 0u32;
+    for i in 0..4 {
+        v = (v << 8) | u32::from(bits.get(i).copied().unwrap_or(0));
+    }
+    Ok(v)
+}
+
+/// A sequence of `elem`s, at most [`MAX_ELEMENTS`].
+fn seq_of<T>(
+    inner: &[u8],
+    dec: impl Fn(&[u8]) -> Result<T, Error>,
+    tag: u8,
+) -> Result<Vec<T>, Error> {
+    let body = one(inner, TAG_SEQUENCE, "SEQUENCE OF")?;
+    let mut r = Reader::new(body);
+    let mut out = Vec::new();
+    while !r.is_empty() {
+        if out.len() == MAX_ELEMENTS {
+            return Err(Error::TooLong("SEQUENCE OF"));
+        }
+        let (t, b) = r.take_tlv()?;
+        if t != tag {
+            return Err(Error::Invalid("element tag"));
+        }
+        let whole = tlv(t, b)?;
+        out.push(dec(&whole)?);
+    }
+    Ok(out)
+}
+
+/// A message `[APPLICATION n] ...`: the content of the application tag, nothing after it.
+fn application<'a>(buf: &'a [u8], n: u8, what: &'static str) -> Result<&'a [u8], Error> {
+    if buf.len() > MAX_MESSAGE {
+        return Err(Error::TooLong("message"));
+    }
+    let mut r = Reader::new(buf);
+    let body = r.take(app(n), what)?;
+    r.finish()?;
+    Ok(body)
+}
+
+fn pvno(f: &mut Fields<'_>, n: u8) -> Result<(), Error> {
+    if int64(f.req(n)?)? == 5 {
+        Ok(())
+    } else {
+        Err(Error::Invalid("protocol version"))
+    }
+}
+
+fn msg_type(f: &mut Fields<'_>, n: u8) -> Result<i64, Error> {
+    int64(f.req(n)?)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Basic types
+// ---------------------------------------------------------------------------------------------
+
+/// `KerberosTime`: whole seconds since 1970-01-01T00:00:00Z, years 1970 to 9999.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct KerberosTime(i64);
+
+/// 9999-12-31T23:59:59Z.
+const MAX_TIME: i64 = 253_402_300_799;
+
+impl KerberosTime {
+    /// From seconds since the Unix epoch.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] outside 1970-01-01 to 9999-12-31.
+    pub fn from_unix(secs: i64) -> Result<Self, Error> {
+        if (0..=MAX_TIME).contains(&secs) {
+            Ok(Self(secs))
+        } else {
+            Err(Error::Invalid("KerberosTime range"))
+        }
+    }
+
+    /// Seconds since the Unix epoch.
+    #[must_use]
+    pub const fn unix(self) -> i64 {
+        self.0
+    }
+
+    /// `YYYYMMDDHHMMSSZ` (RFC 4120 5.2.3).
+    #[must_use]
+    pub fn to_string_der(self) -> [u8; 15] {
+        let days = self.0.div_euclid(86_400);
+        let rem = self.0.rem_euclid(86_400);
+        // Days to civil date, proleptic Gregorian (Howard Hinnant's algorithm).
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097);
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let y = yoe + era * 400 + i64::from(m <= 2);
+        let fields = [
+            y / 1000,
+            y / 100 % 10,
+            y / 10 % 10,
+            y % 10,
+            m / 10,
+            m % 10,
+            d / 10,
+            d % 10,
+            rem / 36_000,
+            rem / 3600 % 10,
+            rem % 3600 / 600,
+            rem % 600 / 60,
+            rem % 60 / 10,
+            rem % 10,
+        ];
+        let mut out = [b'Z'; 15];
+        for (o, f) in out.iter_mut().zip(fields) {
+            *o = b'0' + u8::try_from(f).unwrap_or(0);
+        }
+        out
+    }
+
+    /// Parse the 15-octet DER form. Only `YYYYMMDDHHMMSSZ` is accepted.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for any other shape or an impossible date.
+    #[allow(clippy::many_single_char_names)] // y, m, d, hh, mm, ss: the civil-date formulas
+    pub fn parse(s: &[u8]) -> Result<Self, Error> {
+        if s.len() != 15 || s[14] != b'Z' || !s[..14].iter().all(u8::is_ascii_digit) {
+            return Err(Error::Invalid("KerberosTime"));
+        }
+        let num = |a: usize, b: usize| -> i64 {
+            s[a..b]
+                .iter()
+                .fold(0i64, |acc, &d| acc * 10 + i64::from(d - b'0'))
+        };
+        let (y, m, d) = (num(0, 4), num(4, 6), num(6, 8));
+        let (hh, mm, ss) = (num(8, 10), num(10, 12), num(12, 14));
+        if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 59 {
+            return Err(Error::Invalid("KerberosTime"));
+        }
+        // Civil date to days.
+        let y2 = if m <= 2 { y - 1 } else { y };
+        let era = y2.div_euclid(400);
+        let yoe = y2.rem_euclid(400);
+        let mp = if m > 2 { m - 3 } else { m + 9 };
+        let doy = (153 * mp + 2) / 5 + d - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146_097 + doe - 719_468;
+        let t = Self::from_unix(days * 86_400 + hh * 3600 + mm * 60 + ss)?;
+        // Reject dates such as February 30: they do not survive the round trip.
+        if t.to_string_der() == s[..15] {
+            Ok(t)
+        } else {
+            Err(Error::Invalid("KerberosTime"))
+        }
+    }
+
+    fn der(self) -> Result<Vec<u8>, Error> {
+        tlv(TAG_GENERALIZED_TIME, &self.to_string_der())
+    }
+}
+
+fn time(inner: &[u8]) -> Result<KerberosTime, Error> {
+    KerberosTime::parse(one(inner, TAG_GENERALIZED_TIME, "KerberosTime")?)
+}
+
+/// `name-type` values of RFC 4120 6.2.
+pub mod name_type {
+    /// `NT-UNKNOWN`.
+    pub const UNKNOWN: i32 = 0;
+    /// `NT-PRINCIPAL`.
+    pub const PRINCIPAL: i32 = 1;
+    /// `NT-SRV-INST`.
+    pub const SRV_INST: i32 = 2;
+    /// `NT-SRV-HST`.
+    pub const SRV_HST: i32 = 3;
+    /// `NT-ENTERPRISE`.
+    pub const ENTERPRISE: i32 = 10;
+}
+
+/// `PrincipalName`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrincipalName {
+    /// `name-type`.
+    pub name_type: i32,
+    /// `name-string`: one or more components (at most 16).
+    pub name_string: Vec<String>,
+}
+
+impl PrincipalName {
+    /// A name from its components.
+    #[must_use]
+    pub fn new(name_type: i32, parts: &[&str]) -> Self {
+        Self {
+            name_type,
+            name_string: parts.iter().map(|s| String::from(*s)).collect(),
+        }
+    }
+
+    /// The ticket-granting service of `realm`: `krbtgt/REALM`, `NT-SRV-INST`.
+    #[must_use]
+    pub fn krbtgt(realm: &str) -> Self {
+        Self::new(name_type::SRV_INST, &["krbtgt", realm])
+    }
+
+    fn der(&self) -> Result<Vec<u8>, Error> {
+        if self.name_string.len() > 16 {
+            return Err(Error::TooLong("name-string"));
+        }
+        der_seq(&[
+            field(0, &der_int(i64::from(self.name_type))?)?,
+            field(1, &der_seq_of(&self.name_string, |s| der_string(s))?)?,
+        ])
+    }
+
+    fn parse(inner: &[u8]) -> Result<Self, Error> {
+        let mut f = Fields::new(one(inner, TAG_SEQUENCE, "PrincipalName")?);
+        let name_type = int32(f.req(0)?)?;
+        let name_string = seq_of(f.req(1)?, string, TAG_GENERAL_STRING)?;
+        f.finish(1)?;
+        if name_string.len() > 16 {
+            return Err(Error::TooLong("name-string"));
+        }
+        Ok(Self {
+            name_type,
+            name_string,
+        })
+    }
+}
+
+/// `EncryptedData`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncryptedData {
+    /// `etype`.
+    pub etype: i32,
+    /// `kvno`.
+    pub kvno: Option<u32>,
+    /// `cipher`.
+    pub cipher: Vec<u8>,
+}
+
+impl EncryptedData {
+    fn der(&self) -> Result<Vec<u8>, Error> {
+        let mut p = vec![field(0, &der_int(i64::from(self.etype))?)?];
+        push_opt(&mut p, 1, self.kvno.map(|k| der_int(i64::from(k))))?;
+        p.push(field(2, &der_octets(&self.cipher)?)?);
+        der_seq(&p)
+    }
+
+    fn parse(inner: &[u8]) -> Result<Self, Error> {
+        let mut f = Fields::new(one(inner, TAG_SEQUENCE, "EncryptedData")?);
+        let etype = int32(f.req(0)?)?;
+        let kvno = f.opt(1)?.map(uint32).transpose()?;
+        let cipher = octets(f.req(2)?)?;
+        f.finish(2)?;
+        Ok(Self {
+            etype,
+            kvno,
+            cipher,
+        })
+    }
+}
+
+impl EncryptionKey {
+    fn der(&self) -> Result<Vec<u8>, Error> {
+        der_seq(&[
+            field(0, &der_int(i64::from(self.keytype))?)?,
+            field(1, &der_octets(&self.value)?)?,
+        ])
+    }
+
+    fn parse(inner: &[u8]) -> Result<Self, Error> {
+        let mut f = Fields::new(one(inner, TAG_SEQUENCE, "EncryptionKey")?);
+        let keytype = int32(f.req(0)?)?;
+        let value = octets(f.req(1)?)?;
+        f.finish(1)?;
+        Ok(Self::new(keytype, value))
+    }
+}
+
+/// `Checksum`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checksum {
+    /// `cksumtype`.
+    pub cksumtype: i32,
+    /// `checksum`.
+    pub checksum: Vec<u8>,
+}
+
+impl Checksum {
+    fn der(&self) -> Result<Vec<u8>, Error> {
+        der_seq(&[
+            field(0, &der_int(i64::from(self.cksumtype))?)?,
+            field(1, &der_octets(&self.checksum)?)?,
+        ])
+    }
+
+    fn parse(inner: &[u8]) -> Result<Self, Error> {
+        let mut f = Fields::new(one(inner, TAG_SEQUENCE, "Checksum")?);
+        let cksumtype = int32(f.req(0)?)?;
+        let checksum = octets(f.req(1)?)?;
+        f.finish(1)?;
+        Ok(Self {
+            cksumtype,
+            checksum,
+        })
+    }
+}
+
+/// `PA-DATA`. Note the field numbers 1 and 2 (RFC 4120 Appendix A).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaData {
+    /// `padata-type`.
+    pub padata_type: i32,
+    /// `padata-value`.
+    pub padata_value: Vec<u8>,
+}
+
+/// `PA-TGS-REQ`.
+pub const PA_TGS_REQ: i32 = 1;
+/// `PA-ENC-TIMESTAMP`.
+pub const PA_ENC_TIMESTAMP: i32 = 2;
+/// `PA-ETYPE-INFO`.
+pub const PA_ETYPE_INFO: i32 = 11;
+/// `PA-ETYPE-INFO2`.
+pub const PA_ETYPE_INFO2: i32 = 19;
+
+impl PaData {
+    fn der(&self) -> Result<Vec<u8>, Error> {
+        der_seq(&[
+            field(1, &der_int(i64::from(self.padata_type))?)?,
+            field(2, &der_octets(&self.padata_value)?)?,
+        ])
+    }
+
+    fn parse(inner: &[u8]) -> Result<Self, Error> {
+        let mut f = Fields::new(one(inner, TAG_SEQUENCE, "PA-DATA")?);
+        let padata_type = int32(f.req(1)?)?;
+        let padata_value = octets(f.req(2)?)?;
+        f.finish(2)?;
+        Ok(Self {
+            padata_type,
+            padata_value,
+        })
+    }
+}
+
+/// `METHOD-DATA`: `SEQUENCE OF PA-DATA`, the usual content of `KRB-ERROR.e-data`.
+///
+/// # Errors
+///
+/// As the decoders of this module.
+pub fn decode_method_data(buf: &[u8]) -> Result<Vec<PaData>, Error> {
+    if buf.len() > MAX_MESSAGE {
+        return Err(Error::TooLong("METHOD-DATA"));
+    }
+    seq_of(buf, PaData::parse, TAG_SEQUENCE)
+}
+
+/// `HostAddress`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostAddress {
+    /// `addr-type`.
+    pub addr_type: i32,
+    /// `address`.
+    pub address: Vec<u8>,
+}
+
+impl HostAddress {
+    fn der(&self) -> Result<Vec<u8>, Error> {
+        der_seq(&[
+            field(0, &der_int(i64::from(self.addr_type))?)?,
+            field(1, &der_octets(&self.address)?)?,
+        ])
+    }
+
+    fn parse(inner: &[u8]) -> Result<Self, Error> {
+        let mut f = Fields::new(one(inner, TAG_SEQUENCE, "HostAddress")?);
+        let addr_type = int32(f.req(0)?)?;
+        let address = octets(f.req(1)?)?;
+        f.finish(1)?;
+        Ok(Self { addr_type, address })
+    }
+}
+
+/// One element of `AuthorizationData`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizationDatum {
+    /// `ad-type`.
+    pub ad_type: i32,
+    /// `ad-data`.
+    pub ad_data: Vec<u8>,
+}
+
+impl AuthorizationDatum {
+    fn der(&self) -> Result<Vec<u8>, Error> {
+        der_seq(&[
+            field(0, &der_int(i64::from(self.ad_type))?)?,
+            field(1, &der_octets(&self.ad_data)?)?,
+        ])
+    }
+
+    fn parse(inner: &[u8]) -> Result<Self, Error> {
+        let mut f = Fields::new(one(inner, TAG_SEQUENCE, "AuthorizationData")?);
+        let ad_type = int32(f.req(0)?)?;
+        let ad_data = octets(f.req(1)?)?;
+        f.finish(1)?;
+        Ok(Self { ad_type, ad_data })
+    }
+}
+
+fn addresses(inner: &[u8]) -> Result<Vec<HostAddress>, Error> {
+    seq_of(inner, HostAddress::parse, TAG_SEQUENCE)
+}
+
+fn authz(inner: &[u8]) -> Result<Vec<AuthorizationDatum>, Error> {
+    seq_of(inner, AuthorizationDatum::parse, TAG_SEQUENCE)
+}
+
+/// `TicketFlags` and `KDCOptions` bit masks. Bit 0 of RFC 4120 is the most significant bit.
+pub mod flag {
+    /// `forwardable` (bit 1).
+    pub const FORWARDABLE: u32 = 1 << 30;
+    /// `forwarded` (bit 2).
+    pub const FORWARDED: u32 = 1 << 29;
+    /// `proxiable` (bit 3).
+    pub const PROXIABLE: u32 = 1 << 28;
+    /// `renewable` (bit 8).
+    pub const RENEWABLE: u32 = 1 << 23;
+    /// `initial` (bit 9, ticket flags).
+    pub const INITIAL: u32 = 1 << 22;
+    /// `pre-authent` (bit 10, ticket flags).
+    pub const PRE_AUTHENT: u32 = 1 << 21;
+    /// `ok-as-delegate` (bit 13, ticket flags).
+    pub const OK_AS_DELEGATE: u32 = 1 << 18;
+    /// `canonicalize` (bit 15, KDC options; RFC 4120 Appendix A comment).
+    pub const CANONICALIZE: u32 = 1 << 16;
+    /// `renewable-ok` (bit 27, KDC options).
+    pub const RENEWABLE_OK: u32 = 1 << 4;
+    /// `mutual-required` (bit 2, AP options).
+    pub const MUTUAL_REQUIRED: u32 = 1 << 29;
+    /// `use-session-key` (bit 1, AP options).
+    pub const USE_SESSION_KEY: u32 = 1 << 30;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tickets and KDC messages
+// ---------------------------------------------------------------------------------------------
+
+/// `Ticket` (`[APPLICATION 1]`). The encrypted part is opaque to a client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ticket {
+    /// `realm`.
+    pub realm: String,
+    /// `sname`.
+    pub sname: PrincipalName,
+    /// `enc-part`.
+    pub enc_part: EncryptedData,
+}
+
+impl Ticket {
+    /// DER.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLong`] when a field exceeds this module's bounds.
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        tlv(
+            app(1),
+            &der_seq(&[
+                field(0, &der_int(5)?)?,
+                field(1, &der_string(&self.realm)?)?,
+                field(2, &self.sname.der()?)?,
+                field(3, &self.enc_part.der()?)?,
+            ])?,
+        )
+    }
+
+    /// Decode a ticket.
+    ///
+    /// # Errors
+    ///
+    /// [`Error`] for any deviation from strict DER or the ASN.1 of RFC 4120.
+    pub fn decode(buf: &[u8]) -> Result<Self, Error> {
+        Self::parse(application(buf, 1, "Ticket")?)
+    }
+
+    fn parse(body: &[u8]) -> Result<Self, Error> {
+        let mut f = Fields::new(one(body, TAG_SEQUENCE, "Ticket")?);
+        pvno(&mut f, 0)?;
+        let realm = string(f.req(1)?)?;
+        let sname = PrincipalName::parse(f.req(2)?)?;
+        let enc_part = EncryptedData::parse(f.req(3)?)?;
+        f.finish(3)?;
+        Ok(Self {
+            realm,
+            sname,
+            enc_part,
+        })
+    }
+}
+
+/// Which exchange a KDC request or reply belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exchange {
+    /// Authentication service: AS-REQ (10), AS-REP (11).
+    As,
+    /// Ticket-granting service: TGS-REQ (12), TGS-REP (13).
+    Tgs,
+}
+
+/// `KDC-REQ-BODY`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KdcReqBody {
+    /// `kdc-options`.
+    pub kdc_options: u32,
+    /// `cname` (AS-REQ only).
+    pub cname: Option<PrincipalName>,
+    /// `realm`: the server's realm, which is also the client's in an AS-REQ.
+    pub realm: String,
+    /// `sname`.
+    pub sname: Option<PrincipalName>,
+    /// `from`.
+    pub from: Option<KerberosTime>,
+    /// `till`.
+    pub till: KerberosTime,
+    /// `rtime`.
+    pub rtime: Option<KerberosTime>,
+    /// `nonce`.
+    pub nonce: u32,
+    /// `etype`, in preference order.
+    pub etype: Vec<i32>,
+    /// `addresses`.
+    pub addresses: Option<Vec<HostAddress>>,
+    /// `enc-authorization-data`.
+    pub enc_authorization_data: Option<EncryptedData>,
+    /// `additional-tickets`.
+    pub additional_tickets: Option<Vec<Ticket>>,
+}
+
+impl KdcReqBody {
+    /// DER of the body, which is also the input of the TGS-REQ authenticator checksum.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLong`] when a field exceeds this module's bounds.
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        let mut p = vec![field(0, &der_flags(self.kdc_options)?)?];
+        push_opt(&mut p, 1, self.cname.as_ref().map(PrincipalName::der))?;
+        p.push(field(2, &der_string(&self.realm)?)?);
+        push_opt(&mut p, 3, self.sname.as_ref().map(PrincipalName::der))?;
+        push_opt(&mut p, 4, self.from.map(KerberosTime::der))?;
+        p.push(field(5, &self.till.der()?)?);
+        push_opt(&mut p, 6, self.rtime.map(KerberosTime::der))?;
+        p.push(field(7, &der_int(i64::from(self.nonce))?)?);
+        p.push(field(
+            8,
+            &der_seq_of(&self.etype, |e| der_int(i64::from(*e)))?,
+        )?);
+        push_opt(
+            &mut p,
+            9,
+            self.addresses
+                .as_ref()
+                .map(|a| der_seq_of(a, HostAddress::der)),
+        )?;
+        push_opt(
+            &mut p,
+            10,
+            self.enc_authorization_data.as_ref().map(EncryptedData::der),
+        )?;
+        push_opt(
+            &mut p,
+            11,
+            self.additional_tickets
+                .as_ref()
+                .map(|t| der_seq_of(t, Ticket::encode)),
+        )?;
+        der_seq(&p)
+    }
+
+    #[allow(clippy::many_single_char_names)] // f, r, v, b: a field cursor and a loop
+    fn parse(body: &[u8]) -> Result<Self, Error> {
+        let mut f = Fields::new(one(body, TAG_SEQUENCE, "KDC-REQ-BODY")?);
+        let kdc_options = flags(f.req(0)?)?;
+        let cname = f.opt(1)?.map(PrincipalName::parse).transpose()?;
+        let realm = string(f.req(2)?)?;
+        let sname = f.opt(3)?.map(PrincipalName::parse).transpose()?;
+        let from = f.opt(4)?.map(time).transpose()?;
+        let till = time(f.req(5)?)?;
+        let rtime = f.opt(6)?.map(time).transpose()?;
+        let nonce = uint32(f.req(7)?)?;
+        let etype = seq_of(f.req(8)?, int32, TAG_INTEGER)?;
+        let addresses = f.opt(9)?.map(addresses).transpose()?;
+        let enc_authorization_data = f.opt(10)?.map(EncryptedData::parse).transpose()?;
+        let additional_tickets = f
+            .opt(11)?
+            .map(|i| {
+                let b = one(i, TAG_SEQUENCE, "additional-tickets")?;
+                let mut r = Reader::new(b);
+                let mut v = Vec::new();
+                while !r.is_empty() {
+                    if v.len() == MAX_ELEMENTS {
+                        return Err(Error::TooLong("additional-tickets"));
+                    }
+                    let (t, body) = r.take_tlv()?;
+                    if t != app(1) {
+                        return Err(Error::Invalid("additional-tickets element"));
+                    }
+                    v.push(Ticket::parse(body)?);
+                }
+                Ok(v)
+            })
+            .transpose()?;
+        f.finish(11)?;
+        Ok(Self {
+            kdc_options,
+            cname,
+            realm,
+            sname,
+            from,
+            till,
+            rtime,
+            nonce,
+            etype,
+            addresses,
+            enc_authorization_data,
+            additional_tickets,
+        })
+    }
+}
+
+/// `AS-REQ` or `TGS-REQ` (`KDC-REQ`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KdcReq {
+    /// AS (tag 10) or TGS (tag 12).
+    pub exchange: Exchange,
+    /// `padata`.
+    pub padata: Vec<PaData>,
+    /// `req-body`.
+    pub req_body: KdcReqBody,
+}
+
+impl KdcReq {
+    /// DER of the whole request.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLong`] when a field exceeds this module's bounds.
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        let (tag, mt) = match self.exchange {
+            Exchange::As => (app(10), 10),
+            Exchange::Tgs => (app(12), 12),
+        };
+        let mut p = vec![field(1, &der_int(5)?)?, field(2, &der_int(mt)?)?];
+        if !self.padata.is_empty() {
+            p.push(field(3, &der_seq_of(&self.padata, PaData::der)?)?);
+        }
+        p.push(field(4, &self.req_body.encode()?)?);
+        tlv(tag, &der_seq(&p)?)
+    }
+
+    /// Decode an AS-REQ or TGS-REQ.
+    ///
+    /// # Errors
+    ///
+    /// [`Error`] for any deviation from strict DER or the ASN.1 of RFC 4120.
+    pub fn decode(buf: &[u8]) -> Result<Self, Error> {
+        if buf.len() > MAX_MESSAGE {
+            return Err(Error::TooLong("message"));
+        }
+        let mut r = Reader::new(buf);
+        let (tag, body) = r.take_tlv()?;
+        r.finish()?;
+        let exchange = match tag {
+            t if t == app(10) => Exchange::As,
+            t if t == app(12) => Exchange::Tgs,
+            _ => return Err(Error::Invalid("KDC-REQ tag")),
+        };
+        let mut f = Fields::new(one(body, TAG_SEQUENCE, "KDC-REQ")?);
+        pvno(&mut f, 1)?;
+        let mt = msg_type(&mut f, 2)?;
+        if mt != if exchange == Exchange::As { 10 } else { 12 } {
+            return Err(Error::Invalid("KDC-REQ msg-type"));
+        }
+        let padata = match f.opt(3)? {
+            Some(i) => {
+                let v = seq_of(i, PaData::parse, TAG_SEQUENCE)?;
+                if v.is_empty() {
+                    return Err(Error::Invalid("empty padata"));
+                }
+                v
+            }
+            None => Vec::new(),
+        };
+        let req_body = KdcReqBody::parse(f.req(4)?)?;
+        f.finish(4)?;
+        Ok(Self {
+            exchange,
+            padata,
+            req_body,
+        })
+    }
+}
+
+/// `AS-REP` or `TGS-REP` (`KDC-REP`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KdcRep {
+    /// AS (tag 11) or TGS (tag 13).
+    pub exchange: Exchange,
+    /// `padata`.
+    pub padata: Vec<PaData>,
+    /// `crealm`.
+    pub crealm: String,
+    /// `cname`.
+    pub cname: PrincipalName,
+    /// `ticket`.
+    pub ticket: Ticket,
+    /// `enc-part`.
+    pub enc_part: EncryptedData,
+}
+
+impl KdcRep {
+    /// DER of the whole reply.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLong`] when a field exceeds this module's bounds.
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        let (tag, mt) = match self.exchange {
+            Exchange::As => (app(11), 11),
+            Exchange::Tgs => (app(13), 13),
+        };
+        let mut p = vec![field(0, &der_int(5)?)?, field(1, &der_int(mt)?)?];
+        if !self.padata.is_empty() {
+            p.push(field(2, &der_seq_of(&self.padata, PaData::der)?)?);
+        }
+        p.push(field(3, &der_string(&self.crealm)?)?);
+        p.push(field(4, &self.cname.der()?)?);
+        p.push(field(5, &self.ticket.encode()?)?);
+        p.push(field(6, &self.enc_part.der()?)?);
+        tlv(tag, &der_seq(&p)?)
+    }
+
+    /// Decode an AS-REP or TGS-REP.
+    ///
+    /// # Errors
+    ///
+    /// [`Error`] for any deviation from strict DER or the ASN.1 of RFC 4120.
+    pub fn decode(buf: &[u8]) -> Result<Self, Error> {
+        if buf.len() > MAX_MESSAGE {
+            return Err(Error::TooLong("message"));
+        }
+        let mut r = Reader::new(buf);
+        let (tag, body) = r.take_tlv()?;
+        r.finish()?;
+        let exchange = match tag {
+            t if t == app(11) => Exchange::As,
+            t if t == app(13) => Exchange::Tgs,
+            _ => return Err(Error::Invalid("KDC-REP tag")),
+        };
+        let mut f = Fields::new(one(body, TAG_SEQUENCE, "KDC-REP")?);
+        pvno(&mut f, 0)?;
+        let mt = msg_type(&mut f, 1)?;
+        if mt != if exchange == Exchange::As { 11 } else { 13 } {
+            return Err(Error::Invalid("KDC-REP msg-type"));
+        }
+        let padata = match f.opt(2)? {
+            Some(i) => {
+                let v = seq_of(i, PaData::parse, TAG_SEQUENCE)?;
+                if v.is_empty() {
+                    return Err(Error::Invalid("empty padata"));
+                }
+                v
+            }
+            None => Vec::new(),
+        };
+        let crealm = string(f.req(3)?)?;
+        let cname = PrincipalName::parse(f.req(4)?)?;
+        let ticket = Ticket::parse(one(f.req(5)?, app(1), "Ticket")?)?;
+        let enc_part = EncryptedData::parse(f.req(6)?)?;
+        f.finish(6)?;
+        Ok(Self {
+            exchange,
+            padata,
+            crealm,
+            cname,
+            ticket,
+            enc_part,
+        })
+    }
+}
+
+/// One entry of `LastReq`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastReqEntry {
+    /// `lr-type`.
+    pub lr_type: i32,
+    /// `lr-value`.
+    pub lr_value: KerberosTime,
+}
+
+/// `EncASRepPart` (`[APPLICATION 25]`) or `EncTGSRepPart` (`[APPLICATION 26]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncKdcRepPart {
+    /// Which tag the part carries.
+    pub exchange: Exchange,
+    /// `key`: the session key.
+    pub key: EncryptionKey,
+    /// `last-req`.
+    pub last_req: Vec<LastReqEntry>,
+    /// `nonce`.
+    pub nonce: u32,
+    /// `key-expiration`.
+    pub key_expiration: Option<KerberosTime>,
+    /// `flags`.
+    pub flags: u32,
+    /// `authtime`.
+    pub authtime: KerberosTime,
+    /// `starttime`.
+    pub starttime: Option<KerberosTime>,
+    /// `endtime`.
+    pub endtime: KerberosTime,
+    /// `renew-till`.
+    pub renew_till: Option<KerberosTime>,
+    /// `srealm`.
+    pub srealm: String,
+    /// `sname`.
+    pub sname: PrincipalName,
+    /// `caddr`.
+    pub caddr: Option<Vec<HostAddress>>,
+}
+
+impl EncKdcRepPart {
+    /// DER (what goes under `enc-part` once encrypted).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLong`] when a field exceeds this module's bounds.
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        let tag = match self.exchange {
+            Exchange::As => app(25),
+            Exchange::Tgs => app(26),
+        };
+        let mut p = vec![
+            field(0, &self.key.der()?)?,
+            field(
+                1,
+                &der_seq_of(&self.last_req, |e| {
+                    der_seq(&[
+                        field(0, &der_int(i64::from(e.lr_type))?)?,
+                        field(1, &e.lr_value.der()?)?,
+                    ])
+                })?,
+            )?,
+            field(2, &der_int(i64::from(self.nonce))?)?,
+        ];
+        push_opt(&mut p, 3, self.key_expiration.map(KerberosTime::der))?;
+        p.push(field(4, &der_flags(self.flags)?)?);
+        p.push(field(5, &self.authtime.der()?)?);
+        push_opt(&mut p, 6, self.starttime.map(KerberosTime::der))?;
+        p.push(field(7, &self.endtime.der()?)?);
+        push_opt(&mut p, 8, self.renew_till.map(KerberosTime::der))?;
+        p.push(field(9, &der_string(&self.srealm)?)?);
+        p.push(field(10, &self.sname.der()?)?);
+        push_opt(
+            &mut p,
+            11,
+            self.caddr.as_ref().map(|a| der_seq_of(a, HostAddress::der)),
+        )?;
+        tlv(tag, &der_seq(&p)?)
+    }
+
+    /// Decode. Some KDCs tag an AS-REP part as `EncTGSRepPart`; both tags are accepted and
+    /// reported in [`EncKdcRepPart::exchange`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error`] for any deviation from strict DER or the ASN.1 of RFC 4120.
+    pub fn decode(buf: &[u8]) -> Result<Self, Error> {
+        if buf.len() > MAX_MESSAGE {
+            return Err(Error::TooLong("message"));
+        }
+        let mut r = Reader::new(buf);
+        let (tag, body) = r.take_tlv()?;
+        r.finish()?;
+        let exchange = match tag {
+            t if t == app(25) => Exchange::As,
+            t if t == app(26) => Exchange::Tgs,
+            _ => return Err(Error::Invalid("EncKDCRepPart tag")),
+        };
+        let mut f = Fields::new(one(body, TAG_SEQUENCE, "EncKDCRepPart")?);
+        let key = EncryptionKey::parse(f.req(0)?)?;
+        let last_req = seq_of(
+            f.req(1)?,
+            |b| {
+                let mut g = Fields::new(one(b, TAG_SEQUENCE, "LastReq")?);
+                let lr_type = int32(g.req(0)?)?;
+                let lr_value = time(g.req(1)?)?;
+                g.finish(1)?;
+                Ok(LastReqEntry { lr_type, lr_value })
+            },
+            TAG_SEQUENCE,
+        )?;
+        let nonce = uint32(f.req(2)?)?;
+        let key_expiration = f.opt(3)?.map(time).transpose()?;
+        let flags = flags(f.req(4)?)?;
+        let authtime = time(f.req(5)?)?;
+        let starttime = f.opt(6)?.map(time).transpose()?;
+        let endtime = time(f.req(7)?)?;
+        let renew_till = f.opt(8)?.map(time).transpose()?;
+        let srealm = string(f.req(9)?)?;
+        let sname = PrincipalName::parse(f.req(10)?)?;
+        let caddr = f.opt(11)?.map(addresses).transpose()?;
+        f.finish(11)?;
+        Ok(Self {
+            exchange,
+            key,
+            last_req,
+            nonce,
+            key_expiration,
+            flags,
+            authtime,
+            starttime,
+            endtime,
+            renew_till,
+            srealm,
+            sname,
+            caddr,
+        })
+    }
+}
+
+/// `KRB-ERROR` (`[APPLICATION 30]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KrbError {
+    /// `ctime`.
+    pub ctime: Option<KerberosTime>,
+    /// `cusec`.
+    pub cusec: Option<u32>,
+    /// `stime`.
+    pub stime: KerberosTime,
+    /// `susec`.
+    pub susec: u32,
+    /// `error-code` (RFC 4120 7.5.9).
+    pub error_code: i32,
+    /// `crealm`.
+    pub crealm: Option<String>,
+    /// `cname`.
+    pub cname: Option<PrincipalName>,
+    /// `realm`.
+    pub realm: String,
+    /// `sname`.
+    pub sname: PrincipalName,
+    /// `e-text`. Text from the network: display it, never act on it.
+    pub e_text: Option<String>,
+    /// `e-data`.
+    pub e_data: Option<Vec<u8>>,
+}
+
+/// `KDC_ERR_PREAUTH_REQUIRED`, RFC 4120 7.5.9.
+pub const KDC_ERR_PREAUTH_REQUIRED: i32 = 25;
+/// `KDC_ERR_PREAUTH_FAILED`.
+pub const KDC_ERR_PREAUTH_FAILED: i32 = 24;
+/// `KDC_ERR_ETYPE_NOSUPP`.
+pub const KDC_ERR_ETYPE_NOSUPP: i32 = 14;
+/// `KRB_AP_ERR_SKEW`.
+pub const KRB_AP_ERR_SKEW: i32 = 37;
+
+impl KrbError {
+    /// DER.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLong`] when a field exceeds this module's bounds.
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        let mut p = vec![field(0, &der_int(5)?)?, field(1, &der_int(30)?)?];
+        push_opt(&mut p, 2, self.ctime.map(KerberosTime::der))?;
+        push_opt(&mut p, 3, self.cusec.map(|u| der_int(i64::from(u))))?;
+        p.push(field(4, &self.stime.der()?)?);
+        p.push(field(5, &der_int(i64::from(self.susec))?)?);
+        p.push(field(6, &der_int(i64::from(self.error_code))?)?);
+        push_opt(&mut p, 7, self.crealm.as_deref().map(der_string))?;
+        push_opt(&mut p, 8, self.cname.as_ref().map(PrincipalName::der))?;
+        p.push(field(9, &der_string(&self.realm)?)?);
+        p.push(field(10, &self.sname.der()?)?);
+        push_opt(&mut p, 11, self.e_text.as_deref().map(der_string))?;
+        push_opt(&mut p, 12, self.e_data.as_deref().map(der_octets))?;
+        tlv(app(30), &der_seq(&p)?)
+    }
+
+    /// Decode a `KRB-ERROR`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error`] for any deviation from strict DER or the ASN.1 of RFC 4120.
+    pub fn decode(buf: &[u8]) -> Result<Self, Error> {
+        let mut f = Fields::new(one(
+            application(buf, 30, "KRB-ERROR")?,
+            TAG_SEQUENCE,
+            "KRB-ERROR",
+        )?);
+        pvno(&mut f, 0)?;
+        if msg_type(&mut f, 1)? != 30 {
+            return Err(Error::Invalid("KRB-ERROR msg-type"));
+        }
+        let ctime = f.opt(2)?.map(time).transpose()?;
+        let cusec = f.opt(3)?.map(micros).transpose()?;
+        let stime = time(f.req(4)?)?;
+        let susec = micros(f.req(5)?)?;
+        let error_code = int32(f.req(6)?)?;
+        let crealm = f.opt(7)?.map(string).transpose()?;
+        let cname = f.opt(8)?.map(PrincipalName::parse).transpose()?;
+        let realm = string(f.req(9)?)?;
+        let sname = PrincipalName::parse(f.req(10)?)?;
+        let e_text = f.opt(11)?.map(string).transpose()?;
+        let e_data = f.opt(12)?.map(octets).transpose()?;
+        f.finish(12)?;
+        Ok(Self {
+            ctime,
+            cusec,
+            stime,
+            susec,
+            error_code,
+            crealm,
+            cname,
+            realm,
+            sname,
+            e_text,
+            e_data,
+        })
+    }
+
+    /// The pre-authentication hints of a `KDC_ERR_PREAUTH_REQUIRED` error: the entries of
+    /// `PA-ETYPE-INFO2`, else of `PA-ETYPE-INFO` (RFC 4120 5.2.7.5: that is the preferred order),
+    /// found in `e-data` read as `METHOD-DATA`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error`] if `e-data` is present but malformed.
+    pub fn etype_info(&self) -> Result<Vec<EtypeInfoEntry>, Error> {
+        match &self.e_data {
+            Some(d) => etype_info_from(&decode_method_data(d)?),
+            None => Ok(Vec::new()),
+        }
+    }
+}
+
+/// One entry of `ETYPE-INFO` or `ETYPE-INFO2`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EtypeInfoEntry {
+    /// `etype`.
+    pub etype: i32,
+    /// `salt` (the octets of the `OCTET STRING` or `KerberosString`).
+    pub salt: Option<Vec<u8>>,
+    /// `s2kparams` (`ETYPE-INFO2` only).
+    pub s2kparams: Option<Vec<u8>>,
+}
+
+impl EtypeInfoEntry {
+    /// DER of an `ETYPE-INFO2` (`info2`) or `ETYPE-INFO` list.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLong`] when a field exceeds this module's bounds.
+    pub fn encode_list(entries: &[Self], info2: bool) -> Result<Vec<u8>, Error> {
+        der_seq_of(entries, |e| {
+            let mut p = vec![field(0, &der_int(i64::from(e.etype))?)?];
+            if let Some(s) = &e.salt {
+                let inner = if info2 {
+                    tlv(TAG_GENERAL_STRING, s)?
+                } else {
+                    der_octets(s)?
+                };
+                p.push(field(1, &inner)?);
+            }
+            if info2 {
+                push_opt(&mut p, 2, e.s2kparams.as_deref().map(der_octets))?;
+            }
+            der_seq(&p)
+        })
+    }
+
+    fn parse_list(buf: &[u8], info2: bool) -> Result<Vec<Self>, Error> {
+        seq_of(
+            buf,
+            |b| {
+                let mut f = Fields::new(one(b, TAG_SEQUENCE, "ETYPE-INFO")?);
+                let etype = int32(f.req(0)?)?;
+                let salt = match f.opt(1)? {
+                    Some(i) if info2 => Some(one(i, TAG_GENERAL_STRING, "salt")?.to_vec()),
+                    Some(i) => Some(octets(i)?),
+                    None => None,
+                };
+                if matches!(&salt, Some(s) if s.len() > MAX_STRING) {
+                    return Err(Error::TooLong("salt"));
+                }
+                let s2kparams = if info2 {
+                    f.opt(2)?.map(octets).transpose()?
+                } else {
+                    None
+                };
+                f.finish(if info2 { 2 } else { 1 })?;
+                Ok(Self {
+                    etype,
+                    salt,
+                    s2kparams,
+                })
+            },
+            TAG_SEQUENCE,
+        )
+    }
+}
+
+/// The key-selection hints in a set of `PA-DATA`: `PA-ETYPE-INFO2` first, then `PA-ETYPE-INFO`.
+///
+/// # Errors
+///
+/// [`Error`] if the chosen hint is malformed.
+pub fn etype_info_from(padata: &[PaData]) -> Result<Vec<EtypeInfoEntry>, Error> {
+    if let Some(p) = padata.iter().find(|p| p.padata_type == PA_ETYPE_INFO2) {
+        return EtypeInfoEntry::parse_list(&p.padata_value, true);
+    }
+    if let Some(p) = padata.iter().find(|p| p.padata_type == PA_ETYPE_INFO) {
+        return EtypeInfoEntry::parse_list(&p.padata_value, false);
+    }
+    Ok(Vec::new())
+}
+
+/// `PA-ENC-TS-ENC`, the plaintext of the pre-authentication timestamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaEncTsEnc {
+    /// `patimestamp`.
+    pub patimestamp: KerberosTime,
+    /// `pausec`.
+    pub pausec: Option<u32>,
+}
+
+impl PaEncTsEnc {
+    /// DER.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLong`] cannot occur in practice; the type is shared with the other encoders.
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        let mut p = vec![field(0, &self.patimestamp.der()?)?];
+        push_opt(&mut p, 1, self.pausec.map(|u| der_int(i64::from(u))))?;
+        der_seq(&p)
+    }
+
+    /// Decode.
+    ///
+    /// # Errors
+    ///
+    /// [`Error`] for any deviation from strict DER or the ASN.1 of RFC 4120.
+    pub fn decode(buf: &[u8]) -> Result<Self, Error> {
+        let mut f = Fields::new(one(buf, TAG_SEQUENCE, "PA-ENC-TS-ENC")?);
+        let patimestamp = time(f.req(0)?)?;
+        let pausec = f.opt(1)?.map(micros).transpose()?;
+        f.finish(1)?;
+        Ok(Self {
+            patimestamp,
+            pausec,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// AP exchange messages
+// ---------------------------------------------------------------------------------------------
+
+/// `AP-REQ` (`[APPLICATION 14]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApReq {
+    /// `ap-options`.
+    pub ap_options: u32,
+    /// `ticket`.
+    pub ticket: Ticket,
+    /// `authenticator`, encrypted.
+    pub authenticator: EncryptedData,
+}
+
+impl ApReq {
+    /// DER.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLong`] when a field exceeds this module's bounds.
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        tlv(
+            app(14),
+            &der_seq(&[
+                field(0, &der_int(5)?)?,
+                field(1, &der_int(14)?)?,
+                field(2, &der_flags(self.ap_options)?)?,
+                field(3, &self.ticket.encode()?)?,
+                field(4, &self.authenticator.der()?)?,
+            ])?,
+        )
+    }
+
+    /// Decode.
+    ///
+    /// # Errors
+    ///
+    /// [`Error`] for any deviation from strict DER or the ASN.1 of RFC 4120.
+    pub fn decode(buf: &[u8]) -> Result<Self, Error> {
+        let mut f = Fields::new(one(
+            application(buf, 14, "AP-REQ")?,
+            TAG_SEQUENCE,
+            "AP-REQ",
+        )?);
+        pvno(&mut f, 0)?;
+        if msg_type(&mut f, 1)? != 14 {
+            return Err(Error::Invalid("AP-REQ msg-type"));
+        }
+        let ap_options = flags(f.req(2)?)?;
+        let ticket = Ticket::parse(one(f.req(3)?, app(1), "Ticket")?)?;
+        let authenticator = EncryptedData::parse(f.req(4)?)?;
+        f.finish(4)?;
+        Ok(Self {
+            ap_options,
+            ticket,
+            authenticator,
+        })
+    }
+}
+
+/// `Authenticator` (`[APPLICATION 2]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Authenticator {
+    /// `crealm`.
+    pub crealm: String,
+    /// `cname`.
+    pub cname: PrincipalName,
+    /// `cksum`.
+    pub cksum: Option<Checksum>,
+    /// `cusec`.
+    pub cusec: u32,
+    /// `ctime`.
+    pub ctime: KerberosTime,
+    /// `subkey`.
+    pub subkey: Option<EncryptionKey>,
+    /// `seq-number`.
+    pub seq_number: Option<u32>,
+    /// `authorization-data`.
+    pub authorization_data: Option<Vec<AuthorizationDatum>>,
+}
+
+impl Authenticator {
+    /// DER.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLong`] when a field exceeds this module's bounds.
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        let mut p = vec![
+            field(0, &der_int(5)?)?,
+            field(1, &der_string(&self.crealm)?)?,
+            field(2, &self.cname.der()?)?,
+        ];
+        push_opt(&mut p, 3, self.cksum.as_ref().map(Checksum::der))?;
+        p.push(field(4, &der_int(i64::from(self.cusec))?)?);
+        p.push(field(5, &self.ctime.der()?)?);
+        push_opt(&mut p, 6, self.subkey.as_ref().map(EncryptionKey::der))?;
+        push_opt(&mut p, 7, self.seq_number.map(|s| der_int(i64::from(s))))?;
+        push_opt(
+            &mut p,
+            8,
+            self.authorization_data
+                .as_ref()
+                .map(|a| der_seq_of(a, AuthorizationDatum::der)),
+        )?;
+        tlv(app(2), &der_seq(&p)?)
+    }
+
+    /// Decode.
+    ///
+    /// # Errors
+    ///
+    /// [`Error`] for any deviation from strict DER or the ASN.1 of RFC 4120.
+    pub fn decode(buf: &[u8]) -> Result<Self, Error> {
+        let mut f = Fields::new(one(
+            application(buf, 2, "Authenticator")?,
+            TAG_SEQUENCE,
+            "Authenticator",
+        )?);
+        pvno(&mut f, 0)?;
+        let crealm = string(f.req(1)?)?;
+        let cname = PrincipalName::parse(f.req(2)?)?;
+        let cksum = f.opt(3)?.map(Checksum::parse).transpose()?;
+        let cusec = micros(f.req(4)?)?;
+        let ctime = time(f.req(5)?)?;
+        let subkey = f.opt(6)?.map(EncryptionKey::parse).transpose()?;
+        let seq_number = f.opt(7)?.map(uint32).transpose()?;
+        let authorization_data = f.opt(8)?.map(authz).transpose()?;
+        f.finish(8)?;
+        Ok(Self {
+            crealm,
+            cname,
+            cksum,
+            cusec,
+            ctime,
+            subkey,
+            seq_number,
+            authorization_data,
+        })
+    }
+}
+
+/// `AP-REP` (`[APPLICATION 15]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApRep {
+    /// `enc-part`.
+    pub enc_part: EncryptedData,
+}
+
+impl ApRep {
+    /// DER.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLong`] when a field exceeds this module's bounds.
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        tlv(
+            app(15),
+            &der_seq(&[
+                field(0, &der_int(5)?)?,
+                field(1, &der_int(15)?)?,
+                field(2, &self.enc_part.der()?)?,
+            ])?,
+        )
+    }
+
+    /// Decode.
+    ///
+    /// # Errors
+    ///
+    /// [`Error`] for any deviation from strict DER or the ASN.1 of RFC 4120.
+    pub fn decode(buf: &[u8]) -> Result<Self, Error> {
+        let mut f = Fields::new(one(
+            application(buf, 15, "AP-REP")?,
+            TAG_SEQUENCE,
+            "AP-REP",
+        )?);
+        pvno(&mut f, 0)?;
+        if msg_type(&mut f, 1)? != 15 {
+            return Err(Error::Invalid("AP-REP msg-type"));
+        }
+        let enc_part = EncryptedData::parse(f.req(2)?)?;
+        f.finish(2)?;
+        Ok(Self { enc_part })
+    }
+}
+
+/// `EncAPRepPart` (`[APPLICATION 27]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncApRepPart {
+    /// `ctime`: must equal the authenticator's.
+    pub ctime: KerberosTime,
+    /// `cusec`: must equal the authenticator's.
+    pub cusec: u32,
+    /// `subkey`: the acceptor's subkey, if it asserts one.
+    pub subkey: Option<EncryptionKey>,
+    /// `seq-number`.
+    pub seq_number: Option<u32>,
+}
+
+impl EncApRepPart {
+    /// DER.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLong`] when a field exceeds this module's bounds.
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        let mut p = vec![
+            field(0, &self.ctime.der()?)?,
+            field(1, &der_int(i64::from(self.cusec))?)?,
+        ];
+        push_opt(&mut p, 2, self.subkey.as_ref().map(EncryptionKey::der))?;
+        push_opt(&mut p, 3, self.seq_number.map(|s| der_int(i64::from(s))))?;
+        tlv(app(27), &der_seq(&p)?)
+    }
+
+    /// Decode.
+    ///
+    /// # Errors
+    ///
+    /// [`Error`] for any deviation from strict DER or the ASN.1 of RFC 4120.
+    pub fn decode(buf: &[u8]) -> Result<Self, Error> {
+        let mut f = Fields::new(one(
+            application(buf, 27, "EncAPRepPart")?,
+            TAG_SEQUENCE,
+            "EncAPRepPart",
+        )?);
+        let ctime = time(f.req(0)?)?;
+        let cusec = micros(f.req(1)?)?;
+        let subkey = f.opt(2)?.map(EncryptionKey::parse).transpose()?;
+        let seq_number = f.opt(3)?.map(uint32).transpose()?;
+        f.finish(3)?;
+        Ok(Self {
+            ctime,
+            cusec,
+            subkey,
+            seq_number,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The client exchanges
+// ---------------------------------------------------------------------------------------------
+
+/// What the client knows that unlocks its long-term key: a password (turned into a key once the
+/// KDC has said which salt and iteration count to use) or a key computed elsewhere. Redacted on
+/// `Debug`; the password is wiped on drop.
+pub struct ClientSecret(SecretInner);
+
+enum SecretInner {
+    Password(Vec<u8>),
+    Key(EncryptionKey),
+}
+
+impl ClientSecret {
+    /// A password.
+    #[must_use]
+    pub fn password(password: &str) -> Self {
+        Self(SecretInner::Password(password.as_bytes().to_vec()))
+    }
+
+    /// A long-term key, for example from a keytab or `string_to_key` run earlier.
+    #[must_use]
+    pub fn key(key: EncryptionKey) -> Self {
+        Self(SecretInner::Key(key))
+    }
+
+    fn key_for(
+        &self,
+        etype: i32,
+        salt: &[u8],
+        s2kparams: Option<&[u8]>,
+    ) -> Result<EncryptionKey, Error> {
+        match &self.0 {
+            SecretInner::Password(p) => string_to_key(etype, p, salt, s2kparams),
+            SecretInner::Key(k) if k.keytype == etype => Ok(k.clone()),
+            SecretInner::Key(_) => Err(Error::Invalid("key does not match encryption type")),
+        }
+    }
+}
+
+impl Drop for ClientSecret {
+    fn drop(&mut self) {
+        if let SecretInner::Password(p) = &mut self.0 {
+            wipe(p);
+        }
+    }
+}
+
+impl fmt::Debug for ClientSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ClientSecret(<redacted>)")
+    }
+}
+
+/// The answer of a KDC or an acceptor: the thing asked for, or a `KRB-ERROR`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reply<T> {
+    /// The expected reply, checked.
+    Granted(T),
+    /// A `KRB-ERROR` instead (decoded, not acted on).
+    Error(KrbError),
+}
+
+/// A ticket with the session key and the times that came with it: the output of an AS or TGS
+/// exchange and the input of the next step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TicketGrant {
+    /// The ticket.
+    pub ticket: Ticket,
+    /// The session key from the encrypted part.
+    pub session_key: EncryptionKey,
+    /// `crealm`.
+    pub crealm: String,
+    /// `cname`.
+    pub cname: PrincipalName,
+    /// `srealm`.
+    pub srealm: String,
+    /// `sname`.
+    pub sname: PrincipalName,
+    /// `flags`.
+    pub flags: u32,
+    /// `authtime`.
+    pub authtime: KerberosTime,
+    /// `starttime`.
+    pub starttime: Option<KerberosTime>,
+    /// `endtime`.
+    pub endtime: KerberosTime,
+    /// `renew-till`.
+    pub renew_till: Option<KerberosTime>,
+}
+
+/// Inputs of an AS-REQ.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AsParams {
+    /// Client principal.
+    pub cname: PrincipalName,
+    /// Client (and KDC) realm.
+    pub realm: String,
+    /// Service asked for, `krbtgt/REALM` for a TGT.
+    pub sname: PrincipalName,
+    /// `kdc-options`.
+    pub kdc_options: u32,
+    /// Requested end time.
+    pub till: KerberosTime,
+    /// Fresh random `nonce`, from the caller.
+    pub nonce: u32,
+    /// Encryption types in preference order.
+    pub etypes: Vec<i32>,
+}
+
+impl AsParams {
+    /// A request for a TGT: `NT-PRINCIPAL` client, `krbtgt/REALM`, `forwardable`, `renewable-ok`,
+    /// `canonicalize`, types AES-256, AES-128, RC4-HMAC.
+    #[must_use]
+    pub fn for_tgt(user: &str, realm: &str, till: KerberosTime, nonce: u32) -> Self {
+        Self {
+            cname: PrincipalName::new(name_type::PRINCIPAL, &[user]),
+            realm: String::from(realm),
+            sname: PrincipalName::krbtgt(realm),
+            kdc_options: flag::FORWARDABLE | flag::RENEWABLE_OK | flag::CANONICALIZE,
+            till,
+            nonce,
+            etypes: vec![
+                ETYPE_AES256_CTS_HMAC_SHA1_96,
+                ETYPE_AES128_CTS_HMAC_SHA1_96,
+                ETYPE_RC4_HMAC,
+            ],
+        }
+    }
+}
+
+fn is_error(buf: &[u8]) -> bool {
+    buf.first() == Some(&app(30))
+}
+
+/// The AS exchange, client side (RFC 4120 3.1).
+///
+/// ```text
+/// build_as_req ----------------------> KDC
+///              <---------------------- KRB-ERROR(PREAUTH_REQUIRED)   process_error
+/// build_as_req_preauth --------------> KDC
+///              <---------------------- AS-REP                        process_as_rep
+/// ```
+#[derive(Debug)]
+pub struct AsClient {
+    params: AsParams,
+    secret: ClientSecret,
+    hints: Vec<EtypeInfoEntry>,
+}
+
+impl AsClient {
+    /// Start an exchange.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] if no encryption type is requested or one is not implemented.
+    pub fn new(params: AsParams, secret: ClientSecret) -> Result<Self, Error> {
+        check_etypes(&params.etypes)?;
+        Ok(Self {
+            params,
+            secret,
+            hints: Vec::new(),
+        })
+    }
+
+    fn body(&self) -> KdcReqBody {
+        KdcReqBody {
+            kdc_options: self.params.kdc_options,
+            cname: Some(self.params.cname.clone()),
+            realm: self.params.realm.clone(),
+            sname: Some(self.params.sname.clone()),
+            from: None,
+            till: self.params.till,
+            rtime: None,
+            nonce: self.params.nonce,
+            etype: self.params.etypes.clone(),
+            addresses: None,
+            enc_authorization_data: None,
+            additional_tickets: None,
+        }
+    }
+
+    /// The first AS-REQ, without pre-authentication.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLong`] when a parameter exceeds this module's bounds.
+    pub fn build_as_req(&self) -> Result<Vec<u8>, Error> {
+        KdcReq {
+            exchange: Exchange::As,
+            padata: Vec::new(),
+            req_body: self.body(),
+        }
+        .encode()
+    }
+
+    /// Decode a `KRB-ERROR` answer and remember its key-selection hints (`PA-ETYPE-INFO2`, else
+    /// `PA-ETYPE-INFO`) when it is `KDC_ERR_PREAUTH_REQUIRED`. The caller decides what any error
+    /// means.
+    ///
+    /// # Errors
+    ///
+    /// [`Error`] if the message is not a well-formed `KRB-ERROR`.
+    pub fn process_error(&mut self, buf: &[u8]) -> Result<KrbError, Error> {
+        let e = KrbError::decode(buf)?;
+        if e.error_code == KDC_ERR_PREAUTH_REQUIRED {
+            self.hints = e.etype_info()?;
+        }
+        Ok(e)
+    }
+
+    /// The hint used for `etype`, else the default salt.
+    fn salt_for(&self, etype: i32, from_reply: &[EtypeInfoEntry]) -> (Vec<u8>, Option<Vec<u8>>) {
+        let entry = from_reply
+            .iter()
+            .chain(&self.hints)
+            .find(|h| h.etype == etype);
+        let salt = entry
+            .and_then(|h| h.salt.clone())
+            .unwrap_or_else(|| default_salt(&self.params.realm, &self.params.cname));
+        (salt, entry.and_then(|h| h.s2kparams.clone()))
+    }
+
+    /// The AS-REQ with `PA-ENC-TIMESTAMP` (key usage 1). The encryption type is the first hint
+    /// the KDC gave that this client also asked for, else the first requested type.
+    ///
+    /// `confounder` must be [`EncType::confounder_len`] random octets.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a wrong confounder length or an unusable key; [`Error`] from
+    /// `string_to_key`.
+    pub fn build_as_req_preauth(
+        &self,
+        now: KerberosTime,
+        usec: u32,
+        confounder: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        if usec > 999_999 {
+            return Err(Error::Invalid("Microseconds range"));
+        }
+        let etype = self
+            .hints
+            .iter()
+            .map(|h| h.etype)
+            .find(|e| self.params.etypes.contains(e) && EncType::from_code(*e).is_some())
+            .unwrap_or(self.params.etypes[0]);
+        let (salt, s2k) = self.salt_for(etype, &[]);
+        let key = self.secret.key_for(etype, &salt, s2k.as_deref())?;
+        let plain = PaEncTsEnc {
+            patimestamp: now,
+            pausec: Some(usec),
+        }
+        .encode()?;
+        let enc = EncryptedData {
+            etype,
+            kvno: None,
+            cipher: key.encrypt(usage::AS_REQ_PA_ENC_TIMESTAMP, confounder, &plain)?,
+        };
+        KdcReq {
+            exchange: Exchange::As,
+            padata: vec![PaData {
+                padata_type: PA_ENC_TIMESTAMP,
+                padata_value: enc.der()?,
+            }],
+            req_body: self.body(),
+        }
+        .encode()
+    }
+
+    /// Check and open an AS-REP (RFC 4120 3.1.5): the encryption type must be one that was
+    /// requested, the encrypted part must decrypt under the client key (key usage 3) and carry the
+    /// request's nonce.
+    ///
+    /// A `KRB-ERROR` comes back as [`Reply::Error`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a reply that does not match the request or fails its integrity
+    /// check; [`Error`] for malformed DER.
+    pub fn process_as_rep(&self, buf: &[u8]) -> Result<Reply<TicketGrant>, Error> {
+        if is_error(buf) {
+            return Ok(Reply::Error(KrbError::decode(buf)?));
+        }
+        let rep = KdcRep::decode(buf)?;
+        if rep.exchange != Exchange::As {
+            return Err(Error::Invalid("not an AS-REP"));
+        }
+        let etype = rep.enc_part.etype;
+        if !self.params.etypes.contains(&etype) {
+            return Err(Error::Invalid("encryption type not requested"));
+        }
+        let reply_hints = etype_info_from(&rep.padata)?;
+        let (salt, s2k) = self.salt_for(etype, &reply_hints);
+        let key = self.secret.key_for(etype, &salt, s2k.as_deref())?;
+        let grant = open_kdc_rep(&rep, &key, usage::AS_REP_ENC_PART, self.params.nonce)?;
+        Ok(Reply::Granted(grant))
+    }
+}
+
+fn check_etypes(etypes: &[i32]) -> Result<(), Error> {
+    if etypes.is_empty() || etypes.len() > MAX_ELEMENTS {
+        return Err(Error::Invalid("etype list"));
+    }
+    if etypes.iter().any(|e| EncType::from_code(*e).is_none()) {
+        return Err(Error::Unsupported("encryption type"));
+    }
+    Ok(())
+}
+
+fn open_kdc_rep(
+    rep: &KdcRep,
+    key: &EncryptionKey,
+    key_usage: u32,
+    nonce: u32,
+) -> Result<TicketGrant, Error> {
+    let plain = Scratch(key.decrypt(key_usage, &rep.enc_part.cipher)?);
+    let part = EncKdcRepPart::decode(&plain.0)?;
+    if part.nonce != nonce {
+        return Err(Error::Invalid("nonce"));
+    }
+    part.key.enc_type()?;
+    Ok(TicketGrant {
+        ticket: rep.ticket.clone(),
+        session_key: part.key,
+        crealm: rep.crealm.clone(),
+        cname: rep.cname.clone(),
+        srealm: part.srealm,
+        sname: part.sname,
+        flags: part.flags,
+        authtime: part.authtime,
+        starttime: part.starttime,
+        endtime: part.endtime,
+        renew_till: part.renew_till,
+    })
+}
+
+fn require_confounder(key: &EncryptionKey, confounder: &[u8]) -> Result<(), Error> {
+    if confounder.len() == key.enc_type()?.confounder_len() {
+        Ok(())
+    } else {
+        Err(Error::Invalid("confounder length"))
+    }
+}
+
+/// Inputs of a TGS-REQ.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TgsParams {
+    /// Service asked for.
+    pub sname: PrincipalName,
+    /// The service's realm (goes in `req-body.realm`).
+    pub realm: String,
+    /// `kdc-options`.
+    pub kdc_options: u32,
+    /// Requested end time.
+    pub till: KerberosTime,
+    /// Fresh random `nonce`.
+    pub nonce: u32,
+    /// Encryption types in preference order.
+    pub etypes: Vec<i32>,
+    /// The client's clock, for the authenticator.
+    pub now: KerberosTime,
+    /// Microseconds of the client's clock.
+    pub usec: u32,
+    /// An authenticator subkey to protect the reply (key usage 9 instead of 8), if wanted.
+    pub subkey: Option<EncryptionKey>,
+}
+
+/// Build a TGS-REQ (RFC 4120 3.3.1): `PA-TGS-REQ` carrying an AP-REQ whose authenticator holds a
+/// checksum of the request body (key usage 6) and is encrypted under the TGT session key (key
+/// usage 7).
+///
+/// `confounder` must be [`EncType::confounder_len`] random octets of the TGT session key's type.
+///
+/// # Errors
+///
+/// [`Error::Invalid`] for a wrong confounder length, a bad key or a bad parameter.
+pub fn build_tgs_req(
+    tgt: &TicketGrant,
+    p: &TgsParams,
+    confounder: &[u8],
+) -> Result<Vec<u8>, Error> {
+    check_etypes(&p.etypes)?;
+    if p.usec > 999_999 {
+        return Err(Error::Invalid("Microseconds range"));
+    }
+    let key = &tgt.session_key;
+    require_confounder(key, confounder)?;
+    let body = KdcReqBody {
+        kdc_options: p.kdc_options,
+        cname: None,
+        realm: p.realm.clone(),
+        sname: Some(p.sname.clone()),
+        from: None,
+        till: p.till,
+        rtime: None,
+        nonce: p.nonce,
+        etype: p.etypes.clone(),
+        addresses: None,
+        enc_authorization_data: None,
+        additional_tickets: None,
+    };
+    let body_der = body.encode()?;
+    let auth = Authenticator {
+        crealm: tgt.crealm.clone(),
+        cname: tgt.cname.clone(),
+        cksum: Some(Checksum {
+            cksumtype: key.enc_type()?.checksum_type(),
+            checksum: key.checksum(usage::TGS_REQ_AUTH_CKSUM, &body_der)?,
+        }),
+        cusec: p.usec,
+        ctime: p.now,
+        subkey: p.subkey.clone(),
+        seq_number: None,
+        authorization_data: None,
+    };
+    let auth_plain = Scratch(auth.encode()?);
+    let ap_req = ApReq {
+        ap_options: 0,
+        ticket: tgt.ticket.clone(),
+        authenticator: EncryptedData {
+            etype: key.keytype,
+            kvno: None,
+            cipher: key.encrypt(usage::TGS_REQ_AUTH, confounder, &auth_plain.0)?,
+        },
+    };
+    KdcReq {
+        exchange: Exchange::Tgs,
+        padata: vec![PaData {
+            padata_type: PA_TGS_REQ,
+            padata_value: ap_req.encode()?,
+        }],
+        req_body: body,
+    }
+    .encode()
+}
+
+/// Check and open a TGS-REP (RFC 4120 3.3.4): decrypt with `subkey` (key usage 9) if the request
+/// carried one, else with the TGT session key (usage 8); the nonce must match.
+///
+/// # Errors
+///
+/// [`Error::Invalid`] for a reply that does not match the request or fails its integrity check.
+pub fn process_tgs_rep(
+    buf: &[u8],
+    tgt: &TicketGrant,
+    subkey: Option<&EncryptionKey>,
+    nonce: u32,
+) -> Result<Reply<TicketGrant>, Error> {
+    if is_error(buf) {
+        return Ok(Reply::Error(KrbError::decode(buf)?));
+    }
+    let rep = KdcRep::decode(buf)?;
+    if rep.exchange != Exchange::Tgs {
+        return Err(Error::Invalid("not a TGS-REP"));
+    }
+    let (key, key_usage) = match subkey {
+        Some(k) => (k, usage::TGS_REP_ENC_PART_SUBKEY),
+        None => (&tgt.session_key, usage::TGS_REP_ENC_PART_SESSION),
+    };
+    if rep.enc_part.etype != key.keytype {
+        return Err(Error::Invalid("encryption type"));
+    }
+    Ok(Reply::Granted(open_kdc_rep(&rep, key, key_usage, nonce)?))
+}
+
+/// GSS-API context flags for the authenticator checksum, RFC 4121 4.1.1.1.
+pub mod gss_flag {
+    /// `GSS_C_DELEG_FLAG`. Delegation (a `KRB-CRED` in the checksum) is not built; do not set it.
+    pub const DELEG: u32 = 1;
+    /// `GSS_C_MUTUAL_FLAG`.
+    pub const MUTUAL: u32 = 2;
+    /// `GSS_C_REPLAY_FLAG`.
+    pub const REPLAY: u32 = 4;
+    /// `GSS_C_SEQUENCE_FLAG`.
+    pub const SEQUENCE: u32 = 8;
+    /// `GSS_C_CONF_FLAG`.
+    pub const CONF: u32 = 16;
+    /// `GSS_C_INTEG_FLAG`.
+    pub const INTEG: u32 = 32;
+}
+
+/// Inputs of an AP-REQ.
+#[derive(Debug, Clone)]
+pub struct ApReqParams<'a> {
+    /// The service ticket.
+    pub ticket: &'a Ticket,
+    /// Its session key.
+    pub session_key: &'a EncryptionKey,
+    /// `crealm` of the authenticator.
+    pub crealm: &'a str,
+    /// `cname` of the authenticator.
+    pub cname: &'a PrincipalName,
+    /// The client's clock.
+    pub ctime: KerberosTime,
+    /// Microseconds of the client's clock.
+    pub cusec: u32,
+    /// The initiator's subkey, if any; per-message tokens then use it (RFC 4121 2).
+    pub subkey: Option<&'a EncryptionKey>,
+    /// The initial sequence number (RFC 4121 4.1.1: the authenticator MUST carry one).
+    pub seq_number: u32,
+    /// Context flags, [`gss_flag`] bits.
+    pub gss_flags: u32,
+    /// The `Bnd` field of RFC 4121 4.1.1.2: sixteen zero octets for no channel bindings.
+    pub channel_bindings: [u8; 16],
+    /// Set `mutual-required` in `ap-options`; the acceptor then answers with an AP-REP.
+    pub mutual_required: bool,
+}
+
+/// The authenticator checksum of RFC 4121 4.1.1 without delegation: `Lgth`, `Bnd`, `Flags`.
+#[must_use]
+pub fn gss_checksum_body(channel_bindings: &[u8; 16], gss_flags: u32) -> Vec<u8> {
+    let mut v = Vec::with_capacity(24);
+    v.extend_from_slice(&16u32.to_le_bytes());
+    v.extend_from_slice(channel_bindings);
+    v.extend_from_slice(&gss_flags.to_le_bytes());
+    v
+}
+
+/// Build the AP-REQ of a GSS-API initiator: the authenticator carries the checksum of type
+/// 0x8003 (RFC 4121 4.1.1), the sequence number and the optional subkey, and is encrypted under
+/// the session key with key usage 11. The result is the bare Kerberos message; frame it with
+/// [`gss_frame`] for the wire.
+///
+/// `confounder` must be [`EncType::confounder_len`] random octets.
+///
+/// # Errors
+///
+/// [`Error::Invalid`] for a wrong confounder length, a bad key, delegation requested, or a bad
+/// parameter.
+pub fn build_ap_req(p: &ApReqParams<'_>, confounder: &[u8]) -> Result<Vec<u8>, Error> {
+    if p.gss_flags & gss_flag::DELEG != 0 {
+        return Err(Error::Unsupported("delegation"));
+    }
+    if p.cusec > 999_999 {
+        return Err(Error::Invalid("Microseconds range"));
+    }
+    require_confounder(p.session_key, confounder)?;
+    let auth = Authenticator {
+        crealm: String::from(p.crealm),
+        cname: p.cname.clone(),
+        cksum: Some(Checksum {
+            cksumtype: CKSUM_GSS,
+            checksum: gss_checksum_body(&p.channel_bindings, p.gss_flags),
+        }),
+        cusec: p.cusec,
+        ctime: p.ctime,
+        subkey: p.subkey.cloned(),
+        seq_number: Some(p.seq_number),
+        authorization_data: None,
+    };
+    let plain = Scratch(auth.encode()?);
+    ApReq {
+        ap_options: if p.mutual_required {
+            flag::MUTUAL_REQUIRED
+        } else {
+            0
+        },
+        ticket: p.ticket.clone(),
+        authenticator: EncryptedData {
+            etype: p.session_key.keytype,
+            kvno: None,
+            cipher: p
+                .session_key
+                .encrypt(usage::AP_REQ_AUTH, confounder, &plain.0)?,
+        },
+    }
+    .encode()
+}
+
+/// What an acceptor's AP-REP carries that the initiator needs afterwards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApRepInfo {
+    /// The acceptor's subkey: if present, per-message tokens use it and carry `AcceptorSubkey`.
+    pub subkey: Option<EncryptionKey>,
+    /// The acceptor's initial sequence number.
+    pub seq_number: Option<u32>,
+}
+
+/// Check and open an AP-REP (RFC 4120 3.2.5): decrypt under the session key (key usage 12) and
+/// require the `ctime` and `cusec` of the authenticator that was sent. A `KRB-ERROR` comes back
+/// as [`Reply::Error`].
+///
+/// # Errors
+///
+/// [`Error::Invalid`] if the integrity check fails or the time does not match (mutual
+/// authentication failed).
+pub fn process_ap_rep(
+    buf: &[u8],
+    session_key: &EncryptionKey,
+    ctime: KerberosTime,
+    cusec: u32,
+) -> Result<Reply<ApRepInfo>, Error> {
+    if is_error(buf) {
+        return Ok(Reply::Error(KrbError::decode(buf)?));
+    }
+    let rep = ApRep::decode(buf)?;
+    if rep.enc_part.etype != session_key.keytype {
+        return Err(Error::Invalid("encryption type"));
+    }
+    let plain = Scratch(session_key.decrypt(usage::AP_REP_ENC_PART, &rep.enc_part.cipher)?);
+    let part = EncApRepPart::decode(&plain.0)?;
+    if part.ctime != ctime || part.cusec != cusec {
+        return Err(Error::Invalid("mutual authentication"));
+    }
+    if let Some(k) = &part.subkey {
+        k.enc_type()?;
+    }
+    Ok(Reply::Granted(ApRepInfo {
+        subkey: part.subkey,
+        seq_number: part.seq_number,
+    }))
+}
+
+// ---------------------------------------------------------------------------------------------
+// GSS-API framing and per-message tokens
+// ---------------------------------------------------------------------------------------------
+
+/// `TOK_ID` of `KRB_AP_REQ`, RFC 4121 4.1.
+pub const TOK_AP_REQ: [u8; 2] = [0x01, 0x00];
+/// `TOK_ID` of `KRB_AP_REP`.
+pub const TOK_AP_REP: [u8; 2] = [0x02, 0x00];
+/// `TOK_ID` of `KRB_ERROR`.
+pub const TOK_ERROR: [u8; 2] = [0x03, 0x00];
+
+/// The Microsoft form of the Kerberos mechanism OID, 1.2.840.48018.1.2.2 (MS-KILE 3.1.1.7), in
+/// DER content octets. Derived by base-128 encoding of the arcs, not copied from a dump.
+pub const OID_MS_KERBEROS_V5: &[u8] = &[0x2a, 0x86, 0x48, 0x82, 0xf7, 0x12, 0x01, 0x02, 0x02];
+
+/// Wrap a Kerberos message in the `[APPLICATION 0]` framing of RFC 2743 3.1 with `mech` (use
+/// [`crate::spnego::OID_KERBEROS_V5`] or [`OID_MS_KERBEROS_V5`]) and the two-octet `tok_id` of RFC 4121 4.1.
+///
+/// # Errors
+///
+/// [`Error::TooLong`] over [`MAX_MESSAGE`].
+pub fn gss_frame(mech: &[u8], tok_id: [u8; 2], message: &[u8]) -> Result<Vec<u8>, Error> {
+    if message.len() > MAX_MESSAGE || mech.len() > 32 {
+        return Err(Error::TooLong("GSS token"));
+    }
+    let mut body = tlv(0x06, mech)?;
+    body.extend_from_slice(&tok_id);
+    body.extend_from_slice(message);
+    tlv(0x60, &body)
+}
+
+/// A context establishment token with its framing removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GssToken {
+    /// The mechanism OID content octets as received.
+    pub mech: Vec<u8>,
+    /// `TOK_ID`.
+    pub tok_id: [u8; 2],
+    /// The Kerberos message after `TOK_ID`.
+    pub message: Vec<u8>,
+}
+
+/// Inverse of [`gss_frame`]. The mechanism is returned, not checked: the caller compares it with
+/// the OIDs it accepts.
+///
+/// # Errors
+///
+/// [`Error`] for malformed framing.
+pub fn gss_unframe(token: &[u8]) -> Result<GssToken, Error> {
+    if token.len() > MAX_MESSAGE + 64 {
+        return Err(Error::TooLong("GSS token"));
+    }
+    let mut r = Reader::new(token);
+    let body = r.take(0x60, "GSS token tag")?;
+    r.finish()?;
+    // The OID is short, so its TLV is two octets of header and the content.
+    let (&tag, rest) = body.split_first().ok_or(Error::Truncated)?;
+    let (&len, rest) = rest.split_first().ok_or(Error::Truncated)?;
+    let len = usize::from(len);
+    if tag != 0x06 || len == 0 || len > 32 {
+        return Err(Error::Invalid("mechanism OID"));
+    }
+    if rest.len() < len + 2 {
+        return Err(Error::Truncated);
+    }
+    let (mech, rest) = rest.split_at(len);
+    Ok(GssToken {
+        mech: mech.to_vec(),
+        tok_id: [rest[0], rest[1]],
+        message: rest[2..].to_vec(),
+    })
+}
+
+/// Per-message token flags, RFC 4121 4.2.2.
+const FLAG_SENT_BY_ACCEPTOR: u8 = 0x01;
+const FLAG_SEALED: u8 = 0x02;
+const FLAG_ACCEPTOR_SUBKEY: u8 = 0x04;
+
+/// RFC 4121 per-message tokens (4.2) over an AES key: `GSS_GetMIC`, `GSS_VerifyMIC`, `GSS_Wrap`
+/// and `GSS_Unwrap`. Sequence numbers are checked strictly: a token must carry exactly the next
+/// number. RC4-HMAC session keys use the different RFC 4757 7 tokens, which are not built.
+pub struct GssContext {
+    key: EncryptionKey,
+    initiator: bool,
+    acceptor_subkey: bool,
+    send_seq: u64,
+    recv_seq: u64,
+}
+
+impl fmt::Debug for GssContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GssContext")
+            .field("key", &self.key)
+            .field("initiator", &self.initiator)
+            .field("send_seq", &self.send_seq)
+            .field("recv_seq", &self.recv_seq)
+            .finish_non_exhaustive()
+    }
+}
+
+impl GssContext {
+    /// A context over `key`: the acceptor's subkey if it sent one (then `acceptor_subkey` is
+    /// true), else the initiator's subkey, else the ticket session key (RFC 4121 2).
+    /// `send_seq` is the first sequence number this side sends; `recv_seq` the first it expects.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] unless `key` is an AES key.
+    pub fn new(
+        key: EncryptionKey,
+        initiator: bool,
+        acceptor_subkey: bool,
+        send_seq: u64,
+        recv_seq: u64,
+    ) -> Result<Self, Error> {
+        match key.enc_type()? {
+            EncType::Aes128 | EncType::Aes256 => Ok(Self {
+                key,
+                initiator,
+                acceptor_subkey,
+                send_seq,
+                recv_seq,
+            }),
+            EncType::Rc4Hmac => Err(Error::Unsupported("GSS tokens for RC4-HMAC")),
+        }
+    }
+
+    fn flags(&self, sealed: bool) -> u8 {
+        let mut f = 0;
+        if !self.initiator {
+            f |= FLAG_SENT_BY_ACCEPTOR;
+        }
+        if sealed {
+            f |= FLAG_SEALED;
+        }
+        if self.acceptor_subkey {
+            f |= FLAG_ACCEPTOR_SUBKEY;
+        }
+        f
+    }
+
+    /// Key usage for tokens this side sends (`sending`) or receives.
+    fn usage(&self, sending: bool, seal: bool) -> u32 {
+        let from_initiator = self.initiator == sending;
+        match (from_initiator, seal) {
+            (true, true) => usage::INITIATOR_SEAL,
+            (true, false) => usage::INITIATOR_SIGN,
+            (false, true) => usage::ACCEPTOR_SEAL,
+            (false, false) => usage::ACCEPTOR_SIGN,
+        }
+    }
+
+    fn next_send(&mut self) -> Result<u64, Error> {
+        let s = self.send_seq;
+        self.send_seq = s.checked_add(1).ok_or(Error::Invalid("sequence number"))?;
+        Ok(s)
+    }
+
+    fn check_recv(&mut self, seq: u64) -> Result<(), Error> {
+        if seq != self.recv_seq {
+            return Err(Error::Invalid("sequence number"));
+        }
+        self.recv_seq += 1;
+        Ok(())
+    }
+
+    /// `GSS_GetMIC` (RFC 4121 4.2.6.1).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLong`] over [`MAX_MESSAGE`].
+    pub fn get_mic(&mut self, data: &[u8]) -> Result<Vec<u8>, Error> {
+        if data.len() > MAX_MESSAGE {
+            return Err(Error::TooLong("message"));
+        }
+        let seq = self.next_send()?;
+        let mut tok = vec![0x04, 0x04, self.flags(false), 0xff, 0xff, 0xff, 0xff, 0xff];
+        tok.extend_from_slice(&seq.to_be_bytes());
+        let mut input = data.to_vec();
+        input.extend_from_slice(&tok);
+        tok.extend_from_slice(&self.key.checksum(self.usage(true, false), &input)?);
+        Ok(tok)
+    }
+
+    /// `GSS_VerifyMIC`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a wrong header, direction, flags, checksum or sequence number.
+    pub fn verify_mic(&mut self, token: &[u8], data: &[u8]) -> Result<(), Error> {
+        if data.len() > MAX_MESSAGE {
+            return Err(Error::TooLong("message"));
+        }
+        if token.len() < 16 + crypto::AES_MAC_LEN {
+            return Err(Error::Truncated);
+        }
+        let (hdr, mac) = token.split_at(16);
+        if hdr[..2] != [0x04, 0x04] || hdr[3..8] != [0xff; 5] {
+            return Err(Error::Invalid("MIC token header"));
+        }
+        self.check_flags(hdr[2], false)?;
+        let mut input = data.to_vec();
+        input.extend_from_slice(hdr);
+        self.key
+            .verify_checksum(self.usage(false, false), &input, mac)?;
+        self.check_recv(seq_of_header(hdr))
+    }
+
+    /// The direction and subkey flags must be what the peer would set.
+    fn check_flags(&self, flags: u8, sealed_ok: bool) -> Result<(), Error> {
+        let from_acceptor = flags & FLAG_SENT_BY_ACCEPTOR != 0;
+        if from_acceptor != self.initiator {
+            return Err(Error::Invalid("token direction"));
+        }
+        if (flags & FLAG_ACCEPTOR_SUBKEY != 0) != self.acceptor_subkey {
+            return Err(Error::Invalid("AcceptorSubkey flag"));
+        }
+        if flags & FLAG_SEALED != 0 && !sealed_ok {
+            return Err(Error::Invalid("Sealed flag in a MIC token"));
+        }
+        Ok(())
+    }
+
+    /// `GSS_Wrap` (RFC 4121 4.2.6.2). With `seal` the data is encrypted; without, it is sent in
+    /// the clear followed by a checksum. `confounder` is used only when sealing and must be 16
+    /// random octets. The token is sent with `RRC` 0 and no filler.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a wrong confounder length; [`Error::TooLong`] over [`MAX_MESSAGE`].
+    pub fn wrap(&mut self, data: &[u8], seal: bool, confounder: &[u8]) -> Result<Vec<u8>, Error> {
+        if data.len() > MAX_MESSAGE {
+            return Err(Error::TooLong("message"));
+        }
+        let seq = self.next_send()?;
+        let mut hdr = vec![0x05, 0x04, self.flags(seal), 0xff, 0, 0, 0, 0];
+        hdr.extend_from_slice(&seq.to_be_bytes());
+        if seal {
+            let mut plain = Scratch(data.to_vec());
+            plain.0.extend_from_slice(&hdr);
+            let cipher = self
+                .key
+                .encrypt(self.usage(true, true), confounder, &plain.0)?;
+            hdr.extend_from_slice(&cipher);
+            Ok(hdr)
+        } else {
+            let mut input = data.to_vec();
+            input.extend_from_slice(&hdr);
+            let mac = self.key.checksum(self.usage(true, false), &input)?;
+            // EC carries the checksum length when not sealing.
+            hdr[4..6].copy_from_slice(&u16::try_from(mac.len()).unwrap_or(0).to_be_bytes());
+            hdr.extend_from_slice(data);
+            hdr.extend_from_slice(&mac);
+            Ok(hdr)
+        }
+    }
+
+    /// `GSS_Unwrap`: accepts any `RRC`, sealed or not.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a wrong header, direction, flags, integrity check or sequence number.
+    pub fn unwrap(&mut self, token: &[u8]) -> Result<Vec<u8>, Error> {
+        if token.len() < 16 {
+            return Err(Error::Truncated);
+        }
+        if token.len() > MAX_MESSAGE + 128 {
+            return Err(Error::TooLong("token"));
+        }
+        let hdr = &token[..16];
+        if hdr[..2] != [0x05, 0x04] || hdr[3] != 0xff {
+            return Err(Error::Invalid("Wrap token header"));
+        }
+        self.check_flags(hdr[2], true)?;
+        let sealed = hdr[2] & FLAG_SEALED != 0;
+        let ec = usize::from(u16::from_be_bytes([hdr[4], hdr[5]]));
+        let rrc = usize::from(u16::from_be_bytes([hdr[6], hdr[7]]));
+        let body = &token[16..];
+        if body.is_empty() {
+            return Err(Error::Truncated);
+        }
+        // Undo the right rotation: the last RRC octets were moved in front.
+        let r = rrc % body.len();
+        let mut unrotated = Vec::with_capacity(body.len());
+        unrotated.extend_from_slice(&body[r..]);
+        unrotated.extend_from_slice(&body[..r]);
+        let data = if sealed {
+            let plain = Scratch(self.key.decrypt(self.usage(false, true), &unrotated)?);
+            if plain.0.len() < 16 + ec {
+                return Err(Error::Invalid("Wrap token length"));
+            }
+            let (rest, inner) = plain.0.split_at(plain.0.len() - 16);
+            // The encrypted copy of the header has RRC zero; everything else must match.
+            if inner[..6] != hdr[..6] || inner[6..8] != [0, 0] || inner[8..] != hdr[8..] {
+                return Err(Error::Invalid("Wrap token header copy"));
+            }
+            rest[..rest.len() - ec].to_vec()
+        } else {
+            let mac_len = crypto::AES_MAC_LEN;
+            if ec != mac_len || unrotated.len() < mac_len {
+                return Err(Error::Invalid("Wrap token checksum length"));
+            }
+            let (data, mac) = unrotated.split_at(unrotated.len() - mac_len);
+            let mut input = data.to_vec();
+            input.extend_from_slice(&hdr[..4]);
+            input.extend_from_slice(&[0, 0, 0, 0]);
+            input.extend_from_slice(&hdr[8..]);
+            self.key
+                .verify_checksum(self.usage(false, false), &input, mac)?;
+            data.to_vec()
+        };
+        self.check_recv(seq_of_header(hdr))?;
+        Ok(data)
+    }
+}
+
+fn seq_of_header(hdr: &[u8]) -> u64 {
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&hdr[8..16]);
+    u64::from_be_bytes(b)
+}
