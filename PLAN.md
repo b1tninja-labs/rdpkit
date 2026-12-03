@@ -1,13 +1,16 @@
 # rdpkit: a Remote Desktop Protocol client, built from the specifications
 
 Status: **unsequenced (tier 0, wave 0); a Rust codec crate scaffolded 2026-12-02** at the owner's request, which
-overrides the earlier plan-only rule (`AGENTS.md`). The crate is a sans-I/O codec of about thirty modules, with `ROADMAP.md`
+overrides the earlier plan-only rule (`AGENTS.md`). The crate is a sans-I/O codec of 31 public modules, with `ROADMAP.md`
 as the authority on which rows are built and which are open. Built: the connection sequence PDUs through a sans-I/O
-`Session`, input, static and dynamic channels, clipboard, WebAuthn and USB messages, CredSSP with NTLM (optionally
-SPNEGO-wrapped), fast-path and update framing, drawing orders, and decoders for bitmaps, NSCodec, ClearCodec and the
-RemoteFX stages that the specification's examples pin down. Open: the Hyper-V socket transport, Kerberos, the rest of
-RemoteFX, older bulk compression and a capture of a real server. No vector was captured from a real guest: the crate
-agrees with the specifications, and no rung of the ladder below has been run against a guest.
+`Session`, Standard RDP Security (without Triple DES), input including touch and pen, static and dynamic channels,
+clipboard, display control, WebAuthn and USB messages, CredSSP with NTLM (optionally SPNEGO-wrapped), a standalone
+Kerberos client, fast-path and update framing, drawing orders (decoder and primary-order encoder), and decoders for
+bitmaps, NSCodec, ClearCodec, RDP 8.0 bulk decompression and the RemoteFX stages that the specification's examples pin
+down. Open: the Hyper-V socket transport, wiring Kerberos into CredSSP, the rest of RemoteFX, older bulk compression
+and a capture of a real server. No vector was captured from a real guest: the crate agrees with the specifications, and
+no rung of the ladder below has been run against a guest. An independent review is recorded in
+`docs/notes/review-2026-12-02.md`.
 
 ## The idea
 

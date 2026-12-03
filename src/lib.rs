@@ -1,4 +1,5 @@
-//! Offline RDP codec built from the published specifications: X.224, MCS, MS-RDPBCGR PDUs.
+//! Offline RDP codec built from the published specifications: X.224, MCS, MS-RDPBCGR PDUs and
+//! the extensions around them.
 //!
 //! `rdpkit` is a *sans-I/O* codec for the Remote Desktop Protocol. It encodes and decodes PDUs
 //! and owns no socket, timer or thread: the caller moves the octets. Transport (including the
@@ -10,26 +11,35 @@
 //!
 //! # Layers
 //!
-//! * **Transport framing:** [`x224`] (TPKT, X.224 Connection Request and Confirm), [`mcs`]
-//!   (Connect-Initial and Connect-Response), [`gcc`] (Conference Create and the client and
-//!   server data blocks).
+//! Each layer takes and returns whole octet strings and depends only on the layers above it in
+//! this list; none of them performs I/O.
+//!
+//! * **Transport framing:** [`x224`] (TPKT, X.224 Connection Request and Confirm, Data TPDU
+//!   header), [`mcs`] (Connect-Initial, Connect-Response and the domain PDUs) and [`gcc`]
+//!   (Conference Create and the client and server data blocks).
 //! * **Connection PDUs:** [`share`] (share headers, Demand and Confirm Active, finalization),
-//!   [`info`] (security headers, Client Info, licensing envelope), [`caps`] (capability sets),
-//!   [`redirect`] (redirection, auto-detect, multitransport, heartbeat).
+//!   [`info`] (security headers, Client Info, licensing envelope), [`caps`] (capability sets)
+//!   and [`redirect`] (redirection, auto-detect, multitransport, heartbeat).
+//! * **Standard RDP Security:** [`security`] (the proprietary server certificate, RSA key
+//!   exchange, RC4 and the MACs). Triple DES for FIPS is not built.
 //! * **Session driver:** [`session`], a client state machine that reassembles TPKT frames from
 //!   any split of the stream and drives the basic connection sequence to `Active`.
 //! * **Updates and graphics:** [`fastpath`], [`update`], [`orders`] and [`display`] frame and
-//!   decode what the server draws; the codecs are [`nscodec`], [`rfx`], [`clearcodec`],
-//!   [`bulk`] (bulk decompression) and [`egfx`] (the graphics pipeline PDUs). [`input`] carries
-//!   what the client sends.
-//! * **Channels:** [`channel`] (static virtual channels), [`dvc`] (dynamic virtual channels),
-//!   [`clip`], [`webauthn`] and [`usb`] (the redirections carried on them).
-//! * **Authentication:** [`credssp`] (the `TSRequest` and the NTLM messages), [`spnego`].
-//! * **Other:** [`provenance`] marks captured screen data as untrusted; [`security`] is a
-//!   placeholder at this revision.
+//!   decode what the server draws; the codecs are [`nscodec`], [`rfx`], [`clearcodec`], [`bulk`]
+//!   (RDP 8.0 bulk decompression) and [`egfx`] (the graphics pipeline PDUs). [`input`] carries
+//!   what the client sends, and [`touch`] the touch and pen extension of it.
+//! * **Channels:** [`channel`] (static virtual channels), [`dvc`] (dynamic virtual channels)
+//!   and the redirections carried on them: [`clip`], [`disp`] (display control), [`touch`],
+//!   [`webauthn`] and [`usb`].
+//! * **Authentication:** [`credssp`] (the `TSRequest` and the NTLM messages), [`spnego`] (the
+//!   optional wrapper) and [`kerberos`] (a sans-I/O Kerberos 5 client; not yet wired into
+//!   [`credssp`]).
+//! * **Support:** [`provenance`] marks captured screen data as untrusted.
 //!
 //! The module list grows as `ROADMAP.md` rows are built; each module's own documentation names
 //! the sections it was checked against and `docs/notes/` says what was read and what was not.
+//! Vectors in the tests are the specifications' own dumps or are derived from the layouts; none
+//! was captured from a real server.
 //!
 //! # Module map
 //!
@@ -37,12 +47,13 @@
 //! |---|---|
 //! | Transport framing | [`x224`], [`mcs`], [`gcc`] |
 //! | Connection PDUs | [`share`], [`info`], [`caps`], [`redirect`] |
+//! | Standard RDP Security | [`security`] |
 //! | Session driver | [`session`] |
-//! | Updates | [`fastpath`], [`update`], [`orders`], [`display`], [`input`] |
+//! | Updates | [`fastpath`], [`update`], [`orders`], [`display`], [`input`], [`touch`] |
 //! | Codecs | [`nscodec`], [`rfx`], [`clearcodec`], [`bulk`], [`egfx`] |
-//! | Channels | [`channel`], [`dvc`], [`clip`], [`webauthn`], [`usb`] |
-//! | Authentication | [`credssp`], [`spnego`] |
-//! | Support | [`provenance`], [`security`] |
+//! | Channels | [`channel`], [`dvc`], [`clip`], [`disp`], [`webauthn`], [`usb`] |
+//! | Authentication | [`credssp`], [`spnego`], [`kerberos`] |
+//! | Support | [`provenance`] |
 //!
 //! # Errors
 //!
@@ -103,6 +114,47 @@
 //! assert_eq!(frames, 1);
 //! assert_eq!(decode_tpkt_header(&rest[..2]), Err(Error::Truncated));
 //! # Ok::<(), Error>(())
+//! ```
+//!
+//! Round-trip a clipboard Format List PDU (the clipboard virtual channel, one whole message):
+//!
+//! ```
+//! use rdpkit::clip::{ClipPdu, FormatList, LongFormatName};
+//!
+//! let pdu = ClipPdu::FormatList(FormatList::Long(vec![LongFormatName {
+//!     format_id: 13,
+//!     name: String::new(),
+//! }]));
+//! let bytes = pdu.encode()?;
+//! assert_eq!(ClipPdu::decode(&bytes, true)?, pdu);
+//! # Ok::<(), rdpkit::Error>(())
+//! ```
+//!
+//! Encode a display-control capabilities PDU and read it back:
+//!
+//! ```
+//! use rdpkit::disp::{CapsPdu, DispPdu};
+//!
+//! let pdu = DispPdu::Caps(CapsPdu {
+//!     max_num_monitors: 4,
+//!     max_monitor_area_factor_a: 2048,
+//!     max_monitor_area_factor_b: 2048,
+//! });
+//! let bytes = pdu.encode()?;
+//! assert_eq!(DispPdu::decode(&bytes)?, pdu);
+//! # Ok::<(), rdpkit::Error>(())
+//! ```
+//!
+//! Write and read one of the touch extension's variable-length integers, which reports how
+//! many octets it took:
+//!
+//! ```
+//! use rdpkit::touch::{read_two_byte_unsigned, write_two_byte_unsigned};
+//!
+//! let mut out = Vec::new();
+//! write_two_byte_unsigned(&mut out, 0x1234)?;
+//! assert_eq!(read_two_byte_unsigned(&out)?, (0x1234, out.len()));
+//! # Ok::<(), rdpkit::Error>(())
 //! ```
 #![no_std]
 
