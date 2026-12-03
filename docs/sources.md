@@ -26,6 +26,16 @@ Things the codec fixes that were observed rather than looked up as a rule: `RDP_
 (`length`, `requestedProtocols`) are little-endian, as the 4.1.1 dump shows (`08 00`); TPKT and X.224 fields are
 big-endian. The 4.1.1 page does not say so in words, so this is taken from the example.
 
+## Later passes, 2026-12-02
+
+Per-module read and unread tables are in `docs/notes/`: `fastpath.md` (MS-RDPBCGR 2.2.8.1.2, 2.2.9.1.2, 3.2.5.9.3.1,
+4.7), `info.md` (2.2.8.1.1.2, 2.2.1.10 to 2.2.1.12, 4.1.9 to 4.1.11; MS-RDPELE not read), `redirect.md` (2.2.13 to
+2.2.16, 4.5, 4.6), `caps.md` (2.2.7.1, 2.2.7.2, 4.1.12, 4.1.13; MS-RDPERP not read), `update.md` (2.2.5, 2.2.9, 2.2.11,
+2.2.12, 4.3), `clearcodec.md` (MS-RDPEGFX 2.2.4.1, 3.1.9.1.2, 3.3.1.9 to 3.3.1.13, 4.1.1, 4.2.1; MS-RDPBCGR 3.1.8.3 and
+3.1.8.4, figures only), `x224.md` and `mcs.md` (T.123 clause 8, X.224 13.2 to 13.7, T.125 clauses 7, 9, 11.1, 11.2, X.690
+8.1.2.4 and 8.3, ISO/IEC 8073 13.2.1, 13.2.3, 13.3.4, 13.7.3). The T.123, T.125 and X.224 text was read with `pdftotext`
+because the running `itu_*` server did not list them.
+
 ## Not found
 
 - **No official document of the Enhanced Session transport.** The catalogue's Hyper-V entries were listed by the

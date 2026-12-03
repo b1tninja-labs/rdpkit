@@ -377,3 +377,7 @@ fn every_length_token_covers_the_range_the_table_lists() {
         }
     }
 }
+
+#[test]
+#[ignore = "not implemented: RDP 4.0/5.0/6.0/6.1 bulk compression (MS-RDPBCGR 3.1.8.4 holds only figures); wiring into egfx::SegmentedData"]
+fn rdp4_to_rdp61_bulk_compression_and_egfx_wiring() {}
