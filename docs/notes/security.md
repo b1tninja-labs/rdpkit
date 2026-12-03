@@ -20,6 +20,23 @@ Read on 2026-12-02 through `openspecs_read` (MS-RDPBCGR) and `rfc_read` / `rfc_g
 | RFC 3174 (5, 7.2, 7.3), RFC 2202 (3), RFC 6229 (2) | read | SHA-1 constants and test vectors, HMAC-SHA1 vectors, RC4 vector |
 | DES / Triple DES tables | **not available** | `nist_*` returned errors and no FIPS 46 or SP 800-67 exists under `D:\reference`; nothing was written from memory |
 
+## Triple DES search (2026-12-02, second attempt)
+
+FIPS stays blocked. Searched:
+
+- `nist_search` and `nist_info` (FIPS 46-3): both returned `Error executing tool`.
+- `D:\reference\nist\corpus`: holds FIPS 140-3, 180-4, 186-5, 197, 198-1, 199-205, SP 800-38A and many other SP 800
+  documents, but no FIPS 46 and no SP 800-67 or SP 800-20. SP 800-175B and SP 800-131A mention TDEA in prose only;
+  none prints the permutation or S-box tables.
+- `D:\reference\rfc\mirror`: grep for the first row of the initial permutation and of S1 found no RFC that prints
+  them. The 0123456789ABCDEF string matches are unrelated text.
+- Whole of `D:\reference`: the only file with the S-box rows is `smatrix.h` in the ISO/IEC TR 13818-5 electronic
+  inserts (IPMPTool_DES), a third-party C++ implementation. It is not a specification and carries no known-answer
+  vectors, so it was not used (AGENTS.md invariant 4; a table with no independent vector cannot be checked).
+
+Nothing was implemented and nothing was typed from memory. To unblock: fetch FIPS 46-3 (or SP 800-67 and SP 800-20)
+into `D:\reference\nist\corpus`, or repair the `nist_*` tools.
+
 ## What is built
 
 RSA public/private raw operation (Montgomery, 32-bit limbs, 512 to 2048-bit moduli), `RsaPublicKey::from_blob`,
