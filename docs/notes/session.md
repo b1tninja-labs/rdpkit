@@ -456,3 +456,79 @@ Tests (`tests/session_flow.rs`): `x509_chain_validated_against_anchors_keys_the_
 PDU and compare it with `RsaPublicKey::public_op` of the client random under the leaf key. Not covered: a complete session
 against an X.509 server (needs a key pair whose certificate chain is signed), a real Windows chain. Mutation check: replacing
 `chain.validate` by success failed two tests (the rogue-root chain and every failure case); reverted.
+
+## Early User Authorization, orderly disconnect, Status Info and network characteristics (2026-12-03)
+
+Read on 2026-12-03 through `openspecs_read` (MS-RDPBCGR 2.2.10.2, 3.2.5.10.2, 5.4.2.1, 2.2.2.1, 2.2.2.1.1, 2.2.2.2.1,
+2.2.2.3, 2.2.5.2, 3.1.5.1.1, 3.1.5.1.2, 3.2.5.4.1, 3.2.5.4.2, 3.2.5.7.2, 1.3.2, 3.2.5.14, 3.2.1.17, 3.2.2.2, 2.2.14.1.5,
+2.2.14.2.2, 2.2.14.2.3, 4.2.1 to 4.2.3) and, for the Ultimatum, `pdftotext -layout` on the pinned
+`D:\reference\itu\corpus\T.125-1998-02.pdf` (clause 11.15 and the Part 10 `Reason` type; the `itu_*` tools do not know
+T.125). Section 2.2.10 itself, 3.2.5.2 and 3.2.5.3.x were not read as pages (2.2.10 returned no text; the sub-pages were).
+
+Early User Authorization Result (`session::EarlyUserAuthorization`, `State::AwaitEarlyUserAuthorization`):
+
+- The PDU is the one 32-bit `authorizationResult` and nothing else; the table has no TPKT, X.224 or MCS rows, so it is read as
+  four raw octets, in front of the Connect Initial (5.4.2.1: "the Early User Authorization Result PDU followed by the MCS
+  Connect Initial PDU"). Little-endian is the document's general rule; **no dump of this PDU exists, so the octets are
+  derived and unverified against a server.**
+- The session "models HYBRID_EX" as far as the Connection Confirm: `requested_protocols` comes from the caller's Connection
+  Request and `selected_protocol` from the confirm. `security_upgrade_done` with `PROTOCOL_HYBRID_EX` (0x08) selected moves to
+  the new state instead of sending the Connect Initial; success sends it; `AUTHZ_ACCESS_DENIED` (5) queues
+  `Event::EarlyUserAuthorization` and then fails the session (3.2.5.10.2 says the client SHOULD drop the connection); a value
+  other than 0 and 5 is also a failure (an unlisted value is not a grant). The caller opts in by putting `PROTOCOL_HYBRID_EX`
+  into its `NegReq`. `SecurityPolicy::require_requested_protocol` already refuses a selection that was not requested.
+
+Orderly disconnect (`Session::request_shutdown`, `Session::disconnect`, `McsPdu::DisconnectProviderUltimatum`,
+`State::Disconnected`):
+
+- Shutdown Request (2.2.2.1, pduType2 36) and Shutdown Request Denied (2.2.2.2, pduType2 37) are a Share Data Header with no
+  body. The request goes through the normal Data PDU path (security header per the encryption in force), `STREAM_LOW`,
+  `uncompressedLength` 4, matching the 4.2.1 decrypted bytes except for the `shareID` of the test server. It is allowed from
+  `State::Active` only (a decision; the sequence of 1.3.1.4.1 starts from a connected user).
+- The Denied PDU is an event, `Event::ShutdownDenied`; the session does not disconnect by itself (3.2.5.4.2: the client MAY
+  ask the user, then SHOULD send the Ultimatum).
+- Ultimatum PER form from the 4.2.3 dump and T.125: choice index 8 in six bits, then the `Reason` as a **3-bit** index with no
+  extension bit, then padding (`21 80` for `rn-user-requested`, index 3). T.125 Part 10 declares `Reason` as an extensible
+  CHOICE ("...") which X.691 would encode with an extension bit and a 3-bit index; the dump shows no such bit, and the
+  dump is what is followed (the same reading `docs/notes/session.md` took for `Result` and the dumps). Indices: 0
+  rn-domain-disconnected, 1 rn-provider-initiated, 2 rn-token-purged, 3 rn-user-requested, 4 rn-channel-purged (Part 10
+  order; Part 3's ENUMERATED is 1-based and was not used). Indices 5 to 7 and non-zero padding bits are decode errors.
+- Receiving it ends the session in `State::Disconnected` with `Event::Disconnected { reason }`; `reason` is `Some` only for
+  provider-initiated (1) and user-requested (3), because a client MUST ignore any other (3.1.5.1.2). Octets after it in the
+  same read are dropped. Further `feed` calls are `Error::Invalid("session disconnected")`; `State::Failed` is not entered, so
+  a server hang-up is distinguishable from a fault. A TCP close with no Ultimatum is visible only to the caller's transport.
+  `disconnect()` sends rn-user-requested (the one reason 3.1.5.1.1 gives a client) and is allowed from the Attach User Confirm
+  wait on. The Ultimatum is a bare MCS PDU: nothing is encrypted by the session, which under Standard RDP Security is what the
+  specification's dump shows; under Enhanced RDP Security the external protocol encrypts all of it.
+- Status Info (2.2.5.2, pduType2 54): `Event::StatusInfo(StatusInfo)`, a four-octet little-endian `statusCode` with the nine
+  listed codes as constants and `name()`. The specification does not say when in the sequence it is sent, so it is read
+  both before the Demand Active (where the session used to hand it out as `GlobalChannelData`) and after. `pduSource` MUST be
+  zero for it; the session does not check that, as it checks no other `pduSource`. The session does not look at
+  `RNS_UD_CS_SUPPORT_STATUSINFO_PDU`: a Status Info PDU is surfaced whether or not the client asked.
+
+Network characteristics detection (`Session::set_autodetect_answers`, `set_time_ms`, `network_characteristics`):
+
+- Off by default, so `Event::AutoDetect` stays an event with no reply as before. With it on: RTT Measure Request gets an RTT
+  Measure Response at once (sequence number echoed); Bandwidth Measure Start clears the Byte Count and Timer stores and
+  starts the timer (every `requestType`); Bandwidth Measure Payload adds `payloadLength + 8` (the header octets 3.2.5.14
+  names); Stop 0x002B adds its own `payloadLength + 8`, stops the timer and answers `BwResults` with `responseType` 0x0003;
+  Stop 0x0429 answers 0x000B. The results go on the message channel under `SEC_AUTODETECT_RSP`, which is also the main RDP
+  channel (3.2.5.14: connect-time results MUST be on the main channel). `timeDelta` is the caller's clock difference in
+  milliseconds (saturating, so a clock that ran backwards or never moved gives 0), `byteCount` saturates at `u32::MAX`.
+- The 0x0014 form counts "any data from the server" until the stop: here, per slow-path Send Data Indication the octets after
+  its security header (12 or 16 for an encrypted PDU, 4 for an unencrypted one under Standard Security or on the message
+  channel, none on the unencrypted I/O channel), and per fast-path PDU the update octets after the header and signature. The
+  Start's own frame and the Stop's frame are not counted. This reading of "bytes following the Security Header" is the
+  crate's; no dump shows a measured exchange. The encrypted-header branch of the counter has no test.
+- A Stop with no measurement running is ignored. The lossy-UDP pair (0x0114 and 0x0629) only ends or starts the measurement:
+  its result belongs in an `RDP_TUNNEL_SUBHEADER` on a transport this crate does not have (open row), so the sequence number
+  store (3.2.1.18) is not kept. A connect-time Start is not answered with a Network Characteristics Sync, the "or" branch of
+  3.2.5.14 (open row); the session clears and measures instead.
+- Network Characteristics Result messages update `network_characteristics()` whether or not answering is on; a field stays
+  `None` until a result that carries it arrives. The 0x0840 and 0x0880 forms leave the field they lack unchanged.
+- Not read: MS-RDPBCGR 3.3.5.14 (the server side), 1.3.1.5 and 2.2.4 (auto-reconnect), 1.3.9, MS-RDPEMT 2.2.1.1.1.
+
+Mutation checks (each reverted): the payload header constant 8 changed to 7 failed `autodetect_rtt_and_bandwidth_are_answered`;
+counting every frame whatever the generation failed `continuous_bandwidth_counts_what_the_server_sends_after_the_start`;
+treating a denial as success failed `early_user_authorization_denial_fails_the_session_with_a_typed_event`; not entering
+`State::Disconnected` on a received Ultimatum failed `a_server_ultimatum_is_an_orderly_end_not_a_fault`.

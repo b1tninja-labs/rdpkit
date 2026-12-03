@@ -48,7 +48,11 @@
 //! encrypted. [`SecurityPolicy`] says whether a server that selects no encryption is accepted.
 //! `docs/notes/session.md` lists what was read and what is a decision.
 //!
-//! Out of scope, stated as such: the Persistent Key List, answering auto-detect, heartbeat, multitransport and licensing
+//! Also driven since 2026-12-03: the Early User Authorization Result after `CredSSP` (`PROTOCOL_HYBRID_EX`),
+//! Shutdown Request and the MCS Disconnect Provider Ultimatum in both directions, Status Info, and, when
+//! the caller opts in, answers to the RTT and bandwidth auto-detect messages with a caller-supplied clock.
+//!
+//! Out of scope, stated as such: the Persistent Key List, heartbeat, multitransport and licensing
 //! requests (surfaced as events), compressed Data PDUs and compressed fast-path updates (refused,
 //! [`Error::Unsupported`]).
 
@@ -82,9 +86,10 @@ use crate::mcs::{ConnectInitial, ConnectResponse, McsResult};
 use crate::orders::{Order, OrderDecoder, UPDATETYPE_ORDERS};
 use crate::preconnect::PreconnectionPdu;
 use crate::redirect::{
-    AutoDetectRequest, AutoDetectResponse, EnhancedServerRedirection, HeartbeatPdu,
-    InitiateMultitransportRequest, InitiateMultitransportResponse, SEC_AUTODETECT_REQ,
-    SEC_AUTODETECT_RSP, SEC_HEARTBEAT, SEC_REDIRECTION_PKT, SEC_TRANSPORT_REQ, SEC_TRANSPORT_RSP,
+    AutoDetectRequest, AutoDetectResponse, BwResultsKind, BwStartKind, BwStopKind,
+    EnhancedServerRedirection, HeartbeatPdu, InitiateMultitransportRequest,
+    InitiateMultitransportResponse, NetCharForm, SEC_AUTODETECT_REQ, SEC_AUTODETECT_RSP,
+    SEC_HEARTBEAT, SEC_REDIRECTION_PKT, SEC_TRANSPORT_REQ, SEC_TRANSPORT_RSP,
     ServerRedirectionPacket,
 };
 use crate::security::{
@@ -158,6 +163,190 @@ const PRIORITY_HIGH: u8 = 1;
 const SEGMENTATION_BEGIN_END: u8 = 3;
 /// `PROTOCOL_RDP`: no TLS or `CredSSP` between the Connection Confirm and the Connect Initial.
 const PROTOCOL_RDP: u32 = 0;
+/// `PROTOCOL_HYBRID_EX` (MS-RDPBCGR 2.2.1.1.1, 2.2.10.2): `CredSSP` followed by the Early User
+/// Authorization Result PDU.
+pub const PROTOCOL_HYBRID_EX: u32 = 0x0000_0008;
+/// The `DomainMCSPDU` choice of `DisconnectProviderUltimatum` (T.125 clause 11.15; the dump of
+/// MS-RDPBCGR 4.2.3 shows index 8).
+const CHOICE_DISCONNECT_PROVIDER_ULTIMATUM: u8 = 8;
+/// `PDUTYPE2_SHUTDOWN_REQUEST` (MS-RDPBCGR 2.2.2.1.1, 2.2.8.1.1.1.2): 36.
+pub const PDUTYPE2_SHUTDOWN_REQUEST: u8 = 0x24;
+/// `PDUTYPE2_SHUTDOWN_DENIED` (2.2.2.2.1, 2.2.8.1.1.1.2): 37.
+pub const PDUTYPE2_SHUTDOWN_DENIED: u8 = 0x25;
+/// `PDUTYPE2_STATUS_INFO_PDU` (2.2.5.2): 54.
+pub const PDUTYPE2_STATUS_INFO: u8 = 0x36;
+/// The header octets counted with a Bandwidth Measure Payload or connect-time Stop: `headerLength`,
+/// `headerTypeId`, `sequenceNumber`, `requestType` and `payloadLength` (3.2.5.14: "the size of the
+/// header fields (8 bytes)").
+const AUTODETECT_PAYLOAD_HEADER: u64 = 8;
+
+/// The Early User Authorization Result PDU (MS-RDPBCGR 2.2.10.2): one 32-bit `authorizationResult`,
+/// sent by the server right after the `CredSSP` handshake when the client requested
+/// `PROTOCOL_HYBRID_EX`. It is four octets with no TPKT, X.224 or MCS framing (the specification's
+/// table has the one field only). The byte order is little-endian by the document's general rule;
+/// the specification gives no dump of this PDU, so that is not checked against one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EarlyUserAuthorization {
+    /// `AUTHZ_SUCCESS` (0): the user has permission to access the server.
+    Success,
+    /// `AUTHZ_ACCESS_DENIED` (5): the user does not have permission; the client SHOULD drop the
+    /// connection (3.2.5.10.2).
+    AccessDenied,
+    /// Any other value; the specification lists no other.
+    Other(u32),
+}
+
+impl EarlyUserAuthorization {
+    /// Octets of the PDU.
+    pub const LEN: usize = 4;
+
+    /// The 4-octet wire form.
+    #[must_use]
+    pub fn encode(self) -> [u8; Self::LEN] {
+        let v = match self {
+            Self::Success => 0,
+            Self::AccessDenied => 5,
+            Self::Other(v) => v,
+        };
+        v.to_le_bytes()
+    }
+
+    /// Decode a PDU that is exactly `buf`.
+    ///
+    /// # Errors
+    /// [`Error::Truncated`] for fewer than four octets, [`Error::Invalid`] for more.
+    pub fn decode(buf: &[u8]) -> Result<Self, Error> {
+        let Ok(raw) = <[u8; Self::LEN]>::try_from(buf) else {
+            return Err(if buf.len() < Self::LEN {
+                Error::Truncated
+            } else {
+                Error::Invalid("octets after the authorization result")
+            });
+        };
+        Ok(match u32::from_le_bytes(raw) {
+            0 => Self::Success,
+            5 => Self::AccessDenied,
+            v => Self::Other(v),
+        })
+    }
+}
+
+/// The `Reason` of a Disconnect Provider Ultimatum (T.125 Part 10, clause 11.15). The value is the
+/// 3-bit PER index: the dump of MS-RDPBCGR 4.2.3 encodes `rn-user-requested` as 3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisconnectReason {
+    /// `rn-domain-disconnected` (0).
+    DomainDisconnected = 0,
+    /// `rn-provider-initiated` (1): what a server uses for an administrator-initiated disconnection.
+    ProviderInitiated = 1,
+    /// `rn-token-purged` (2).
+    TokenPurged = 2,
+    /// `rn-user-requested` (3): what either end uses for a user-initiated disconnection.
+    UserRequested = 3,
+    /// `rn-channel-purged` (4).
+    ChannelPurged = 4,
+}
+
+impl DisconnectReason {
+    fn from_index(v: u8) -> Option<Self> {
+        Some(match v {
+            0 => Self::DomainDisconnected,
+            1 => Self::ProviderInitiated,
+            2 => Self::TokenPurged,
+            3 => Self::UserRequested,
+            4 => Self::ChannelPurged,
+            _ => return None,
+        })
+    }
+
+    /// Whether MS-RDPBCGR 3.1.5.1.2 lets a client act on the reason: only `rn-provider-initiated`
+    /// and `rn-user-requested` are used, and a client MUST ignore any other.
+    #[must_use]
+    pub fn is_meaningful(self) -> bool {
+        matches!(self, Self::ProviderInitiated | Self::UserRequested)
+    }
+}
+
+/// The Status Info PDU body (MS-RDPBCGR 2.2.5.2): one 32-bit `statusCode`, sent only to clients
+/// that set `RNS_UD_CS_SUPPORT_STATUSINFO_PDU`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatusInfo(pub u32);
+
+impl StatusInfo {
+    /// `TS_STATUS_FINDING_DESTINATION` (0x401).
+    pub const FINDING_DESTINATION: Self = Self(0x0000_0401);
+    /// `TS_STATUS_LOADING_DESTINATION` (0x402).
+    pub const LOADING_DESTINATION: Self = Self(0x0000_0402);
+    /// `TS_STATUS_BRINGING_SESSION_ONLINE` (0x403).
+    pub const BRINGING_SESSION_ONLINE: Self = Self(0x0000_0403);
+    /// `TS_STATUS_REDIRECTING_TO_DESTINATION` (0x404).
+    pub const REDIRECTING_TO_DESTINATION: Self = Self(0x0000_0404);
+    /// `TS_STATUS_VM_LOADING` (0x501).
+    pub const VM_LOADING: Self = Self(0x0000_0501);
+    /// `TS_STATUS_VM_WAKING` (0x502).
+    pub const VM_WAKING: Self = Self(0x0000_0502);
+    /// `TS_STATUS_VM_STARTING` (0x503).
+    pub const VM_STARTING: Self = Self(0x0000_0503);
+    /// `TS_STATUS_VM_STARTING_MONITORING` (0x504).
+    pub const VM_STARTING_MONITORING: Self = Self(0x0000_0504);
+    /// `TS_STATUS_VM_RETRYING_MONITORING` (0x505).
+    pub const VM_RETRYING_MONITORING: Self = Self(0x0000_0505);
+
+    /// Decode the octets after the Share Data Header.
+    ///
+    /// # Errors
+    /// [`Error::Truncated`] or [`Error::Invalid`] unless exactly four octets.
+    pub fn decode(body: &[u8]) -> Result<Self, Error> {
+        match body {
+            [a, b, c, d] => Ok(Self(u32::from_le_bytes([*a, *b, *c, *d]))),
+            b if b.len() < 4 => Err(Error::Truncated),
+            _ => Err(Error::Invalid("octets after the status code")),
+        }
+    }
+
+    /// The specification's name of the code (`TS_STATUS_...`), or `None` for one it does not list.
+    #[must_use]
+    pub fn name(self) -> Option<&'static str> {
+        Some(match self.0 {
+            0x401 => "TS_STATUS_FINDING_DESTINATION",
+            0x402 => "TS_STATUS_LOADING_DESTINATION",
+            0x403 => "TS_STATUS_BRINGING_SESSION_ONLINE",
+            0x404 => "TS_STATUS_REDIRECTING_TO_DESTINATION",
+            0x501 => "TS_STATUS_VM_LOADING",
+            0x502 => "TS_STATUS_VM_WAKING",
+            0x503 => "TS_STATUS_VM_STARTING",
+            0x504 => "TS_STATUS_VM_STARTING_MONITORING",
+            0x505 => "TS_STATUS_VM_RETRYING_MONITORING",
+            _ => return None,
+        })
+    }
+}
+
+/// What the session knows of the network from the server's Network Characteristics Result
+/// messages (MS-RDPBCGR 2.2.14.1.5). A field is `None` until a result that carries it arrives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NetworkCharacteristics {
+    /// `baseRTT`: the lowest detected round-trip time, milliseconds.
+    pub base_rtt: Option<u32>,
+    /// `bandwidth`: kilobits per second.
+    pub bandwidth: Option<u32>,
+    /// `averageRTT`: milliseconds.
+    pub average_rtt: Option<u32>,
+}
+
+/// A bandwidth measurement in progress (3.2.5.14): the Network Characteristics Timer and Byte
+/// Count stores of 3.2.2.2 and 3.2.1.17, and the sequence number store of 3.2.1.18.
+#[derive(Debug, Clone, Copy)]
+struct BwMeasure {
+    /// Which Bandwidth Measure Start began it.
+    kind: BwStartKind,
+    /// The caller's clock at the start message, milliseconds.
+    started_ms: u64,
+    /// The Network Characteristics Byte Count store.
+    bytes: u64,
+    /// Counts starts, so that the start message's own frame is not counted into its measurement.
+    generation: u32,
+}
 
 // ---------------------------------------------------------------------------------------------
 // MCS domain PDUs (PER, ALIGNED)
@@ -215,6 +404,12 @@ pub enum McsPdu {
         segmentation: u8,
         /// `userData`.
         user_data: Vec<u8>,
+    },
+    /// `DisconnectProviderUltimatum` (choice 8, T.125 clause 11.15), either direction: the
+    /// receiver is to expect the connection to be closed (MS-RDPBCGR 3.1.5.1.1, 3.1.5.1.2).
+    DisconnectProviderUltimatum {
+        /// `reason`.
+        reason: DisconnectReason,
     },
 }
 
@@ -407,6 +602,13 @@ impl McsPdu {
                 put_length(&mut out, user_data.len())?;
                 out.extend_from_slice(user_data);
             }
+            Self::DisconnectProviderUltimatum { reason } => {
+                // The choice index, then the 3-bit reason index, then padding to the octet
+                // (dump 4.2.3: `21 80` for rn-user-requested).
+                let r = *reason as u8;
+                out.push((CHOICE_DISCONNECT_PROVIDER_ULTIMATUM << 2) | (r >> 1));
+                out.push((r & 1) << 7);
+            }
         }
         Ok(out)
     }
@@ -466,6 +668,17 @@ impl McsPdu {
                     data_priority: flags >> 6,
                     segmentation: (flags >> 4) & 3,
                     user_data,
+                }
+            }
+            CHOICE_DISCONNECT_PROVIDER_ULTIMATUM => {
+                let second = r.u8()?;
+                if second & 0x7F != 0 {
+                    return Err(Error::Invalid("MCS padding"));
+                }
+                let index = ((first & 3) << 1) | (second >> 7);
+                Self::DisconnectProviderUltimatum {
+                    reason: DisconnectReason::from_index(index)
+                        .ok_or(Error::Invalid("DisconnectProviderUltimatum reason"))?,
                 }
             }
             _ => return Err(Error::Unsupported("DomainMCSPDU choice")),
@@ -1137,6 +1350,10 @@ pub enum State {
     /// The server selected TLS or `CredSSP`: the caller runs it, then calls
     /// [`Session::security_upgrade_done`].
     AwaitSecurityUpgrade,
+    /// The server selected `PROTOCOL_HYBRID_EX` and the caller reported the `CredSSP` step done:
+    /// the Early User Authorization Result PDU (four octets, no framing) is awaited before the
+    /// Connect Initial goes out (MS-RDPBCGR 2.2.10.2, 5.4.2.1).
+    AwaitEarlyUserAuthorization,
     /// Connect Initial sent, waiting for the Connect Response.
     AwaitConnectResponse,
     /// Erect Domain and Attach User sent, waiting for the Attach User Confirm.
@@ -1158,6 +1375,10 @@ pub enum State {
     Active,
     /// A previous call returned an error; the session accepts no more input.
     Failed,
+    /// An MCS Disconnect Provider Ultimatum was sent ([`Session::disconnect`]) or received
+    /// ([`Event::Disconnected`]): the connection is to be closed and the session takes no more
+    /// input. Not an error.
+    Disconnected,
 }
 
 /// Something the caller should act on, in order of occurrence.
@@ -1170,6 +1391,10 @@ pub enum Event {
         /// `selectedProtocol`.
         selected_protocol: u32,
     },
+    /// The Early User Authorization Result PDU arrived (`PROTOCOL_HYBRID_EX`). Anything but
+    /// [`EarlyUserAuthorization::Success`] fails the session after this event is queued, and the
+    /// caller drops the connection (3.2.5.10.2).
+    EarlyUserAuthorization(EarlyUserAuthorization),
     /// The Connect Response arrived and its GCC blocks were read.
     BasicSettingsExchanged {
         /// The I/O (global) channel ID (`MCSChannelId` of the server network data).
@@ -1287,12 +1512,26 @@ pub enum Event {
     Redirect(ServerRedirectionPacket),
     /// A Server Heartbeat PDU, from the MCS message channel.
     Heartbeat(HeartbeatPdu),
-    /// An Auto-Detect Request, from the MCS message channel. The session does not answer it; see
+    /// An Auto-Detect Request, from the MCS message channel. Always handed out; answered only when
+    /// [`Session::set_autodetect_answers`] is on, otherwise see
     /// [`Session::send_autodetect_response`].
     AutoDetect(AutoDetectRequest),
     /// An Initiate Multitransport Request, from the MCS message channel. Not answered by the
     /// session.
     Multitransport(InitiateMultitransportRequest),
+    /// A Shutdown Request Denied PDU: the server refused a [`Session::request_shutdown`]. The
+    /// client may ask the user, and [`Session::disconnect`] if they choose to leave (3.2.5.4.2).
+    ShutdownDenied,
+    /// A Status Info PDU: progress while the server prepares the destination (2.2.5.2).
+    StatusInfo(StatusInfo),
+    /// The peer sent an MCS Disconnect Provider Ultimatum: an orderly end, not a fault. The
+    /// connection is about to be closed by the sender and the session is [`State::Disconnected`].
+    /// `reason` is `Some` only for `rn-provider-initiated` and `rn-user-requested`; a client
+    /// MUST ignore any other (3.1.5.1.2).
+    Disconnected {
+        /// The reason, when it is one the specification lets a client act on.
+        reason: Option<DisconnectReason>,
+    },
     /// The Deactivate All PDU arrived; the session waits for a new Demand Active and repeats
     /// the capability exchange and finalization (MS-RDPBCGR 1.3.1.3).
     DeactivateAll,
@@ -1359,6 +1598,16 @@ pub struct Session {
     licensing_done: bool,
     /// [`Session::set_preconnection`] queued a pre-connection PDU.
     preconnection_set: bool,
+    /// [`Session::set_autodetect_answers`]: reply to RTT and bandwidth measure messages.
+    autodetect_answers: bool,
+    /// The caller's clock, milliseconds ([`Session::set_time_ms`]).
+    now_ms: u64,
+    /// The bandwidth measurement in progress, if any.
+    bw: Option<BwMeasure>,
+    /// Starts seen, for [`BwMeasure::generation`].
+    bw_generation: u32,
+    /// The last Network Characteristics Result values.
+    net_chars: NetworkCharacteristics,
 }
 
 /// `Debug` shows the state and sizes, never a buffer: the queued packets can hold a Client Info
@@ -1477,6 +1726,11 @@ impl Session {
             count_mode: SaltedCountMode::Cumulative,
             licensing_done: false,
             preconnection_set: false,
+            autodetect_answers: false,
+            now_ms: 0,
+            bw: None,
+            bw_generation: 0,
+            net_chars: NetworkCharacteristics::default(),
         })
     }
 
@@ -1651,7 +1905,9 @@ impl Session {
     }
 
     /// Tell the session that the TLS or `CredSSP` step the server selected is done; the
-    /// Connect Initial is queued.
+    /// Connect Initial is queued. When the server selected `PROTOCOL_HYBRID_EX` the Connect
+    /// Initial waits instead: the session moves to [`State::AwaitEarlyUserAuthorization`] and
+    /// sends it after an Early User Authorization Result of success (2.2.10.2, 5.4.2.1).
     ///
     /// # Errors
     /// [`Error::Invalid`] in any other state.
@@ -1659,7 +1915,89 @@ impl Session {
         if self.state != State::AwaitSecurityUpgrade {
             return Err(Error::Invalid("no security upgrade pending"));
         }
+        if self.selected_protocol == PROTOCOL_HYBRID_EX {
+            self.state = State::AwaitEarlyUserAuthorization;
+            return Ok(());
+        }
         self.send_connect_initial()
+    }
+
+    /// Queue a Shutdown Request PDU (a Share Data Header with no body, `PDUTYPE2_SHUTDOWN_REQUEST`)
+    /// on the I/O channel: the first step of the user-initiated client disconnection (1.3.1.4.1).
+    /// The server answers with a Shutdown Request Denied PDU ([`Event::ShutdownDenied`]) or an
+    /// MCS Disconnect Provider Ultimatum ([`Event::Disconnected`]). It is never compressed
+    /// (3.2.5.4.1).
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] unless the session is [`State::Active`].
+    pub fn request_shutdown(&mut self) -> Result<(), Error> {
+        if self.state != State::Active {
+            return Err(Error::Invalid(
+                "shutdown request before the session is active",
+            ));
+        }
+        self.queue_data_pdu(DataBody::Other {
+            pdu_type2: PDUTYPE2_SHUTDOWN_REQUEST,
+            data: Vec::new(),
+        })
+    }
+
+    /// Queue an MCS Disconnect Provider Ultimatum with `rn-user-requested`, the only reason a
+    /// client sets for a user-initiated disconnection (3.1.5.1.1), and enter
+    /// [`State::Disconnected`]. The caller sends the packet and then MUST close the connection.
+    /// Nothing queued before it is dropped, and nothing is encrypted by the session: with
+    /// Standard RDP Security the PDU is a bare MCS PDU, with Enhanced RDP Security the external
+    /// protocol encrypts it.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] before the MCS connection exists (before the Attach User Confirm is
+    /// awaited) or once the session has failed or disconnected.
+    pub fn disconnect(&mut self) -> Result<(), Error> {
+        if !matches!(
+            self.state,
+            State::AwaitAttachUserConfirm
+                | State::JoiningChannels
+                | State::AwaitClientRandom
+                | State::AwaitDemandActive
+                | State::Finalizing
+                | State::Active
+        ) {
+            return Err(Error::Invalid("no MCS connection to disconnect"));
+        }
+        self.tx.push_back(
+            McsPdu::DisconnectProviderUltimatum {
+                reason: DisconnectReason::UserRequested,
+            }
+            .to_packet()?,
+        );
+        self.state = State::Disconnected;
+        self.rx.clear();
+        Ok(())
+    }
+
+    /// Answer the server's network characteristics detection (MS-RDPBCGR 3.2.5.14) instead of only
+    /// reporting it as [`Event::AutoDetect`]: an RTT Measure Request is answered at once with an
+    /// RTT Measure Response, and a Bandwidth Measure Start, the bytes that follow and the
+    /// Bandwidth Measure Stop are measured and answered with Bandwidth Measure Results. Off by
+    /// default. The session has no timer: the caller supplies the time with [`Self::set_time_ms`]
+    /// before each [`Self::feed`], and the measured `timeDelta` is the difference of the clock
+    /// between the Start and Stop messages.
+    pub fn set_autodetect_answers(&mut self, on: bool) {
+        self.autodetect_answers = on;
+    }
+
+    /// Set the caller's clock, in milliseconds on any monotonic scale, for the bandwidth
+    /// measurement of [`Self::set_autodetect_answers`]. A clock that is never advanced measures a
+    /// `timeDelta` of zero.
+    pub fn set_time_ms(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    /// The round-trip times and bandwidth of the last Network Characteristics Result messages the
+    /// server sent (2.2.14.1.5).
+    #[must_use]
+    pub fn network_characteristics(&self) -> NetworkCharacteristics {
+        self.net_chars
     }
 
     /// Queue `data` as a Send Data Request on `channel_id` (for example a hand-built PDU on the
@@ -1885,6 +2223,7 @@ impl Session {
     pub fn feed(&mut self, bytes: &[u8]) -> Result<(), Error> {
         match self.state {
             State::Failed => return Err(Error::Invalid("session failed")),
+            State::Disconnected => return Err(Error::Invalid("session disconnected")),
             State::AwaitSecurityUpgrade => {
                 return self.fail(Error::Invalid(SECURITY_UPGRADE_OCTETS));
             }
@@ -1902,6 +2241,17 @@ impl Session {
                     return self.fail(Error::TooLong("input held awaiting the client random"));
                 }
                 return Ok(());
+            }
+            if self.state == State::AwaitEarlyUserAuthorization {
+                // Four octets, no TPKT, X.224 or MCS framing around them (2.2.10.2).
+                if self.rx.len() < EarlyUserAuthorization::LEN {
+                    return Ok(());
+                }
+                let raw: Vec<u8> = self.rx.drain(..EarlyUserAuthorization::LEN).collect();
+                if let Err(e) = self.on_early_user_authorization(&raw) {
+                    return self.fail(e);
+                }
+                continue;
             }
             let Some(&first) = self.rx.first() else {
                 return Ok(());
@@ -1941,6 +2291,23 @@ impl Session {
         }
     }
 
+    /// The Early User Authorization Result: success sends the Connect Initial that waited for it,
+    /// a denial fails the session (3.2.5.10.2: the client SHOULD drop the connection), and so
+    /// does a value the specification does not list.
+    fn on_early_user_authorization(&mut self, raw: &[u8]) -> Result<(), Error> {
+        let result = EarlyUserAuthorization::decode(raw)?;
+        self.events.push_back(Event::EarlyUserAuthorization(result));
+        match result {
+            EarlyUserAuthorization::Success => self.send_connect_initial(),
+            EarlyUserAuthorization::AccessDenied => {
+                Err(Error::Invalid("early user authorization denied"))
+            }
+            EarlyUserAuthorization::Other(_) => {
+                Err(Error::Invalid("early user authorization result"))
+            }
+        }
+    }
+
     fn fail(&mut self, e: Error) -> Result<(), Error> {
         self.abort();
         Err(e)
@@ -1967,7 +2334,10 @@ impl Session {
         match self.state {
             State::AwaitConnectionConfirm => self.on_connection_confirm(frame),
             State::AwaitConnectResponse => self.on_connect_response(frame),
-            State::AwaitSecurityUpgrade | State::Failed => Err(Error::Invalid("session state")),
+            State::AwaitSecurityUpgrade
+            | State::AwaitEarlyUserAuthorization
+            | State::Failed
+            | State::Disconnected => Err(Error::Invalid("session state")),
             _ => {
                 let payload = frame
                     .get(TPKT_HEADER_LEN..)
@@ -2306,16 +2676,41 @@ impl Session {
                     ..
                 },
             ) => {
-                if self.sec.is_some() {
+                let counted = self.counted_octets(channel_id, &user_data);
+                let measuring = self.bw_generation_if_continuous();
+                let result = if self.sec.is_some() {
                     self.on_secured(channel_id, &user_data)
                 } else if channel_id == self.io_channel_id {
                     self.on_io_data(user_data)
                 } else if self.message_channel_id != 0 && channel_id == self.message_channel_id {
-                    self.on_message_channel(user_data);
-                    Ok(())
+                    self.on_message_channel(user_data)
                 } else {
                     self.on_static_channel(channel_id, &user_data)
+                };
+                // A measurement that was running before this frame and still runs after it
+                // counts the frame: the start message is not counted into its own measurement
+                // and the stop message is not counted into the one it ends (3.2.5.14).
+                if measuring.is_some() && measuring == self.bw_generation_if_continuous() {
+                    self.count_octets(counted);
                 }
+                result
+            }
+            (
+                State::AwaitAttachUserConfirm
+                | State::JoiningChannels
+                | State::AwaitClientRandom
+                | State::AwaitDemandActive
+                | State::Finalizing
+                | State::Active,
+                McsPdu::DisconnectProviderUltimatum { reason },
+            ) => {
+                // 3.1.5.1.2: the sender is about to close the connection; an orderly end.
+                self.events.push_back(Event::Disconnected {
+                    reason: Some(reason).filter(|r| r.is_meaningful()),
+                });
+                self.state = State::Disconnected;
+                self.rx.clear();
+                Ok(())
             }
             _ => Err(Error::Invalid("MCS PDU not expected in this state")),
         }
@@ -2474,8 +2869,7 @@ impl Session {
             }
         } else if is_msg {
             let clear = rebuilt();
-            self.on_message_channel(clear);
-            Ok(())
+            self.on_message_channel(clear)
         } else {
             self.on_static_channel(channel_id, &payload)
         }
@@ -2618,7 +3012,7 @@ impl Session {
     /// (2.2.15.1), the Auto-Detect Request (2.2.14.3) or the Heartbeat (2.2.16.1), each under a
     /// Basic Security Header carrying its flag. Anything else is handed out whole as
     /// [`Event::ChannelData`].
-    fn on_message_channel(&mut self, data: Vec<u8>) {
+    fn on_message_channel(&mut self, data: Vec<u8>) -> Result<(), Error> {
         let channel_id = self.message_channel_id;
         let event = match SecurityHeader::decode(&data, HeaderForm::Basic) {
             Ok((header, rest)) if header.flags & SEC_ENCRYPT == 0 => {
@@ -2637,8 +3031,158 @@ impl Session {
             }
             _ => None,
         };
+        let request = match &event {
+            Some(Event::AutoDetect(r)) => Some(r.clone()),
+            _ => None,
+        };
         self.events
             .push_back(event.unwrap_or(Event::ChannelData { channel_id, data }));
+        match request {
+            Some(r) => self.on_autodetect_request(&r),
+            None => Ok(()),
+        }
+    }
+
+    // ---- network characteristics detection (3.2.5.14) ----------------------------------------
+
+    /// The generation of the running bandwidth measurement when it is one that counts every
+    /// frame received (`Bandwidth Measure Start` 0x0014).
+    fn bw_generation_if_continuous(&self) -> Option<u32> {
+        self.bw
+            .filter(|b| b.kind == BwStartKind::Continuous)
+            .map(|b| b.generation)
+    }
+
+    /// Octets of a received Send Data Indication that count into the Byte Count store: those after
+    /// the security header (3.2.5.14, 0x0014 step 3). A header is present when its encryption flag
+    /// says so, and on the message channel; this is the crate's reading for the I/O channel
+    /// without encryption, where only licensing PDUs carry one.
+    fn counted_octets(&self, channel_id: u16, user_data: &[u8]) -> usize {
+        let on_message = self.message_channel_id != 0 && channel_id == self.message_channel_id;
+        let header = if let Some(ctx) = self.sec.as_ref() {
+            let flags = user_data
+                .get(..2)
+                .map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
+            if flags & SEC_ENCRYPT == 0 {
+                BASIC_HEADER_LEN
+            } else if ctx.method() == EncryptionMethod::Fips {
+                FIPS_HEADER_LEN
+            } else {
+                NON_FIPS_HEADER_LEN
+            }
+        } else if on_message {
+            BASIC_HEADER_LEN
+        } else {
+            0
+        };
+        user_data.len().saturating_sub(header)
+    }
+
+    fn count_octets(&mut self, n: usize) {
+        if let Some(b) = self.bw.as_mut() {
+            b.bytes = b.bytes.saturating_add(n as u64);
+        }
+    }
+
+    /// 3.2.5.14. The message is always handed out as [`Event::AutoDetect`] first; replies are
+    /// queued only when [`Session::set_autodetect_answers`] is on. The network metrics of a
+    /// result are stored either way.
+    fn on_autodetect_request(&mut self, req: &AutoDetectRequest) -> Result<(), Error> {
+        if let AutoDetectRequest::NetCharResult { form, .. } = req {
+            match *form {
+                NetCharForm::BaseAndAverageRtt {
+                    base_rtt,
+                    average_rtt,
+                } => {
+                    self.net_chars.base_rtt = Some(base_rtt);
+                    self.net_chars.average_rtt = Some(average_rtt);
+                }
+                NetCharForm::BandwidthAndAverageRtt {
+                    bandwidth,
+                    average_rtt,
+                } => {
+                    self.net_chars.bandwidth = Some(bandwidth);
+                    self.net_chars.average_rtt = Some(average_rtt);
+                }
+                NetCharForm::All {
+                    base_rtt,
+                    bandwidth,
+                    average_rtt,
+                } => {
+                    self.net_chars = NetworkCharacteristics {
+                        base_rtt: Some(base_rtt),
+                        bandwidth: Some(bandwidth),
+                        average_rtt: Some(average_rtt),
+                    };
+                }
+            }
+        }
+        if !self.autodetect_answers {
+            return Ok(());
+        }
+        match req {
+            AutoDetectRequest::RttRequest {
+                sequence_number, ..
+            } => self.queue_autodetect(&AutoDetectResponse::RttResponse {
+                sequence_number: *sequence_number,
+            }),
+            AutoDetectRequest::BwStart { kind, .. } => {
+                // Every kind clears the stores and starts the timer; the connect-time kind could
+                // instead be answered with a Network Characteristics Sync, which needs previously
+                // detected values this session does not keep. The Network Characteristics
+                // Sequence Number store (3.2.1.18) only matters for the lossy-UDP stop, which
+                // this crate cannot answer, so it is not kept.
+                self.bw_generation = self.bw_generation.wrapping_add(1);
+                self.bw = Some(BwMeasure {
+                    kind: *kind,
+                    started_ms: self.now_ms,
+                    bytes: 0,
+                    generation: self.bw_generation,
+                });
+                Ok(())
+            }
+            AutoDetectRequest::BwPayload { payload, .. } => {
+                let n = (payload.len() as u64).saturating_add(AUTODETECT_PAYLOAD_HEADER);
+                if let Some(b) = self.bw.as_mut() {
+                    b.bytes = b.bytes.saturating_add(n);
+                }
+                Ok(())
+            }
+            AutoDetectRequest::BwStop {
+                sequence_number,
+                kind,
+            } => self.on_bandwidth_stop(*sequence_number, kind),
+            AutoDetectRequest::NetCharResult { .. } => Ok(()),
+        }
+    }
+
+    /// A Bandwidth Measure Stop ends the measurement and, for the two forms that travel on the main
+    /// connection, is answered with the timer and byte count. A stop with no measurement running
+    /// is ignored. The lossy-UDP stop (0x0629) is answered over a transport this crate does not
+    /// have, so it only ends the measurement.
+    fn on_bandwidth_stop(&mut self, sequence_number: u16, kind: &BwStopKind) -> Result<(), Error> {
+        let Some(b) = self.bw.take() else {
+            return Ok(());
+        };
+        let (response_kind, extra) = match kind {
+            BwStopKind::ConnectTime { payload } => (
+                BwResultsKind::ConnectTime,
+                (payload.len() as u64).saturating_add(AUTODETECT_PAYLOAD_HEADER),
+            ),
+            BwStopKind::Continuous => (BwResultsKind::Continuous, 0),
+            BwStopKind::LossyUdp => return Ok(()),
+        };
+        let delta = self.now_ms.saturating_sub(b.started_ms);
+        self.queue_autodetect(&AutoDetectResponse::BwResults {
+            sequence_number,
+            kind: response_kind,
+            time_delta: u32::try_from(delta).unwrap_or(u32::MAX),
+            byte_count: u32::try_from(b.bytes.saturating_add(extra)).unwrap_or(u32::MAX),
+        })
+    }
+
+    fn queue_autodetect(&mut self, rsp: &AutoDetectResponse) -> Result<(), Error> {
+        self.queue_protected(self.message_channel_id, SEC_AUTODETECT_RSP, &rsp.encode())
     }
 
     fn license_event(pdu: LicensePdu) -> Event {
@@ -2660,6 +3204,22 @@ impl Session {
             if let Ok(r) = EnhancedServerRedirection::decode(&data) {
                 self.events.push_back(Event::Redirect(r.packet));
                 return Ok(());
+            }
+            // A server that takes long to prepare the destination sends Status Info PDUs before
+            // the Demand Active (2.2.5.2, 3.2.5.7.2).
+            if let Ok(SharePdu::Data(DataPdu {
+                body:
+                    DataBody::Other {
+                        pdu_type2: PDUTYPE2_STATUS_INFO,
+                        data: body,
+                    },
+                ..
+            })) = SharePdu::decode(&data)
+            {
+                if let Ok(status) = StatusInfo::decode(&body) {
+                    self.events.push_back(Event::StatusInfo(status));
+                    return Ok(());
+                }
             }
             self.events.push_back(Event::GlobalChannelData(data));
             return Ok(());
@@ -2761,6 +3321,15 @@ impl Session {
             PDUTYPE2_PLAY_SOUND => Event::PlaySound(PlaySound::decode(body)?),
             PDUTYPE2_MONITOR_LAYOUT => Event::MonitorLayout(MonitorLayout::decode(body)?),
             PDUTYPE2_ARC_STATUS => Event::AutoReconnectStatus(AutoReconnectStatus::decode(body)?),
+            PDUTYPE2_SHUTDOWN_DENIED => {
+                if !body.is_empty() {
+                    return Err(Error::Invalid(
+                        "octets after the Shutdown Request Denied PDU",
+                    ));
+                }
+                Event::ShutdownDenied
+            }
+            PDUTYPE2_STATUS_INFO => Event::StatusInfo(StatusInfo::decode(body)?),
             _ => return Ok(None),
         }))
     }
@@ -2840,6 +3409,10 @@ impl Session {
             (None, Some(_)) => return Err(Error::Unsupported("encrypted fast-path updates")),
             _ => pdu.updates,
         };
+        if self.bw_generation_if_continuous().is_some() {
+            // The octets after the fast-path header and signature (3.2.5.14).
+            self.count_octets(plain.len());
+        }
         for u in parse_fast_updates(&plain)? {
             if let Some(done) = self.fast_rx.push(&u)? {
                 self.on_fast_update(done.code, done.data)?;
