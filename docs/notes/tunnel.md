@@ -103,8 +103,4 @@ Decisions, none stated by the text, all unverified against a peer:
 - (Done, see "The `Session` side" above.) The `Session` used to end its measurement at a 0x0629 on the main connection
   without an answer and did not see the tunnel.
 - RDP-UDP (MS-RDPEUDP, MS-RDPEUDP2), TLS and DTLS, tunnel creation timing, termination (1.3.3), the server's side.
-- Static virtual channel traffic tunnelled over dynamic channels (MS-RDPEDYC 3.1.5.4): read, not built. It needs the
-  Channel PDU Header flags recovered from the DVC PDU kinds (3.1.5.4.4) and chunks delivered without reassembly
-  (3.1.5.4.2), which changes what a `DvcHandler` receives; the owner has not asked for a static channel that rides a
-  tunnel.
-- A bulk compressor for sent DVC data (RDP 8.0 Lite). Nothing sends compressed PDUs.
+- (Done, see `dvc.md`.) Static virtual channel traffic tunnelled over dynamic channels (MS-RDPEDYC 3.1.5.4) and an RDP 8.0 Lite compressor for sent DVC data are built in the DVC manager, with the choices and unverified points listed there.
