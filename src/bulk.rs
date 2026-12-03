@@ -352,3 +352,149 @@ impl Rdp8Decompressor {
         Ok(out)
     }
 }
+
+/// Size of the RDP 6.1 level-1 history buffer (MS-RDPEGDI 3.1.8.2.1).
+pub const L1_HISTORY_SIZE: usize = 2_000_000;
+
+/// A level-1 block MUST be smaller than this (MS-RDPEGDI 3.1.8.2.1); larger output is refused.
+pub const L1_MAX_BLOCK: usize = 16_383;
+
+/// `L1_PACKET_AT_FRONT`: reinitialise the level-1 history (MS-RDPEGDI 2.2.2.4.1).
+pub const L1_PACKET_AT_FRONT: u8 = 0x04;
+/// `L1_NO_COMPRESSION`: the data is raw literals.
+pub const L1_NO_COMPRESSION: u8 = 0x02;
+/// `L1_COMPRESSED`: match count, match details and literals follow.
+pub const L1_COMPRESSED: u8 = 0x01;
+/// `L1_INNER_COMPRESSION`: level-2 (RDP 5.0) compression was chained.
+pub const L1_INNER_COMPRESSION: u8 = 0x10;
+
+/// The RDP 6.1 level-1 decompressor (MS-RDPEGDI 2.2.2.4.1, 2.2.2.4.1.1, 3.1.8.2.1, 3.1.8.2.3).
+///
+/// Only the level-1 stage is built: the level-2 stage is RDP 5.0 bulk compression (MS-RDPBCGR
+/// 3.1.8.4.2), whose code tables could not be read. [`Self::decompress_packet`] therefore refuses a
+/// packet whose level-2 stage has `PACKET_COMPRESSED` set; the caller can run its own level 2 and hand
+/// the result to [`Self::decompress`].
+#[derive(Debug, Clone)]
+pub struct Rdp61Level1Decompressor {
+    history: Vec<u8>,
+    offset: usize,
+}
+
+impl Default for Rdp61Level1Decompressor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Rdp61Level1Decompressor {
+    /// A zero-filled history, offset 0 (the whole buffer counts as valid).
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            history: alloc::vec![0; L1_HISTORY_SIZE],
+            offset: 0,
+        }
+    }
+
+    /// The current `HistoryOffset`.
+    #[must_use]
+    pub fn history_offset(&self) -> usize {
+        self.offset
+    }
+
+    /// Decode one `RDP61_COMPRESSED_DATA` (2.2.2.4.1): `Level1ComprFlags`, `Level2ComprFlags`, then
+    /// the level-1 data. The level-2 octet is ignored without `L1_INNER_COMPRESSION`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Truncated`] for fewer than two octets; [`Error::Unsupported`] when
+    /// `L1_INNER_COMPRESSION` is set and `PACKET_COMPRESSED` (0x20) is set in the level-2 flags (RDP 5.0
+    /// decompression is not built); otherwise as [`Self::decompress`].
+    pub fn decompress_packet(&mut self, packet: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
+        let (&l1, rest) = packet.split_first().ok_or(Error::Truncated)?;
+        let (&l2, data) = rest.split_first().ok_or(Error::Truncated)?;
+        if l1 & L1_INNER_COMPRESSION != 0 && l2 & PACKET_COMPRESSED != 0 {
+            return Err(Error::Unsupported("RDP 5.0 level-2 bulk decompression"));
+        }
+        self.decompress(l1, data, out)
+    }
+
+    /// Decode level-1 data under `flags`; the result is appended to `out` and to the history.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when neither `L1_COMPRESSED` nor `L1_NO_COMPRESSION` is set, for a block of
+    /// [`L1_MAX_BLOCK`] octets or more, output past the end of the history, a match whose source leaves
+    /// the history, a `MatchOutputOffset` behind the output so far or needing more literals than there
+    /// are, or `L1_COMPRESSED` with a zero match count; [`Error::Truncated`] when the match table is cut
+    /// short. After an error the history is unspecified.
+    pub fn decompress(&mut self, flags: u8, data: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
+        if flags & L1_PACKET_AT_FRONT != 0 {
+            self.history.fill(0);
+            self.offset = 0;
+        }
+        let start = out.len();
+        if flags & L1_NO_COMPRESSION != 0 {
+            return self.append_literals(data, out, start);
+        }
+        if flags & L1_COMPRESSED == 0 {
+            return Err(Error::Invalid("no level-1 compression flag"));
+        }
+        let (count, rest) = data.split_at_checked(2).ok_or(Error::Truncated)?;
+        let count = usize::from(u16::from_le_bytes([count[0], count[1]]));
+        if count == 0 {
+            return Err(Error::Invalid("L1_COMPRESSED without matches"));
+        }
+        let (table, literals) = rest.split_at_checked(count * 8).ok_or(Error::Truncated)?;
+        let mut lit = 0usize;
+        for m in table.chunks_exact(8) {
+            let len = usize::from(u16::from_le_bytes([m[0], m[1]]));
+            let out_off = usize::from(u16::from_le_bytes([m[2], m[3]]));
+            let hist = u32::from_le_bytes([m[4], m[5], m[6], m[7]]) as usize;
+            let produced = out.len() - start;
+            let gap = out_off
+                .checked_sub(produced)
+                .ok_or(Error::Invalid("MatchOutputOffset behind the output"))?;
+            let raw = literals
+                .get(lit..lit + gap)
+                .ok_or(Error::Invalid("MatchOutputOffset needs more literals"))?;
+            self.append_literals(raw, out, start)?;
+            lit += gap;
+            if hist + len > L1_HISTORY_SIZE {
+                return Err(Error::Invalid("MatchHistoryOffset"));
+            }
+            Self::room(self.offset, out.len() - start, len)?;
+            for i in 0..len {
+                // Replicating copy: the source may overlap what this loop has just written.
+                let c = self.history[hist + i];
+                self.history[self.offset] = c;
+                self.offset += 1;
+                out.push(c);
+            }
+        }
+        self.append_literals(&literals[lit..], out, start)
+    }
+
+    fn room(offset: usize, produced: usize, add: usize) -> Result<(), Error> {
+        if produced + add >= L1_MAX_BLOCK {
+            return Err(Error::Invalid("level-1 block of 16383 octets or more"));
+        }
+        if offset + add > L1_HISTORY_SIZE {
+            return Err(Error::Invalid("level-1 history overflow"));
+        }
+        Ok(())
+    }
+
+    fn append_literals(
+        &mut self,
+        raw: &[u8],
+        out: &mut Vec<u8>,
+        start: usize,
+    ) -> Result<(), Error> {
+        Self::room(self.offset, out.len() - start, raw.len())?;
+        self.history[self.offset..self.offset + raw.len()].copy_from_slice(raw);
+        self.offset += raw.len();
+        out.extend_from_slice(raw);
+        Ok(())
+    }
+}

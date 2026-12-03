@@ -49,7 +49,7 @@ hand-off for whoever updates `docs/sources.md` and `ROADMAP.md`; neither was edi
 - **Length prefix** longer than 15 bits (above 65,535 octets) is `Invalid`, which also bounds the loop.
 - **Trailer octet**: only the low three bits are used (the five high bits are reserved); a value larger than the bits
   available is `Invalid`.
-- **Sequence number.** A new `ClearCodec` expects 0 and every stream must carry the expected value (2.2.4.1). The
+- **Sequence number (revised, see bulk.md).** A new decoder now accepts any first value, then enforces +1; `set_strict_start` restores "first MUST be 0". The
   examples of 4.1.1 carry other values (195, 13, 223, 11), so tests call `set_expected_seq`. Whether a reset-graphics
   PDU restarts the sequence is not stated in the pages read.
 - **Run length zero** in the residual layer is `Invalid` (the field text says it MUST be greater than zero). In RLEX a zero
@@ -83,7 +83,7 @@ hand-off for whoever updates `docs/sources.md` and `ROADMAP.md`; neither was edi
 - RDP 4.0 and 5.0 bulk compression (MS-RDPBCGR 3.1.8): the pages in the tool are figures only, so the 8 KB and 64 KB
   encodings could not be read. RDP 6.0 and 6.1 bulk compression (MS-RDPEGDI 3.1.8) were not read.
 - Any encoder (bulk or ClearCodec).
-- Wiring `bulk` into `egfx::SegmentedData::into_bytes` (the parent's job).
+- Wiring `bulk` into `egfx` is done: `SegmentedData::into_bytes_with`; see `docs/notes/bulk.md`.
 - NSCodec as a ClearCodec subcodec is routed to `nscodec::decode` but no ClearCodec test exercises it; the NSCodec decoder
   has its own spec example. The NSCodec subcodec's `bitmapDataByteCount <= 3 * w * h` check is applied before it.
 - Handling of the decoded rectangle (the surface, `destRect`, alpha) and the glyph / V-Bar storage reset on a

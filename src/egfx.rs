@@ -17,15 +17,17 @@
 //!   `RemoteFX`, `ClearCodec`, planar, `AVC420`/`444`/`444v2`, alpha and `RemoteFX` Progressive. Only the
 //!   uncompressed codec has a defined layout here, and [`WireToSurface1::uncompressed_pixels`]
 //!   checks its length.
-//! * RDP 8.0 bulk compression (3.1.9.1): the wrapper and the unencoded segments (`PACKET_COMPRESSED`
-//!   clear) are handled; a segment with `PACKET_COMPRESSED` set is carried as bytes and
-//!   [`SegmentedData::into_bytes`] returns [`Error::Unsupported`] for it.
+//! * RDP 8.0 bulk compression (3.1.9.1): the stateless [`SegmentedData::into_bytes`] and
+//!   [`Pdu::decode_segmented`] handle unencoded segments and return [`Error::Unsupported`] for a
+//!   `PACKET_COMPRESSED` one; [`SegmentedData::into_bytes_with`] and [`Pdu::decode_segmented_with`]
+//!   take a caller-held [`Rdp8Decompressor`] and decompress it.
 //! * The `timestamp` of the start-frame PDU is kept as the raw `u32`: the bit positions of the
 //!   hours/minutes/seconds/milliseconds fields are not stated unambiguously by the bitmask diagram.
 
 use alloc::vec::Vec;
 
 use crate::Error;
+use crate::bulk::Rdp8Decompressor;
 
 /// Dynamic virtual channel name (2.1), without the terminating NUL.
 pub const CHANNEL_NAME: &[u8] = b"Microsoft::Windows::RDS::Graphics";
@@ -1161,12 +1163,24 @@ impl Pdu {
     pub fn decode_segmented(buf: &[u8]) -> Result<Vec<Self>, Error> {
         Self::decode_all(&SegmentedData::decode(buf)?.into_bytes()?)
     }
+
+    /// As [`Pdu::decode_segmented`], but a `PACKET_COMPRESSED` segment is decompressed with the
+    /// caller's `decompressor`, whose history carries across messages of one channel.
+    ///
+    /// # Errors
+    /// As [`SegmentedData::decode`], [`SegmentedData::into_bytes_with`] and [`Pdu::decode_all`].
+    pub fn decode_segmented_with(
+        buf: &[u8],
+        decompressor: &mut Rdp8Decompressor,
+    ) -> Result<Vec<Self>, Error> {
+        Self::decode_all(&SegmentedData::decode(buf)?.into_bytes_with(decompressor)?)
+    }
 }
 
 /// One `RDP_DATA_SEGMENT` payload, an `RDP8_BULK_ENCODED_DATA` (2.2.5.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Segment {
-    /// `PACKET_COMPRESSED` (0x20): `data` is a Huffman bit stream this crate does not decode.
+    /// `PACKET_COMPRESSED` (0x20): `data` is a Huffman bit stream: decode it with [`SegmentedData::into_bytes_with`].
     pub compressed: bool,
     /// `data`: the original bytes when `compressed` is false.
     pub data: Vec<u8>,
@@ -1252,6 +1266,39 @@ impl SegmentedData {
         }
     }
 
+    /// The reassembled data, decompressing `PACKET_COMPRESSED` segments with `decompressor`.
+    ///
+    /// Every segment, flagged or not, is fed through the decompressor so that it enters the history
+    /// later matches reach back into (3.1.9.1.2.1, 4.2.1.2). A multipart total is checked against
+    /// `uncompressedSize`; a single segment is bounded by [`crate::bulk::MAX_SEGMENT_OUTPUT`].
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] if the segments do not add up to `uncompressedSize`, or any error of
+    /// [`Rdp8Decompressor::decompress_segment`]. After an error the history is unspecified; drop
+    /// the channel.
+    pub fn into_bytes_with(self, decompressor: &mut Rdp8Decompressor) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        match self {
+            Self::Single(s) => s.decompress_into(decompressor, &mut out)?,
+            Self::Multipart {
+                uncompressed_size,
+                segments,
+            } => {
+                let size = uncompressed_size as usize;
+                for s in segments {
+                    s.decompress_into(decompressor, &mut out)?;
+                    if out.len() > size {
+                        return Err(Error::Invalid("uncompressedSize"));
+                    }
+                }
+                if out.len() != size {
+                    return Err(Error::Invalid("uncompressedSize"));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// The reassembled data, if no segment is compressed.
     ///
     /// # Errors
@@ -1300,6 +1347,17 @@ impl Segment {
             compressed: h & BULK_PACKET_COMPRESSED != 0,
             data: data.to_vec(),
         })
+    }
+
+    fn decompress_into(
+        &self,
+        decompressor: &mut Rdp8Decompressor,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        let mut seg = Vec::with_capacity(1 + self.data.len());
+        seg.push(self.header());
+        seg.extend_from_slice(&self.data);
+        decompressor.decompress_segment(&seg, out)
     }
 
     fn into_bytes(self) -> Result<Vec<u8>, Error> {

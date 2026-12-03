@@ -3,6 +3,7 @@
 //! are the bulk-compression samples of 4.2.1.1.1, 4.2.1.1.2 and 4.2.1.1.4.
 
 use rdpkit::Error;
+use rdpkit::bulk::Rdp8Decompressor;
 use rdpkit::egfx::{
     CAPS_FLAG_AVC_DISABLED, CAPS_FLAG_SMALL_CACHE, CacheEntryMetadata, CapSet, CodecId, Color32,
     Header, MonitorDef, Pdu, PixelFormat, Point16, RESET_GRAPHICS_PDU_LEN, Rect16,
@@ -624,6 +625,94 @@ fn segmented_message_with_two_pdus() {
             Pdu::DeleteSurface { surface_id: 2 }
         ]
     );
+}
+
+// ---- RDP 8.0 decompression wired into the wrapper (MS-RDPEGFX 3.1.9.1, 4.2.1.1) ----
+
+#[test]
+fn compressed_single_decompresses_with_state_example_1() {
+    let sd = SegmentedData::decode(&BULK_EXAMPLE_1).unwrap();
+    let mut d = Rdp8Decompressor::new();
+    assert_eq!(
+        sd.into_bytes_with(&mut d).unwrap(),
+        [0x01, 0x02, 0xFF, 0x65, 0x65, 0x65, 0x65, 0x65]
+    );
+    assert_eq!(d.history_len(), 8);
+}
+
+#[test]
+fn compressed_multipart_matches_into_earlier_segments_example_4() {
+    let sd = SegmentedData::decode(&BULK_EXAMPLE_4).unwrap();
+    let mut d = Rdp8Decompressor::new();
+    assert_eq!(
+        sd.clone().into_bytes_with(&mut d).unwrap(),
+        b"The quick brown fox jumps over the lazy dog"
+    );
+    // Without the unencoded segments in the history the third segment cannot be decoded.
+    let SegmentedData::Multipart { segments, .. } = sd else {
+        panic!("not multipart");
+    };
+    let alone = SegmentedData::Single(segments[2].clone());
+    assert!(matches!(
+        alone.into_bytes_with(&mut Rdp8Decompressor::new()),
+        Err(Error::Invalid(_))
+    ));
+}
+
+#[test]
+fn multipart_size_mismatch_is_refused_with_state() {
+    for size in [0x2A, 0x2C] {
+        let mut v = BULK_EXAMPLE_4;
+        v[3] = size;
+        let mut d = Rdp8Decompressor::new();
+        assert_eq!(
+            SegmentedData::decode(&v).unwrap().into_bytes_with(&mut d),
+            Err(Error::Invalid("uncompressedSize"))
+        );
+    }
+}
+
+#[test]
+fn unencoded_segments_work_with_state_and_enter_the_history() {
+    let bytes = bulk_example_2();
+    let mut d = Rdp8Decompressor::new();
+    let sd = SegmentedData::decode(&bytes).unwrap();
+    assert_eq!(sd.into_bytes_with(&mut d).unwrap(), TEXT);
+    assert_eq!(d.history_len(), TEXT.len());
+}
+
+#[test]
+fn history_carries_across_channel_messages() {
+    // DERIVED: message 1 is an unencoded EndFrame (12 octets). Message 2 is a compressed segment
+    // holding one match token (distance 12, length 12): bits 10001 01100, then length 1 1 0 100.
+    let frame = Pdu::EndFrame { frame_id: 5 }.encode().unwrap();
+    assert_eq!(frame.len(), 12);
+    let m1 = SegmentedData::Single(Segment {
+        compressed: false,
+        data: frame,
+    })
+    .encode()
+    .unwrap();
+    let m2 = [0xE0, 0x24, 0b1000_1011, 0b0011_0100, 0x00];
+    let mut d = Rdp8Decompressor::new();
+    assert_eq!(
+        Pdu::decode_segmented_with(&m1, &mut d).unwrap(),
+        [Pdu::EndFrame { frame_id: 5 }]
+    );
+    assert_eq!(
+        Pdu::decode_segmented_with(&m2, &mut d).unwrap(),
+        [Pdu::EndFrame { frame_id: 5 }]
+    );
+    // A decompressor that never saw message 1 refuses message 2, and the stateless path stays
+    // Unsupported.
+    assert!(matches!(
+        Pdu::decode_segmented_with(&m2, &mut Rdp8Decompressor::new()),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        Pdu::decode_segmented(&m2),
+        Err(Error::Unsupported(_))
+    ));
 }
 
 // ---- rejection ----

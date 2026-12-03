@@ -17,7 +17,7 @@ What was read, by reference. No specification text is held here. This file is a 
 | MS-RDPEGFX 4.2.1.1.1, 4.2.1.1.2, 4.2.1.1.4 | read | Bulk samples, used verbatim as vectors (4.2.1.1.3 and 4.2.1.1.5 read, not used) |
 | MS-RDPBCGR 2.2.1.3.6.1 | read | `TS_MONITOR_DEF`: i32 left, top, right, bottom (inclusive), u32 flags, 20 octets |
 | MS-RDPEGFX 2.2.4.x (codec streams), 3.1.8, 3.2.8, 3.3.8 | not read | ClearCodec, RemoteFX Progressive, AVC and alpha payloads are carried opaque; nothing decodes them |
-| MS-RDPEGFX 3.1.9.1.2.3, 3.1.9.1.2.4, 4.2.1.2 | not read | Huffman bit stream and trailer of a `PACKET_COMPRESSED` segment: decoding one is `Error::Unsupported` |
+| MS-RDPEGFX 3.1.9.1.2.3, 3.1.9.1.2.4, 4.2.1.2 | read (see clearcodec.md) | Huffman bit stream: decoded by `SegmentedData::into_bytes_with` with a caller-held `Rdp8Decompressor`; the stateless `into_bytes` still returns Unsupported |
 | MS-RDPEGFX 3.2.x, 3.3.x state machines (surface, cache, frame bookkeeping) | not read | No state machine is implemented, only PDUs |
 | MS-RDPEGDI, MS-RDPRFX, MS-RDPERP | not read | Referenced only by name |
 

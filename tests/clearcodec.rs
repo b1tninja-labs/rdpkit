@@ -18,6 +18,49 @@ fn at_seq(seq: u8) -> ClearCodec {
     c
 }
 
+// ---- sequence number (2.2.4.1) and output order ----
+
+#[test]
+fn a_new_decoder_decodes_the_specification_examples_as_mid_session_captures() {
+    // The dumps of 4.1.1 start at 195, 13, 223 and 11: none is a first message (which MUST be 0) and
+    // no two are consecutive. A default decoder takes the first value it sees.
+    let mut c = ClearCodec::new();
+    assert!(c.decode(&EXAMPLE_2, 78, 17).is_ok());
+    assert_eq!(c.expected_seq(), 14);
+    let mut c = ClearCodec::new();
+    c.store_glyph(17, &[0; 72 * 3]).unwrap();
+    assert!(c.decode(&[0x03, 0xC3, 0x11, 0x00], 8, 9).is_ok());
+    assert_eq!(c.expected_seq(), 196);
+    // After the first stream the +1 rule binds, and the counter wraps.
+    let mut c = ClearCodec::new();
+    c.decode(&stream(0, 0xFF, &[], &[], &[]), 1, 1).unwrap();
+    assert_eq!(c.expected_seq(), 0);
+    assert_eq!(
+        c.decode(&stream(0, 5, &[], &[], &[]), 1, 1),
+        Err(Error::Invalid("clearcodec seqNumber"))
+    );
+}
+
+#[test]
+fn strict_start_requires_the_first_stream_to_carry_zero() {
+    let empty = |seq: u8| stream(0, seq, &[], &[], &[]);
+    let mut c = ClearCodec::new();
+    c.set_strict_start(true);
+    assert_eq!(
+        c.decode(&empty(13), 1, 1),
+        Err(Error::Invalid("clearcodec seqNumber"))
+    );
+    c.decode(&empty(0), 1, 1).unwrap();
+    c.decode(&empty(1), 1, 1).unwrap();
+}
+
+#[test]
+fn output_is_bgra_and_converts_to_rgba() {
+    let mut px = [1, 2, 3, 0xFF, 4, 5, 6, 0xFF, 9];
+    rdpkit::clearcodec::bgra_to_rgba(&mut px);
+    assert_eq!(px, [3, 2, 1, 0xFF, 6, 5, 4, 0xFF, 9]);
+}
+
 // ---- 4.1.1.1: glyph hit ----
 
 #[test]

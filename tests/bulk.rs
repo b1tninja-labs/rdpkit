@@ -378,6 +378,93 @@ fn every_length_token_covers_the_range_the_table_lists() {
     }
 }
 
+// ---- RDP 6.1 level 1 (MS-RDPEGDI 4.7 and 3.1.8.2.3.1; verbatim dumps) ----
+
+use rdpkit::bulk::Rdp61Level1Decompressor;
+
+const L1_PACKET_A: [u8; 12] = [
+    0x16, 0x80, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a,
+];
+const L1_PACKET_B: [u8; 26] = [
+    0x11, 0x21, 0x02, 0x00, 0x09, 0x00, 0x05, 0x00, 0x03, 0x00, 0x00, 0x00, 0x04, 0x00, 0x0e, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f, 0x75,
+];
+
 #[test]
-#[ignore = "not implemented: RDP 4.0/5.0/6.0/6.1 bulk compression (MS-RDPBCGR 3.1.8.4 holds only figures); wiring into egfx::SegmentedData"]
+fn rdp61_level1_spec_example_two_packets() {
+    let mut d = Rdp61Level1Decompressor::new();
+    let mut a = Vec::new();
+    // The example data is already level-2 decoded, so the level-1 entry point is used.
+    d.decompress(0x16, &L1_PACKET_A[2..], &mut a).unwrap();
+    assert_eq!(a, b"abcdefghij");
+    assert_eq!(d.history_offset(), 10);
+    let mut b = Vec::new();
+    d.decompress(0x11, &L1_PACKET_B[2..], &mut b).unwrap();
+    assert_eq!(b, b"klmnodefghijklabcdu");
+    assert_eq!(d.history_offset(), 29);
+}
+
+#[test]
+fn rdp61_packet_level2_compression_is_unsupported_and_flags_are_checked() {
+    let mut d = Rdp61Level1Decompressor::new();
+    let mut o = Vec::new();
+    assert!(matches!(
+        d.decompress_packet(&L1_PACKET_B, &mut o),
+        Err(Error::Unsupported(_))
+    ));
+    // Level 2 present but not compressing: the level-1 data is used as is.
+    let mut p = L1_PACKET_A;
+    p[1] = 0x00;
+    d.decompress_packet(&p, &mut o).unwrap();
+    assert_eq!(o, b"abcdefghij");
+    assert_eq!(d.decompress_packet(&[0x10], &mut o), Err(Error::Truncated));
+    assert!(matches!(
+        d.decompress(0x00, b"x", &mut o),
+        Err(Error::Invalid(_))
+    ));
+}
+
+#[test]
+fn rdp61_rejects_malformed_matches() {
+    // DERIVED: one match record then literals.
+    let m = |len: u16, out: u16, hist: u32, lits: &[u8]| {
+        let mut v = vec![1, 0];
+        v.extend_from_slice(&len.to_le_bytes());
+        v.extend_from_slice(&out.to_le_bytes());
+        v.extend_from_slice(&hist.to_le_bytes());
+        v.extend_from_slice(lits);
+        v
+    };
+    let run = |data: Vec<u8>| {
+        let mut d = Rdp61Level1Decompressor::new();
+        d.decompress(0x02, b"abc", &mut Vec::new()).unwrap();
+        let mut o = Vec::new();
+        d.decompress(0x01, &data, &mut o).map(|()| o)
+    };
+    assert_eq!(run(m(2, 0, 1, b"")).unwrap(), b"bc");
+    // The source is an absolute history offset: from 2 ("c") the copy writes at 3.. and re-reads
+    // what it wrote, so the replicating copy yields six c.
+    assert_eq!(run(m(6, 0, 2, b"")).unwrap(), b"cccccc");
+    assert!(matches!(run(m(2, 3, 0, b"")), Err(Error::Invalid(_)))); // needs 3 literals
+    assert!(matches!(
+        run(m(2, 0, 2_000_000, b"")),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(run(m(16_383, 0, 0, b"")), Err(Error::Invalid(_))));
+    assert!(matches!(run(vec![0, 0]), Err(Error::Invalid(_))));
+    assert_eq!(run(vec![1]), Err(Error::Truncated));
+    assert_eq!(run(vec![2, 0, 1]), Err(Error::Truncated));
+}
+
+#[test]
+fn rdp61_at_front_resets_the_offset() {
+    let mut d = Rdp61Level1Decompressor::new();
+    let mut o = Vec::new();
+    d.decompress(0x02, b"abcd", &mut o).unwrap();
+    d.decompress(0x02 | 0x04, b"xy", &mut o).unwrap();
+    assert_eq!(d.history_offset(), 2);
+}
+
+#[test]
+#[ignore = "not implemented: RDP 4.0/5.0 (MPPC; MS-RDPBCGR 3.1.8.4 holds only figures) and RDP 6.0 (NCRUSH: tables read, stream bit order, copy-offset base and OffsetCache update rule not stated); RDP 6.1 level 1 and the EGFX wiring are built"]
 fn rdp4_to_rdp61_bulk_compression_and_egfx_wiring() {}

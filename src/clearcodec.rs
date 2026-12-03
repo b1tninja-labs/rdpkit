@@ -5,9 +5,23 @@
 //! takes one `CLEARCODEC_BITMAP_STREAM` and the size of the destination rectangle (the stream does not
 //! carry it; 4.1.1.5) and returns pixels.
 //!
-//! Output: `width * height * 4` octets, top-down, one pixel as B, G, R, A with A = 0xFF. That is the
-//! little-endian layout of `PIXEL_FORMAT_XRGB_8888`/`ARGB_8888` (MS-RDPEGFX 2.2.1.4) with opaque alpha;
-//! `ClearCodec` carries no alpha. This differs from [`crate::nscodec::decode`], which returns R, G, B, A.
+//! Output: `width * height * 4` octets, top-down, one pixel as B, G, R, A with A = 0xFF. Every colour the
+//! stream carries is a B, G, R triplet (2.2.4.1.1.2.1.1, 2.2.4.1.1.3.1, 2.2.4.1.1.3.1.1.1), so this keeps
+//! the wire order. The destination format is the `pixelFormat` of the carrying
+//! `RDPGFX_WIRE_TO_SURFACE_PDU_1` (2.2.2.1): `PIXEL_FORMAT_XRGB_8888` or `ARGB_8888` (2.2.1.4), 32 bits per
+//! pixel. 2.2.1.4 does not state the octet order of those names; read as a little-endian 32-bit word, the
+//! convention of `RDPGFX_COLOR32` (2.2.1.3, octets B, G, R, XA), it is B, G, R, X/A in memory, which is
+//! this output (unverified for the names alone). `ClearCodec` carries no alpha, so A = 0xFF is opaque for
+//! `ARGB_8888` and ignored for `XRGB_8888`. A consumer that wants R, G, B, A octets calls
+//! [`bgra_to_rgba`]. This differs from [`crate::nscodec::decode`], which returns R, G, B, A (its output is
+//! swapped before it enters a `ClearCodec` bitmap).
+//!
+//! Sequence number (2.2.4.1): the first stream MUST carry 0 and each later one the previous plus one,
+//! wrapping after 0xFF. The four dumps of 4.1.1 carry 195, 13, 223 and 11, which cannot be consecutive
+//! messages of one session nor first messages. They are read as mid-session captures, so a new decoder
+//! accepts any first value and enforces the +1 rule from then on; [`ClearCodec::set_strict_start`] turns
+//! on the literal "first MUST be 0" reading. Whether a reset-graphics PDU restarts the counter is not
+//! stated in the pages read; this decoder does not restart it.
 //!
 //! Layers (3.3.8.1): residual (run-length coded), bands (V-Bars with caches), subcodecs (raw, `NSCodec`,
 //! RLEX), drawn in that order, later layers overwriting earlier ones. Pixels no layer covers stay zero
@@ -22,6 +36,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::Error;
+
+/// Reorder B, G, R, A pixels (the output of [`ClearCodec::decode`]) to R, G, B, A in place. A trailing
+/// partial pixel is left alone.
+pub fn bgra_to_rgba(pixels: &mut [u8]) {
+    for p in pixels.chunks_exact_mut(4) {
+        p.swap(0, 2);
+    }
+}
 
 /// Slots in the glyph storage (3.3.1.9).
 pub const GLYPH_SLOTS: usize = 4000;
@@ -99,7 +121,9 @@ pub struct ClearCodec {
     short_vbars: Vec<Option<Vec<u8>>>,
     vbar_cursor: usize,
     short_cursor: usize,
-    next_seq: u8,
+    /// `None` until the first stream (or [`ClearCodec::set_expected_seq`]) fixes the counter.
+    next_seq: Option<u8>,
+    strict_start: bool,
     max_pixels: usize,
 }
 
@@ -110,7 +134,8 @@ impl Default for ClearCodec {
 }
 
 impl ClearCodec {
-    /// Empty caches, both cursors at zero, expecting sequence number 0 (2.2.4.1).
+    /// Empty caches, both cursors at zero. The first stream fixes the sequence counter; every later
+    /// one must carry the previous value plus one (2.2.4.1). See [`ClearCodec::set_strict_start`].
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -119,7 +144,8 @@ impl ClearCodec {
             short_vbars: vec![None; SHORT_VBAR_SLOTS],
             vbar_cursor: 0,
             short_cursor: 0,
-            next_seq: 0,
+            next_seq: None,
+            strict_start: false,
             max_pixels: DEFAULT_MAX_PIXELS,
         }
     }
@@ -129,16 +155,25 @@ impl ClearCodec {
         self.max_pixels = max_pixels;
     }
 
-    /// The `seqNumber` the next stream must carry. A new decoder expects 0; the specification's
-    /// examples (4.1.1) start at other values, which is how a mid-session capture is replayed.
+    /// The `seqNumber` the next stream must carry.
     pub fn set_expected_seq(&mut self, seq: u8) {
-        self.next_seq = seq;
+        self.next_seq = Some(seq);
     }
 
-    /// The `seqNumber` the next stream must carry.
+    /// Require the very first stream to carry `seqNumber` 0, as 2.2.4.1 words it ("for the first
+    /// `ClearCodec` message in the remote session, this value MUST be 0x00"). Off by default: the
+    /// four network dumps of 4.1.1 start at 195, 13, 223 and 11, so they are mid-session captures
+    /// and a decoder that insisted on 0 could not decode the specification's own examples. Has no
+    /// effect once a stream was decoded or [`ClearCodec::set_expected_seq`] was called.
+    pub fn set_strict_start(&mut self, strict: bool) {
+        self.strict_start = strict;
+    }
+
+    /// The `seqNumber` the next stream must carry; 0 before the first stream when the counter is not
+    /// yet fixed (any value is accepted then unless [`ClearCodec::set_strict_start`] was set).
     #[must_use]
     pub fn expected_seq(&self) -> u8 {
-        self.next_seq
+        self.next_seq.unwrap_or(0)
     }
 
     /// Store BGR pixel octets at a V-Bar storage position, as a previous stream would have.
@@ -214,10 +249,15 @@ impl ClearCodec {
         let mut c = Cur { b: stream };
         let flags = c.u8()?;
         let seq = c.u8()?;
-        if seq != self.next_seq {
+        let expected = match self.next_seq {
+            Some(e) => Some(e),
+            None if self.strict_start => Some(0),
+            None => None,
+        };
+        if expected.is_some_and(|e| e != seq) {
             return Err(Error::Invalid("clearcodec seqNumber"));
         }
-        self.next_seq = self.next_seq.wrapping_add(1);
+        self.next_seq = Some(seq.wrapping_add(1));
         let has_index = flags & FLAG_GLYPH_INDEX != 0;
         let hit = flags & FLAG_GLYPH_HIT != 0;
         if hit && !has_index {
