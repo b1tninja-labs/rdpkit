@@ -9,6 +9,21 @@ Status:
 - `[ok]` the named test exists and passed on 2026-12-02.
 - `[open]` not built; the named test is an `#[ignore]` stub under `tests/`, or a review for a row with no test.
 
+## Row identity
+
+`projecthub` derives a row's id from the first 80 normalised characters of its Obligation cell (lower-cased, runs of
+non-alphanumerics collapsed to one space). That id is what ties a row to its GitHub issue, so the start of an Obligation
+is its name:
+
+- Do not reword the start of a row that has an issue. Edit after the first 80 characters: a count, a date, a test name,
+  what is now built.
+- When a row is partly built, leave the open row's start as it is and put the finished slice in a **new** `[ok]` row. Do
+  not turn the open row into the finished slice and open a new one for the remainder: that renames the open row, so its
+  issue goes stale and the remainder has none. This happened four times on 2026-12-02 (CredSSP, USB, framebuffer
+  capture, RemoteFX), each leaving a stale issue.
+- When a row must be renamed on purpose, expect `projecthub sync --check` to report the old issue as "no longer a
+  row"; close it with a pointer to the new one and retire its marker (see `docs/notes/roadmap-ids.md`).
+
 ## Obligations
 
 | Status | Obligation | Anchor | Test |
