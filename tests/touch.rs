@@ -511,3 +511,7 @@ fn extremes_and_empty_frames_round_trip() {
     });
     assert_eq!(Pdu::decode(&pdu.encode().unwrap()).unwrap(), pdu);
 }
+
+#[test]
+#[ignore = "not implemented: the contact state machine (MS-RDPEI 3.1.1.1; the diagram is an image)"]
+fn contact_state_machine() {}

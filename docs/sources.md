@@ -40,6 +40,8 @@ MS-RDPEGDI drawing orders (`docs/notes/orders.md`): the 22 primary order pages a
 
 MS-SPNG 2.2.1, 2.2.2, 3.1.5.1, 3.1.5.5, 3.2.5.1, 3.3.5.1, 1.3.3, 4, RFC 4178 4.2 and 5, RFC 2743 3.1 (`docs/notes/spnego.md`; RFC 4178 Appendix A not read). MS-RDPEGDI 2.2.2.4.1, 3.1.8.1.x, 3.1.8.2.x, 4.7 and MS-RDPBCGR 3.1.8.1 to 3.1.8.3 for bulk compression (`docs/notes/bulk.md`; MS-RDPBCGR 3.1.8.4 is figures only). MS-RDPRFX 4.2.4.3 intermediate-band dumps compared for the inverse DWT (`docs/notes/rfx.md`).
 
+Third round, 2026-12-02 (per-module tables in `docs/notes/`): `security.md` (MS-RDPBCGR 2.2.1.4.3, 5.3.3 to 5.3.8, 4.1.4, 4.1.9, 4.1.10, 4.8, 4.9; RFC 3174, 2202, 6229; 5.3.1, 5.3.2, 5.3.3.2, 5.4 not read), `session.md` (1.3.1.3, 3.2.5.5.1, 2.2.1.12.1.3 added), `orders.md` (the ROP2, ROP3 and fill-mode pages, 4.2.7, 4.3.3 to 4.3.11, 4.4 to 4.6, MS-RDPBCGR 2.2.9.2.1.1), `disp.md` (MS-RDPEDISP 2.1, 2.2.1.1, 2.2.2.1, 2.2.2.2, 3.1.5, 3.2.1, 3.2.5), `touch.md` (MS-RDPEI 1.7, 2.1, 2.2, 3.1.5.1, 3.2.5, 3.3.5, 4.1; the 3.1.1.1 diagram is an image), `clip.md` (MS-RDPECLIP 2.2.4, 2.2.5.2, 2.2.5.3, 2.2.5.4, 3.1.5.3, 3.1.5.4, 4.2 to 4.5), `robustness.md`. MS-EMFPLUS, MS-RDPERP, MS-RDPEDC and MS-RDPEMT/UDP are still not read.
+
 ## Not found
 
 - **No official document of the Enhanced Session transport.** The catalogue's Hyper-V entries were listed by the
