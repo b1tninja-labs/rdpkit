@@ -1,7 +1,13 @@
 # rdpkit: a Remote Desktop Protocol client, built from the specifications
 
 Status: **unsequenced (tier 0, wave 0); a Rust codec crate scaffolded 2026-12-02** at the owner's request, which
-overrides the earlier plan-only rule (`AGENTS.md`). Implemented so far: the connection sequence PDUs through a sans-I/O `Session`, input, channels, clipboard, WebAuthn and USB messages, CredSSP's NTLM leg and bitmap updates (`ROADMAP.md` says which rows are open and which vectors are hand-built).
+overrides the earlier plan-only rule (`AGENTS.md`). The crate is a sans-I/O codec of about thirty modules, with `ROADMAP.md`
+as the authority on which rows are built and which are open. Built: the connection sequence PDUs through a sans-I/O
+`Session`, input, static and dynamic channels, clipboard, WebAuthn and USB messages, CredSSP with NTLM (optionally
+SPNEGO-wrapped), fast-path and update framing, drawing orders, and decoders for bitmaps, NSCodec, ClearCodec and the
+RemoteFX stages that the specification's examples pin down. Open: the Hyper-V socket transport, Kerberos, the rest of
+RemoteFX, older bulk compression and a capture of a real server. No vector was captured from a real guest: the crate
+agrees with the specifications, and no rung of the ladder below has been run against a guest.
 
 ## The idea
 
