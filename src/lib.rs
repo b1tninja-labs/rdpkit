@@ -27,17 +27,18 @@
 //! * **Session driver:** [`session`], a client state machine that reassembles TPKT frames from
 //!   any split of the stream and drives the basic connection sequence to `Active`.
 //! * **Updates and graphics:** [`fastpath`], [`update`], [`orders`] and [`display`] frame and
-//!   decode what the server draws; the codecs are [`nscodec`], [`planar`], [`rfx`], [`clearcodec`], [`bulk`]
-//!   (RDP 8.0 bulk decompression) and [`egfx`] (the graphics pipeline PDUs). [`input`] carries
+//!   decode what the server draws; the codecs are [`nscodec`], [`planar`], [`rfx`], [`progressive`], [`clearcodec`],
+//!   [`bulk`] (MPPC, NCRUSH, RDP 6.1 and RDP 8.0 bulk compression) and [`egfx`] (the graphics pipeline PDUs). [`input`] carries
 //!   what the client sends, and [`touch`] the touch and pen extension of it.
 //! * **Channels:** [`channel`] (static virtual channels), [`dvc`] (dynamic virtual channels),
 //!   [`dvc_manager`] (the client manager over them, with soft-sync, compressed data and priority
 //!   classes) and [`tunnel`] (the MS-RDPEMT tunnel PDUs and the auto-detect answers inside them, no
-//!   transport), and the redirections carried on dynamic channels: [`clip`] (with [`clip_session`], its state machine), [`disp`] (display control), [`touch`],
+//!   transport), [`egfx_client`] (the graphics pipeline client driver over [`dvc_manager`]), and the redirections carried on dynamic channels: [`clip`] (with [`clip_session`], its state machine), [`disp`] (display control), [`touch`],
 //!   [`webauthn`] and [`usb`].
-//! * **Authentication:** [`credssp`] (the `TSRequest` and the NTLM messages), [`spnego`] (the
-//!   optional wrapper) and [`kerberos`] (a sans-I/O Kerberos 5 client, usable as the `CredSSP`
-//!   mechanism through [`credssp`]).
+//! * **Authentication:** [`credssp`] (the `TSRequest` and the NTLM messages), [`credssp_server`]
+//!   (the server side: NTLM, SPNEGO with mechanism fallback and Kerberos AP-REQ acceptance),
+//!   [`spnego`] (the optional wrapper) and [`kerberos`] (a sans-I/O Kerberos 5 client, usable as
+//!   the `CredSSP` mechanism through [`credssp`]).
 //! * **Support:** [`provenance`] marks captured screen data as untrusted, and [`screen`] assembles
 //!   `Session` events into a canvas, a pointer store and a dirty rectangle, and [`trace`] records a redacted
 //!   structural capture of a session.
@@ -58,7 +59,7 @@
 //! | Updates | [`fastpath`], [`update`], [`orders`], [`display`], [`input`], [`touch`] |
 //! | Codecs | [`nscodec`], [`planar`], [`rfx`], [`progressive`], [`clearcodec`], [`bulk`], [`egfx`] |
 //! | Channels | [`channel`], [`dvc`], [`dvc_manager`], [`tunnel`], [`egfx_client`], [`clip`], [`clip_session`], [`disp`], [`webauthn`], [`usb`] |
-//! | Authentication | [`credssp`], [`spnego`], [`kerberos`] |
+//! | Authentication | [`credssp`], [`credssp_server`], [`spnego`], [`kerberos`] |
 //! | Support | [`provenance`], [`screen`], [`trace`] |
 //!
 //! # Errors

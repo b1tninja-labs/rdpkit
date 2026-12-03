@@ -24,12 +24,15 @@ The list grows with the matrix; the crate documentation in `src/lib.rs` is the m
 | Codecs | `nscodec`, `planar`, `rfx`, `progressive`, `clearcodec`, `bulk`, `egfx` |
 | Channels | `channel`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `clip`, `clip_session`, `disp`, `webauthn`, `usb` |
 | Authentication | `credssp`, `credssp_server`, `spnego`, `kerberos` |
-| Support | `error` (private; `Error` is re-exported), `provenance`, `screen` |
+| Support | `error` (private; `Error` is re-exported), `provenance`, `screen`, `trace` |
 
 ## Tests
 
-`tests/<module>.rs` for each module (same name), plus `tests/transport.rs` and `tests/session_flow.rs` for the session
-over split streams and whole flows, and `tests/robustness.rs`, a sweep over every public decoder.
+`tests/<module>.rs` for each module (same name), plus `tests/transport.rs`, `tests/session_flow.rs` and
+`tests/session_lifecycle.rs` for the session over split streams and whole flows, `tests/gcc_blocks.rs`,
+`tests/input_extra.rs` and `tests/kerberos_credssp.rs` for parts of a module that outgrew its file,
+`tests/second_reader.rs` and `tests/second_reader_2.rs` (`docs/notes/second-reader.md`), `tests/roadmap_rows.rs`
+(`docs/notes/roadmap-rows.md`) and `tests/robustness.rs`, a sweep over every public decoder.
 
 ## The test-only helper crate
 
@@ -42,9 +45,10 @@ never links it. Do not put other helpers there without the same reason.
 
 `docs/notes/` is the per-module reading record (what was read, what was not, decisions, open points). Most files are
 named after a module; some cover several modules, a row or a research question. `tools/provenance/` holds the scripts
-that reproduce tables and vectors the crate embeds (not part of the crate or CI; see its `README.md`).
+that reproduce tables and vectors the crate embeds (not part of the crate or CI; see its `README.md`); `tools/labrun/` is
+a separate std-only crate, outside any workspace, that runs the library against a lab VM (`docs/notes/lab-runner.md`).
 
-Every file in `docs/notes/`, one line each (checked against the directory on 2026-12-02; keep it in step when a
+Every file in `docs/notes/`, one line each (checked against the directory on 2026-12-03; keep it in step when a
 notes file is added):
 
 - `bulk.md`: bulk compression beyond RDP 8.0 (MPPC, NCRUSH, RDP 6.1) and the EGFX wiring.
@@ -53,6 +57,7 @@ notes file is added):
 - `clip.md`: the MS-RDPECLIP clipboard PDUs (`clip`).
 - `clip-session.md`: the clipboard channel state machine, which transitions the text states and which are chosen (`clip_session`).
 - `credssp.md`: CredSSP `TSRequest` and the NTLMv2 client, and the no-credential-leak rule (`credssp`).
+- `coverage-audit-2026-12-03.md`: which parts of the MS-RDP* family have no matrix row and no module, outline-verified only.
 - `credssp-server.md`: the CredSSP server side: NTLM, SPNEGO with mechanism fallback, Kerberos AP-REQ acceptance (`credssp_server`).
 - `disp.md`: display control (MS-RDPEDISP, `disp`).
 - `display.md`: the framebuffer, bitmap, planar and interleaved RLE codecs and provenance (`display`, `provenance`).

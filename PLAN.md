@@ -1,19 +1,19 @@
 # rdpkit: a Remote Desktop Protocol client, built from the specifications
 
 Status: **unsequenced (tier 0, wave 0); a Rust codec crate scaffolded 2026-12-02** at the owner's request, which
-overrides the earlier plan-only rule (`AGENTS.md`). The crate is a sans-I/O codec of 34 public modules (the `pub mod` lines of
+overrides the earlier plan-only rule (`AGENTS.md`). The crate is a sans-I/O codec of 41 public modules (the `pub mod` lines of
 `src/lib.rs`), with `ROADMAP.md` as the authority on which rows are built and which are open. Built: the connection
 sequence PDUs through a sans-I/O `Session` with an optional pre-connection PDU, Standard RDP Security including Triple
 DES and the FIPS packet path, an X.509 chain library, input including touch and pen (with an opt-in contact tracker),
-static and dynamic channels, clipboard, display control, WebAuthn and USB messages, CredSSP with NTLM (optionally
-SPNEGO-wrapped) and a Kerberos client wired into it, fast-path and update framing, drawing orders (decoder and
-primary-order encoder), decoders for bitmaps, NSCodec, ClearCodec, MPPC, NCRUSH, RDP 6.1 and RDP 8.0 bulk
-compression and RemoteFX (the three-level inverse DWT is exact; the colour step is within one), and a `Screen` that
-assembles session events into a canvas. Open: the Hyper-V socket transport, exact
-RemoteFX colour pixels, progressive and AVC payloads, the SPNEGO server side and a CredSSP server side, and a capture of
+static and dynamic channels with a DVC client manager and the MS-RDPEMT tunnel PDUs, clipboard (messages and a session state machine), display control, WebAuthn and USB messages, an EGFX client driver, CredSSP with NTLM (optionally
+SPNEGO-wrapped), a Kerberos client wired into it, and a CredSSP server side (NTLM, SPNEGO with fallback, Kerberos AP-REQ acceptance), fast-path and update framing, drawing orders (decoder and
+primary-order encoder), decoders for bitmaps, planar, NSCodec, ClearCodec, RemoteFX and RemoteFX Progressive blocks, MPPC, NCRUSH, RDP 6.1 and RDP 8.0 bulk
+compression (with MPPC and NCRUSH compressors; the RemoteFX three-level inverse DWT is exact and the colour step is within one), a `Screen` that
+assembles session events into a canvas, a redacted `trace` recorder, and `tools/labrun`, a separate std-only lab runner. Open: the Hyper-V socket transport, exact
+RemoteFX colour pixels, Progressive tile pixels and AVC payloads, a live-peer check of the CredSSP server side and Kerberos, a live multitransport session, and a capture of
 a real server. No vector was captured from a real guest: the crate agrees with the specifications, and no rung of the
-ladder below has been run against a guest. The independent review rounds are recorded in
-`docs/notes/review-2026-12-02.md`; the scripts that reproduce embedded tables and vectors are in `tools/provenance/`.
+ladder below has been run against a guest. The five independent review rounds are recorded in
+`docs/notes/review-2026-12-02.md` (a second reading of derived vectors is in `docs/notes/second-reader.md`); the scripts that reproduce embedded tables and vectors are in `tools/provenance/`.
 
 ## The idea
 
