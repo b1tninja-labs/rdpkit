@@ -142,10 +142,22 @@ What the specifications say.
   3.4.5.4.1 says the recipient "must follow the EC field" to find the padding. Nothing says a receiver must accept both
   *rotation interpretations*; (b) would be a Windows-specific reading.
 
-What the crate does. It sends sealed EC 16, RRC 28 rotated by 28 (reading (a)); it accepts any EC and any RRC and always rotates
-back by RRC only.
+What the crate does. Decision of 2026-12-03: the default sender is reading (b), `WrapStyle::MsKileLiteral`: sealed EC 16, field RRC 28,
+physical rotation RRC+EC = 44 (unsealed: field 12, rotation 24). Reasons, all from the text read (MS-KILE via `openspecs_read`,
+RFC 4121 4.2.5 and 4.2.4 via `rfc_grep` on 2026-12-03; `rfc_read` of those sections errored that day while the corpus was
+present, so the paragraphs were taken from the grep line output):
+(1) MS-KILE 3.4.5.4.1 says in terms that the trailing meta-data "is rotated by RRC+EC bytes, which is different from RRC alone"; the
+sentence has no sense if the field were the whole rotation. (2) MS-KILE 4.3 lists "right rotation by (EC+RRC) count" and the
+signature buffer as `clearhdr + padding + enchdr + checksum + confounder`; padding, header copy and checksum are 16 + 16 + 12 = 44
+octets, the trailer that comes to the front only under a rotation of RRC+EC, not RRC (28 would leave the filler behind the data).
+(3) RFC 4121 4.2.5 defines the field as the rotation and says the sender chooses the count, so the RFC does not forbid 44 so long as the
+field says 44; but the field says 28 here, which is where the two documents differ and where MS-KILE, which describes what Windows
+builds, is the more specific text. Neither MS-KILE 4.3 (a figure, no octets) nor the 4.5 RC4 example (RC4 has no EC or RRC) contains
+an AES token with octets, so **no published vector pins the rotation**; the choice rests on prose. It accepts any EC and any RRC and
+tries rotation RRC first and RRC+EC second, the integrity check deciding, so the receiver is independent of the default. The old default,
+rotation by the field alone (28), remains as `WrapStyle::MsKile`. Test: `kerberos_gss_wrap_default_rotates_by_rrc_plus_ec`.
 
-Only a live peer settles: which of (a) or (b) the Windows acceptor sends and which it can read. Because every sealed token is
+**Live-peer question:** whether the Windows acceptor really sends rotation 44 and rejects 28 (or reads either). Only a live peer settles: which of (a) or (b) the Windows acceptor sends and which it can read. Because every sealed token is
 integrity-checked, **the receiver can try both rotations (`RRC` and `RRC + EC`, each modulo the body length) and accept the one
 that authenticates**, at the price of one extra decryption on the failure path and no loss of security. The sender cannot be
 made safe that way; hence the `WrapStyle` knob in section 4 (item 2). The sender candidates, in order of how much they rely on an
@@ -363,7 +375,7 @@ has been implemented. Every change should add its test first and watch it fail.
 | # | Pri | File and function | Change | Citation |
 | --- | --- | --- | --- | --- |
 | 1 | 1 | `src/kerberos.rs` `GssContext::unwrap_checked` | for a sealed token, if decryption fails with rotation `RRC`, retry with rotation `(RRC + EC) mod len`; accept whichever passes the integrity check; keep the header-copy comparison and consume the sequence number only on success. Tests: a token rotated each way is accepted, a flipped bit in either is not | MS-KILE 3.4.5.4.1 and 4.3 against RFC 4121 4.2.5 |
-| 2 | 1 | `src/kerberos.rs` `GssContext::wrap` (and a `KerberosConfig` field) | add `WrapStyle { MsKile (EC 16, RRC 28, today), Rfc4121Plain (EC 0, RRC 0), MsKileLiteral (EC 16, field 28, physical rotation 44) }`; default stays `MsKile` until a capture decides; the test server accepts all | same as 1 |
+| 2 | 1 | `src/kerberos.rs` `GssContext::wrap` (and a `KerberosConfig` field) | add `WrapStyle { MsKile (EC 16, RRC 28, today), Rfc4121Plain (EC 0, RRC 0), MsKileLiteral (EC 16, field 28, physical rotation 44) }`; default was `MsKile` here and is now `MsKileLiteral` (2026-12-03, section 2.2); the test server accepts all | same as 1 |
 | 3 | 1 | `src/credssp.rs` `on_ap_rep` (the `supported_mech` check, line about 3060) | treat the two Kerberos OIDs as the same mechanism: accept `supportedMech` equal to either; keep `Unsupported` for anything else (NTLM, other). Keep accepting either inner GSS OID | MS-SPNG 3.2.5, 3.3.5 note 11, RFC 4178 Appendix C |
 | 4 | 1 | `src/credssp.rs` `KerberosOid` default | consider `Standard` as the default; MS-SPNG 3.1.5.2 says SHOULD use the standard OID and Windows offers and accepts both; the Microsoft default helps only against a Windows acceptor and could fail a non-Windows one. Owner decision, record it | MS-SPNG 3.1.5.2, notes 5 and 10 |
 | 5 | 1 | `src/kerberos.rs` `GssContext::check_recv` and `credssp.rs` `on_ap_rep` | `SeqPolicy::LearnFirst` for the acceptor: accept the first acceptor token's number, strict increments afterwards; accept a missing AP-REP `seq-number` under this policy. Strict stays available | RFC 4120 5.5.1, RFC 1964 1.1, RFC 4121 4.2.1; section 2.1 |

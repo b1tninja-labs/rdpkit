@@ -2851,12 +2851,12 @@ impl CredSsp {
     ///
     /// # Decision required before use against Windows
     ///
-    /// The sealed tokens this side sends follow [`WrapStyle::MsKile`] by default (`EC` 16, `RRC` 28,
-    /// body rotated by 28), which has never met a Windows peer. MS-KILE 3.4.5.4.1 can be read to
-    /// rotate by `RRC + EC` (44) instead ([`WrapStyle::MsKileLiteral`]); the third style,
-    /// [`WrapStyle::Rfc4121Plain`], sends `EC` 0 and `RRC` 0. Only a live capture against a
-    /// Windows acceptor settles which one it accepts; choose with
-    /// [`CredSsp::with_kerberos_wrap_style`] once that is known.
+    /// The sealed tokens this side sends follow [`WrapStyle::MsKileLiteral`] by default (`EC` 16,
+    /// `RRC` 28, body rotated by `RRC + EC` = 44, as MS-KILE 3.4.5.4.1 and 4.3 say), which has never
+    /// met a Windows peer. RFC 4121 4.2.5 rotation by the field alone is [`WrapStyle::MsKile`]; the
+    /// third style, [`WrapStyle::Rfc4121Plain`], sends `EC` 0 and `RRC` 0. Only a live capture
+    /// against a Windows acceptor settles which one it accepts; choose with
+    /// [`CredSsp::with_kerberos_wrap_style`] if it does not take the default.
     #[must_use]
     pub fn with_kerberos(mut self, config: KerberosConfig) -> Self {
         if self.state == CsState::Start {
@@ -2872,7 +2872,7 @@ impl CredSsp {
     }
 
     /// How the Kerberos mechanism rotates the sealed tokens it sends ([`WrapStyle`]); the default
-    /// is the RFC 4121 reading of the `RRC` field with MS-KILE's numbers. Call after
+    /// is MS-KILE's reading, rotation by `RRC + EC` ([`WrapStyle::MsKileLiteral`]). Call after
     /// [`CredSsp::with_kerberos`] and before [`CredSsp::start`]. Only a live peer settles which
     /// style a Windows acceptor reads; received tokens are accepted under either reading. This is a
     /// method rather than a [`KerberosConfig`] field so that existing struct literals keep compiling.

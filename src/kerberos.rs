@@ -4192,30 +4192,38 @@ const UNSEALED_RRC: u16 = 12;
 /// Windows peer settles which it sends and reads (`docs/notes/kerberos-interop.md` 2.2). The receiver
 /// ([`GssContext::unwrap`]) does not depend on it: it tries both and lets the integrity check decide.
 ///
-/// # Decision required before use against Windows
+/// # Default
 ///
-/// The default, [`WrapStyle::MsKile`], has never met a Windows peer. The three styles send
-/// different tokens for the same message:
+/// The default is [`WrapStyle::MsKileLiteral`]: MS-KILE 3.4.5.4.1 says the trailing meta-data is
+/// "rotated by RRC+EC bytes, which is different from RRC alone", and 4.3 lists the rotation
+/// as "(EC+RRC) count" and the signature buffer as `clearhdr + padding + enchdr + checksum +
+/// confounder`, which is the 44 octets of filler, encrypted header copy and checksum moved in
+/// front of the confounder. That is the only reading under which the filler lands where 4.3 puts
+/// it. RFC 4121 4.2.5 defines the field as the whole rotation, but MS-KILE is the document that
+/// describes what Windows builds, and it says in terms that its count differs. The default has
+/// still never met a Windows peer: whether Windows really emits 44 and accepts it is a live-peer
+/// question (`docs/notes/kerberos-interop.md` 2.2). The styles send different tokens for the same
+/// message:
 ///
-/// * [`WrapStyle::MsKile`]: sealed `EC` 16 and `RRC` 28, unsealed `RRC` 12; the body is rotated
-///   by the `RRC` field (28 or 12), as RFC 4121 4.2.5 defines the field.
-/// * [`WrapStyle::MsKileLiteral`]: the same `EC` and `RRC` fields, but the body is rotated by
-///   `RRC + EC` (44 sealed), the other reading of MS-KILE 3.4.5.4.1.
+/// * [`WrapStyle::MsKileLiteral`] (default): sealed `EC` 16 and `RRC` 28, unsealed `RRC` 12; the
+///   body is rotated by `RRC + EC` (44 sealed, 24 unsealed).
+/// * [`WrapStyle::MsKile`]: the same `EC` and `RRC` fields, rotated by the `RRC` field alone (28
+///   or 12), as RFC 4121 4.2.5 defines the field.
 /// * [`WrapStyle::Rfc4121Plain`]: sealed `EC` 0 and `RRC` 0, unsealed `RRC` 0; no rotation.
 ///
-/// Only a live capture of a Windows acceptor accepting one of them settles the choice; nothing in
-/// the specifications read here does. Until then a caller that talks to Windows must pick the
-/// style deliberately (see [`GssContext::with_wrap_style`]).
+/// The receiver accepts all three, so only the sending side depends on the choice (see
+/// [`GssContext::with_wrap_style`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WrapStyle {
-    /// The default: MS-KILE's numbers (sealed `EC` 16 and `RRC` 28, unsealed `RRC` 12) with the
-    /// rotation count taken from the `RRC` field as RFC 4121 4.2.5 defines.
-    #[default]
+    /// MS-KILE's numbers (sealed `EC` 16 and `RRC` 28, unsealed `RRC` 12) with the rotation count
+    /// taken from the `RRC` field alone, as RFC 4121 4.2.5 defines. Not the default.
     MsKile,
     /// RFC 4121 with nothing added: sealed `EC` 0 and `RRC` 0, unsealed `EC` the checksum length
     /// and `RRC` 0 (no rotation). Breaks MS-KILE's "EC must not be zero" if Windows enforces it.
     Rfc4121Plain,
-    /// MS-KILE's numbers, rotated physically by `RRC + EC` (sealed 44) while the field says `RRC`.
+    /// The default: MS-KILE's numbers, rotated physically by `RRC + EC` (sealed 44) while the
+    /// field says `RRC` (MS-KILE 3.4.5.4.1 and 4.3).
+    #[default]
     MsKileLiteral,
 }
 
@@ -4395,9 +4403,10 @@ impl GssContext {
     /// Sealed: `EC` is 16 (one block of filler between the data and the encrypted header copy;
     /// MS-KILE says `EC` must not be zero and the sender should use 16) and `RRC` is 28. Not
     /// sealed: `EC` is the checksum length (RFC 4121 4.2.3) and `RRC` is 12. The body after the
-    /// 16-octet header is rotated right by `RRC` octets as RFC 4121 4.2.5 defines, so the
-    /// trailing 28 (sealed) or 12 (not sealed) octets come first. MS-KILE's remark that the
-    /// trailer is "rotated by RRC+EC" is not read as a second rotation: the field is the count.
+    /// 16-octet header is rotated right by `RRC + EC` octets by default (44 sealed, 24 not
+    /// sealed; [`WrapStyle::MsKileLiteral`], MS-KILE 3.4.5.4.1 and 4.3), so the filler, the
+    /// encrypted header copy and the checksum come first. [`WrapStyle::MsKile`] rotates by the
+    /// `RRC` field alone (RFC 4121 4.2.5).
     ///
     /// # Errors
     ///

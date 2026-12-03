@@ -1843,8 +1843,8 @@ fn kerberos_gss_token_layouts_derived() {
         &hex("05 04 00 ff 00 0c 00 0c"),
         "EC is the checksum length, RRC 12"
     );
-    // The 12 checksum octets were rotated in front of the data.
-    assert_eq!(&clear[28..35], b"payload");
+    // Rotated right by RRC + EC = 24 over a body of 19 (MS-KILE 3.4.5.4.1): 24 mod 19 = 5.
+    assert_eq!(&clear[16 + 5..16 + 12], b"payload");
     assert_eq!(clear.len(), 16 + 7 + 12);
 }
 
@@ -1865,15 +1865,16 @@ fn kerberos_gss_unwrap_sealed_refuses_an_unsealed_token_without_consuming_it() {
 #[test]
 fn kerberos_gss_wrap_sender_rotation_matches_ms_kile() {
     // MS-KILE 3.4.5.4.1: sealed EC 16 and RRC 28; unsealed RRC 12. RFC 4121 4.2.5: the body after
-    // the header is rotated right by RRC. Undo it by hand and open the pieces with the key.
+    // the header is rotated right by RRC; MS-KILE says RRC+EC, the crate's default (44 sealed).
+    // Undo it by hand and open the pieces with the key.
     let key = key_of(18, 150);
     let (mut ini, _) = contexts(18);
     let w = ini.wrap(b"rotated", true, &conf_for(18, 1)).unwrap();
     assert_eq!(u16::from_be_bytes([w[4], w[5]]), 16, "EC");
     assert_eq!(u16::from_be_bytes([w[6], w[7]]), 28, "RRC");
     let body = &w[16..];
-    let mut unrotated = body[28..].to_vec();
-    unrotated.extend_from_slice(&body[..28]);
+    let mut unrotated = body[44..].to_vec();
+    unrotated.extend_from_slice(&body[..44]);
     let plain = key.decrypt(24, &unrotated).unwrap();
     assert_eq!(&plain[..7], b"rotated");
     assert_eq!(&plain[7..23], &[0u8; 16], "filler");
@@ -1883,7 +1884,8 @@ fn kerberos_gss_wrap_sender_rotation_matches_ms_kile() {
     assert_eq!(plain.len(), 7 + 16 + 16);
     let c = ini.wrap(b"rotated", false, &[]).unwrap();
     assert_eq!(u16::from_be_bytes([c[6], c[7]]), 12);
-    assert_eq!(&c[28..35], b"rotated");
+    // Body is 7 + 12 = 19 octets, rotated by 12 + 12 = 24, which is 5 modulo 19.
+    assert_eq!(&c[16 + 5..16 + 12], b"rotated");
     // An all-zero-length message still rotates cleanly.
     let (mut i2, mut a2) = contexts(18);
     for seal in [true, false] {
@@ -2100,9 +2102,9 @@ fn kerberos_gss_key_usages_are_the_numbers_of_rfc4121_2() {
     // Sealed: encrypt(plaintext | header-with-RRC-0), seal usages 24 (initiator) and 22 (acceptor).
     for (ctx, seal_usage, sign_usage) in [(&mut ini, 24u32, 25u32), (&mut acc, 22, 23)] {
         let w = ctx.wrap(b"pinned", true, &conf_for(18, 1)).unwrap();
-        // Undo the sender's RRC 28 rotation (RFC 4121 4.2.5) before decrypting.
-        let mut body = w[16 + 28..].to_vec();
-        body.extend_from_slice(&w[16..16 + 28]);
+        // Undo the sender's rotation by RRC + EC = 44 (MS-KILE 3.4.5.4.1) before decrypting.
+        let mut body = w[16 + 44..].to_vec();
+        body.extend_from_slice(&w[16..16 + 44]);
         let plain = key.decrypt(seal_usage, &body).unwrap();
         assert_eq!(&plain[..6], b"pinned");
         assert_eq!(&plain[6..22], &[0u8; 16], "EC filler");
@@ -2121,13 +2123,14 @@ fn kerberos_gss_key_usages_are_the_numbers_of_rfc4121_2() {
         input.extend_from_slice(&[0; 4]);
         input.extend_from_slice(&clear[8..16]);
         // RFC 4121 2: an unsealed Wrap token uses the Wrap (seal) usage, 24 or 22, not the MIC one.
-        // RRC 12: the checksum is the first 12 octets after the header.
-        key.verify_checksum(seal_usage, &input, &clear[16..28])
-            .unwrap();
-        assert!(
-            key.verify_checksum(sign_usage, &input, &clear[16..28])
-                .is_err()
-        );
+        // Rotated right by RRC + EC = 24 over 6 + 12 = 18 octets, which is 6: undo it, then the
+        // checksum is the last 12 octets.
+        let rot = &clear[16..];
+        let mut body = rot[6..].to_vec();
+        body.extend_from_slice(&rot[..6]);
+        assert_eq!(&body[..6], b"pinned");
+        key.verify_checksum(seal_usage, &input, &body[6..]).unwrap();
+        assert!(key.verify_checksum(sign_usage, &input, &body[6..]).is_err());
     }
 }
 
@@ -2811,6 +2814,32 @@ fn kerberos_gss_wrap_styles_are_all_accepted_by_the_receiver() {
             }
         }
     }
+}
+
+#[test]
+fn kerberos_gss_wrap_default_rotates_by_rrc_plus_ec() {
+    // MS-KILE 3.4.5.4.1 and 4.3: the trailer is rotated by RRC + EC (44 sealed), with the field
+    // still saying 28. A GssContext that was never told a style must send exactly that; flipping
+    // the default to the RFC 4121 field-only rotation (28) fails here. Live-peer question: whether
+    // Windows emits and accepts it.
+    let key = key_of(18, 150);
+    let mut def = GssContext::new(key.clone(), true, false, 1, 1).unwrap();
+    let mut field_only = GssContext::new(key, true, false, 1, 1)
+        .unwrap()
+        .with_wrap_style(WrapStyle::MsKile);
+    let d = def.wrap(b"0123456789", true, &conf_for(18, 1)).unwrap();
+    let f = field_only
+        .wrap(b"0123456789", true, &conf_for(18, 1))
+        .unwrap();
+    assert_eq!(d[4..8], hex("00 10 00 1c"));
+    // Undo the field-only rotation of 28 to get the unrotated body, then rotate it right by 44.
+    let n = f.len() - 16;
+    let mut plain = f[16 + 28..].to_vec();
+    plain.extend_from_slice(&f[16..16 + 28]);
+    let mut expect = plain[n - 44..].to_vec();
+    expect.extend_from_slice(&plain[..n - 44]);
+    assert_eq!(&d[16..], expect.as_slice());
+    assert_ne!(d[16..], f[16..]);
 }
 
 #[test]
