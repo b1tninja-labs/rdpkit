@@ -54,3 +54,11 @@ Re-read: MS-SPNG 2.2.2, 3.1.5.1, 3.1.5.4, 3.3.5, 4, and the Late Fallback senten
 ## Not built
 
 - Server side of SPNEGO and `NegTokenInit2` generation; Negotiate Late Fallback (extended mechList, `negTokenResp` `[4]`); Kerberos and SPNEGOEX (NEGOEXTS is carried as opaque `mechToken` in the vector only); `reqFlags` semantics; a client that falls back when the server picks another mechanism; the case where the server's first reply is `request-mic` and carries a MIC to verify (`request-mic` is accepted but a MIC in the first reply is not checked).
+
+## Kerberos mechanism (client side)
+
+The CredSSP client can offer Kerberos inside SPNEGO (`CredSsp::with_kerberos`; details, sources and the unverified list in `docs/notes/credssp.md`). **Not checked against a real KDC or Windows server**; the only acceptor is a test-file one built from this crate's primitives.
+
+- `mechTypes` is the chosen Kerberos OID then the other one (1.2.840.48018.1.2.2 and 1.2.840.113554.1.2.2; MS-SPNG 3.1.5.2 and product notes 5 and 10 read). The optimistic `mechToken` is the AP-REQ framed per RFC 4121 4.1 with the chosen OID; the acceptor must answer `supportedMech` with that same OID, else the client fails with `Unsupported` (no fallback).
+- `mechListMIC` is the RFC 4121 MIC token (`GssContext::get_mic`) over the plain `MechTypeList` DER (RFC 4178 5; Late Fallback not offered). With Kerberos the acceptor sends the last mechanism token (RFC 4178 5 case b): the client demands its MIC with `accept-incomplete` or `request-mic`, verifies it, and replies with `accept-completed` and its own MIC. The NTLM RC4 handle restoration (MS-SPNG 3.3.5.1) has no Kerberos counterpart.
+- Not built: the acceptor side, fallback to or from NTLM, and anything about `NegTokenInit2` for Kerberos.

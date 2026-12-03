@@ -114,8 +114,78 @@ Each finding was re-read against MS-NLMP before any change (3.1.5.1.2, 3.1.1.2, 
 - **C4 confirmed as an unresolved question.** MS-NLMP 3.3.2 uses `Uppercase(User)` and section 6 says only "the uppercase representation of string"; a text search of the MS-NLMP, MS-DTYP, MS-UCODEREF, MS-CIFS and MS-SMB* pages in the local corpus for "uppercase" found no statement of which mapping. `str::to_uppercase` is the full Unicode mapping (`ß` becomes `SS`), which can only be right if Windows does the same. `ntowf_v2` now maps each UTF-16 code unit by its simple one-to-one uppercase and leaves a unit alone when the uppercase is several characters or outside the BMP, which is what a per-code-unit table would do (the review's inference; no document read says Windows does this). OPEN: which mapping Windows applies, and whether it is locale-invariant. ASCII user names (all the vectors) are the same under every candidate. Test: `c4_user_name_is_upper_cased_per_utf16_code_unit`.
 - **C5 confirmed, fixed where practical.** A `Wiped` buffer (zeroed on drop with `wipe`, which is `fill`-style stores plus `black_box`) now holds: the padded copy inside MD4, MD5, SHA-256 (the MD4 input is the password), the inner and outer HMAC buffers and the 64-octet key block, the message-word arrays, the DER wrapping levels of `TsPasswordCreds::encode` and `TsCredentials::encode` (buffers are sized up front so `Vec` growth leaves no stale copy), the sequence-number-plus-message buffer of `NtlmSession::mac`, the password UTF-16 in `ntowf_v2`; in `security.rs` the concatenations for the salted hash, MAC and key update, the SHA-1 padded copy, intermediate hashes, and the RSA limb vectors (every replaced accumulator, the base and the result). No behaviour changed (the existing vectors pass untouched). Not testable from safe code: nothing can observe memory after a `Vec` is freed, so the only test is that the helpers zero what they are given (`wipe_helpers_zero_their_buffers`). Still not covered: the `Vec<u8>` results that are handed to the caller, `String` copies of the password inside `Credentials::clone`d values (they wipe on drop), and compiler or allocator copies.
 
+## Kerberos mechanism, client side (`CredSsp::with_kerberos`, `tests/kerberos_credssp.rs`)
+
+**Nothing here was checked against a real KDC or a Windows server.** The only peer is an acceptor written in
+`tests/kerberos_credssp.rs` from this crate's own primitives, so a misreading shared by both sides passes. No
+specification vector exists for any of these tokens.
+
+| Source | Status | Facts taken |
+| --- | --- | --- |
+| MS-CSSP 3.1.5 (steps 2 to 5) | read | the key under SPNEGO is "a Kerberos subsession key or an NTLM session key"; the client's last SPNEGO/Kerberos token and `pubKeyAuth` go in one `TSRequest`; `pubKeyAuth` and `authInfo` are encrypted with "the confidentiality support of the authentication protocol"; version 5/6 hashes and version 2 to 4 plus-one are mechanism independent, so the existing functions are reused |
+| MS-CSSP 2.2.1 | read | `pubKeyAuth` is produced with `GSS_WrapEx()` of the negotiated protocol; `authInfo` carries "the message signature and then the encrypted data" (a sealed RFC 4121 Wrap token is the Kerberos reading; unverified against Windows) |
+| MS-SPNG 3.1.5.2, product notes 5, 8, 10 (section 6) | read | standard OID SHOULD be used; Windows offers and accepts both OIDs and prefers the truncated one as the optimistic mechanism; a Windows client fails if the acceptor accepts the truncated-OID token but answers `supportedMech` with the standard OID; with AES Kerberos the `mechListMIC` "has to be processed by the recipient" |
+| MS-SPNG 3.2.5 | read | the server answers `supportedMech` with the truncated OID when it accepted the truncated-OID optimistic token |
+| MS-SPNG 3.1.5.1 | read | Late Fallback only: not offered, so the plain `MechTypeList` DER is the MIC input |
+| MS-KILE 3.1.1.7, 3.2.5.2 | read | the truncated OID exists; the flags a client sets in the authenticator checksum (the caller sets them in `ApReqParams`) |
+| RFC 4178 5 (cases b and c), RFC 4121 4.1 | read (`rfc_read` text failed; read through `format='html'`) | with Kerberos and mutual authentication the acceptor sends the last mechanism token (case b): AP-REP with `mechListMIC` and `accept-incomplete`; the initiator verifies it and sends its own MIC with `accept-completed`; every context-establishment token, the AP-REP too, carries the `[APPLICATION 0]` framing and a `TOK_ID` |
+| MS-SPNG 3.3.5.1 | read | NTLM RC4 handle restoration only; no Kerberos counterpart is needed |
+
+### Built
+
+- `KerberosConfig` (AP-REQ bytes from `kerberos::build_ap_req`, the ticket session key, the initiator subkey,
+  `ctime`/`cusec`/`seq_number` of the authenticator, the OID choice, two 16-octet confounders) and
+  `KerberosOid { Microsoft (default), Standard }`. KDC exchanges, the clock and randomness stay with the caller.
+  `CredSsp::start` decrypts the authenticator under usage 11 and refuses a configuration that disagrees with it
+  (`ctime`, `cusec`, `seq-number`, subkey), an AP-REQ without `mutual-required` or with another etype.
+- Message 1: SPNEGO `NegTokenInit` with `mechTypes` = chosen OID then the other, `mechToken` = the AP-REQ framed
+  with `gss_frame(chosen, TOK_AP_REQ, ..)`.
+- Message 2 in: `NegTokenResp` with `accept-incomplete` or `request-mic`, `supportedMech` (if present) equal to the
+  chosen OID (otherwise `Unsupported`, there is no fallback), a framed AP-REP with `TOK_AP_REP` (a `TOK_ERROR` is an
+  error), `process_ap_rep` for the mutual-authentication check, the acceptor's sequence number required, and the
+  acceptor's `mechListMIC` required and verified with `GssContext::verify_mic` over the `MechTypeList` DER.
+- Message 2 out: `NegTokenResp` (`accept-completed`, `mechListMIC` from `GssContext::get_mic`) and, in the same
+  `TSRequest`, `pubKeyAuth` = `GssContext::wrap` (sealed) of the version 5/6 hash or the version 2 to 4 public key,
+  plus `clientNonce` for 5 and 6. The context key is the acceptor subkey, else the initiator subkey, else the session
+  key (RFC 4121 2); send sequence = the authenticator's `seq-number`, receive sequence = the AP-REP's.
+- Message 3 in: `pubKeyAuth` unwrapped and compared in constant time with the server hash or plus-one value; a
+  `negoTokens` entry, if the server sends one, must be a `NegTokenResp` with no state or `accept-completed`, no
+  `responseToken`, and a MIC (if any) that verifies. Message 3 out: `authInfo` = sealed Wrap of `TSCredentials`.
+- Token order inside the context, which the sequence numbers enforce: client MIC, `pubKeyAuth` wrap, `authInfo`
+  wrap; acceptor MIC, `pubKeyAuth` wrap. NTLM is untouched (all NTLM tests still pass).
+- Debug redaction: `KerberosConfig` shows the AP-REQ length and `EncryptionKey`'s redacted form; `CredSsp` shows the
+  `GssContext`, which redacts. Errors are `&'static str`.
+
+### Tests
+
+`kerberos_credssp_exchange_versions_6_5_2` (versions 6, 5, 2; AES-256 and AES-128; the four initiator/acceptor subkey
+combinations; both OIDs), `kerberos_credssp_first_token_shape`, failures: `kerberos_credssp_wrong_server_mic_fails`,
+`kerberos_credssp_server_mic_over_another_list_fails`, `kerberos_credssp_replayed_ap_rep_fails` (an AP-REP of
+another `cusec`), `kerberos_credssp_missing_ap_rep_or_mic_fails`, `kerberos_credssp_other_acceptor_answers_fail`
+(KRB-ERROR, other OID, wrong `negState`, `errorCode`), `kerberos_credssp_final_token_failures` (reflected
+`pubKeyAuth`, missing `pubKeyAuth`), `kerberos_credssp_wrong_binding_value_fails_exactly`,
+`kerberos_credssp_replayed_server_mic_fails`, `kerberos_credssp_nothing_is_accepted_after_completion`,
+`kerberos_credssp_closing_token_rules`, `kerberos_credssp_refuses_a_mismatched_configuration`,
+`kerberos_credssp_rc4_session_key_is_refused_when_tokens_are_needed`, `kerberos_credssp_secrets_never_appear_in_debug`.
+Mutation: the acceptor-MIC verification in `on_ap_rep` was removed; eight tests failed (the sequence numbers fall out
+of step); restored.
+
+### Unverified or policy
+
+- Whether Windows sends the acceptor `mechListMIC` in its AP-REP reply and with which state, whether it sends an
+  acceptor reply after the client's MIC, and the order of MIC and `pubKeyAuth` wrap: the first is demanded here (a
+  policy; RFC 4178 5 b makes it optional when the exchange is not required, and then the client would have no token
+  to send with `pubKeyAuth`, which MS-CSSP 3.1.5 step 3 requires).
+- Sealed Wrap tokens are sent with RRC 0 and no filler; Windows reportedly sends a non-zero RRC (not confirmed). Any
+  RRC is accepted on receipt.
+- The first sequence numbers (authenticator `seq-number`, AP-REP `seq-number`) are this crate's reading of RFC 4121.
+- The service principal for RDP (`TERMSRV/host`) is the caller's business and was not read.
+- RC4-HMAC session keys: `GssContext` refuses them, so a Kerberos CredSSP over an RC4 key fails at the AP-REP step
+  with `Unsupported`; the RFC 4757 section 7 tokens are not built.
+
 ## Not built
 
 - SPNEGO is built behind `CredSsp::with_spnego`; Negotiate Late Fallback, SPNEGOEX and the server side are not (`docs/notes/spnego.md`).
-- Kerberos (MS-KILE), NTLM v1 authentication, anonymous NTLM, connectionless (datagram) signing, the smart-card and remote-guard credential bodies, a client that retries after `errorCode` with a lower version.
+- The Kerberos server (acceptor) side of CredSSP and SPNEGO, mechanism fallback (an acceptor that picks NTLM after the client offered Kerberos, or the reverse), KDC exchanges inside `CredSsp`, ticket delegation (`TSRemoteGuardCreds`). The matrix stub `credssp::kerberos_and_credssp_server_side` stays `#[ignore]` for those.
+- NTLM v1 authentication, anonymous NTLM, connectionless (datagram) signing, the smart-card and remote-guard credential bodies, a client that retries after `errorCode` with a lower version.
 - The server side of CredSSP (only `NtlmSession`'s server role exists, used by the tests).

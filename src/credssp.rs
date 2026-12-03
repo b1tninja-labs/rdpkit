@@ -18,8 +18,12 @@
 //!
 //! SPNEGO wrapping is optional ([`CredSsp::with_spnego`], tokens in [`crate::spnego`]).
 //!
-//! What is *not* here: the TLS handshake and Kerberos. See
-//! `docs/notes/credssp.md`.
+//! The Kerberos mechanism ([`CredSsp::with_kerberos`], [`KerberosConfig`]) is the client side only:
+//! the caller does the KDC exchanges and builds the AP-REQ. Nothing here was checked against a real
+//! KDC or Windows server.
+//!
+//! What is *not* here: the TLS handshake, KDC exchanges, a SPNEGO or `CredSSP` server side and
+//! mechanism fallback. See `docs/notes/credssp.md`.
 //!
 //! Credentials: [`Credentials`] and every key type here redact on `Debug` and `Display`, and the
 //! module's only error type is the crate's [`Error`], whose payloads are `&'static str`, so no
@@ -31,8 +35,14 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::Error;
+use crate::kerberos::{
+    ApReq, Authenticator, EncryptionKey, GssContext, KerberosTime, OID_MS_KERBEROS_V5, Reply,
+    TOK_AP_REP, TOK_AP_REQ, TOK_ERROR, flag as krb_flag, gss_frame, gss_unframe, process_ap_rep,
+    usage as krb_usage,
+};
 use crate::spnego::{
-    NegState, NegTokenInit, NegTokenResp, NegotiationToken, OID_NTLM, decode_negotiation_token,
+    NegState, NegTokenInit, NegTokenResp, NegotiationToken, OID_KERBEROS_V5, OID_NTLM,
+    decode_negotiation_token,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -2478,6 +2488,118 @@ pub fn subject_public_key(spki: &[u8]) -> Result<&[u8], Error> {
     }
 }
 
+/// Which form of the Kerberos mechanism OID the client offers first and frames its AP-REQ with.
+///
+/// MS-SPNG 3.1.5.2 says an implementation SHOULD use the standard OID; its product note 10 says
+/// Windows offers and accepts both, and that Windows clients fail when the acceptor accepts the
+/// optimistic token of the truncated OID but answers `supportedMech` with the standard one. The
+/// acceptor must therefore answer with the OID chosen here; the other one is offered second only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KerberosOid {
+    /// 1.2.840.113554.1.2.2 ([`OID_KERBEROS_V5`]).
+    Standard,
+    /// 1.2.840.48018.1.2.2 ([`OID_MS_KERBEROS_V5`]), the Microsoft form (MS-KILE 3.1.1.7); the
+    /// default, because MS-SPNG note 5 says Windows prefers it as the optimistic mechanism.
+    #[default]
+    Microsoft,
+}
+
+impl KerberosOid {
+    fn content(self) -> &'static [u8] {
+        match self {
+            Self::Standard => OID_KERBEROS_V5,
+            Self::Microsoft => OID_MS_KERBEROS_V5,
+        }
+    }
+
+    fn other(self) -> &'static [u8] {
+        match self {
+            Self::Standard => OID_MS_KERBEROS_V5,
+            Self::Microsoft => OID_KERBEROS_V5,
+        }
+    }
+}
+
+/// What the Kerberos mechanism of [`CredSsp`] needs from its caller. The crate does no KDC
+/// exchange: the caller obtained the service ticket for the target and built the AP-REQ with
+/// [`crate::kerberos::build_ap_req`] with `mutual_required` set, and passes the same values here.
+/// [`CredSsp::start`] decrypts the authenticator and refuses a configuration that does not match.
+///
+/// Per-message tokens are RFC 4121 tokens, so the key that results must be an AES key
+/// (RC4-HMAC GSS tokens are not built).
+pub struct KerberosConfig {
+    /// The bare AP-REQ from [`crate::kerberos::build_ap_req`]; the client frames it.
+    pub ap_req: Vec<u8>,
+    /// The ticket's session key, the one `ap_req` was built with.
+    pub session_key: EncryptionKey,
+    /// The initiator subkey put in the authenticator, if any.
+    pub subkey: Option<EncryptionKey>,
+    /// `ctime` of the authenticator (what the AP-REP must echo).
+    pub ctime: KerberosTime,
+    /// `cusec` of the authenticator.
+    pub cusec: u32,
+    /// The authenticator's `seq-number`: the first sequence number of this side's tokens.
+    pub seq_number: u32,
+    /// The OID the optimistic token is framed with.
+    pub oid: KerberosOid,
+    /// Randomness: 16 octets for each of the two sealed tokens, `pubKeyAuth` then `authInfo`.
+    pub confounders: [[u8; 16]; 2],
+}
+
+impl fmt::Debug for KerberosConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KerberosConfig")
+            .field("ap_req", &Len(self.ap_req.len()))
+            .field("session_key", &self.session_key)
+            .field("subkey", &self.subkey)
+            .field("oid", &self.oid)
+            .finish_non_exhaustive()
+    }
+}
+
+impl KerberosConfig {
+    fn validate(&self) -> Result<(), Error> {
+        let ap = ApReq::decode(&self.ap_req)?;
+        if ap.ap_options & krb_flag::MUTUAL_REQUIRED == 0 {
+            return Err(Error::Invalid("AP-REQ without mutual-required"));
+        }
+        if ap.authenticator.etype != self.session_key.keytype {
+            return Err(Error::Invalid("AP-REQ encryption type"));
+        }
+        let plain = self
+            .session_key
+            .decrypt(krb_usage::AP_REQ_AUTH, &ap.authenticator.cipher)?;
+        let auth = Authenticator::decode(&plain)?;
+        if auth.ctime != self.ctime
+            || auth.cusec != self.cusec
+            || auth.seq_number != Some(self.seq_number)
+            || auth.subkey != self.subkey
+        {
+            return Err(Error::Invalid("AP-REQ does not match the configuration"));
+        }
+        Ok(())
+    }
+}
+
+struct KrbClient {
+    config: KerberosConfig,
+    ctx: Option<GssContext>,
+}
+
+impl fmt::Debug for KrbClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KrbClient")
+            .field("config", &self.config)
+            .field("ctx", &self.ctx)
+            .finish()
+    }
+}
+
+/// Constant-time comparison of two byte strings (the length is not secret).
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
 /// What a [`CredSsp`] client needs from its caller: everything that is not a pure function of the
 /// messages. Randomness, the clock and the TLS public key are inputs.
 pub struct CredSspConfig {
@@ -2529,6 +2651,7 @@ pub struct CredSsp {
     spnego: bool,
     /// DER of the `MechTypeList` offered, the `mechListMIC` input.
     mech_list: Vec<u8>,
+    krb: Option<KrbClient>,
 }
 
 impl fmt::Debug for CredSsp {
@@ -2541,6 +2664,7 @@ impl fmt::Debug for CredSsp {
             .field("session", &self.session)
             .field("server_error", &self.server_error)
             .field("spnego", &self.spnego)
+            .field("kerberos", &self.krb)
             .finish_non_exhaustive()
     }
 }
@@ -2575,6 +2699,7 @@ impl CredSsp {
             server_error: None,
             spnego: false,
             mech_list: Vec::new(),
+            krb: None,
         })
     }
 
@@ -2584,6 +2709,23 @@ impl CredSsp {
     pub fn with_spnego(mut self, on: bool) -> Self {
         if self.state == CsState::Start {
             self.spnego = on;
+        }
+        self
+    }
+
+    /// Use the Kerberos mechanism instead of NTLM, inside SPNEGO (MS-CSSP 3.1.5 step 2). The caller
+    /// has done the KDC exchanges and built the AP-REQ (see [`KerberosConfig`]); `workstation`,
+    /// `ntlm_version` and `auth_inputs` of [`CredSspConfig`] are then unused, while `credentials`
+    /// is still what `authInfo` delegates. The configuration is checked by [`CredSsp::start`].
+    /// Call before [`CredSsp::start`]; a later call has no effect.
+    ///
+    /// Not built: falling back to NTLM when the acceptor picks another mechanism, and delegation
+    /// of a ticket (`TSRemoteGuardCreds`).
+    #[must_use]
+    pub fn with_kerberos(mut self, config: KerberosConfig) -> Self {
+        if self.state == CsState::Start {
+            self.spnego = true;
+            self.krb = Some(KrbClient { config, ctx: None });
         }
         self
     }
@@ -2607,6 +2749,9 @@ impl CredSsp {
     pub fn start(&mut self) -> Result<Vec<u8>, Error> {
         if self.state != CsState::Start {
             return Err(Error::Invalid("CredSSP state"));
+        }
+        if self.krb.is_some() {
+            return self.start_kerberos();
         }
         let mut req = TsRequest::new(self.version);
         let negotiate = self.ntlm.negotiate()?;
@@ -2675,9 +2820,11 @@ impl CredSsp {
             self.server_error = Some(code);
             return Err(Error::Invalid("server errorCode"));
         }
-        match self.state {
-            CsState::AwaitChallenge => self.on_challenge(&req),
-            _ => self.on_pub_key_auth(&req),
+        match (self.state, self.krb.is_some()) {
+            (CsState::AwaitChallenge, true) => self.on_ap_rep(&req),
+            (CsState::AwaitChallenge, false) => self.on_challenge(&req),
+            (_, true) => self.on_pub_key_auth_kerberos(&req),
+            (_, false) => self.on_pub_key_auth(&req),
         }
     }
 
@@ -2773,6 +2920,163 @@ impl CredSsp {
             .as_mut()
             .ok_or(Error::Invalid("CredSSP state"))?
             .verify_restoring_handle(&mic, &self.mech_list)
+    }
+
+    fn start_kerberos(&mut self) -> Result<Vec<u8>, Error> {
+        let krb = self.krb.as_ref().ok_or(Error::Invalid("CredSSP state"))?;
+        krb.config.validate()?;
+        let chosen = krb.config.oid;
+        let init = NegTokenInit {
+            mech_types: alloc::vec![chosen.content().to_vec(), chosen.other().to_vec()],
+            mech_token: Some(gss_frame(chosen.content(), TOK_AP_REQ, &krb.config.ap_req)?),
+            ..NegTokenInit::default()
+        };
+        self.mech_list = init.mech_list_der()?;
+        let mut req = TsRequest::new(self.version);
+        req.nego_tokens = Some(alloc::vec![init.encode_initial_context_token()?]);
+        self.state = CsState::AwaitChallenge;
+        req.encode()
+    }
+
+    /// The acceptor's first `NegTokenResp` under Kerberos: the AP-REP, and the `mechListMIC` that
+    /// RFC 4178 section 5 case b has the acceptor send when the MIC exchange is required (for AES
+    /// keys MS-SPNG note 8 says Windows processes it). This client demands it. It answers with its
+    /// own `mechListMIC` and `accept-completed` (case b I) and, in the same `TSRequest`, the sealed
+    /// `pubKeyAuth` (MS-CSSP 3.1.5 step 3). The MIC is the first token of the context, the
+    /// `pubKeyAuth` wrap the second, `authInfo` the third.
+    fn on_ap_rep(&mut self, req: &TsRequest) -> Result<Vec<u8>, Error> {
+        self.negotiated = self.version.min(req.version);
+        let tokens = req
+            .nego_tokens
+            .as_ref()
+            .ok_or(Error::Invalid("negoTokens missing"))?;
+        let [token] = tokens.as_slice() else {
+            return Err(Error::Invalid("negoTokens count"));
+        };
+        let NegotiationToken::Resp(resp) = decode_negotiation_token(token)? else {
+            return Err(Error::Invalid("SPNEGO reply is not NegTokenResp"));
+        };
+        if !matches!(
+            resp.neg_state,
+            Some(NegState::AcceptIncomplete | NegState::RequestMic)
+        ) {
+            return Err(Error::Invalid("SPNEGO negState"));
+        }
+        let krb = self.krb.as_mut().ok_or(Error::Invalid("CredSSP state"))?;
+        let chosen = krb.config.oid.content();
+        if resp.supported_mech.as_deref().is_some_and(|m| m != chosen) {
+            return Err(Error::Unsupported("SPNEGO mechanism fallback"));
+        }
+        let rt = resp
+            .response_token
+            .ok_or(Error::Invalid("SPNEGO responseToken missing"))?;
+        let g = gss_unframe(&rt)?;
+        if g.mech != OID_KERBEROS_V5 && g.mech != OID_MS_KERBEROS_V5 {
+            return Err(Error::Invalid("AP-REP mechanism"));
+        }
+        if g.tok_id == TOK_ERROR {
+            return Err(Error::Invalid("acceptor sent a KRB-ERROR"));
+        }
+        if g.tok_id != TOK_AP_REP {
+            return Err(Error::Invalid("AP-REP token id"));
+        }
+        let cfg = &krb.config;
+        let Reply::Granted(info) =
+            process_ap_rep(&g.message, &cfg.session_key, cfg.ctime, cfg.cusec)?
+        else {
+            return Err(Error::Invalid("acceptor sent a KRB-ERROR"));
+        };
+        let acc_seq = info
+            .seq_number
+            .ok_or(Error::Invalid("AP-REP sequence number missing"))?;
+        let acceptor_subkey = info.subkey.is_some();
+        let key = info
+            .subkey
+            .or_else(|| cfg.subkey.clone())
+            .unwrap_or_else(|| cfg.session_key.clone());
+        let mut ctx = GssContext::new(
+            key,
+            true,
+            acceptor_subkey,
+            u64::from(cfg.seq_number),
+            u64::from(acc_seq),
+        )?;
+        let smic = resp
+            .mech_list_mic
+            .as_deref()
+            .ok_or(Error::Invalid("server mechListMIC missing"))?;
+        ctx.verify_mic(smic, &self.mech_list)?;
+        let mic = ctx.get_mic(&self.mech_list)?;
+        let mut plain = if self.negotiated >= 5 {
+            client_binding_hash(&self.nonce, &self.public_key).to_vec()
+        } else {
+            self.public_key.clone()
+        };
+        let sealed = ctx.wrap(&plain, true, &cfg.confounders[0]);
+        wipe(&mut plain);
+        let mut next = TsRequest::new(self.negotiated);
+        next.nego_tokens = Some(alloc::vec![
+            NegTokenResp {
+                neg_state: Some(NegState::AcceptCompleted),
+                mech_list_mic: Some(mic),
+                ..NegTokenResp::default()
+            }
+            .encode()?
+        ]);
+        next.pub_key_auth = Some(sealed?);
+        if self.negotiated >= 5 {
+            next.client_nonce = Some(self.nonce);
+        }
+        krb.ctx = Some(ctx);
+        self.state = CsState::AwaitPubKeyAuth;
+        next.encode()
+    }
+
+    fn on_pub_key_auth_kerberos(&mut self, req: &TsRequest) -> Result<Vec<u8>, Error> {
+        let krb = self.krb.as_mut().ok_or(Error::Invalid("CredSSP state"))?;
+        let ctx = krb.ctx.as_mut().ok_or(Error::Invalid("CredSSP state"))?;
+        // RFC 4178 section 5 case b I does not call for an acceptor reply after the initiator's
+        // MIC; if one comes it may only complete the negotiation, and its MIC must verify.
+        if let Some(tokens) = &req.nego_tokens {
+            let [token] = tokens.as_slice() else {
+                return Err(Error::Invalid("negoTokens count"));
+            };
+            let NegotiationToken::Resp(resp) = decode_negotiation_token(token)? else {
+                return Err(Error::Invalid("SPNEGO reply is not NegTokenResp"));
+            };
+            if !matches!(resp.neg_state, None | Some(NegState::AcceptCompleted))
+                || resp.response_token.is_some()
+            {
+                return Err(Error::Invalid("SPNEGO closing token"));
+            }
+            if let Some(mic) = &resp.mech_list_mic {
+                ctx.verify_mic(mic, &self.mech_list)?;
+            }
+        }
+        let sealed = req
+            .pub_key_auth
+            .as_deref()
+            .ok_or(Error::Invalid("pubKeyAuth missing"))?;
+        let mut got = ctx.unwrap(sealed)?;
+        let expected = if self.negotiated >= 5 {
+            server_binding_hash(&self.nonce, &self.public_key).to_vec()
+        } else {
+            public_key_plus_one(&self.public_key)
+        };
+        let ok = ct_eq(&got, &expected);
+        wipe(&mut got);
+        if !ok {
+            return Err(Error::Invalid("server public key binding"));
+        }
+        let mut creds =
+            TsCredentials::from_password(&TsPasswordCreds::from_credentials(&self.credentials))?
+                .encode()?;
+        let sealed = ctx.wrap(&creds, true, &krb.config.confounders[1]);
+        wipe(&mut creds);
+        let mut next = TsRequest::new(self.negotiated);
+        next.auth_info = Some(sealed?);
+        self.state = CsState::Done;
+        next.encode()
     }
 
     fn on_pub_key_auth(&mut self, req: &TsRequest) -> Result<Vec<u8>, Error> {
