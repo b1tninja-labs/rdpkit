@@ -503,6 +503,28 @@ impl Response {
         Ok(Self::new(u32::from_le_bytes(*h), body.to_vec()))
     }
 
+    /// Decode the shape the MS-RDPEWA section 4 CBOR dumps print: two zero octets, then a complete CBOR
+    /// map or array, read as a successful response whose HRESULT is zero.
+    ///
+    /// This is opt-in and never used by [`Response::decode`] or [`respond`]. Section 2.2.2 says the
+    /// HRESULT is 32 bits; the dumps of 4.4.1.2, 4.4.2.2 and 4.5.2 show 16. The shape is ambiguous
+    /// with a real four-octet HRESULT of `00 00 xx yy` followed by a CBOR body, so a caller should
+    /// try this only after [`Response::decode`] has produced a body that does not parse.
+    ///
+    /// # Errors
+    /// `Invalid` if the input is not `00 00` followed by exactly one CBOR map or array.
+    pub fn decode_dump_shape(input: &[u8]) -> Result<Self, Error> {
+        let rest = input
+            .strip_prefix(&[0, 0])
+            .ok_or(Error::Invalid("not the two-octet dump shape"))?;
+        let major = rest.first().map(|b| b >> 5);
+        if !matches!(major, Some(4 | 5)) {
+            return Err(Error::Invalid("dump shape body is not a CBOR map or array"));
+        }
+        Value::decode(rest)?;
+        Ok(Self::new(0, rest.to_vec()))
+    }
+
     /// Read the body as a 4-byte little-endian value (`API_VERSION`, `IUVPAA`).
     ///
     /// # Errors

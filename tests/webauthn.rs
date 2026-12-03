@@ -221,3 +221,42 @@ fn debug_output_does_not_carry_payload_bytes() {
     let v = format!("{:?}", Value::Bytes(vec![0x5A; 8]));
     assert!(v.contains("8 bytes") && !v.contains("90"));
 }
+
+// The width and byte order of the HRESULT (MS-RDPEWA 2.2.2: "a 32-bit HRESULT"). These tests fail if the
+// encoder flips to two octets or to big-endian, or if the strict decoder starts accepting the dump shape.
+#[test]
+fn hresult_is_four_octets_little_endian_on_encode() {
+    assert_eq!(
+        Response::new(0x8000_4001, vec![]).encode(),
+        [0x01, 0x40, 0x00, 0x80]
+    );
+    assert_eq!(Response::api_version(4).encode(), [0, 0, 0, 0, 4, 0, 0, 0]);
+    assert_eq!(Response::iuvpaa(true).encode(), [0, 0, 0, 0, 1, 0, 0, 0]);
+    assert_eq!(Response::empty().encode().len(), 4);
+    let r = Response::decode(&[0x01, 0x40, 0x00, 0x80, 0xAA]).unwrap();
+    assert_eq!((r.hresult, r.body), (0x8000_4001, vec![0xAA]));
+}
+
+// Dump shape of 4.4.1.2 and 4.5.2: two zero octets then CBOR (derived small bodies, not the dumps).
+#[test]
+fn strict_decode_reads_four_octets_even_for_the_dump_shape() {
+    let dump = hex("0000A16673746174757300");
+    let strict = Response::decode(&dump).unwrap();
+    assert_eq!(strict.hresult, 0x66A1_0000); // 00 00 A1 66 little-endian
+    assert_eq!(strict.body, hex("73746174757300"));
+}
+
+#[test]
+fn dump_shape_decoder_is_lenient_only_when_asked() {
+    let map = hex("0000A16673746174757300");
+    let r = Response::decode_dump_shape(&map).unwrap();
+    assert_eq!(r.hresult, 0);
+    assert_eq!(r.body, hex("A16673746174757300"));
+    let arr = hex("000081A0");
+    assert_eq!(Response::decode_dump_shape(&arr).unwrap().body, hex("81A0"));
+    // A proper four-octet success response is not the dump shape.
+    assert!(Response::decode_dump_shape(&[0, 0, 0, 0, 1, 0, 0, 0]).is_err());
+    assert!(Response::decode_dump_shape(&hex("0000A1")).is_err()); // truncated CBOR
+    assert!(Response::decode_dump_shape(&hex("0000A1A000FF")).is_err()); // trailing
+    assert!(Response::decode_dump_shape(&hex("0100A100")).is_err()); // non-zero prefix
+}

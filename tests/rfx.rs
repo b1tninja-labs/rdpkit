@@ -727,6 +727,27 @@ fn colour_conversion_of_neutral_samples_is_grey_and_clamps() {
     assert_eq!(ycbcr_to_xrgb(0, 0, 32_000), 0xff_0080);
 }
 
+// Property: an all-DC tile (only LL3 non-zero, one value) is a flat plane after the three-level inverse
+// DWT when the value is even, and within one unit of it when odd. The odd step halves towards zero
+// (docs/notes/rfx.md), so an odd constant cannot come back exactly; this pins how far it strays.
+#[test]
+fn all_dc_tile_is_flat_after_three_level_inverse_dwt() {
+    use rdpkit::rfx::{Band, inverse_dwt};
+    let mut worst = 0;
+    for c in -2048i32..=2048 {
+        let mut bands = vec![0i32; TILE_COEFFS];
+        let at = Band::Ll3.offset();
+        bands[at..at + 64].fill(c);
+        let out = inverse_dwt(&bands);
+        let (lo, hi) = (*out.iter().min().unwrap(), *out.iter().max().unwrap());
+        if c % 2 == 0 {
+            assert!(lo == c && hi == c, "even DC {c} came back {lo}..{hi}");
+        }
+        worst = worst.max((hi - c).abs()).max((lo - c).abs());
+    }
+    assert_eq!(worst, 1, "odd constants stray by exactly one unit");
+}
+
 // Spec dumps, 11.5 fixed point unless noted. Generated from the specification pages; every value.
 #[allow(clippy::unreadable_literal)]
 mod dumps {

@@ -54,6 +54,12 @@ Colour conversion, NOT exact. `ycbcr_to_xrgb` applies the Figure 15 matrix (16-b
 
 Built now: `inverse_dwt` (three levels), `inverse_dwt_ll1`, `inverse_dwt_ll2`, `ycbcr_to_xrgb`, `DecodedTile { x, y, pixels: Vec<u32> }` (`0x00RRGGBB`), `decode_tile`, `decode_tileset`. Not built: the 12.4 format, region clipping, frame acknowledgement, capability messages. The older "What is not built" and "Why the DWT and colour stages stopped" sections above are superseded by this one.
 
+## Decision (2026-12-03): is an exact integer colour formula stated?
+
+Re-read `MS-RDPRFX` 3.1.8.1.4, 3.1.8.2.5, 4.2.4.3 and 4.2.4.4 through `openspecs_read`/`openspecs_search`. No: the conversion is Figure 15, a floating-point matrix, and 4.2.4.4 says the 11.5 planes "[are] converted to floating-point representation before using the transform matrix", adding that the matrix "can be appropriately modified to handle fixed-point data" without giving the modification. 4.2.4.3 says RDP 7.1 and 8.0 use 11.5 fixed point "for IDWT and color conversion" and RDP 8.1 uses 12.4, with no rounding rule. The DWT lifting is Figure 6 (and 14), also a figure; the quantisation scale is Figure 8. So there is no stated integer formula to make `ycbcr_to_xrgb` exact from, and it stays documented inexact (3439 of 4096 pixels, one unit in one channel, pinned by `tileset_decode_is_within_one_of_the_spec_pixels`). The `[open]` ROADMAP row and the `#[ignore]` stub `tileset_decodes_to_the_spec_pixels` are not flipped.
+
+Added `all_dc_tile_is_flat_after_three_level_inverse_dwt`: for every LL3 constant from -2048 to 2048 (11.5 units), an even constant gives a perfectly flat 4096-sample plane after the three-level inverse DWT, and an odd constant stays within one unit of itself (the odd lifting step halves towards zero, so an odd constant cannot return exactly; measured worst deviation is 1). This is a property of the fitted rule, not a claim about the specification; mutation check: turning the shared halving into a floor leaves this test green (it only moves odd constants by one in the other direction) and is caught by the dump tests, so the dump tests, not this property, pin the rounding.
+
 ## Spec inconsistencies
 
 - 4.2.3, `TS_RFX_REGION`: the annotation gives `regionFlags` as `0d`; the dump holds `cd`. Bit 0 (`lrf`) is set in both, nothing else is defined; the parser keeps the octet.

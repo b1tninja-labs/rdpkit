@@ -45,6 +45,15 @@ What can be said: in the CBOR dumps read here (4.4.1.2 and 4.5.2; the review cou
 
 Decision: wire behaviour is unchanged. `Response::decode` reads four octets of HRESULT as 2.2.2 says. No `Response::decode_lenient` is offered, because no justified rule exists: a rule that treats a leading `00 00` followed by a CBOR initial byte as a 2-octet HRESULT also fits a genuine 4-octet HRESULT of `00 00 A3 xx` (a failure code when read little-endian), so the two readings cannot be told apart from the bytes alone. The item stays open until a trace from a real peer shows which form it sends.
 
+## Decision (2026-12-03): width, byte order, leniency
+
+Re-read through `openspecs_read` (`MS-RDPEWA` 2.2.2 and 4.4.1.2). 2.2.2: the message is "a 32-bit value followed by bytes", `hresult` is "A 32-bit HRESULT"; little-endian is stated only for the Boolean and the API version. 4.4.1.2 prints `0x0000` then `A36A...` and calls it "the HRESULT and the CBOR map".
+
+- Width: four octets, because the normative text says 32 bits; the three CBOR dumps (4.4.1.2, 4.4.2.2, 4.5.2) show two, and the short dumps 4.1.2 and 4.2.2 (four printed octets for an HRESULT plus a 4-octet body) cannot be right under either reading. Text wins over example.
+- Byte order: little-endian by analogy with the adjacent fields; no dump can show it (every printed HRESULT is zero). Unverified.
+- Encode and `Response::decode` are strict (4 octets, little-endian). `Response::decode_dump_shape` is a separate opt-in: `00 00` followed by exactly one complete CBOR map or array reads as HRESULT 0. It is not used by `respond` or `decode`, because `00 00 xx yy` plus CBOR is also a legal four-octet HRESULT, so a default-lenient decoder could misread a real failure. Use it only after the strict reading fails to parse, against a peer known to send the dump shape.
+- Tests: `hresult_is_four_octets_little_endian_on_encode`, `strict_decode_reads_four_octets_even_for_the_dump_shape`, `dump_shape_decoder_is_lenient_only_when_asked`; they fail if encode changes width or byte order or strict decode starts accepting the dump shape. Bodies are derived, not the dumps.
+
 ## Left out
 
 - CTAP2 and U2F themselves, the inner maps, the HRESULT catalogue, and the dynamic channel framing (the `dvc` module).
