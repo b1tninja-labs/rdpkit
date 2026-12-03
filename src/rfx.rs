@@ -841,20 +841,43 @@ pub fn decode_tile_subbands(tileset: &TileSet<'_>, tile: &Tile<'_>) -> Result<Ti
 // ---------------------------------------------------------------------------
 // Inverse DWT (3.1.8.2.4)
 
+/// Halve towards zero (C integer division by two).
+const fn half_toward_zero(x: i32) -> i32 {
+    x / 2
+}
+
+/// Which rounding the odd-sample halving takes; see `idwt_1d`.
+#[derive(Clone, Copy)]
+enum Pass {
+    /// Row pass: `trunc((a + b) / 2)`.
+    Horizontal,
+    /// Column pass: `trunc(a / 2) + trunc(b / 2)`.
+    Vertical,
+}
+
 /// One inverse 5/3 lifting pass over `n` low and `n` high samples, giving `2 * n` samples.
-fn idwt_1d(low: &[i32], high: &[i32], out: &mut [i32]) {
+///
+/// The even step is Figure 14a exactly (`L[n] - floor((H[n-1] + H[n] + 1) / 2)`, the ends mirrored).
+/// The odd step is Figure 14b, `2 * H[n] + (X[2n] + X[2n+2]) / 2`, but the figure's floor does NOT
+/// reproduce the specification's own dumps: every value of the 4.2.4.3 dumps (`L2`, `H2`, `LL2`,
+/// `L1`, `H1`, `LL1`, `L0`, `H0`, `LL0`) is matched only when the halving truncates towards zero,
+/// and, in the row pass, of the sum, in the column pass of each operand (they differ when the two
+/// even neighbours have opposite signs or both are odd negative). Both rules were found by fitting
+/// the dumps and are pinned by tests; interoperability with an implementation that floors is unverified.
+fn idwt_1d(low: &[i32], high: &[i32], out: &mut [i32], pass: Pass) {
     let n = low.len();
     for k in 0..n {
         let prev = if k == 0 { high[0] } else { high[k - 1] };
         out[2 * k] = low[k] - ((prev + high[k] + 1) >> 1);
     }
     for k in 0..n {
-        let next = if k + 1 < n {
-            out[2 * k + 2]
-        } else {
-            out[2 * k]
+        let a = out[2 * k];
+        let b = if k + 1 < n { out[2 * k + 2] } else { a };
+        let half = match pass {
+            Pass::Horizontal => half_toward_zero(a + b),
+            Pass::Vertical => half_toward_zero(a) + half_toward_zero(b),
         };
-        out[2 * k + 1] = 2 * high[k] + ((out[2 * k] + next) >> 1);
+        out[2 * k + 1] = 2 * high[k] + half;
     }
 }
 
@@ -871,11 +894,13 @@ fn idwt_level(ll: &[i32], hl: &[i32], lh: &[i32], hh: &[i32], n: usize) -> Vec<i
             &ll[r * n..(r + 1) * n],
             &hl[r * n..(r + 1) * n],
             &mut l[r * w..(r + 1) * w],
+            Pass::Horizontal,
         );
         idwt_1d(
             &lh[r * n..(r + 1) * n],
             &hh[r * n..(r + 1) * n],
             &mut h[r * w..(r + 1) * w],
+            Pass::Horizontal,
         );
     }
     let mut out = vec![0i32; w * w];
@@ -887,7 +912,7 @@ fn idwt_level(ll: &[i32], hl: &[i32], lh: &[i32], hh: &[i32], n: usize) -> Vec<i
             lc[r] = l[r * w + c];
             hc[r] = h[r * w + c];
         }
-        idwt_1d(&lc, &hc, &mut oc);
+        idwt_1d(&lc, &hc, &mut oc, Pass::Vertical);
         for r in 0..w {
             out[r * w + c] = oc[r];
         }
@@ -895,24 +920,136 @@ fn idwt_level(ll: &[i32], hl: &[i32], lh: &[i32], hh: &[i32], n: usize) -> Vec<i
     out
 }
 
+fn band_slice(bands: &[i32], b: Band) -> &[i32] {
+    &bands[b.offset()..b.offset() + b.side() * b.side()]
+}
+
+/// The inverse DWT down to `LL2` (16 x 16, row-major) or `LL1` (32 x 32), see [`inverse_dwt`].
+fn inverse_dwt_to(bands: &[i32], levels: usize) -> Vec<i32> {
+    assert_eq!(bands.len(), TILE_COEFFS);
+    let s = |b| band_slice(bands, b);
+    let mut ll = idwt_level(s(Band::Ll3), s(Band::Hl3), s(Band::Lh3), s(Band::Hh3), 8);
+    if levels >= 2 {
+        ll = idwt_level(&ll, s(Band::Hl2), s(Band::Lh2), s(Band::Hh2), 16);
+    }
+    if levels >= 3 {
+        ll = idwt_level(&ll, s(Band::Hl1), s(Band::Lh1), s(Band::Hh1), 32);
+    }
+    ll
+}
+
 /// The level-3 inverse DWT: `LL3`, `HL3`, `LH3` and `HH3` (8 x 8 each, dequantised, in the layout of
 /// [`Band::offset`]) to the 16 x 16 `LL2` of 4.2.4.3.1.7, row-major.
-///
-/// Verified against all 256 values of that dump. The levels above it are NOT built: the same
-/// lifting steps are off by one in some odd-row positions of `LL1` (`docs/notes/rfx.md`).
 ///
 /// # Panics
 ///
 /// When `bands` is not 4096 long.
 #[must_use]
 pub fn inverse_dwt_ll2(bands: &[i32]) -> Vec<i32> {
-    assert_eq!(bands.len(), TILE_COEFFS);
-    let slice = |b: Band| &bands[b.offset()..b.offset() + b.side() * b.side()];
-    idwt_level(
-        slice(Band::Ll3),
-        slice(Band::Hl3),
-        slice(Band::Lh3),
-        slice(Band::Hh3),
-        8,
-    )
+    inverse_dwt_to(bands, 1)
+}
+
+/// The levels 3 and 2 of the inverse DWT: the 32 x 32 `LL1` of 4.2.4.3.2.7, row-major.
+///
+/// # Panics
+///
+/// When `bands` is not 4096 long.
+#[must_use]
+pub fn inverse_dwt_ll1(bands: &[i32]) -> Vec<i32> {
+    inverse_dwt_to(bands, 2)
+}
+
+/// The three-level inverse DWT of one dequantised component (11.5 fixed point, the layout of
+/// [`Band::offset`]) to the 64 x 64 plane, row-major, still level-shifted (4.2.4.3.3.7).
+///
+/// Verified against every value of the 4.2.4.3 dumps of the Y component; see `idwt_1d` for the
+/// rounding the dumps require.
+///
+/// # Panics
+///
+/// When `bands` is not 4096 long.
+#[must_use]
+pub fn inverse_dwt(bands: &[i32]) -> Vec<i32> {
+    inverse_dwt_to(bands, 3)
+}
+
+// ---------------------------------------------------------------------------
+// Colour conversion (3.1.8.2.5) and tiles
+
+/// Fixed-point scale (bits) of the colour matrix constants.
+const COLOR_SHIFT: u32 = 16;
+
+/// Convert one sample from the three reconstructed planes (11.5 fixed point; Y level-shifted down by
+/// 128) to `0x00RRGGBB`.
+///
+/// The matrix is Figure 15: `R = Y + 1.402525 Cr`, `G = Y - 0.343730 Cb - 0.714401 Cr`,
+/// `B = Y + 1.769905 Cb + 0.000013 Cr`, after the Y plane is shifted up by 128; the constants are
+/// held in 16-bit fixed point and the result is rounded to nearest and clamped to 0..=255.
+///
+/// NOT exact against the dump of 4.2.4.4: 3439 of its 4096 pixels match and the rest differ by one
+/// in a single channel (a pixel count and a bound pinned by a test). No integer scale, offset or
+/// rounding of the planes reproduces the dump (fixed-point scales 6 to 20 bits, plane
+/// quantisation, per-term rounding were tried), so the dump was probably made from planes with
+/// more precision than the 11.5 dumps; nothing in the specification says which.
+#[must_use]
+pub fn ycbcr_to_xrgb(y: i32, cb: i32, cr: i32) -> u32 {
+    const R_CR: i64 = 91_916; // 1.402525 * 2^16
+    const G_CB: i64 = 22_527; // 0.343730 * 2^16
+    const G_CR: i64 = 46_819; // 0.714401 * 2^16
+    const B_CB: i64 = 115_992; // 1.769905 * 2^16
+    const B_CR: i64 = 1; // 0.000013 * 2^16
+    let yy = (i64::from(y) + 128 * 32) << COLOR_SHIFT;
+    let (cb, cr) = (i64::from(cb), i64::from(cr));
+    let round = 1i64 << (COLOR_SHIFT + 4);
+    let shift = COLOR_SHIFT + 5;
+    let ch = |v: i64| u32::try_from(((v + round) >> shift).clamp(0, 255)).unwrap_or(0);
+    let r = ch(yy + R_CR * cr);
+    let g = ch(yy - G_CB * cb - G_CR * cr);
+    let b = ch(yy + B_CB * cb + B_CR * cr);
+    (r << 16) | (g << 8) | b
+}
+
+/// A decoded 64 x 64 tile at a pixel position.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedTile {
+    /// Pixel x of the tile's left edge (`xIdx * 64`).
+    pub x: u32,
+    /// Pixel y of the tile's top edge (`yIdx * 64`).
+    pub y: u32,
+    /// 4096 pixels, row-major, each `0x00RRGGBB`.
+    pub pixels: Vec<u32>,
+}
+
+/// Decode one tile: entropy decode, dequantise, inverse DWT of the three components, colour
+/// conversion. Region clipping (3.1.8.2.6) is the caller's.
+///
+/// # Errors
+///
+/// As [`decode_tile_subbands`].
+pub fn decode_tile(tileset: &TileSet<'_>, tile: &Tile<'_>) -> Result<DecodedTile, Error> {
+    let sb = decode_tile_subbands(tileset, tile)?;
+    let y = inverse_dwt(&sb.planes[0]);
+    let cb = inverse_dwt(&sb.planes[1]);
+    let cr = inverse_dwt(&sb.planes[2]);
+    let pixels = (0..TILE_COEFFS)
+        .map(|i| ycbcr_to_xrgb(y[i], cb[i], cr[i]))
+        .collect();
+    Ok(DecodedTile {
+        x: sb.x,
+        y: sb.y,
+        pixels,
+    })
+}
+
+/// Decode every tile of a tileset, in order.
+///
+/// # Errors
+///
+/// As [`decode_tile`].
+pub fn decode_tileset(tileset: &TileSet<'_>) -> Result<Vec<DecodedTile>, Error> {
+    tileset
+        .tiles
+        .iter()
+        .map(|t| decode_tile(tileset, t))
+        .collect()
 }

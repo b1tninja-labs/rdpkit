@@ -42,6 +42,18 @@ Not built: levels 2 and 1, the colour conversion, the tileset-to-pixels function
 
 Read: LL2, HL2, LL1 (first three rows compared), Y, Cb, Cr (all 4096 parsed and compared to the DWT output). Unread/uncompared: LH2, HH2, LH3.., the 12.4 dumps, XRGB beyond viewing.
 
+## Third attempt (2026-12-02): figures found, inverse DWT exact, colour conversion within one
+
+Where the figures are: the `openspecs` tool and `sections.sqlite` still return `[image: caption]` placeholders (the running server was stale or the re-sync did not carry them), but `D:\reference\msos\zips\windows.zip` holds `[MS-RDPRFX].pdf` (v20240423) with the figures as embedded PNGs. Extracted with pypdf (page images of Figures 14, 15, 8; 0-based PDF pages 44, 45, 34) and read by eye; nothing was copied from a third-party implementation. The bit-diagram pages `openspecs/pages/MS-RDPRFX/*.json` carry every dump (with the 11.5 and 12.4 variants as blocks 2 and 4), including the intermediate bands L2, H2, L1, H1, L0, H0 that earlier attempts did not compare.
+
+Facts read from the figures: Figure 14, even `X[2n] = L[n] - floor((H[n-1] + H[n] + 1) / 2)`, odd `X[2n+1] = 2 * H[n] + floor((X[2n] + X[2n+2]) / 2)`; Figure 8, scale value `1 << (quantization_factor - 6)` (the 11.5 left shift by factor minus one already built); Figure 15, `[R G B] = [Y Cb Cr] * [[1.0, 1.0, 1.0], [0.0, -0.343730, 1.769905], [1.402525, -0.714401, 0.000013]]` with Y shifted up by 128.
+
+Result. The lifting with the figure's floor does not reproduce the dumps. Comparing band by band (rows first: `LL3|HL3` to `L2`, `LH3|HH3` to `H2`, then columns to `LL2`, and so on) fixed it: the even step is the figure's floor, exact at every position of every dump; the odd step must halve towards zero, and in a different form in the two directions: in the row pass `trunc((a + b) / 2)`, in the column pass `trunc(a / 2) + trunc(b / 2)` (a, b the two even neighbours). Fitted on 2048 row-pass and 2560 column-pass odd samples of the dumps, zero exceptions; floor, ceiling, truncating the sum in the column pass, and truncating the even step each fail somewhere. With that rule `inverse_dwt` reproduces L2, H2, LL2, L1, H1, LL1, L0, H0 and LL0 (the Y plane), and the Cb and Cr planes (4.2.4.3.5, 4.2.4.3.6), all values, from the tileset bytes of 4.2.4.1 (tests `inverse_dwt_matches_every_value_of_the_spec_y_plane_and_ll1`, `inverse_dwt_matches_every_value_of_the_spec_cb_and_cr_planes`; the column-pass rule was changed to the sum and both fail). This contradicts the figure's floor; whether Windows decoders floor is unverified, so interoperability on real streams is not established, only agreement with the specification's own example.
+
+Colour conversion, NOT exact. `ycbcr_to_xrgb` applies the Figure 15 matrix (16-bit fixed-point constants, round to nearest, clamp). Against the 4096 pixels of 4.2.4.4 it gives 3439 exact pixels; the other 657 differ by one in one channel (all channel differences are 0, +1 or -1, nearly all +1). Searches that did not reach 4096: float matrix with every floor, round or trunc; a constant offset before the floor (the feasible interval is empty, so no constant works); integer constants at scales 2^6 to 2^20 with four offsets; per-term rounding in 11.5 units; the planes first reduced to 0 to 4 fractional bits with three roundings; the 12.4 planes. The same input values give different outputs (a sum of 223.574 rounds up in one pixel, 217.549 rounds down in another), so no function of the three dumped integers reproduces the dump: it was probably produced from planes with sub-11.5 precision. The test `tileset_decode_is_within_one_of_the_spec_pixels` pins the bound and the count 3439; `tileset_decodes_to_the_spec_pixels` stays an `#[ignore]` stub.
+
+Built now: `inverse_dwt` (three levels), `inverse_dwt_ll1`, `inverse_dwt_ll2`, `ycbcr_to_xrgb`, `DecodedTile { x, y, pixels: Vec<u32> }` (`0x00RRGGBB`), `decode_tile`, `decode_tileset`. Not built: the 12.4 format, region clipping, frame acknowledgement, capability messages. The older "What is not built" and "Why the DWT and colour stages stopped" sections above are superseded by this one.
+
 ## Spec inconsistencies
 
 - 4.2.3, `TS_RFX_REGION`: the annotation gives `regionFlags` as `0d`; the dump holds `cd`. Bit 0 (`lrf`) is set in both, nothing else is defined; the parser keeps the octet.
@@ -52,6 +64,8 @@ Read: LL2, HL2, LL1 (first three rows compared), Y, Cb, Cr (all 4096 parsed and 
 - 4.2.4.2: the entropy dump lists the bands in the order HL, LH, HH per level, which is not the order of the fields of `TS_RFX_CODEC_QUANT` (LL3, LH3, HL3, HH3, LH2, HL2, HH2, LH1, HL1, HH1). `Band` follows the dump; `Quant::factor` maps it.
 - 4.2.4.3.1.1: dequantisation is a left shift by the factor minus one (11.5 fixed point); the text says "multiplied by a scale value and rounded" and shows the scale only as a figure. The shift reproduces the LL3 and HL3 dumps.
 
+- Figure 14 (3.1.8.2.4) gives floor for the odd step; the dumps need the truncating forms described under the third attempt.
+- 4.2.4.4: the XRGB dump cannot be reproduced exactly from the 11.5 Y, Cb and Cr dumps with the Figure 15 matrix.
 - 4.2.4.3.2.7: the LL1 dump ends with a stray 33rd row (`00000400 +0 +128 +0 ...`) beyond the 32 x 32 band.
 
 ## Decisions
