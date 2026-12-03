@@ -32,7 +32,7 @@ The list grows with the matrix; the crate documentation in `src/lib.rs` is the m
 `tests/session_lifecycle.rs` for the session over split streams and whole flows, `tests/gcc_blocks.rs`,
 `tests/input_extra.rs` and `tests/kerberos_credssp.rs` for parts of a module that outgrew its file,
 `tests/second_reader.rs` and `tests/second_reader_2.rs` (`docs/notes/second-reader.md`), `tests/roadmap_rows.rs`
-(`docs/notes/roadmap-rows.md`) and `tests/robustness.rs`, a sweep over every public decoder.
+(`docs/notes/roadmap-rows.md`) and `tests/robustness.rs`, a sweep over every public decoder, and `tests/robustness_2.rs`, the same for the stateful modules.
 
 ## The test-only helper crate
 
@@ -82,6 +82,8 @@ notes file is added):
 - `roadmap-ids.md`: how a `ROADMAP.md` row id is derived, and how to retire a stale issue after a row is renamed.
 - `roadmap-rows.md`: the matrix check `tests/roadmap_rows.rs` and the rules it enforces.
 - `robustness.md`: the robustness sweep (`tests/robustness.rs`) over every public decoder and its allocation bounds.
+- `robustness-2.md`: the stateful sweep (`tests/robustness_2.rs`) over the clipboard session, EGFX driver, `CredSSP` server,
+  DVC manager and tunnel, with its knobs.
 - `screen.md`: screen assembly from session events: canvas, pointer store, dirty rectangle and the unsupported count (`screen`).
 - `second-reader.md`: the second independent reading of derived vectors and constants (`tests/second_reader*.rs`).
 - `security.md`: Standard RDP Security: certificates, RSA, RC4, MACs, DES and Triple DES, the FIPS packet path (`security`).
