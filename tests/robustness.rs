@@ -3191,7 +3191,13 @@ mod kfix {
                 }],
                 crealm: REALM.into(),
                 cname: k::PrincipalName::new(k::name_type::PRINCIPAL, &["alice"]),
-                ticket: ticket.clone(),
+                // The cleartext ticket names must equal those in the encrypted part (RFC 4120
+                // 3.3.5): the ticket the reply carries is for the server the part names.
+                ticket: k::Ticket {
+                    realm: body.srealm.clone(),
+                    sname: body.sname.clone(),
+                    ..ticket.clone()
+                },
                 enc_part: k::EncryptedData {
                     etype: enc_key.keytype,
                     kvno: None,
@@ -4553,6 +4559,13 @@ fn session_cases(packets: &[Vec<u8>], f: &mut dyn FnMut(&str, &[u8])) {
 fn sweep_session() {
     install();
     let packets = flow::server_packets();
+    // Reaching Active is the first claim: a drifted fixture would turn the sweep into a test of
+    // the first rejection only.
+    assert_eq!(
+        drive(&packets.concat(), usize::MAX).state,
+        session::State::Active,
+        "the assembled stream no longer reaches Active"
+    );
     let slot = Arc::new(Mutex::new(Slot {
         label: "session".to_string(),
         input: Vec::new(),
@@ -4625,6 +4638,11 @@ fn sweep_session() {
 #[test]
 fn session_security_upgrade_state_is_guarded() {
     let packets = flow::server_packets();
+    assert_eq!(
+        drive(&packets.concat(), usize::MAX).state,
+        session::State::Active,
+        "the assembled stream no longer reaches Active"
+    );
     let mut confirm = packets[0].clone();
     // The negotiation response sits at the end of the Connection Confirm: type 2, flags, length 8,
     // selectedProtocol. Select TLS (1), and ask for it in the request.
@@ -4653,7 +4671,10 @@ fn session_security_upgrade_state_is_guarded() {
     s.feed(&confirm).expect("confirm");
     s.security_upgrade_done().expect("upgrade");
     assert!(s.security_upgrade_done().is_err());
-    s.feed(&packets[1]).expect("connect response");
+    // The response must echo the requested protocols (3.2.5.3.4).
+    s.feed(&flow::connect_response_echoing(Some(3)))
+        .expect("connect response");
+    assert_eq!(s.state(), session::State::AwaitAttachUserConfirm);
 }
 
 // ----- parameters and exact-size cases that random bytes do not reach ------------------------
@@ -5752,8 +5773,8 @@ mod flow {
         Fragmentation, InputPdu as FastInputPdu, OutputPdu, Security, Update, UpdateCode, fragment,
     };
     use rdpkit::gcc::{
-        ClientBlock, ConferenceCreateRequest, ConferenceCreateResponse, ServerBlock,
-        ServerSecurityData,
+        CS_MCS_MSGCHANNEL, ClientBlock, ConferenceCreateRequest, ConferenceCreateResponse,
+        SC_MCS_MSGCHANNEL, ServerBlock, ServerSecurityData, UnknownBlock,
     };
     use rdpkit::info::{
         ClientInfoPdu, InfoPacket, LicenseErrorMessage, LicensePdu, Password, SEC_HEARTBEAT,
@@ -5910,6 +5931,8 @@ mod flow {
     /// MS-RDPEGDI 4.1.10, the Mem3Blt order alone (22 octets).
     const MEM3BLT: &str = "49 0e 3f 8e 01 00 3c 01 1f 01 40 00 0c 00 b8 ff ff 00 3b 1e ff 7f";
     const PASSWORD: &str = "hunter2-not-a-real-secret";
+    /// The MCS message channel the assembled server grants (SC_MCS_MSGCHANNEL, 2.2.1.4.5).
+    const MSG: u16 = 1008;
     const DRDYNVC_CHANNEL: u16 = 1004;
     const PLAIN_CHANNEL: u16 = 1005;
 
@@ -5925,7 +5948,8 @@ mod flow {
         }
     }
 
-    /// The 4.1.3 Connect Initial with the first requested channel renamed `drdynvc`.
+    /// The 4.1.3 Connect Initial with the first requested channel renamed `drdynvc` and a
+    /// `CS_MCS_MSGCHANNEL` block added (2.2.1.3.7: flags, zero).
     fn connect_initial() -> ConnectInitial {
         let ci = ConnectInitial::decode(&initial_dump()).unwrap();
         let mut req = ConferenceCreateRequest::decode(&ci.user_data).unwrap();
@@ -5934,6 +5958,10 @@ mod flow {
                 n.channels[0].name = *b"drdynvc\0";
             }
         }
+        req.blocks.push(ClientBlock::Unknown(UnknownBlock {
+            block_type: CS_MCS_MSGCHANNEL,
+            data: vec![0; 4],
+        }));
         ConnectInitial {
             user_data: req.encode().unwrap(),
             ..ci
@@ -5991,10 +6019,21 @@ mod flow {
         .unwrap()
     }
 
-    fn connect_response() -> Vec<u8> {
+    pub fn connect_response() -> Vec<u8> {
+        connect_response_echoing(None)
+    }
+
+    /// The same response with the SC_CORE `clientRequestedProtocols` echo set (2.2.1.4.2), for a
+    /// request that asked for more than PROTOCOL_RDP.
+    pub fn connect_response_echoing(echo: Option<u32>) -> Vec<u8> {
         let rsp = ConnectResponse::decode(&response_dump()).unwrap();
         let mut gcc = ConferenceCreateResponse::decode(&rsp.user_data).unwrap();
         for b in &mut gcc.blocks {
+            if let ServerBlock::Core(c) = b {
+                if let Some(echo) = echo {
+                    c.client_requested_protocols = Some(echo);
+                }
+            }
             if let ServerBlock::Security(_) = b {
                 *b = ServerBlock::Security(ServerSecurityData {
                     encryption_method: 0,
@@ -6004,6 +6043,10 @@ mod flow {
                 });
             }
         }
+        gcc.blocks.push(ServerBlock::Unknown(UnknownBlock {
+            block_type: SC_MCS_MSGCHANNEL,
+            data: MSG.to_le_bytes().to_vec(),
+        }));
         ConnectResponse {
             user_data: gcc.encode().unwrap(),
             ..rsp
@@ -6107,7 +6150,8 @@ mod flow {
             JOIN_CONF_1007.to_vec(),
             JOIN_CONF_1003.to_vec(),
         ];
-        v.extend([1004, 1005, 1006].map(join_confirm));
+        // The message channel is joined after the I/O channel and before the static channels.
+        v.extend([MSG, 1004, 1005, 1006].map(join_confirm));
         // Licensing: a License Request-like message the caller must handle, then the 4.1.11 alert.
         let request = LicensePdu {
             msg_type: 0x01,
@@ -6159,7 +6203,7 @@ mod flow {
         ));
         v.push(indication(io, &data_pdu(PDUTYPE2_UPDATE, bitmap_update())));
         v.push(indication(
-            io,
+            MSG,
             &security_pdu(
                 SEC_HEARTBEAT,
                 &HeartbeatPdu {
