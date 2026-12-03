@@ -1,0 +1,88 @@
+# Notes: Standard RDP Security (`src/security.rs`, `tests/security.rs`)
+
+Read on 2026-12-02 through `openspecs_read` (MS-RDPBCGR) and `rfc_read` / `rfc_grep` (RFCs). No specification text is held here.
+
+| Source | Status | Facts taken |
+| --- | --- | --- |
+| MS-RDPBCGR 5.3.4, 5.3.4.1 | read | Randoms are 32 octets; the client random is a little-endian integer, `c = r^e mod n`, copied into a zeroed buffer of `bitlen/8 + 8` octets |
+| 5.3.5, 5.3.5.1 | read | Pre-master, master and session key blob via `SaltedHash`, `FinalHash`; Table 1 salts for 40 and 56 bits; which half of the blob is whose key |
+| 5.3.5.2 | read | FIPS: SHA-1 of the last/first 128 bits of the randoms, 168 to 192 bit expansion, odd parity, the HMAC key. Example of the expansion (first five octets) |
+| 5.3.6, 5.3.6.1, 5.3.6.1.1 | read | Level/method table; MAC over the plaintext; salted MAC adds `EncryptionCount` (LE32) |
+| 5.3.6.2 | read | FIPS: fixed 3DES IV, `HMAC(HMACKey, Data + EncryptionCount)`, padding to 8 octets and `padlen` in the header. The padding byte value and the `padlen` of an already-aligned payload are NOT stated |
+| 5.3.7, 5.3.7.1, 5.3.7.2 | read | Update after 4,096 packets from initial and current key; no update under FIPS |
+| 5.3.8 | read | Header present in all packets when encryption is in force; no header otherwise except Client Info and licensing |
+| 2.2.1.4.3, 2.2.1.4.3.1, 2.2.1.4.3.1.1, 2.2.1.4.3.1.1.1 | read | Server Security Data, `dwVersion` (31-bit version, `t` bit), proprietary certificate, `RSA_PUBLIC_KEY` and its MUST-level length relations |
+| 5.3.3.1, 5.3.3.1.1, 5.3.3.1.2, 5.3.3.1.3 | read | The Terminal Services signing key (n, d, e), the 63-octet signing block, verification |
+| 5.3.3.2 (X.509 chains) | not read | Reported as `Unsupported` |
+| 5.3.1, 5.3.2, 5.3.2.1 (levels, negotiation, failures) | not read | The caller passes the negotiated method; levels are not interpreted here |
+| 5.4 (Enhanced RDP Security) | not read | Out of scope: TLS and CredSSP carry their own protection |
+| 4.1.4, 4.1.9, 4.1.10, 4.8, 4.9 | read | See Vectors |
+| RFC 3174 (5, 7.2, 7.3), RFC 2202 (3), RFC 6229 (2) | read | SHA-1 constants and test vectors, HMAC-SHA1 vectors, RC4 vector |
+| DES / Triple DES tables | **not available** | `nist_*` returned errors and no FIPS 46 or SP 800-67 exists under `D:\reference`; nothing was written from memory |
+
+## What is built
+
+RSA public/private raw operation (Montgomery, 32-bit limbs, 512 to 2048-bit moduli), `RsaPublicKey::from_blob`,
+`ProprietaryCertificate::parse` and `verify_signature`, `encrypt_client_random` / `decrypt_client_random`,
+`SecurityExchange` construction, SHA-1, HMAC-SHA1, `derive_session_keys`, `SecurityContext`
+(`protect` / `unprotect`, RC4, plain and salted MAC, key update every 4,096 packets), `derive_fips_keys`,
+`expand_fips_key`, `fips_signature`. MD5 and RC4 are reused from `credssp::crypto`.
+
+## Not built
+
+- Triple DES and the whole FIPS packet path (`SecurityContext::new` returns `Unsupported` for method 0x10). The
+  FIPS key derivation, the expansion and the signature exist because the specification text fixes them.
+- X.509 certificate chains (`CERT_CHAIN_VERSION_2`), signing a certificate (the TS private key is not held; the
+  signing block is built by `certificate_signing_block`).
+- Fast-path framing of encrypted packets (the fast-path module owns the header; the MAC and RC4 here apply
+  unchanged, but the fast-path variant of the header was not read for this work).
+- A random number generator; the caller supplies the client random.
+- Constant-time big-integer arithmetic.
+
+## Vectors
+
+SPEC (the specification's own data):
+
+- 4.1.4: a real proprietary certificate (184 octets) with a real signature. `verify_signature` accepts it with the
+  5.3.3.1.1 key, which exercises RSA, MD5 and the signing-block layout on data nobody here made. Flipping one bit of the
+  modulus, of the signature or of the `t` bit makes it fail.
+- 4.1.9: the Security Exchange dump decodes, its ciphertext has the certificate's `bitlen/8` octets and is a valid
+  residue modulo the certificate's modulus.
+- 4.8 and 4.9: the two key pairs. Their printed output is not in the text, so the expected ciphertext and signature
+  are DERIVED (below); the round trips are real.
+- 5.3.5.2: the first five octets of the 168 to 192 bit expansion example.
+- RFC 3174 (four vectors including one million `a`), RFC 2202 (four HMAC-SHA1 cases), RFC 6229 (RC4, key
+  0x0102030405 at offset 0).
+
+DERIVED: session keys for 128/56/40 bits, the first packet and the 4,097th packet (after the key update), plain and
+salted, for client-to-server traffic with the 4.8 client random and the 4.1.4 server random. Computed by a
+separate Python implementation of the same formulas (`hashlib`, `pow`). It is the same reading of the text, so it
+catches coding errors, not misreadings.
+
+**The 4.1.10 ciphertext cannot be used as a decryption vector.** The specification prints no client random or key
+for it. 4.1.9 gives the client random only encrypted under the key of the 4.1.4 certificate, whose private half is
+not published (it is not the 4.8 key; the moduli differ). Only the header is used (`SEC_INFO_PKT | SEC_ENCRYPT`,
+non-FIPS header decode). Ciphertext XOR the printed plaintext would give a keystream, but nothing here can be compared
+with it without the keys. The session derivation is therefore not checked against any specification-published
+session key: that is the open verification gap.
+
+## Decisions and ambiguities (all UNVERIFIED against a server)
+
+- **MAC key length for 40 and 56 bits.** 5.3.5.1 defines `MACKey40` and `MACKey56` as 8 octets (salt plus the last 5 or
+  7 octets of the first 64 bits); this code uses exactly that, and the MAC hashes the 8-octet key. Whether a peer
+  hashes 16 octets for those methods is not settled by the text read. A mismatch would show only against a real server.
+- **EncryptionCount.** 5.3.6.1.1 calls it cumulative; it is kept as a 32-bit wrapping count that is NOT reset by the
+  4,096-packet key update, and starts at 0 for the first packet (the text's own example: 42 packets done, next uses 42).
+- **When the update happens.** "After 4,096 packets have been sent or received": the key is replaced right after the
+  4,096th packet, so the 4,097th uses the new one. Same for each direction independently.
+- **Salted MAC selection.** The sender's `SEC_SECURE_CHECKSUM` flag decides per packet (5.3.6.1.1 says the flag
+  indicates it); `set_salted_mac` is the sender-side switch that the General Capability Set decides.
+- **Which key is whose.** Client encrypt = third 128 bits through `FinalHash`, client decrypt = second, as written in
+  5.3.5.1; the server is the mirror.
+- **`t` bit of `dwVersion`.** Taken as bit 31: the 4.1.4 dump shows 01 00 00 00 for `CERT_CHAIN_VERSION_1`, so the
+  version occupies the low 31 bits. The bit order of the diagram is not described in the text read.
+- **Public key checks.** `bitlen` must be 512..=2048 and a multiple of 32 (an implementation limit, the text names
+  none); `keylen`, `datalen`, zero padding and exact blob size follow the MUSTs.
+- **Signature blob.** Must be 72 octets with eight trailing zeros (the TS key is 512 bits). A proprietary
+  certificate signed by another key is rejected by `verify_signature`; no policy is applied beyond that.
+- A failed `unprotect` has already advanced the RC4 stream and the counters: the connection is to be dropped.

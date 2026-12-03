@@ -1,1 +1,1097 @@
-//! security: placeholder, filled in by a parallel work item.
+//! Standard RDP Security (MS-RDPBCGR 5.3): the server's proprietary certificate, the RSA
+//! encryption of the client random, the session key derivation, RC4 encryption with the
+//! 4,096-packet key update, and the non-FIPS MAC (plain and salted). See `docs/notes/security.md`
+//! for the sections read, the vectors and what is not built.
+//!
+//! The module is sans-I/O and holds no random number generator: the caller supplies the 32-octet
+//! client random. Nothing here encrypts the Enhanced RDP Security (TLS, `CredSSP`) paths.
+//!
+//! **FIPS (3DES-CBC) is not implemented.** No DES table could be read from a source available to
+//! this crate, and the tables are not written from memory. [`SecurityContext::new`] refuses
+//! [`EncryptionMethod::Fips`] with [`Error::Unsupported`]. The pieces that could be checked
+//! against the specification text are present: [`derive_fips_keys`], [`expand_fips_key`],
+//! [`hmac_sha1`] and [`fips_signature`].
+//!
+//! Key material never appears in `Debug` output or in an [`Error`]; it is overwritten on drop
+//! (best effort: temporaries inside the hash computations are not). The big-integer arithmetic is
+//! **not constant time**: it is meant for the client's public-key operation and for tests, and a
+//! server using [`RsaPrivateKey`] on attacker-chosen input must not rely on it.
+
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt;
+
+use crate::Error;
+use crate::credssp::crypto::{Rc4, md5};
+use crate::info::{HeaderForm, Mac, SEC_ENCRYPT, SEC_SECURE_CHECKSUM, SecurityHeader};
+
+fn wipe(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        *b = 0;
+    }
+    core::hint::black_box(&*buf);
+}
+
+fn cat(parts: &[&[u8]]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(parts.iter().map(|p| p.len()).sum());
+    for p in parts {
+        v.extend_from_slice(p);
+    }
+    v
+}
+
+// ---------------------------------------------------------------------------------------------
+// SHA-1 and HMAC-SHA1 (RFC 3174 section 5 constants and initial state; RFC 2104 HMAC)
+// ---------------------------------------------------------------------------------------------
+
+/// SHA-1. The initial state and round constants are those of RFC 3174 (5 and 7.2).
+#[must_use]
+#[allow(clippy::many_single_char_names, clippy::unreadable_literal)]
+pub fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let mut m = Vec::with_capacity(data.len() + 72);
+    m.extend_from_slice(data);
+    m.push(0x80);
+    while m.len() % 64 != 56 {
+        m.push(0);
+    }
+    m.extend_from_slice(&((data.len() as u64).wrapping_mul(8)).to_be_bytes());
+    for block in m.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for (i, c) in block.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
+        }
+        for t in 16..80 {
+            w[t] = (w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (t, wt) in w.iter().enumerate() {
+            let (f, k) = match t {
+                0..=19 => ((b & c) | (!b & d), 0x5A827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+                _ => (b ^ c ^ d, 0xCA62C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(*wt)
+                .wrapping_add(k);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for (i, v) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    out
+}
+
+/// HMAC with SHA-1 as the hash (RFC 2104).
+#[must_use]
+pub fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
+    let mut k = [0u8; 64];
+    if key.len() > 64 {
+        k[..20].copy_from_slice(&sha1(key));
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(64 + data.len());
+    inner.extend(k.iter().map(|b| b ^ 0x36));
+    inner.extend_from_slice(data);
+    let inner_hash = sha1(&inner);
+    let mut outer = Vec::with_capacity(84);
+    outer.extend(k.iter().map(|b| b ^ 0x5c));
+    outer.extend_from_slice(&inner_hash);
+    wipe(&mut k);
+    sha1(&outer)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Big-integer modular exponentiation (Montgomery, 32-bit limbs)
+// ---------------------------------------------------------------------------------------------
+
+/// Smallest and largest modulus, in octets (512 to 2048 bits).
+const MIN_MODULUS_LEN: usize = 64;
+const MAX_MODULUS_LEN: usize = 256;
+
+fn limbs_from_le(bytes: &[u8], n: usize) -> Vec<u32> {
+    let mut v = vec![0u32; n];
+    for (i, b) in bytes.iter().enumerate() {
+        v[i / 4] |= u32::from(*b) << (8 * (i % 4));
+    }
+    v
+}
+
+fn limbs_to_le(limbs: &[u32], len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(limbs.len() * 4);
+    for l in limbs {
+        out.extend_from_slice(&l.to_le_bytes());
+    }
+    out.resize(len, 0);
+    out
+}
+
+/// `a >= b` for equal-length little-endian limb slices.
+fn limbs_ge(a: &[u32], b: &[u32]) -> bool {
+    for i in (0..a.len()).rev() {
+        if a[i] != b[i] {
+            return a[i] > b[i];
+        }
+    }
+    true
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn limbs_sub_assign(a: &mut [u32], b: &[u32]) {
+    let mut borrow = 0u64;
+    for i in 0..a.len() {
+        let d = u64::from(a[i])
+            .wrapping_sub(u64::from(b[i]))
+            .wrapping_sub(borrow);
+        a[i] = d as u32;
+        borrow = (d >> 63) & 1;
+    }
+}
+
+struct Montgomery {
+    n: Vec<u32>,
+    n0inv: u32,
+    r2: Vec<u32>,
+}
+
+impl Montgomery {
+    /// `n` must be odd and greater than one.
+    fn new(n: Vec<u32>) -> Self {
+        let n0 = n[0];
+        let mut inv = n0;
+        for _ in 0..5 {
+            inv = inv.wrapping_mul(2u32.wrapping_sub(n0.wrapping_mul(inv)));
+        }
+        let n0inv = inv.wrapping_neg();
+        // R^2 mod n by 2 * 32 * s doublings of 1.
+        let s = n.len();
+        let mut x = vec![0u32; s];
+        x[0] = 1;
+        for _ in 0..(64 * s) {
+            let mut carry = 0u32;
+            for l in &mut x {
+                let next = *l >> 31;
+                *l = (*l << 1) | carry;
+                carry = next;
+            }
+            if carry != 0 || limbs_ge(&x, &n) {
+                limbs_sub_assign(&mut x, &n);
+            }
+        }
+        Self { n, n0inv, r2: x }
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::many_single_char_names)]
+    fn mul(&self, a: &[u32], b: &[u32]) -> Vec<u32> {
+        let s = self.n.len();
+        let mut t = vec![0u32; s + 2];
+        for &bi in b {
+            let mut carry = 0u64;
+            for j in 0..s {
+                let v = u64::from(t[j]) + u64::from(a[j]) * u64::from(bi) + carry;
+                t[j] = v as u32;
+                carry = v >> 32;
+            }
+            let v = u64::from(t[s]) + carry;
+            t[s] = v as u32;
+            t[s + 1] = (v >> 32) as u32;
+            let m = t[0].wrapping_mul(self.n0inv);
+            let v = u64::from(t[0]) + u64::from(m) * u64::from(self.n[0]);
+            let mut carry = v >> 32;
+            for j in 1..s {
+                let v = u64::from(t[j]) + u64::from(m) * u64::from(self.n[j]) + carry;
+                t[j - 1] = v as u32;
+                carry = v >> 32;
+            }
+            let v = u64::from(t[s]) + carry;
+            t[s - 1] = v as u32;
+            let v = u64::from(t[s + 1]) + (v >> 32);
+            t[s] = v as u32;
+            t[s + 1] = 0;
+        }
+        let top = t[s];
+        t.truncate(s);
+        if top != 0 || limbs_ge(&t, &self.n) {
+            limbs_sub_assign(&mut t, &self.n);
+        }
+        t
+    }
+
+    /// `base^exp mod n` with `base < n`; `exp` is little-endian.
+    fn pow(&self, base: &[u32], exp: &[u8]) -> Vec<u32> {
+        let s = self.n.len();
+        let mut one = vec![0u32; s];
+        one[0] = 1;
+        let bm = self.mul(base, &self.r2);
+        let mut acc = self.mul(&one, &self.r2);
+        for byte in exp.iter().rev() {
+            for bit in (0..8).rev() {
+                acc = self.mul(&acc, &acc);
+                if (byte >> bit) & 1 == 1 {
+                    acc = self.mul(&acc, &bm);
+                }
+            }
+        }
+        self.mul(&acc, &one)
+    }
+}
+
+/// Raw RSA: `input^exp mod modulus`, all little-endian. The result is `modulus.len()` octets.
+fn mod_pow(modulus: &[u8], exp: &[u8], input: &[u8]) -> Result<Vec<u8>, Error> {
+    if !(MIN_MODULUS_LEN..=MAX_MODULUS_LEN).contains(&modulus.len()) || modulus.len() % 4 != 0 {
+        return Err(Error::Invalid("RSA modulus length"));
+    }
+    if modulus[0] & 1 == 0 || modulus[modulus.len() - 1] == 0 {
+        return Err(Error::Invalid("RSA modulus"));
+    }
+    if input.len() > modulus.len() || exp.len() > modulus.len() || exp.iter().all(|b| *b == 0) {
+        return Err(Error::Invalid("RSA operand"));
+    }
+    let s = modulus.len() / 4;
+    let n = limbs_from_le(modulus, s);
+    let base = limbs_from_le(input, s);
+    if limbs_ge(&base, &n) {
+        return Err(Error::Invalid("RSA operand not below the modulus"));
+    }
+    let r = Montgomery::new(n).pow(&base, exp);
+    Ok(limbs_to_le(&r, modulus.len()))
+}
+
+// ---------------------------------------------------------------------------------------------
+// RSA keys and the Server Proprietary Certificate (2.2.1.4.3.1.1, 2.2.1.4.3.1.1.1, 5.3.3.1)
+// ---------------------------------------------------------------------------------------------
+
+/// `RSA_PUBLIC_KEY::magic`.
+pub const RSA_MAGIC: u32 = 0x3141_5352;
+
+/// An RSA public key (modulus little-endian, exactly `bitlen / 8` octets).
+#[derive(Clone, PartialEq, Eq)]
+pub struct RsaPublicKey {
+    modulus: Vec<u8>,
+    exponent: u32,
+}
+
+impl fmt::Debug for RsaPublicKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "RsaPublicKey({} bits, e={:#x})",
+            self.modulus.len() * 8,
+            self.exponent
+        )
+    }
+}
+
+impl RsaPublicKey {
+    /// Builds a key from a little-endian modulus and the public exponent.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] when the modulus is not 64, 68, ... 256 octets, is even, has a zero
+    /// top octet, or when `exponent` is below 3.
+    pub fn new(modulus_le: &[u8], exponent: u32) -> Result<Self, Error> {
+        if !(MIN_MODULUS_LEN..=MAX_MODULUS_LEN).contains(&modulus_le.len())
+            || modulus_le.len() % 4 != 0
+        {
+            return Err(Error::Invalid("RSA modulus length"));
+        }
+        if modulus_le[0] & 1 == 0 || modulus_le[modulus_le.len() - 1] == 0 {
+            return Err(Error::Invalid("RSA modulus"));
+        }
+        if exponent < 3 {
+            return Err(Error::Invalid("RSA public exponent"));
+        }
+        Ok(Self {
+            modulus: modulus_le.to_vec(),
+            exponent,
+        })
+    }
+
+    /// Parses an `RSA_PUBLIC_KEY` structure (the `PublicKeyBlob`).
+    ///
+    /// # Errors
+    /// [`Error::Truncated`]; [`Error::Invalid`] for a wrong `magic`, a `keylen` other than
+    /// `bitlen / 8 + 8`, a `datalen` other than `bitlen / 8 - 1`, non-zero padding, trailing
+    /// octets or a `bitlen` outside 512 to 2048 or not a multiple of 32.
+    pub fn from_blob(blob: &[u8]) -> Result<Self, Error> {
+        if blob.len() < 20 {
+            return Err(Error::Truncated);
+        }
+        let word = |i: usize| u32::from_le_bytes([blob[i], blob[i + 1], blob[i + 2], blob[i + 3]]);
+        if word(0) != RSA_MAGIC {
+            return Err(Error::Invalid("RSA public key magic"));
+        }
+        let keylen = word(4) as usize;
+        let bitlen = word(8) as usize;
+        let datalen = word(12) as usize;
+        let exponent = word(16);
+        if !(MIN_MODULUS_LEN * 8..=MAX_MODULUS_LEN * 8).contains(&bitlen) || bitlen % 32 != 0 {
+            return Err(Error::Invalid("RSA public key bitlen"));
+        }
+        if keylen != bitlen / 8 + 8 || datalen != bitlen / 8 - 1 {
+            return Err(Error::Invalid("RSA public key lengths"));
+        }
+        let rest = &blob[20..];
+        if rest.len() < keylen {
+            return Err(Error::Truncated);
+        }
+        if rest.len() > keylen {
+            return Err(Error::Invalid("trailing octets after RSA public key"));
+        }
+        let (modulus, pad) = rest.split_at(bitlen / 8);
+        if pad.iter().any(|b| *b != 0) {
+            return Err(Error::Invalid("RSA public key padding"));
+        }
+        Self::new(modulus, exponent)
+    }
+
+    /// The little-endian modulus.
+    #[must_use]
+    pub fn modulus(&self) -> &[u8] {
+        &self.modulus
+    }
+
+    /// The public exponent.
+    #[must_use]
+    pub fn exponent(&self) -> u32 {
+        self.exponent
+    }
+
+    /// The modulus size in bits.
+    #[must_use]
+    pub fn bit_len(&self) -> usize {
+        self.modulus.len() * 8
+    }
+
+    /// Raw RSA, `m^e mod n`, little-endian in and out; the result is `bit_len() / 8` octets.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] when `input` is not smaller than the modulus.
+    pub fn public_op(&self, input_le: &[u8]) -> Result<Vec<u8>, Error> {
+        mod_pow(&self.modulus, &self.exponent.to_le_bytes(), input_le)
+    }
+
+    /// Encrypts the client random (5.3.4.1): the random is a little-endian integer, and the
+    /// ciphertext is copied into a zeroed buffer of `bitlen / 8 + 8` octets.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] when the random is not smaller than the modulus.
+    pub fn encrypt_client_random(&self, random: &[u8; 32]) -> Result<Vec<u8>, Error> {
+        let mut out = self.public_op(random)?;
+        out.resize(self.modulus.len() + 8, 0);
+        Ok(out)
+    }
+
+    /// The Security Exchange PDU (2.2.1.10) carrying the encrypted client random. The 8 octets
+    /// of rear padding are added by [`crate::info::SecurityExchange::encode`].
+    ///
+    /// # Errors
+    /// As [`RsaPublicKey::encrypt_client_random`].
+    pub fn security_exchange(
+        &self,
+        random: &[u8; 32],
+        license_encrypt: bool,
+    ) -> Result<crate::info::SecurityExchange, Error> {
+        let mut c = self.encrypt_client_random(random)?;
+        c.truncate(self.modulus.len());
+        Ok(crate::info::SecurityExchange {
+            license_encrypt,
+            encrypted_client_random: c,
+        })
+    }
+}
+
+/// An RSA private key, for a server or for tests. `Debug` shows only the size.
+pub struct RsaPrivateKey {
+    modulus: Vec<u8>,
+    exponent: Vec<u8>,
+}
+
+impl fmt::Debug for RsaPrivateKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "RsaPrivateKey({} bits, <redacted>)",
+            self.modulus.len() * 8
+        )
+    }
+}
+
+impl Drop for RsaPrivateKey {
+    fn drop(&mut self) {
+        wipe(&mut self.exponent);
+    }
+}
+
+impl RsaPrivateKey {
+    /// Builds a key from a little-endian modulus and private exponent.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] on a modulus [`RsaPublicKey::new`] would refuse or an exponent that is
+    /// zero or longer than the modulus.
+    pub fn new(modulus_le: &[u8], private_exponent_le: &[u8]) -> Result<Self, Error> {
+        RsaPublicKey::new(modulus_le, 3)?;
+        if private_exponent_le.len() > modulus_le.len()
+            || private_exponent_le.iter().all(|b| *b == 0)
+        {
+            return Err(Error::Invalid("RSA private exponent"));
+        }
+        Ok(Self {
+            modulus: modulus_le.to_vec(),
+            exponent: private_exponent_le.to_vec(),
+        })
+    }
+
+    /// Raw RSA, `c^d mod n` (also the signing operation of 5.3.3.1.2), little-endian.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] when `input` is not smaller than the modulus.
+    pub fn private_op(&self, input_le: &[u8]) -> Result<Vec<u8>, Error> {
+        mod_pow(&self.modulus, &self.exponent, input_le)
+    }
+
+    /// Decrypts a Security Exchange buffer (5.3.4.2) of `bitlen / 8 + 8` octets (or the
+    /// `bitlen / 8` octets without the padding) to the 32-octet client random.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] on a wrong length, non-zero padding or a plaintext wider than 32 octets.
+    pub fn decrypt_client_random(&self, buf: &[u8]) -> Result<[u8; 32], Error> {
+        let n = self.modulus.len();
+        let ct = if buf.len() == n + 8 {
+            if buf[n..].iter().any(|b| *b != 0) {
+                return Err(Error::Invalid("Security Exchange padding"));
+            }
+            &buf[..n]
+        } else if buf.len() == n {
+            buf
+        } else {
+            return Err(Error::Invalid("encrypted client random length"));
+        };
+        let mut pt = self.private_op(ct)?;
+        if pt[32..].iter().any(|b| *b != 0) {
+            wipe(&mut pt);
+            return Err(Error::Invalid("client random"));
+        }
+        let mut r = [0u8; 32];
+        r.copy_from_slice(&pt[..32]);
+        wipe(&mut pt);
+        Ok(r)
+    }
+}
+
+/// The modulus of the Terminal Services signing key (5.3.3.1.1), little-endian as listed there.
+const TS_SIGNING_MODULUS: [u8; 64] = [
+    0x3d, 0x3a, 0x5e, 0xbd, 0x72, 0x43, 0x3e, 0xc9, 0x4d, 0xbb, 0xc1, 0x1e, 0x4a, 0xba, 0x5f, 0xcb,
+    0x3e, 0x88, 0x20, 0x87, 0xef, 0xf5, 0xc1, 0xe2, 0xd7, 0xb7, 0x6b, 0x9a, 0xf2, 0x52, 0x45, 0x95,
+    0xce, 0x63, 0x65, 0x6b, 0x58, 0x3a, 0xfe, 0xef, 0x7c, 0xe7, 0xbf, 0xfe, 0x3d, 0xf6, 0x5c, 0x7d,
+    0x6c, 0x5e, 0x06, 0x09, 0x1a, 0xf5, 0x61, 0xbb, 0x20, 0x93, 0x09, 0x5f, 0x05, 0x6d, 0xea, 0x87,
+];
+
+/// The public exponent of the Terminal Services signing key, as the four little-endian octets
+/// 5.3.3.1.1 lists (`5b 7b 88 c0`).
+const TS_SIGNING_EXPONENT: [u8; 4] = [0x5b, 0x7b, 0x88, 0xc0];
+
+/// The Terminal Services public signing key (5.3.3.1.1).
+///
+/// # Panics
+/// Never: the constants are a valid key (a test checks it).
+#[must_use]
+pub fn terminal_services_signing_key() -> RsaPublicKey {
+    RsaPublicKey::new(&TS_SIGNING_MODULUS, u32::from_le_bytes(TS_SIGNING_EXPONENT))
+        .expect("constant key is valid")
+}
+
+/// `CERT_CHAIN_VERSION_1`.
+pub const CERT_CHAIN_VERSION_1: u32 = 1;
+/// `CERT_CHAIN_VERSION_2`.
+pub const CERT_CHAIN_VERSION_2: u32 = 2;
+/// `SIGNATURE_ALG_RSA` and `KEY_EXCHANGE_ALG_RSA`.
+pub const ALG_RSA: u32 = 1;
+/// `BB_RSA_KEY_BLOB`.
+pub const BB_RSA_KEY_BLOB: u16 = 6;
+/// `BB_RSA_SIGNATURE_BLOB`.
+pub const BB_RSA_SIGNATURE_BLOB: u16 = 8;
+
+/// A parsed `PROPRIETARYSERVERCERTIFICATE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProprietaryCertificate {
+    /// The `t` bit of `dwVersion` (bit 31): the certificate was temporarily issued.
+    pub temporary: bool,
+    /// The server's public key.
+    pub public_key: RsaPublicKey,
+    signature: Vec<u8>,
+    signed_part: Vec<u8>,
+}
+
+impl ProprietaryCertificate {
+    /// Parses the `certData` of a `SERVER_CERTIFICATE` (the whole `serverCertificate` field).
+    ///
+    /// # Errors
+    /// [`Error::Unsupported`] for an X.509 chain (`CERT_CHAIN_VERSION_2`); [`Error::Truncated`];
+    /// [`Error::Invalid`] for wrong algorithm identifiers or blob types, a bad key blob, a
+    /// signature blob that is not 72 octets with 8 trailing zeros, or trailing octets.
+    pub fn parse(buf: &[u8]) -> Result<Self, Error> {
+        fn u16_at(b: &[u8], i: usize) -> Result<u16, Error> {
+            b.get(i..i + 2)
+                .map(|x| u16::from_le_bytes([x[0], x[1]]))
+                .ok_or(Error::Truncated)
+        }
+        fn u32_at(b: &[u8], i: usize) -> Result<u32, Error> {
+            b.get(i..i + 4)
+                .map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]))
+                .ok_or(Error::Truncated)
+        }
+        let dw_version = u32_at(buf, 0)?;
+        match dw_version & 0x7fff_ffff {
+            CERT_CHAIN_VERSION_1 => {}
+            CERT_CHAIN_VERSION_2 => return Err(Error::Unsupported("X.509 certificate chain")),
+            _ => return Err(Error::Invalid("certificate version")),
+        }
+        if u32_at(buf, 4)? != ALG_RSA || u32_at(buf, 8)? != ALG_RSA {
+            return Err(Error::Invalid("certificate algorithm identifier"));
+        }
+        if u16_at(buf, 12)? != BB_RSA_KEY_BLOB {
+            return Err(Error::Invalid("public key blob type"));
+        }
+        let key_len = usize::from(u16_at(buf, 14)?);
+        let key_end = 16 + key_len;
+        let blob = buf.get(16..key_end).ok_or(Error::Truncated)?;
+        let public_key = RsaPublicKey::from_blob(blob)?;
+        if u16_at(buf, key_end)? != BB_RSA_SIGNATURE_BLOB {
+            return Err(Error::Invalid("signature blob type"));
+        }
+        let sig_len = usize::from(u16_at(buf, key_end + 2)?);
+        let sig = buf
+            .get(key_end + 4..key_end + 4 + sig_len)
+            .ok_or(Error::Truncated)?;
+        if key_end + 4 + sig_len != buf.len() {
+            return Err(Error::Invalid("trailing octets after certificate"));
+        }
+        if sig.len() != MIN_MODULUS_LEN + 8 || sig[MIN_MODULUS_LEN..].iter().any(|b| *b != 0) {
+            return Err(Error::Invalid("signature blob"));
+        }
+        Ok(Self {
+            temporary: dw_version >> 31 == 1,
+            public_key,
+            signature: sig[..MIN_MODULUS_LEN].to_vec(),
+            signed_part: buf[..key_end].to_vec(),
+        })
+    }
+
+    /// Verifies the signature with the Terminal Services public key (5.3.3.1.3): the signature
+    /// decrypted must hold the MD5 of the first six fields, a zero octet, 45 octets of 0xff and
+    /// a final 0x01, in 63 octets.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] when the signature does not verify.
+    pub fn verify_signature(&self) -> Result<(), Error> {
+        let m = terminal_services_signing_key().public_op(&self.signature)?;
+        let hash = md5(&self.signed_part);
+        let ok = m[..16] == hash
+            && m[16] == 0
+            && m[17..62].iter().all(|b| *b == 0xff)
+            && m[62] == 0x01
+            && m[63] == 0;
+        if ok {
+            Ok(())
+        } else {
+            Err(Error::Invalid("proprietary certificate signature"))
+        }
+    }
+}
+
+/// Builds the 63-octet value 5.3.3.1.2 signs: the MD5 of the first six fields, then the fixed
+/// fill. Signing is `private_op` of the Terminal Services private key, which is not held here.
+#[must_use]
+pub fn certificate_signing_block(signed_part: &[u8]) -> [u8; 63] {
+    let mut b = [0xffu8; 63];
+    b[..16].copy_from_slice(&md5(signed_part));
+    b[16] = 0x00;
+    b[62] = 0x01;
+    b
+}
+
+// ---------------------------------------------------------------------------------------------
+// Encryption methods and session key derivation (2.2.1.4.3, 5.3.5)
+// ---------------------------------------------------------------------------------------------
+
+/// `encryptionMethod` of the Server Security Data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncryptionMethod {
+    /// `ENCRYPTION_METHOD_40BIT` (0x01).
+    Bit40,
+    /// `ENCRYPTION_METHOD_128BIT` (0x02).
+    Bit128,
+    /// `ENCRYPTION_METHOD_56BIT` (0x08).
+    Bit56,
+    /// `ENCRYPTION_METHOD_FIPS` (0x10).
+    Fips,
+}
+
+impl EncryptionMethod {
+    /// Maps the wire value; `None` for 0 (no encryption) and unknown values.
+    #[must_use]
+    pub fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0x01 => Some(Self::Bit40),
+            0x02 => Some(Self::Bit128),
+            0x08 => Some(Self::Bit56),
+            0x10 => Some(Self::Fips),
+            _ => None,
+        }
+    }
+
+    /// The wire value.
+    #[must_use]
+    pub fn to_u32(self) -> u32 {
+        match self {
+            Self::Bit40 => 0x01,
+            Self::Bit128 => 0x02,
+            Self::Bit56 => 0x08,
+            Self::Fips => 0x10,
+        }
+    }
+
+    /// RC4 key length in octets (Table 1 of 5.3.5.1): 8 for 40 and 56 bits, 16 for 128.
+    fn rc4_key_len(self) -> usize {
+        if self == Self::Bit128 { 16 } else { 8 }
+    }
+
+    /// Applies the Table 1 salt to a 128-bit key (`First64Bits` first, then the salt).
+    fn reduce(self, key128: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Bit128 => key128[..16].to_vec(),
+            Self::Bit56 => cat(&[&[0xD1], &key128[1..8]]),
+            _ => cat(&[&[0xD1, 0x26, 0x9E], &key128[3..8]]),
+        }
+    }
+}
+
+/// The three keys of 5.3.5.1 at their initial value. `Debug` is redacted; dropped keys are
+/// overwritten.
+pub struct SessionKeys {
+    mac: Vec<u8>,
+    client_to_server: Vec<u8>,
+    server_to_client: Vec<u8>,
+}
+
+impl fmt::Debug for SessionKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SessionKeys(<redacted>)")
+    }
+}
+
+impl Drop for SessionKeys {
+    fn drop(&mut self) {
+        wipe(&mut self.mac);
+        wipe(&mut self.client_to_server);
+        wipe(&mut self.server_to_client);
+    }
+}
+
+impl SessionKeys {
+    /// The MAC key: 16 octets for 128-bit, 8 for 40 and 56-bit.
+    #[must_use]
+    pub fn mac_key(&self) -> &[u8] {
+        &self.mac
+    }
+
+    /// The initial key of the client-to-server stream (the client's encryption key).
+    #[must_use]
+    pub fn client_to_server_key(&self) -> &[u8] {
+        &self.client_to_server
+    }
+
+    /// The initial key of the server-to-client stream (the server's encryption key).
+    #[must_use]
+    pub fn server_to_client_key(&self) -> &[u8] {
+        &self.server_to_client
+    }
+}
+
+/// `SaltedHash(S, I) = MD5(S + SHA(I + S + ClientRandom + ServerRandom))`.
+fn salted_hash(s: &[u8], i: &[u8], cr: &[u8; 32], sr: &[u8; 32]) -> [u8; 16] {
+    md5(&cat(&[s, &sha1(&cat(&[i, s, cr, sr]))]))
+}
+
+/// Derives the initial session keys (5.3.5.1).
+///
+/// # Errors
+/// [`Error::Unsupported`] for [`EncryptionMethod::Fips`] (use [`derive_fips_keys`]).
+pub fn derive_session_keys(
+    method: EncryptionMethod,
+    client_random: &[u8; 32],
+    server_random: &[u8; 32],
+) -> Result<SessionKeys, Error> {
+    if method == EncryptionMethod::Fips {
+        return Err(Error::Unsupported(
+            "FIPS session keys through derive_session_keys",
+        ));
+    }
+    let (cr, sr) = (client_random, server_random);
+    let mut pre = cat(&[&cr[..24], &sr[..24]]);
+    let mut master = Vec::with_capacity(48);
+    for i in [&[0x41u8][..], &[0x42; 2], &[0x43; 3]] {
+        master.extend_from_slice(&salted_hash(&pre, i, cr, sr));
+    }
+    let mut blob = Vec::with_capacity(48);
+    for i in [&[0x58u8][..], &[0x59; 2], &[0x5A; 3]] {
+        blob.extend_from_slice(&salted_hash(&master, i, cr, sr));
+    }
+    let final_hash = |k: &[u8]| md5(&cat(&[k, cr, sr]));
+    let mut second = final_hash(&blob[16..32]);
+    let mut third = final_hash(&blob[32..48]);
+    let keys = SessionKeys {
+        mac: method.reduce(&blob[..16]),
+        client_to_server: method.reduce(&third),
+        server_to_client: method.reduce(&second),
+    };
+    wipe(&mut pre);
+    wipe(&mut master);
+    wipe(&mut blob);
+    wipe(&mut second);
+    wipe(&mut third);
+    Ok(keys)
+}
+
+// ---------------------------------------------------------------------------------------------
+// MAC (5.3.6.1, 5.3.6.1.1) and the FIPS pieces (5.3.5.2, 5.3.6.2)
+// ---------------------------------------------------------------------------------------------
+
+/// The non-FIPS `MACSignature`: the first 8 octets of
+/// `MD5(MACKey + Pad2 + SHA(MACKey + Pad1 + DataLength + Data [+ EncryptionCount]))`. Pass the
+/// count for the salted form (`SEC_SECURE_CHECKSUM`).
+///
+/// # Errors
+/// [`Error::TooLong`] when `data` does not fit the 32-bit `DataLength`.
+pub fn mac_signature(
+    mac_key: &[u8],
+    data: &[u8],
+    encryption_count: Option<u32>,
+) -> Result<[u8; 8], Error> {
+    let len = u32::try_from(data.len()).map_err(|_| Error::TooLong("data to sign"))?;
+    let count = encryption_count.map(u32::to_le_bytes);
+    let sha = sha1(&cat(&[
+        mac_key,
+        &[0x36; 40],
+        &len.to_le_bytes(),
+        data,
+        count.as_ref().map_or(&[][..], |c| &c[..]),
+    ]));
+    let full = md5(&cat(&[mac_key, &[0x5c; 48], &sha]));
+    let mut out = [0u8; 8];
+    out.copy_from_slice(&full[..8]);
+    Ok(out)
+}
+
+/// The FIPS `MACSignature`: the first 8 octets of `HMAC(HMACKey, Data + EncryptionCount)`
+/// (5.3.6.2), with SHA-1 as the hash.
+#[must_use]
+pub fn fips_signature(hmac_key: &[u8; 20], data: &[u8], encryption_count: u32) -> [u8; 8] {
+    let full = hmac_sha1(hmac_key, &cat(&[data, &encryption_count.to_le_bytes()]));
+    let mut out = [0u8; 8];
+    out.copy_from_slice(&full[..8]);
+    out
+}
+
+/// Expands a 21-octet (168-bit) key to 24 octets (192 bits) by adding a zero bit after every
+/// seventh bit, then forces odd parity in every octet (5.3.5.2).
+#[must_use]
+pub fn expand_fips_key(key168: &[u8; 21]) -> [u8; 24] {
+    let mut bits = [0u8; 168];
+    for (i, b) in key168.iter().enumerate() {
+        let r = b.reverse_bits();
+        for j in 0..8 {
+            bits[i * 8 + j] = (r >> (7 - j)) & 1;
+        }
+    }
+    let mut out = [0u8; 24];
+    for (g, group) in bits.chunks_exact(7).enumerate() {
+        let mut byte = 0u8;
+        for (j, bit) in group.iter().enumerate() {
+            byte |= bit << (7 - j);
+        }
+        // the eighth bit of the group is the inserted zero.
+        let mut v = byte.reverse_bits();
+        if v.count_ones() % 2 == 0 {
+            v ^= 1;
+        }
+        out[g] = v;
+    }
+    out
+}
+
+/// The FIPS keys of 5.3.5.2. `Debug` is redacted.
+pub struct FipsKeys {
+    /// Triple DES key of the client-to-server stream (client encrypt, server decrypt).
+    pub client_to_server: [u8; 24],
+    /// Triple DES key of the server-to-client stream (server encrypt, client decrypt).
+    pub server_to_client: [u8; 24],
+    /// The HMAC-SHA1 key.
+    pub hmac: [u8; 20],
+}
+
+impl fmt::Debug for FipsKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FipsKeys(<redacted>)")
+    }
+}
+
+impl Drop for FipsKeys {
+    fn drop(&mut self) {
+        wipe(&mut self.client_to_server);
+        wipe(&mut self.server_to_client);
+        wipe(&mut self.hmac);
+    }
+}
+
+/// Derives the FIPS keys from the two randoms (5.3.5.2). The 3DES cipher itself is not built.
+#[must_use]
+pub fn derive_fips_keys(client_random: &[u8; 32], server_random: &[u8; 32]) -> FipsKeys {
+    // Client encrypt = server decrypt = SHA(Last128(CR) + Last128(SR)); client decrypt = server
+    // encrypt = SHA(First128(CR) + First128(SR)).
+    let mut last = sha1(&cat(&[&client_random[16..], &server_random[16..]]));
+    let mut first = sha1(&cat(&[&client_random[..16], &server_random[..16]]));
+    let expand = |t: &[u8; 20]| {
+        let mut k = [0u8; 21];
+        k[..20].copy_from_slice(t);
+        k[20] = t[0];
+        expand_fips_key(&k)
+    };
+    let keys = FipsKeys {
+        client_to_server: expand(&last),
+        server_to_client: expand(&first),
+        hmac: sha1(&cat(&[&first, &last])),
+    };
+    wipe(&mut last);
+    wipe(&mut first);
+    keys
+}
+
+// ---------------------------------------------------------------------------------------------
+// The security context (5.3.6.1, 5.3.7.1)
+// ---------------------------------------------------------------------------------------------
+
+/// Packets after which a stream's key is replaced (5.3.7.1).
+pub const KEY_UPDATE_INTERVAL: u32 = 4096;
+
+/// Which end of the connection this context is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// Encrypts with the client-to-server key.
+    Client,
+    /// Encrypts with the server-to-client key.
+    Server,
+}
+
+struct Stream {
+    initial: Vec<u8>,
+    current: Vec<u8>,
+    rc4: Rc4,
+    /// Packets since the last key update.
+    used: u32,
+    /// Cumulative count, the `EncryptionCount` of the salted MAC.
+    total: u32,
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        wipe(&mut self.initial);
+        wipe(&mut self.current);
+    }
+}
+
+impl Stream {
+    fn new(key: &[u8]) -> Self {
+        let rc4 = Rc4::new(key);
+        Self {
+            initial: key.to_vec(),
+            current: key.to_vec(),
+            rc4,
+            used: 0,
+            total: 0,
+        }
+    }
+
+    /// 5.3.7.1: derive the new key from the initial and the current key and restart RC4.
+    fn update(&mut self, method: EncryptionMethod) {
+        let n = method.rc4_key_len();
+        let init = &self.initial[..n];
+        let cur = &self.current[..n];
+        let sha = sha1(&cat(&[init, &[0x36; 40], cur]));
+        let temp = md5(&cat(&[init, &[0x5c; 48], &sha]));
+        let new = if method == EncryptionMethod::Bit128 {
+            Rc4::new(&temp).apply(&temp)
+        } else {
+            let pre = Rc4::new(&temp[..8]).apply(&temp[..8]);
+            method.reduce(&pre)
+        };
+        self.rc4 = Rc4::new(&new);
+        wipe(&mut self.current);
+        self.current = new;
+        self.used = 0;
+    }
+
+    fn advance(&mut self, method: EncryptionMethod) {
+        self.used += 1;
+        self.total = self.total.wrapping_add(1);
+        if self.used >= KEY_UPDATE_INTERVAL {
+            self.update(method);
+        }
+    }
+}
+
+/// An established Standard RDP Security session (non-FIPS). One value per connection and end;
+/// it holds the RC4 states, so packets must be passed in wire order, and a failed
+/// [`SecurityContext::unprotect`] leaves the stream out of step: drop the connection.
+pub struct SecurityContext {
+    method: EncryptionMethod,
+    mac_key: Vec<u8>,
+    send: Stream,
+    recv: Stream,
+    salted: bool,
+}
+
+impl fmt::Debug for SecurityContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecurityContext")
+            .field("method", &self.method)
+            .field("salted_mac", &self.salted)
+            .field("sent", &self.send.total)
+            .field("received", &self.recv.total)
+            .field("keys", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for SecurityContext {
+    fn drop(&mut self) {
+        wipe(&mut self.mac_key);
+    }
+}
+
+impl SecurityContext {
+    /// Derives the keys (5.3.5.1) and starts both RC4 streams.
+    ///
+    /// # Errors
+    /// [`Error::Unsupported`] for [`EncryptionMethod::Fips`] (3DES is not built).
+    pub fn new(
+        role: Role,
+        method: EncryptionMethod,
+        client_random: &[u8; 32],
+        server_random: &[u8; 32],
+    ) -> Result<Self, Error> {
+        if method == EncryptionMethod::Fips {
+            return Err(Error::Unsupported("FIPS (Triple DES) encryption"));
+        }
+        let mut keys = derive_session_keys(method, client_random, server_random)?;
+        let (send, recv) = match role {
+            Role::Client => (
+                core::mem::take(&mut keys.client_to_server),
+                core::mem::take(&mut keys.server_to_client),
+            ),
+            Role::Server => (
+                core::mem::take(&mut keys.server_to_client),
+                core::mem::take(&mut keys.client_to_server),
+            ),
+        };
+        let mac_key = core::mem::take(&mut keys.mac);
+        let (mut send, mut recv) = (send, recv);
+        let ctx = Self {
+            method,
+            mac_key,
+            send: Stream::new(&send),
+            recv: Stream::new(&recv),
+            salted: false,
+        };
+        wipe(&mut send);
+        wipe(&mut recv);
+        Ok(ctx)
+    }
+
+    /// Sets whether [`SecurityContext::protect`] uses the salted MAC and sets
+    /// `SEC_SECURE_CHECKSUM` (the General Capability Set decides; 5.3.6.1.1). Received packets
+    /// follow their own flag.
+    pub fn set_salted_mac(&mut self, salted: bool) {
+        self.salted = salted;
+    }
+
+    /// The encryption method.
+    #[must_use]
+    pub fn method(&self) -> EncryptionMethod {
+        self.method
+    }
+
+    /// Signs and encrypts `payload` and returns the user data: a non-FIPS security header
+    /// (`SEC_ENCRYPT` is added to `flags`, and `SEC_SECURE_CHECKSUM` when the salted MAC is on)
+    /// followed by the ciphertext. The MAC is taken over the plaintext, before encryption.
+    ///
+    /// # Errors
+    /// [`Error::TooLong`] when `payload` does not fit a 32-bit length.
+    pub fn protect(&mut self, flags: u16, payload: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut flags = flags | SEC_ENCRYPT;
+        if self.salted {
+            flags |= SEC_SECURE_CHECKSUM;
+        }
+        let count = (flags & SEC_SECURE_CHECKSUM != 0).then_some(self.send.total);
+        let sig = mac_signature(&self.mac_key, payload, count)?;
+        let cipher = self.send.rc4.apply(payload);
+        self.send.advance(self.method);
+        let header = SecurityHeader {
+            flags,
+            flags_hi: 0,
+            mac: Mac::NonFips(sig),
+        };
+        let mut out = Vec::with_capacity(12 + cipher.len());
+        header.encode_into(&mut out);
+        out.extend_from_slice(&cipher);
+        Ok(out)
+    }
+
+    /// Reads the security header of `data` and, when `SEC_ENCRYPT` is set, decrypts the rest and
+    /// checks the MAC. A packet without `SEC_ENCRYPT` has a Basic header and is returned as is.
+    ///
+    /// # Errors
+    /// [`Error::Truncated`]; [`Error::Invalid`] when the MAC does not match.
+    pub fn unprotect(&mut self, data: &[u8]) -> Result<(SecurityHeader, Vec<u8>), Error> {
+        let flags = data
+            .get(..2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .ok_or(Error::Truncated)?;
+        if flags & SEC_ENCRYPT == 0 {
+            let (h, rest) = SecurityHeader::decode(data, HeaderForm::Basic)?;
+            return Ok((h, rest.to_vec()));
+        }
+        let (header, rest) = SecurityHeader::decode(data, HeaderForm::NonFips)?;
+        let Mac::NonFips(sig) = header.mac else {
+            return Err(Error::Invalid("security header form"));
+        };
+        let plain = self.recv.rc4.apply(rest);
+        let count = (header.flags & SEC_SECURE_CHECKSUM != 0).then_some(self.recv.total);
+        let expect = mac_signature(&self.mac_key, &plain, count)?;
+        self.recv.advance(self.method);
+        let diff = expect
+            .iter()
+            .zip(sig.iter())
+            .fold(0u8, |a, (x, y)| a | (x ^ y));
+        if diff != 0 {
+            return Err(Error::Invalid("MAC signature"));
+        }
+        Ok((header, plain))
+    }
+}
