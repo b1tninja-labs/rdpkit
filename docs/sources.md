@@ -36,6 +36,8 @@ Per-module read and unread tables are in `docs/notes/`: `fastpath.md` (MS-RDPBCG
 8.1.2.4 and 8.3, ISO/IEC 8073 13.2.1, 13.2.3, 13.3.4, 13.7.3). The T.123, T.125 and X.224 text was read with `pdftotext`
 because the running `itu_*` server did not list them.
 
+MS-RDPEGDI drawing orders (`docs/notes/orders.md`): the 22 primary order pages and their 4.1 dumps, the common types, the secondary and alternate-secondary headers and pages, 3.2, and the examples 4.2.1 to 4.2.6, 4.3.1, 4.3.2. Not read: the ROP2, ROP3 and FillMode pages, the compressed colour brush, 4.2.7, 4.3.3 to 4.3.11, 4.4 to 4.6, MS-RDPERP and MS-RDPEDC orders.
+
 ## Not found
 
 - **No official document of the Enhanced Session transport.** The catalogue's Hyper-V entries were listed by the
