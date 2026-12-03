@@ -1,7 +1,7 @@
 # rdpkit: a Remote Desktop Protocol client, built from the specifications
 
 Status: **unsequenced (tier 0, wave 0); a Rust codec crate scaffolded 2026-12-02** at the owner's request, which
-overrides the earlier plan-only rule (`AGENTS.md`). Implemented so far: the X.224 Connection Request and Confirm, MCS Connect-Initial and Response, capability sets and input events (`ROADMAP.md`).
+overrides the earlier plan-only rule (`AGENTS.md`). Implemented so far: the connection sequence PDUs through a sans-I/O `Session`, input, channels, clipboard, WebAuthn and USB messages, CredSSP's NTLM leg and bitmap updates (`ROADMAP.md` says which rows are open and which vectors are hand-built).
 
 ## The idea
 
