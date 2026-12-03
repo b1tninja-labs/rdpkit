@@ -722,6 +722,216 @@ impl MppcDecompressor {
     }
 }
 
+/// The RDP 4.0 / 5.0 bulk compressor, the sender side of [`MppcDecompressor`] (MS-RDPBCGR 3.1.8, 3.1.8.4).
+///
+/// Greedy matching on three-octet hashes of the most recent occurrence; the specification fixes the
+/// code tables, not the match search, so any stream of valid tuples is conforming and this one is
+/// verified only against [`MppcDecompressor`] and against the tuple stream of 3.1.8.2.3.
+///
+/// Every packet is emitted `PACKET_COMPRESSED`, even when it expands (a literal of 0x80 or above takes
+/// nine bits): an uncompressed packet would not enter the receiver's history (see
+/// [`MppcDecompressor::decompress`]) and a sender that disagrees with a peer on that rule would
+/// desynchronise. The caller sizes its output for at most nine bits per input octet.
+#[derive(Debug, Clone)]
+pub struct MppcCompressor {
+    kind: MppcKind,
+    history: Vec<u8>,
+    offset: usize,
+    /// Most recent history position (plus one, 0 is empty) of each three-octet hash.
+    table: Vec<u32>,
+    flush: bool,
+}
+
+const MPPC_HASH_BITS: u32 = 13;
+
+impl MppcCompressor {
+    /// A zero-filled history, offset 0, the state of a fresh [`MppcDecompressor`].
+    #[must_use]
+    pub fn new(kind: MppcKind) -> Self {
+        Self {
+            kind,
+            history: alloc::vec![0; kind.history_size()],
+            offset: 0,
+            table: alloc::vec![0; 1 << MPPC_HASH_BITS],
+            flush: false,
+        }
+    }
+
+    /// Ask for the next packet to carry `PACKET_FLUSHED` and restart with an empty history.
+    pub fn flush(&mut self) {
+        self.flush = true;
+    }
+
+    /// The current `HistoryOffset` (equal to the receiver's after it decodes the packet).
+    #[must_use]
+    pub fn history_offset(&self) -> usize {
+        self.offset
+    }
+
+    fn hash(&self, pos: usize) -> usize {
+        let h = u32::from(self.history[pos])
+            | u32::from(self.history[pos + 1]) << 8
+            | u32::from(self.history[pos + 2]) << 16;
+        (h.wrapping_mul(0x9E37_79B1) >> (32 - MPPC_HASH_BITS)) as usize
+    }
+
+    fn insert(&mut self, pos: usize, end: usize) {
+        if pos + 3 <= end {
+            let h = self.hash(pos);
+            // Positions are below the 64 KiB history, so they fit a u32.
+            self.table[h] = u32::try_from(pos + 1).unwrap_or(0);
+        }
+    }
+
+    /// Compress `data` into `out` and return the compression flags octet to send with it (the type,
+    /// `PACKET_COMPRESSED`, and [`PACKET_AT_FRONT`] / [`PACKET_FLUSHED`] when needed).
+    ///
+    /// A packet that would run past the end of the history restarts at the front with
+    /// [`PACKET_AT_FRONT`] (3.1.8.3).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when `data` is longer than the history, which no packet may be.
+    pub fn compress(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<u8, Error> {
+        let size = self.kind.history_size();
+        if data.len() > size {
+            return Err(Error::Invalid("packet longer than the history"));
+        }
+        let mut flags = self.kind.type_code() | PACKET_COMPRESSED;
+        if self.flush {
+            self.flush = false;
+            self.history.fill(0);
+            self.table.fill(0);
+            self.offset = 0;
+            flags |= PACKET_FLUSHED | PACKET_AT_FRONT;
+        } else if self.offset + data.len() > size {
+            self.offset = 0;
+            flags |= PACKET_AT_FRONT;
+        }
+        let start = self.offset;
+        let end = start + data.len();
+        self.history[start..end].copy_from_slice(data);
+        let max_len = (1usize << (self.kind.max_length_ones() + 2)) - 1;
+        let mut w = BitWriter::default();
+        let mut pos = start;
+        while pos < end {
+            let mut best = 0;
+            let mut dist = 0;
+            if pos + 3 <= end {
+                let cand = self.table[self.hash(pos)] as usize;
+                if cand != 0 && cand - 1 < pos {
+                    let c = cand - 1;
+                    let limit = (end - pos).min(max_len);
+                    let mut n = 0;
+                    while n < limit && self.history[c + n] == self.history[pos + n] {
+                        n += 1;
+                    }
+                    if n >= 3 {
+                        best = n;
+                        dist = pos - c;
+                    }
+                }
+            }
+            if best == 0 {
+                self.insert(pos, end);
+                w.literal(self.history[pos]);
+                pos += 1;
+            } else {
+                w.offset(dist, self.kind == MppcKind::Rdp5);
+                w.length(best);
+                for p in pos..pos + best {
+                    self.insert(p, end);
+                }
+                pos += best;
+            }
+        }
+        self.offset = end;
+        out.extend_from_slice(&w.bytes);
+        Ok(flags)
+    }
+}
+
+/// MSB-first bit writer for the MPPC streams (3.1.8.4.1, 3.1.8.4.2).
+#[derive(Default)]
+struct BitWriter {
+    bytes: Vec<u8>,
+    used: usize,
+}
+
+impl BitWriter {
+    fn bits(&mut self, value: u32, n: u32) {
+        for i in (0..n).rev() {
+            if self.used % 8 == 0 {
+                self.bytes.push(0);
+            }
+            if (value >> i) & 1 == 1 {
+                let last = self.bytes.len() - 1;
+                self.bytes[last] |= 0x80 >> (self.used % 8);
+            }
+            self.used += 1;
+        }
+    }
+
+    fn literal(&mut self, c: u8) {
+        if c < 0x80 {
+            self.bits(u32::from(c), 8);
+        } else {
+            self.bits(0x100 | u32::from(c & 0x7F), 9);
+        }
+    }
+
+    /// The copy-offset classes of 3.1.8.4.1.2.1 (`wide` false) and 3.1.8.4.2.2.1 (`wide` true).
+    fn offset(&mut self, o: usize, wide: bool) {
+        // Distances are below 65,536 (the history), so they fit a u32.
+        let v = u32::try_from(o).unwrap_or(0);
+        match (wide, o) {
+            (false, 0..=63) => {
+                self.bits(0b1111, 4);
+                self.bits(v, 6);
+            }
+            (true, 0..=63) => {
+                self.bits(0b11111, 5);
+                self.bits(v, 6);
+            }
+            (false, 64..=319) => {
+                self.bits(0b1110, 4);
+                self.bits(v - 64, 8);
+            }
+            (true, 64..=319) => {
+                self.bits(0b11110, 5);
+                self.bits(v - 64, 8);
+            }
+            (false, _) => {
+                self.bits(0b110, 3);
+                self.bits(v - 320, 13);
+            }
+            (true, 320..=2367) => {
+                self.bits(0b1110, 4);
+                self.bits(v - 320, 11);
+            }
+            (true, _) => {
+                self.bits(0b110, 3);
+                self.bits(v - 2368, 16);
+            }
+        }
+    }
+
+    /// The length-of-match code: `0` for 3, else `k` ones, a zero and `k + 1` bits on base `2^(k + 1)`.
+    fn length(&mut self, l: usize) {
+        if l == 3 {
+            self.bits(0, 1);
+            return;
+        }
+        let k = usize::BITS - l.leading_zeros() - 2;
+        for _ in 0..k {
+            self.bits(1, 1);
+        }
+        self.bits(0, 1);
+        // Lengths are below 65,536, so they fit a u32.
+        self.bits(u32::try_from(l - (1usize << (k + 1))).unwrap_or(0), k + 1);
+    }
+}
+
 // ---- RDP 6.0 (NCRUSH, MS-RDPEGDI 3.1.8.1) ----
 
 /// Size of the RDP 6.0 history buffer (MS-RDPEGDI 3.1.8.1.1).

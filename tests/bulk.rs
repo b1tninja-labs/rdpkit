@@ -506,8 +506,8 @@ fn rdp4_to_rdp61_bulk_compression_and_egfx_wiring() {
 // by the small encoders below from the tables of 3.1.8.4 (DERIVED).
 
 use rdpkit::bulk::{
-    MppcDecompressor, MppcKind, PACKET_AT_FRONT, PACKET_COMPR_TYPE_RDP6, PACKET_COMPRESSED,
-    PACKET_FLUSHED, RDP6_HISTORY_SIZE, Rdp6BitOrder, Rdp6Decompressor,
+    MppcCompressor, MppcDecompressor, MppcKind, PACKET_AT_FRONT, PACKET_COMPR_TYPE_RDP6,
+    PACKET_COMPRESSED, PACKET_FLUSHED, RDP6_HISTORY_SIZE, Rdp6BitOrder, Rdp6Decompressor,
 };
 
 /// Pack a string of `0` and `1` into octets, most significant bit first, zero padded.
@@ -1264,4 +1264,127 @@ fn rdp61_match_history_offset_near_the_top_of_the_range_is_refused() {
             "{len} {hist}"
         );
     }
+}
+
+// ---- the MPPC compressor ----
+
+#[test]
+fn mppc_compressor_reproduces_the_specification_tuple_stream() {
+    // MS-RDPBCGR 3.1.8.2.3: for.whom.the.bell.tolls,<16,15>.<40,4><19,3>e! . The greedy matcher
+    // finds exactly the specification's tuples, so the bits equal the tables' encoding of that stream.
+    let text = b"for.whom.the.bell.tolls,.the.bell.tolls.for.thee!";
+    let mut s = m_lits(b"for.whom.the.bell.tolls,");
+    s += &m_copy(16, 15, false);
+    s += &m_lit(b'.');
+    s += &m_copy(40, 4, false);
+    s += &m_copy(19, 3, false);
+    s += &m_lits(b"e!");
+    let mut c = MppcCompressor::new(MppcKind::Rdp4);
+    let mut out = Vec::new();
+    let flags = c.compress(text, &mut out).unwrap();
+    assert_eq!(flags, PACKET_COMPRESSED);
+    assert_eq!(out, pack_msb(&s));
+    assert_eq!(c.history_offset(), 49);
+}
+
+#[test]
+fn mppc_compressor_replicating_copy_and_literal_classes() {
+    // 3.1.8.2: Xcd<2,4>YZ is XcdcdcdYZ; the compressor must use the overlapping source.
+    let mut c = MppcCompressor::new(MppcKind::Rdp4);
+    let mut out = Vec::new();
+    c.compress(b"XcdcdcdYZ", &mut out).unwrap();
+    let want = m_lits(b"Xcd") + &m_copy(2, 4, false) + &m_lits(b"YZ");
+    assert_eq!(out, pack_msb(&want));
+    // 3.1.8.4.1.1: 0x56 is 01010110, 0xE7 is 101100111.
+    let mut c = MppcCompressor::new(MppcKind::Rdp5);
+    let mut out = Vec::new();
+    c.compress(&[0x56, 0xE7], &mut out).unwrap();
+    assert_eq!(out, pack_msb("01010110101100111"));
+}
+
+#[test]
+fn mppc_compressor_round_trips_over_many_packets_and_wraps() {
+    for kind in [MppcKind::Rdp4, MppcKind::Rdp5] {
+        let mut c = MppcCompressor::new(kind);
+        let mut d = MppcDecompressor::new(kind);
+        let base = text(3000);
+        let mut fronts = 0;
+        for i in 0..60usize {
+            // Repetitive data with a changing slice, so matches reach into earlier packets.
+            let from = (i * 37) % 500;
+            let mut data = base[from..from + 1000 + i * 13].to_vec();
+            data.extend(std::iter::repeat_n(u8::try_from(i).unwrap(), i % 7 * 50));
+            if i == 30 {
+                c.flush();
+            }
+            let mut out = Vec::new();
+            let flags = c.compress(&data, &mut out).unwrap();
+            fronts += usize::from(flags & PACKET_AT_FRONT != 0);
+            let mut back = Vec::new();
+            d.decompress(flags, &out, &mut back).unwrap();
+            assert_eq!(back, data, "{kind:?} packet {i}");
+            assert_eq!(d.history_offset(), c.history_offset());
+        }
+        assert!(fronts >= 1, "{kind:?}: the history must wrap at least once");
+    }
+}
+
+#[test]
+fn mppc_compressor_uses_far_offset_classes_and_long_lengths() {
+    for (kind, size) in [(MppcKind::Rdp4, 8192usize), (MppcKind::Rdp5, 65536usize)] {
+        let mut c = MppcCompressor::new(kind);
+        let mut d = MppcDecompressor::new(kind);
+        // A block, noise to push distances into the far classes, then the block again and a long run.
+        let block = text(40);
+        let noise = text(if size == 8192 { 2500 } else { 20_000 });
+        let mut data = block.clone();
+        data.extend_from_slice(&noise);
+        data.extend_from_slice(&block);
+        data.extend(std::iter::repeat_n(7u8, 5000));
+        let mut out = Vec::new();
+        let flags = c.compress(&data, &mut out).unwrap();
+        let mut back = Vec::new();
+        d.decompress(flags, &out, &mut back).unwrap();
+        assert_eq!(back, data, "{kind:?}");
+        assert!(out.len() < data.len(), "{kind:?}: the runs must compress");
+    }
+}
+
+#[test]
+fn mppc_compressor_emits_the_table_code_of_each_offset_class() {
+    // A ten-octet block P, a run of one other octet A, P again. The compressor writes P as literals,
+    // one literal A, a copy at distance 1 over the rest of the run, then P as one copy at the distance
+    // d between the two blocks. The expected bits come from the tables of 3.1.8.4.1.2.1 and
+    // 3.1.8.4.2.2.1 (the helpers above), so every class and its base are pinned by the first copy.
+    for (kind, wide, dists) in [
+        (MppcKind::Rdp4, false, vec![63usize, 64, 319, 320, 5000]),
+        (
+            MppcKind::Rdp5,
+            true,
+            vec![63, 64, 319, 320, 2367, 2368, 30_000],
+        ),
+    ] {
+        for d in dists {
+            let block = text(10);
+            let a = block[0] ^ 0x55;
+            let mut data = block.clone();
+            data.extend(std::iter::repeat_n(a, d - 10));
+            data.extend_from_slice(&block);
+            let mut want = m_lits(&block) + &m_lit(a);
+            want += &m_copy(1, d - 11, wide);
+            want += &m_copy(d, 10, wide);
+            let mut c = MppcCompressor::new(kind);
+            let mut out = Vec::new();
+            c.compress(&data, &mut out).unwrap();
+            assert_eq!(out, pack_msb(&want), "{kind:?} distance {d}");
+        }
+    }
+}
+
+#[test]
+fn mppc_compressor_refuses_a_packet_longer_than_the_history() {
+    let mut c = MppcCompressor::new(MppcKind::Rdp4);
+    let mut out = Vec::new();
+    assert!(c.compress(&vec![0u8; 8193], &mut out).is_err());
+    assert!(c.compress(&vec![0u8; 8192], &mut out).is_ok());
 }

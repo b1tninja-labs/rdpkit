@@ -142,3 +142,31 @@ decode, MS-RDPEGDI 3.1.8.1.4.3 and 3.1.8.1.4.4) are embedded PNGs in `[MS-RDPEGD
 ## Review follow-up (2026-12-02, finding H12)
 
 `Rdp61Level1Decompressor::decompress` bounded a match with `hist + len > L1_HISTORY_SIZE`, where `hist` is a 32-bit `MatchHistoryOffset` widened to `usize` and `len` a 16-bit `MatchLength`. On a 32-bit target that sum can wrap past `usize::MAX` and pass the check (in a release build; a debug build panics), so the sum is now `checked_add` and a wrap is the same `Error::Invalid("MatchHistoryOffset")`. The cut-off `lit + gap` index uses `checked_add` too. Honest limit: **the failure cannot be reproduced on this 64-bit host**, where `u32::MAX + 0xFFFF` fits a `usize`, so the test `rdp61_match_history_offset_near_the_top_of_the_range_is_refused` (forged offsets `u32::MAX` and `u32::MAX - 0xFFFE` with lengths 1 and 0xFFFF) passes before and after and pins the refusal, not the wrap; it was not run on a 32-bit target.
+
+## Update 2026-12-03: MPPC compressor, and what the specification still does not pin
+
+Re-read MS-RDPEGDI 3.1.8.1.4, .4.3.x, .4.4.x and the PNGs of Figures 8 and 9 (PDF pages 134 and 137). Nothing new settles
+the three NCRUSH rules, so they stay caller choices or live-peer items:
+
+- **Bit order.** 3.1.8.1.4 says only "most significant bit of each byte in the first position" for multi-byte fields; the
+  pseudo-code's `OutputBits` is "in the appropriate order". Not pinned: `Rdp6BitOrder` stays a mandatory caller parameter.
+- **Copy-offset base.** The encoder (3.1.8.1.4.3.1) looks up `CopyOffset + 1` in the base table and the decoder
+  (3.1.8.1.4.4.1) returns `Base + Bits - 1`, so the two agree and a value of 0 is representable. Whether the history
+  distance is that value or that value plus one is not stated; the distance reading (MS-RDPBCGR 3.1.8.2) is kept and 0 is
+  refused. Live-peer.
+- **OffsetCache.** Figures 8 and 9 re-read: encoder shifts and inserts at the head on a miss, swaps with the head on a hit
+  and codes 289 plus the index; the decoder figure stores a decoded offset and reads index minus 289 and draws no swap.
+  Whether a decoder must mirror the swap is not stated; the swap is applied. Live-peer.
+
+Built: `bulk::MppcCompressor` (RDP 4.0 8K and RDP 5.0 64K). Greedy, one candidate per three-octet hash, minimum match 3,
+`PACKET_AT_FRONT` when the packet would pass the end of the history, `PACKET_FLUSHED` on request, every packet
+`PACKET_COMPRESSED` (an uncompressed packet would not enter the receiver's history in this decoder, and the section is
+ambiguous about it). Evidence: its output for the 3.1.8.2.3 text is bit-identical to that specification's tuple stream
+encoded with the 3.1.8.4.1 tables; exact-bit tests for every offset class (6, 8, 11 and 13 or 16 bits) and the length codes;
+a 60-packet round trip through `MppcDecompressor` with wrap and flush. The tests' encoder of the tables is the test-local
+one from the decoder tests, so table and compressor share the readings of 3.1.8.4 (tables themselves are cited, not
+confirmed against a peer). Mutation check: changing the 64 to 319 offset base by one fails
+`mppc_compressor_emits_the_table_code_of_each_offset_class`.
+
+Not built: an NCRUSH encoder (would only round-trip against our own guess of the three rules), RDP 6.1 level-2 compression
+on the send side. Known limit: one candidate per hash slot, so far matches are lost to slot overwrites; correct, not tight.
