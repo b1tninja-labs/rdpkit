@@ -276,11 +276,15 @@ fn rejects_bad_updates_without_writing() {
     let mut c32 = rect4();
     c32.bpp = 32;
     c32.flags = BITMAP_COMPRESSION;
+    // Compressed 32 bpp is the planar codec now: rect4's uncompressed octets are not a valid
+    // compressed header (cbCompFirstRowSize MUST be 0).
     assert_eq!(
         fb32.apply_bitmap_update(&update(&[c32])),
-        Err(Error::Unsupported("RDP 6.0 bitmap compression"))
+        Err(Error::Invalid("cbCompFirstRowSize"))
     );
-    assert!(Framebuffer::new(4, 4, 8).is_err());
+    // 8 bpp framebuffers exist now; a depth that is not in the spec's list does not.
+    assert!(Framebuffer::new(4, 4, 8).is_ok());
+    assert!(Framebuffer::new(4, 4, 12).is_err());
 
     // RLE streams: unassigned order code, output overrun, short fill, truncated operand.
     let rle = |stream: &[u8]| Rect {
@@ -310,3 +314,456 @@ fn rejects_bad_updates_without_writing() {
 #[test]
 #[ignore = "not implemented: a capture of a real server session; NSCodec, RemoteFX and EGFX codecs"]
 fn recorded_server_session_renders() {}
+
+// ---------------------------------------------------------------------------------------------
+// Added with the planar codec, 8 bpp and the remaining RLE forms. Vectors marked SPEC are the
+// worked examples of MS-RDPEGDI 3.1.9.2.1 to 3.1.9.2.3, taken verbatim. Everything marked DERIVED
+// was worked out by hand from the layouts and the pseudo-code; no specification vector exists for
+// it, and none of it was checked against a real server.
+// ---------------------------------------------------------------------------------------------
+
+use rdpkit::display::{UPDATETYPE_PALETTE, decode_rle_plane};
+
+/// The pixels of a rectangle as the stream orders them: element 0 is the bottom row on screen.
+fn stream_rows(fb: &Framebuffer, left: u16, top: u16, w: u16, h: u16) -> Vec<Vec<u32>> {
+    (0..h)
+        .map(|s| {
+            (0..w)
+                .map(|x| fb.pixel(left + x, top + h - 1 - s).unwrap())
+                .collect()
+        })
+        .collect()
+}
+
+/// A compressed rectangle at (0,0) with the 8-octet header.
+fn compressed(w: u16, h: u16, bpp: u16, stream: &[u8]) -> Rect {
+    Rect {
+        left: 0,
+        top: 0,
+        w,
+        h,
+        bpp,
+        flags: BITMAP_COMPRESSION,
+        data: with_header(stream, w, h, bpp.div_ceil(8)),
+    }
+}
+
+/// The 19 octets of the SPEC 3.1.9.2.3 example: a 6 by 3 plane.
+const SPEC_PLANE_STREAM: [u8; 19] = [
+    0x13, 0xFF, 0x20, 0xFE, 0xFD, 0x60, 0x01, 0x7D, 0xF5, 0xC2, 0x9A, 0x38, 0x60, 0x01, 0x67, 0x8B,
+    0xA3, 0x78, 0xAF,
+];
+const SPEC_PLANE: [[u8; 6]; 3] = [
+    [255, 255, 255, 255, 254, 253],
+    [254, 192, 132, 96, 75, 25],
+    [253, 140, 62, 14, 135, 193],
+];
+
+#[test]
+fn rle_plane_matches_the_spec_examples() {
+    // SPEC 3.1.9.2.3: the encoded 6x3 plane and its decoded values.
+    let (plane, used) = decode_rle_plane(&SPEC_PLANE_STREAM, 6, 3).unwrap();
+    assert_eq!(used, SPEC_PLANE_STREAM.len());
+    assert_eq!(plane, SPEC_PLANE.concat());
+
+    // SPEC 3.1.9.2.2: a hundred A's as 0x1F 0x41 0xF2 0x52 (the 16+47+37 split, with the
+    // nRunLength 2 form carrying a RUN of 32 + cRawBytes).
+    let (plane, used) = decode_rle_plane(&[0x1F, 0x41, 0xF2, 0x52], 100, 1).unwrap();
+    assert_eq!((used, plane), (4, vec![0x41; 100]));
+
+    // DERIVED: the nRunLength 1 form is 16 + cRawBytes with no RAW values, repeating the last
+    // value of the scanline: 4 values of 7, then control 0x01 (RUN 16): 20 in all.
+    let (plane, used) = decode_rle_plane(&[0x13, 0x07, 0x01], 20, 1).unwrap();
+    assert_eq!((used, plane), (3, vec![7; 20]));
+
+    // DERIVED: a later scanline with no RAW value starts from a delta of zero (the spec: "assumed
+    // to be 0"), so it repeats the row above.
+    let (plane, _) = decode_rle_plane(&[0x13, 0x09, 0x04], 4, 2).unwrap();
+    assert_eq!(plane, vec![9; 8]);
+}
+
+#[test]
+fn rle_plane_rejects_malformed_segments() {
+    // A control byte MUST be nonzero (2.2.2.5.1.2).
+    assert_eq!(
+        decode_rle_plane(&[0x00], 4, 1),
+        Err(Error::Invalid("RDP 6.0 RLE zero control byte"))
+    );
+    // RAW 1 plus RUN 3 is four values; the scanline holds two.
+    assert_eq!(
+        decode_rle_plane(&[0x13, 0x05], 2, 1),
+        Err(Error::Invalid("RDP 6.0 RLE segment crosses a scanline"))
+    );
+    // Two RAW values announced, one present.
+    assert_eq!(decode_rle_plane(&[0x20, 0x05], 2, 1), Err(Error::Truncated));
+    // A plane that no stream this short can fill is refused before anything is allocated.
+    assert_eq!(
+        decode_rle_plane(&[0x13, 0x05], 60_000, 60_000),
+        Err(Error::Truncated)
+    );
+}
+
+fn planar(w: u16, h: u16, stream: &[u8]) -> Rect {
+    compressed(w, h, 32, stream)
+}
+
+#[test]
+fn planar_uncompressed_argb_planes() {
+    // DERIVED. Header 0x00: CLL 0 (ARGB), no subsampling, RLE 0, NA 0 (alpha plane present).
+    // 2x2; planes A, R, G, B in stream order, then the pad octet.
+    let s = [
+        0x00, // FormatHeader
+        0xFF, 0xFF, 0x7F, 0x7F, // alpha
+        0x01, 0x02, 0x03, 0x04, // red
+        0x05, 0x06, 0x07, 0x08, // green
+        0x09, 0x0A, 0x0B, 0x0C, // blue
+        0x00, // pad
+    ];
+    let mut fb = Framebuffer::new(2, 2, 32).unwrap();
+    fb.apply_bitmap_update(&update(&[planar(2, 2, &s)]))
+        .unwrap();
+    // The stream is bottom-up, like the other TS_BITMAP_DATA forms (unverified for planar).
+    assert_eq!(
+        stream_rows(&fb, 0, 0, 2, 2),
+        vec![
+            vec![0xFF01_0509, 0xFF02_060A],
+            vec![0x7F03_070B, 0x7F04_080C]
+        ]
+    );
+    // The same octets without the 8-octet header, flagged as such.
+    let mut hdrless = planar(2, 2, &s);
+    hdrless.flags |= NO_BITMAP_COMPRESSION_HDR;
+    hdrless.data = s.to_vec();
+    let mut fb2 = Framebuffer::new(2, 2, 32).unwrap();
+    fb2.apply_bitmap_update(&update(&[hdrless])).unwrap();
+    assert_eq!(fb, fb2);
+}
+
+#[test]
+fn planar_rle_planes_use_the_spec_vector() {
+    // DERIVED around the SPEC 3.1.9.2.3 plane: header 0x30 (CLL 0, RLE 1, NA 1: no alpha plane),
+    // red is the spec's 19-octet plane, green is 0x10 and blue 0x20 everywhere (first row one
+    // RAW value and a RUN of 5, later rows RUN-only deltas of zero).
+    let mut s = vec![0x30];
+    s.extend(SPEC_PLANE_STREAM);
+    s.extend([0x15, 0x10, 0x06, 0x06]);
+    s.extend([0x15, 0x20, 0x06, 0x06]);
+    let mut fb = Framebuffer::new(6, 3, 32).unwrap();
+    fb.apply_bitmap_update(&update(&[planar(6, 3, &s)]))
+        .unwrap();
+    let want: Vec<Vec<u32>> = SPEC_PLANE
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|&r| 0xFF00_1020 | (u32::from(r) << 16))
+                .collect()
+        })
+        .collect();
+    assert_eq!(stream_rows(&fb, 0, 0, 6, 3), want);
+}
+
+#[test]
+fn planar_ayco_cg_color_loss_and_subsampling() {
+    // DERIVED, no spec vector; the rounding of the halves, the R/B swap whenever CLL > 0 and the
+    // bottom-up order are the open points recorded in docs/notes/display.md.
+    //
+    // No subsampling: header 0x02 (CLL 2, alpha present, RLE 0), 2x1.
+    //  A  = FF 80
+    //  Y  = 100 100
+    //  Co = 10, -3   -> << 2 = 40, -12
+    //  Cg = 5, -2    -> << 2 = 20, -8
+    //  p0: R = (200+40-20)/2 = 110, G = (200+20)/2 = 110, B = (200-40-20)/2 = 70
+    //  p1: R = (200-12+8)/2  = 98,  G = (200-8)/2  = 96,  B = (200+12+8)/2  = 110
+    //  then R and B are swapped.
+    let s = [0x02, 0xFF, 0x80, 100, 100, 10, 0xFD, 5, 0xFE, 0x00];
+    let mut fb = Framebuffer::new(2, 1, 32).unwrap();
+    fb.apply_bitmap_update(&update(&[planar(2, 1, &s)]))
+        .unwrap();
+    assert_eq!(fb.pixel(0, 0), Some(0xFF46_6E6E));
+    assert_eq!(fb.pixel(1, 0), Some(0x806E_6062));
+
+    // Subsampling: header 0x29 (CLL 1, CS, NA: no alpha), 3x3. Luma 100 everywhere; Co is a 2x2
+    // plane of stored 2, 4, 6, 8 (<< 1 = 4, 8, 12, 16), Cg a 2x2 plane of zero. Each chroma
+    // sample covers a 2x2 block, the odd edge a 1-wide or 1-high one. R = 100 + Co/2 and
+    // B = 100 - Co/2, G = 100; after the swap R' = 100 - Co/2 and B' = 100 + Co/2.
+    let mut s = vec![0x29];
+    s.extend([100; 9]);
+    s.extend([2, 4, 6, 8]);
+    s.extend([0, 0, 0, 0]);
+    s.push(0x00);
+    let mut fb = Framebuffer::new(3, 3, 32).unwrap();
+    fb.apply_bitmap_update(&update(&[planar(3, 3, &s)]))
+        .unwrap();
+    let px = |co: u32| 0xFF00_6400 | ((100 - co / 2) << 16) | (100 + co / 2);
+    assert_eq!(
+        stream_rows(&fb, 0, 0, 3, 3),
+        vec![
+            vec![px(4), px(4), px(8)],
+            vec![px(4), px(4), px(8)],
+            vec![px(12), px(12), px(16)],
+        ]
+    );
+}
+
+#[test]
+fn planar_rejects_inconsistent_streams() {
+    let fb32 = || Framebuffer::new(2, 1, 32).unwrap();
+    let run = |s: &[u8]| fb32().apply_bitmap_update(&update(&[planar(2, 1, s)]));
+    assert_eq!(
+        run(&[0x28, 0, 0, 0, 0, 0, 0, 0]),
+        Err(Error::Invalid(
+            "planar chroma subsampling without color loss"
+        ))
+    );
+    // NA set, RLE 0: R, G, B (2 octets each) then one pad octet.
+    let ok = [0x20, 1, 2, 3, 4, 5, 6, 0];
+    assert!(run(&ok).is_ok());
+    assert_eq!(run(&ok[..7]), Err(Error::Truncated));
+    assert_eq!(run(&ok[..5]), Err(Error::Truncated));
+    let mut long = ok.to_vec();
+    long.push(0);
+    assert_eq!(
+        run(&long),
+        Err(Error::Invalid("octets after the planar color planes"))
+    );
+    // RLE planes: nothing may follow the last one.
+    let rle = [0x30, 0x20, 1, 2, 0x20, 3, 4, 0x20, 5, 6];
+    assert!(run(&rle).is_ok());
+    let mut long = rle.to_vec();
+    long.push(0);
+    assert_eq!(
+        run(&long),
+        Err(Error::Invalid("octets after the planar color planes"))
+    );
+    assert_eq!(run(&rle[..9]), Err(Error::Truncated));
+    assert_eq!(
+        run(&[0x30, 0x00]),
+        Err(Error::Invalid("RDP 6.0 RLE zero control byte"))
+    );
+    // A bitmap larger than the screen is refused before it is decoded.
+    let big = compressed(40, 40, 32, &[0x30]);
+    let mut small = Framebuffer::new(8, 8, 32).unwrap();
+    let mut u = update(&[big]);
+    // Point the (inclusive) destination inside the 8x8 screen; the bitmap itself stays 40x40.
+    u[8..10].copy_from_slice(&7u16.to_le_bytes());
+    u[10..12].copy_from_slice(&7u16.to_le_bytes());
+    assert_eq!(
+        small.apply_bitmap_update(&u),
+        Err(Error::Invalid(
+            "compressed bitmap larger than the framebuffer"
+        ))
+    );
+}
+
+fn palette_update(entries: impl Fn(u8) -> [u8; 3]) -> Vec<u8> {
+    let mut v = UPDATETYPE_PALETTE.to_le_bytes().to_vec();
+    v.extend([0, 0]); // pad2Octets
+    v.extend(256u32.to_le_bytes());
+    for i in 0..=255u8 {
+        v.extend(entries(i));
+    }
+    v
+}
+
+#[test]
+fn eight_bpp_palette_and_bitmaps() {
+    // DERIVED: no spec vector for a Palette Update or an 8 bpp rectangle.
+    let mut fb = Framebuffer::new(5, 2, 8).unwrap();
+    assert_eq!(fb.palette().len(), 256);
+    assert_eq!(fb.palette()[7], [0, 0, 0]);
+    fb.apply_palette_update(&palette_update(|i| [i, 255 - i, i.wrapping_mul(3)]))
+        .unwrap();
+    assert_eq!(fb.palette()[3], [3, 252, 9]);
+
+    // Uncompressed 8 bpp: three pixels a row, each row padded to four octets, bottom row first.
+    let r = Rect {
+        left: 1,
+        top: 0,
+        w: 3,
+        h: 2,
+        bpp: 8,
+        flags: 0,
+        data: vec![1, 2, 3, 0xEE, 4, 5, 6, 0xEE],
+    };
+    fb.apply_bitmap_update(&update(&[r])).unwrap();
+    assert_eq!(fb.pixel(1, 1), Some(1));
+    assert_eq!(fb.pixel(3, 0), Some(6));
+    assert_eq!(fb.palette_rgb(1, 1), Some([1, 254, 3]));
+    assert_eq!(fb.palette_rgb(3, 0), Some([6, 249, 18]));
+    assert_eq!(fb.palette_rgb(9, 9), None);
+
+    // The palette is global: a new one recolors pixels already drawn.
+    fb.apply_palette_update(&palette_update(|i| [i, i, i]))
+        .unwrap();
+    assert_eq!(fb.palette_rgb(3, 0), Some([6, 6, 6]));
+
+    // Compressed 8 bpp is Interleaved RLE with one-octet pixels; DERIVED: a color image of 3
+    // then white (0xFD, index 0xFF), in a 4x1 bitmap.
+    let c = compressed(4, 1, 8, &[0x83, 0x0A, 0x0B, 0x0C, 0xFD]);
+    let mut fb = Framebuffer::new(4, 1, 8).unwrap();
+    fb.apply_bitmap_update(&update(&[c])).unwrap();
+    assert_eq!(
+        stream_rows(&fb, 0, 0, 4, 1),
+        vec![vec![0x0A, 0x0B, 0x0C, 0xFF]]
+    );
+    // Black is index 0.
+    let c = compressed(2, 1, 8, &[0xFE, 0xFD]);
+    fb.apply_bitmap_update(&update(&[c])).unwrap();
+    assert_eq!(stream_rows(&fb, 0, 0, 2, 1), vec![vec![0x00, 0xFF]]);
+}
+
+#[test]
+fn palette_update_rejects_bad_input_without_changing_anything() {
+    let mut fb = Framebuffer::new(2, 2, 8).unwrap();
+    let before = fb.clone();
+    let good = palette_update(|i| [i, 0, 0]);
+    let mut bad_type = good.clone();
+    bad_type[0] = 1;
+    assert_eq!(
+        fb.apply_palette_update(&bad_type),
+        Err(Error::Invalid("palette update type"))
+    );
+    let mut bad_count = good.clone();
+    bad_count[4] = 255;
+    assert_eq!(
+        fb.apply_palette_update(&bad_count),
+        Err(Error::Invalid("palette numberColors"))
+    );
+    assert_eq!(
+        fb.apply_palette_update(&good[..good.len() - 1]),
+        Err(Error::Truncated)
+    );
+    assert_eq!(fb.apply_palette_update(&good[..3]), Err(Error::Truncated));
+    let mut long = good.clone();
+    long.push(0);
+    assert_eq!(
+        fb.apply_palette_update(&long),
+        Err(Error::Invalid("octets after the palette entries"))
+    );
+    assert_eq!(fb, before);
+    let mut fb16 = Framebuffer::new(2, 2, 16).unwrap();
+    assert!(matches!(
+        fb16.apply_palette_update(&good),
+        Err(Error::Unsupported(_))
+    ));
+    assert_eq!(fb16.palette().len(), 0);
+}
+
+#[test]
+fn rle_extended_regular_forms() {
+    // DERIVED, 8 bpp so a pixel is one octet; the initial foreground is white (0xFF).
+    //
+    // 65x2. Row 0: regular color run with run length 0 and the extension octet 0 (32 pixels of
+    // 7), then a regular foreground run with extension 1 (33 pixels, first line: the foreground
+    // itself). Row 1: a regular background run with extension 0x21 (0x21 + 32 = 65 pixels).
+    let s = [0x60, 0x00, 0x07, 0x20, 0x01, 0x00, 0x21];
+    let mut fb = Framebuffer::new(65, 2, 8).unwrap();
+    fb.apply_bitmap_update(&update(&[compressed(65, 2, 8, &s)]))
+        .unwrap();
+    let mut row0 = vec![7u32; 32];
+    row0.extend([0xFF; 33]);
+    assert_eq!(stream_rows(&fb, 0, 0, 65, 2), vec![row0.clone(), row0]);
+
+    // 11x2. Row 0: a color run of 11 of 0x01. Row 1: a regular foreground/background image with
+    // run length 0 and extension 10 (10 + 1 = 11 pixels): mask 0xFF covers 8 pixels, mask 0x05
+    // the last 3 (bit 0 set, bit 1 clear, bit 2 set). Set bits XOR the foreground (0xFF) into the
+    // pixel above, clear bits copy it.
+    let s = [0x6B, 0x01, 0x40, 0x0A, 0xFF, 0x05];
+    let mut fb = Framebuffer::new(11, 2, 8).unwrap();
+    fb.apply_bitmap_update(&update(&[compressed(11, 2, 8, &s)]))
+        .unwrap();
+    let mut row1 = vec![0xFE; 8];
+    row1.extend([0xFE, 0x01, 0xFE]);
+    assert_eq!(stream_rows(&fb, 0, 0, 11, 2), vec![vec![1; 11], row1]);
+
+    // Lite forms with the extension octet: a lite set-foreground run with extension 0x01
+    // (16 + 1 = 17 pixels of the new foreground, 0x55), and a lite dithered run with extension
+    // 0x00 (16 pairs, 32 pixels) in a 17x1 and a 32x1 bitmap.
+    let mut fb = Framebuffer::new(17, 1, 8).unwrap();
+    fb.apply_bitmap_update(&update(&[compressed(17, 1, 8, &[0xC0, 0x01, 0x55])]))
+        .unwrap();
+    assert_eq!(stream_rows(&fb, 0, 0, 17, 1), vec![vec![0x55; 17]]);
+    let mut fb = Framebuffer::new(32, 1, 8).unwrap();
+    fb.apply_bitmap_update(&update(&[compressed(32, 1, 8, &[0xE0, 0x00, 0x01, 0x02])]))
+        .unwrap();
+    let want: Vec<u32> = (0..32).map(|i| 1 + (i % 2)).collect();
+    assert_eq!(stream_rows(&fb, 0, 0, 32, 1), vec![want]);
+}
+
+#[test]
+fn rle_mega_mega_forms() {
+    // DERIVED, 16 bpp, 4x7: one MEGA_MEGA order per scanline, each with a two-octet run length
+    // of 4 (a MEGA_MEGA length may be small; the spec sets no minimum).
+    let mut s = vec![];
+    // row 0 (first line): MEGA_MEGA color image, 4 pixels.
+    s.extend([0xF4, 4, 0]);
+    s.extend(px16(&[0x0101, 0x0202, 0x0303, 0x0404]));
+    // row 1: MEGA_MEGA set-foreground run, new foreground 0x0F0F: above XOR 0x0F0F.
+    s.extend([0xF6, 4, 0]);
+    s.extend(px16(&[0x0F0F]));
+    // row 2: MEGA_MEGA foreground run, the foreground is still 0x0F0F: back to row 0.
+    s.extend([0xF1, 4, 0]);
+    // row 3: MEGA_MEGA background run (no foreground insertion: the order before was not one).
+    s.extend([0xF0, 4, 0]);
+    // row 4: MEGA_MEGA fg/bg image, 4 pixels, mask 0b0101 (pixels 0 and 2 XOR the foreground).
+    s.extend([0xF2, 4, 0, 0x05]);
+    // row 5: MEGA_MEGA set-foreground fg/bg image, new foreground 0x00FF, mask 0b1010.
+    s.extend([0xF7, 4, 0]);
+    s.extend(px16(&[0x00FF]));
+    s.push(0x0A);
+    // row 6: MEGA_MEGA dithered run of 2 pairs.
+    s.extend([0xF8, 2, 0]);
+    s.extend(px16(&[0x1111, 0x2222]));
+    let mut fb = Framebuffer::new(4, 7, 16).unwrap();
+    fb.apply_bitmap_update(&update(&[compressed(4, 7, 16, &s)]))
+        .unwrap();
+    let row0 = vec![0x0101, 0x0202, 0x0303, 0x0404];
+    assert_eq!(
+        stream_rows(&fb, 0, 0, 4, 7),
+        vec![
+            row0.clone(),
+            vec![0x0E0E, 0x0D0D, 0x0C0C, 0x0B0B],
+            row0.clone(),
+            row0,
+            vec![0x0E0E, 0x0202, 0x0C0C, 0x0404],
+            vec![0x0E0E, 0x02FD, 0x0C0C, 0x04FB],
+            vec![0x1111, 0x2222, 0x1111, 0x2222],
+        ]
+    );
+}
+
+#[test]
+fn rle_special_order_2_at_24_bpp_and_15_bpp() {
+    // DERIVED, 24 bpp, 8x2. Row 0: a regular color image of 2 pixels (0x010203, 0x040506) and a
+    // regular color run of 6 of 0xAABBCC; pixels are three little-endian octets. Row 1: special
+    // order 2 (0xFA), mask 0x05: pixels 0 and 2 are the pixel above XOR white (0xFFFFFF), the
+    // rest copy it.
+    let mut s = vec![0x82, 0x03, 0x02, 0x01, 0x06, 0x05, 0x04];
+    s.extend([0x66, 0xCC, 0xBB, 0xAA]);
+    s.push(0xFA);
+    let mut fb = Framebuffer::new(8, 2, 24).unwrap();
+    fb.apply_bitmap_update(&update(&[compressed(8, 2, 24, &s)]))
+        .unwrap();
+    let mut row0 = vec![0x01_0203, 0x04_0506];
+    row0.extend([0xAA_BBCC; 6]);
+    let row1 = vec![
+        0xFE_FDFC, 0x04_0506, 0x55_4433, 0xAA_BBCC, 0xAA_BBCC, 0xAA_BBCC, 0xAA_BBCC, 0xAA_BBCC,
+    ];
+    assert_eq!(stream_rows(&fb, 0, 0, 8, 2), vec![row0, row1]);
+
+    // DERIVED, 15 bpp, 4x2: white is 0x7FFF at this depth. Row 0: white, black, a color run of 2
+    // of 0x1234. Row 1: a regular foreground run of 4: above XOR 0x7FFF.
+    let mut s = vec![0xFD, 0xFE, 0x62];
+    s.extend(px16(&[0x1234]));
+    s.push(0x24);
+    let mut fb = Framebuffer::new(4, 2, 15).unwrap();
+    fb.apply_bitmap_update(&update(&[compressed(4, 2, 15, &s)]))
+        .unwrap();
+    assert_eq!(
+        stream_rows(&fb, 0, 0, 4, 2),
+        vec![
+            vec![0x7FFF, 0x0000, 0x1234, 0x1234],
+            vec![0x0000, 0x7FFF, 0x6DCB, 0x6DCB],
+        ]
+    );
+}
