@@ -1,22 +1,25 @@
 //! MCS Connect-Initial and Connect-Response, as RDP carries them in its Basic Settings Exchange.
 //!
-//! Layouts: ITU-T T.125 clause 7 (ASN.1 of `Connect-Initial`, `Connect-Response`,
-//! `DomainParameters`, `Result`), BER per ITU-T X.690 clause 8 (definite lengths), and the RDP
+//! Layouts: ITU-T T.125 (02/1998) clause 7 (ASN.1 of `Connect-Initial`, `Connect-Response`,
+//! `DomainParameters`, `Result`) and clauses 11.1 and 11.2, BER per ITU-T X.690 clause 8 (definite
+//! lengths; T.125 clause 9 selects BER for the connect MCSPDUs in every protocol version), and the RDP
 //! framing in MS-RDPBCGR 2.2.1.3 and 2.2.1.4 (TPKT header, 3-octet X.224 Data TPDU, then the BER
 //! PDU). The `userData` octets (the GCC Conference Create Request / Response) are opaque here.
 //!
-//! The annotated dump in MS-RDPBCGR 4.1.3 encodes `65535` as `02 02 ff ff`, which X.690 8.3
-//! would read as negative; the dump in 4.1.4 pads it (`02 03 00 ff f8`). The decoder therefore
-//! reads every INTEGER as an unsigned magnitude, and the encoder always writes the X.690 form.
-//! See `docs/notes/mcs.md`.
+//! The annotated dump in MS-RDPBCGR 4.1.3 encodes `65535` as `02 02 ff ff`. Every T.125
+//! `DomainParameters` field is `INTEGER (0..MAX)`, and X.690 8.3.2 and 8.3.3 make `ff ff` the
+//! two's-complement value -1, which is outside that range: the dump is not canonical BER. The
+//! dump in 4.1.4 pads it correctly (`02 03 00 ff f8`). The decoder accepts the unsigned reading
+//! for interoperability and still rejects a redundant leading zero; the encoder always writes
+//! the X.690 form (`02 03 00 ff ff`). See `docs/notes/mcs.md`.
 
 use alloc::vec::Vec;
 
 use crate::Error;
-use crate::x224::{TPKT_HEADER_LEN, decode_tpkt_header, encode_tpkt_header};
+use crate::x224::{DATA_TPDU_HEADER, TPKT_HEADER_LEN, decode_tpkt_header, encode_tpkt_header};
 
-/// X.224 Data TPDU header: length indicator 2, code 0xF0, EOT (MS-RDPBCGR 4.1.3 dump).
-const X224_DATA: [u8; 3] = [0x02, 0xF0, 0x80];
+/// X.224 class 0 Data TPDU header with EOT set (X.224 13.7.3; MS-RDPBCGR 4.1.3 dump).
+const X224_DATA: [u8; 3] = DATA_TPDU_HEADER;
 /// BER identifier of `[APPLICATION 101]`, constructed, high-tag-number form.
 const TAG_CONNECT_INITIAL: [u8; 2] = [0x7F, 0x65];
 /// BER identifier of `[APPLICATION 102]`, constructed, high-tag-number form.

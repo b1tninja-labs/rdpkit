@@ -162,3 +162,160 @@ fn correlation_info_round_trips_and_must_match_its_flag() {
         Err(Error::Invalid(_))
     ));
 }
+
+// The tests below were added after re-reading T.123 (01/2007) clause 8 and X.224 (11/1995)
+// clause 13 against the pinned PDFs; ISO/IEC 8073:1997 carries the same text.
+
+#[test]
+fn tpkt_header_follows_t123_clause_8() {
+    use rdpkit::x224::{decode_tpkt_header, encode_tpkt_header};
+    // Octet 1 is 0000 0011, octet 2 reserved, octets 3 and 4 the whole-packet length.
+    assert_eq!(encode_tpkt_header(3).unwrap(), [3, 0, 0, 7]);
+    // Minimum TPKT length 7 (a TPDU of at least 3 octets), maximum 65535 (TPDU of 65531).
+    assert_eq!(decode_tpkt_header(&[3, 0, 0, 7]), Ok(7));
+    assert_eq!(
+        decode_tpkt_header(&[3, 0, 0, 6]),
+        Err(Error::Invalid("TPKT length"))
+    );
+    assert_eq!(encode_tpkt_header(65531).unwrap(), [3, 0, 0xff, 0xff]);
+    assert_eq!(encode_tpkt_header(65532), Err(Error::TooLong("TPKT")));
+    assert_eq!(decode_tpkt_header(&[3, 0, 0xff, 0xff]), Ok(65535));
+    assert_eq!(
+        decode_tpkt_header(&[2, 0, 0, 7]),
+        Err(Error::Invalid("TPKT version"))
+    );
+}
+
+#[test]
+fn data_tpdu_header_bytes_follow_x224_13_7() {
+    // 13.7.3: code 1111 000y (ROA 0 when not negotiated), EOT = bit 8 of octet 3, TPDU-NR =
+    // bits 7 to 1 of octet 3 (zero in class 0); 13.2.1: LI = 2.
+    let h = rdpkit::x224::DATA_TPDU_HEADER;
+    assert_eq!(h, [0x02, 0xf0, 0x80]);
+    assert_eq!(h[0], 2);
+    assert_eq!(h[1] & 0xf0, 0xf0);
+    assert_eq!(h[1] & 0x0f, 0);
+    assert_eq!(h[2] >> 7, 1);
+    assert_eq!(h[2] & 0x7f, 0);
+}
+
+#[test]
+fn cr_fixed_part_follows_x224_13_3_3() {
+    let req = ConnectionRequest {
+        src_ref: 0x1234,
+        routing: vec![],
+        neg_req: None,
+        correlation_id: None,
+    };
+    // LI 6, CR 1110 + CDT 0000, DST-REF 0, SRC-REF, class 0 with options 0000.
+    assert_eq!(
+        req.encode().unwrap(),
+        [3, 0, 0, 11, 6, 0xe0, 0, 0, 0x12, 0x34, 0]
+    );
+}
+
+#[test]
+fn cr_may_not_exceed_128_octets_x224_13_3() {
+    // The limit counts the LI octet: 7 fixed octets plus 121 of variable part is 128.
+    let mut routing = vec![b'x'; 119];
+    routing.extend_from_slice(b"\r\n");
+    let at_limit = ConnectionRequest {
+        src_ref: 0,
+        routing,
+        neg_req: None,
+        correlation_id: None,
+    };
+    let bytes = at_limit.encode().unwrap();
+    assert_eq!(bytes.len() - 4, 128);
+    assert_eq!(ConnectionRequest::decode(&bytes).unwrap(), at_limit);
+    let mut over = at_limit.clone();
+    over.routing.insert(0, b'x');
+    assert_eq!(over.encode(), Err(Error::TooLong("CR TPDU")));
+}
+
+#[test]
+fn length_indicator_maximum_is_254_x224_13_2_1() {
+    // 13.2.1: LI at most 254, 255 reserved. A CC has no 128-octet cap, so 248 variable octets
+    // (LI 254) encode and 249 do not.
+    let cc = |n: usize| ConnectionConfirm {
+        dst_ref: 0,
+        src_ref: 0,
+        variable: vec![0; n],
+    };
+    let bytes = cc(248).encode().unwrap();
+    assert_eq!(bytes[4], 254);
+    assert_eq!(ConnectionConfirm::decode(&bytes).unwrap(), cc(248));
+    assert_eq!(cc(249).encode(), Err(Error::TooLong("CC TPDU")));
+    let mut reserved = bytes.clone();
+    reserved[4] = 255;
+    assert_eq!(
+        ConnectionConfirm::decode(&reserved),
+        Err(Error::Invalid("length indicator"))
+    );
+}
+
+#[test]
+fn cc_code_and_class_follow_x224_13_4_3() {
+    let cc = ConnectionConfirm::with_neg_data(
+        0x0102,
+        0x0304,
+        NegData::Response {
+            flags: 0,
+            selected_protocol: 0,
+        },
+    );
+    let mut bytes = cc.encode().unwrap();
+    // LI 14, CC 1101 + CDT 0000, DST-REF, SRC-REF, class 0.
+    assert_eq!(&bytes[4..11], [14, 0xd0, 1, 2, 3, 4, 0]);
+    // A class other than 0 is not something this codec speaks.
+    bytes[10] = 0x20;
+    assert_eq!(
+        ConnectionConfirm::decode(&bytes),
+        Err(Error::Unsupported("transport class other than 0"))
+    );
+}
+
+#[test]
+fn rdp_variable_part_is_not_an_x224_parameter_list() {
+    // X.224 13.2.3 reads the variable part as code, length, value; "no parameter code uses bits
+    // 8 and 7 with the value 00". RDP_NEG_REQ opens with type 0x01, which does. The crate
+    // follows MS-RDPBCGR, so an X.224 TPDU size parameter (13.3.4 b: code 1100 0000, length 1,
+    // value 0000 1011 for 2048 octets), which a CR receiver should ignore, is rejected here.
+    let neg = ConnectionRequest {
+        src_ref: 0,
+        routing: vec![],
+        neg_req: Some(NegReq {
+            flags: 0,
+            requested_protocols: 0,
+        }),
+        correlation_id: None,
+    };
+    assert_eq!(neg.encode().unwrap()[11] >> 6, 0b00);
+    let mut tpdu_size = neg.encode().unwrap();
+    tpdu_size.truncate(11);
+    tpdu_size.extend_from_slice(&[0xc0, 0x01, 0x0b]);
+    tpdu_size[3] = 14;
+    tpdu_size[4] = 9;
+    assert_eq!(
+        ConnectionRequest::decode(&tpdu_size),
+        Err(Error::Invalid("variable part"))
+    );
+}
+
+#[test]
+fn user_data_is_not_permitted_in_class_0_x224_13_3_5() {
+    let mut bytes = ConnectionRequest {
+        src_ref: 0,
+        routing: vec![],
+        neg_req: None,
+        correlation_id: None,
+    }
+    .encode()
+    .unwrap();
+    bytes.push(0x55);
+    bytes[3] += 1;
+    assert_eq!(
+        ConnectionRequest::decode(&bytes),
+        Err(Error::Unsupported("user data"))
+    );
+}

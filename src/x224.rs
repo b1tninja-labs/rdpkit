@@ -1,7 +1,10 @@
 //! TPKT framing and the X.224 class 0 Connection Request / Confirm TPDUs, as RDP uses them.
 //!
-//! Layouts: ITU-T T.123 clause 8 (TPKT), ITU-T X.224 clauses 13.2.1, 13.3 and 13.4 (fixed part),
-//! MS-RDPBCGR 2.2.1.1, 2.2.1.1.1, 2.2.1.1.2 (cookie, `RDP_NEG_REQ`, correlation info) and
+//! Layouts: ITU-T T.123 (01/2007) clause 8 (TPKT), ITU-T X.224 (11/1995) clauses 13.2.1 (length
+//! indicator), 13.2.2 (fixed part), 13.3 and 13.4 (CR and CC) and 13.7 (DT), re-read against the
+//! pinned PDFs on 2026-12-02 and cross-checked against ISO/IEC 8073:1997. See
+//! `docs/notes/x224.md`. The RDP variable part is not the X.224 13.2.3 parameter list: see
+//! [`ConnectionRequest`]. MS-RDPBCGR 2.2.1.1, 2.2.1.1.1, 2.2.1.1.2 (cookie, `RDP_NEG_REQ`, correlation info) and
 //! 2.2.1.2.1, 2.2.1.2.2 (`RDP_NEG_RSP`, `RDP_NEG_FAILURE`). See `docs/sources.md`.
 
 use alloc::vec::Vec;
@@ -11,6 +14,10 @@ use crate::Error;
 /// Octets in a TPKT header.
 pub const TPKT_HEADER_LEN: usize = 4;
 const TPKT_VERSION: u8 = 3;
+/// The class 0 Data TPDU header every RDP PDU after the connection phase starts with
+/// (`02 f0 80`): length indicator 2 (X.224 13.2.1), code 1111 000y with ROA 0 (13.7.3 a, b), and
+/// octet 3 with EOT = 1 and TPDU-NR = 0 (13.7.3 d, e: bit 8 and bits 7 to 1 of octet 3 in class 0).
+pub const DATA_TPDU_HEADER: [u8; 3] = [0x02, 0xF0, 0x80];
 const CR_CODE: u8 = 0xE0;
 const CC_CODE: u8 = 0xD0;
 /// Fixed part after the length indicator: code, DST-REF, SRC-REF, class/option.
@@ -23,7 +30,7 @@ const NEG_LEN: usize = 8;
 const CORRELATION_LEN: usize = 36;
 /// `CORRELATION_INFO_PRESENT` in the `RDP_NEG_REQ` flags (MS-RDPBCGR 2.2.1.1.1).
 pub const CORRELATION_INFO_PRESENT: u8 = 0x08;
-/// X.224 13.3: the CR-TPDU shall not exceed 128 octets.
+/// X.224 13.3: the CR-TPDU shall not exceed 128 octets (LI octet included).
 const CR_MAX: usize = 128;
 
 /// Encode a TPKT header for a TPDU of `tpdu_len` octets.
@@ -65,6 +72,14 @@ pub struct NegReq {
 }
 
 /// A Client X.224 Connection Request PDU (MS-RDPBCGR 2.2.1.1).
+///
+/// The variable part is *not* the X.224 13.2.3 list of code/length/value parameters. RDP puts a
+/// routing token or cookie there (13.2.3 would read its first octet, `C` = 0x43, as a parameter
+/// code and its second as a length) and an `RDP_NEG_REQ` whose type octet 0x01 has bits 8 and 7
+/// zero, a value 13.2.3 says no parameter code uses. This type therefore reads the variable part
+/// by the MS-RDPBCGR layout only and rejects an X.224 parameter such as TPDU size (13.3.4 b),
+/// which 13.2.3 would have a receiver ignore in a CR-TPDU. User data are not permitted in
+/// class 0 (13.3.5) and are reported as unsupported.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionRequest {
     /// SRC-REF (DST-REF is always zero).

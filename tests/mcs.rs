@@ -231,3 +231,132 @@ fn encode_reports_oversize() {
     };
     assert_eq!(ci.encode(), Err(Error::TooLong("TPKT")));
 }
+
+/// A minimal Connect-Response (T.125 clause 7) with `called_id` as the raw `calledConnectId`
+/// TLV, so a test can feed INTEGER spellings the encoder never writes. Short lengths only.
+fn response_with_called_id(called_id: &[u8]) -> Vec<u8> {
+    let mut seq = vec![0x30, 24];
+    for _ in 0..8 {
+        seq.extend_from_slice(&[0x02, 0x01, 0x01]);
+    }
+    let mut body = vec![0x0a, 0x01, 0x00];
+    body.extend_from_slice(called_id);
+    body.extend_from_slice(&seq);
+    body.extend_from_slice(&[0x04, 0x00]);
+    let mut pdu = vec![0x7f, 0x66, u8::try_from(body.len()).unwrap()];
+    pdu.extend_from_slice(&body);
+    let mut out = vec![0x03, 0x00, 0x00, u8::try_from(4 + 3 + pdu.len()).unwrap()];
+    out.extend_from_slice(&[0x02, 0xf0, 0x80]);
+    out.extend_from_slice(&pdu);
+    out
+}
+
+#[test]
+fn integer_65535_dump_form_is_accepted_and_x690_form_is_written() {
+    // T.125 clause 7: `INTEGER (0..MAX)`. X.690 8.3.3 makes the contents a two's-complement
+    // number and 8.3.2 forbids a redundant leading octet, so 65535 is `00 ff ff` and the
+    // MS-RDPBCGR 4.1.3 spelling `ff ff` is -1: not canonical. The decoder still reads it as the
+    // unsigned value; the encoder never writes it.
+    let canonical = response_with_called_id(&[0x02, 0x03, 0x00, 0xff, 0xff]);
+    let dump_form = response_with_called_id(&[0x02, 0x02, 0xff, 0xff]);
+    let a = ConnectResponse::decode(&canonical).unwrap();
+    let b = ConnectResponse::decode(&dump_form).unwrap();
+    assert_eq!(a.called_connect_id, 65535);
+    assert_eq!(a, b);
+    assert_eq!(a.encode().unwrap(), canonical);
+    assert_ne!(a.encode().unwrap(), dump_form);
+}
+
+#[test]
+fn integer_padding_follows_x690_8_3_2() {
+    // X.690 8.3.2: first octet and bit 8 of the second shall not be all zero (or all ones).
+    // 128 needs one leading zero, 127 none, 256 none.
+    for (v, tlv) in [
+        (127_u32, &[0x02, 0x01, 0x7f][..]),
+        (128, &[0x02, 0x02, 0x00, 0x80]),
+        (255, &[0x02, 0x02, 0x00, 0xff]),
+        (256, &[0x02, 0x02, 0x01, 0x00]),
+        (32768, &[0x02, 0x03, 0x00, 0x80, 0x00]),
+    ] {
+        let pdu = response_with_called_id(tlv);
+        let cr = ConnectResponse::decode(&pdu).unwrap();
+        assert_eq!(cr.called_connect_id, v);
+        assert_eq!(cr.encode().unwrap(), pdu);
+    }
+    // Redundant leading zero (`00 7f`, `00 00 ff`) breaks 8.3.2 and is rejected.
+    for tlv in [
+        &[0x02, 0x02, 0x00, 0x7f][..],
+        &[0x02, 0x03, 0x00, 0x00, 0xff],
+    ] {
+        assert_eq!(
+            ConnectResponse::decode(&response_with_called_id(tlv)),
+            Err(Error::Invalid("redundant INTEGER padding"))
+        );
+    }
+}
+
+#[test]
+fn domain_parameters_field_order_follows_t125_clause_7() {
+    // T.125 clause 7 `DomainParameters`: maxChannelIds, maxUserIds, maxTokenIds, numPriorities,
+    // minThroughput, maxHeight, maxMCSPDUsize, protocolVersion (confirmed with the text
+    // extracted in raw mode; layout mode garbles this block).
+    let cr = ConnectResponse {
+        result: McsResult::Successful,
+        called_connect_id: 0,
+        domain_parameters: params([1, 2, 3, 4, 5, 6, 7, 8]),
+        user_data: vec![],
+    };
+    let bytes = cr.encode().unwrap();
+    let seq: Vec<u8> = (1..=8).flat_map(|v| [0x02, 0x01, v]).collect();
+    let mut want = vec![0x30, 24];
+    want.extend_from_slice(&seq);
+    assert!(bytes.windows(want.len()).any(|w| w == want));
+}
+
+#[test]
+fn application_tags_are_high_tag_number_form() {
+    // T.125 clause 7: Connect-Initial is [APPLICATION 101], Connect-Response [APPLICATION 102],
+    // both IMPLICIT SEQUENCE. X.690 8.1.2.4: a tag number of 31 or more takes a leading octet
+    // (class application 01, constructed 1, number bits 11111 = 0x7f) and then the number, 101 =
+    // 0x65 and 102 = 0x66.
+    let cr = response_with_called_id(&[0x02, 0x01, 0x00]);
+    assert_eq!(&cr[7..9], [0x7f, 0x66]);
+    assert_eq!(cr[7] >> 6, 0b01);
+    assert_eq!(cr[7] & 0x20, 0x20);
+    assert_eq!(cr[7] & 0x1f, 0x1f);
+    let ci = initial_dump();
+    assert_eq!(&ci[7..9], [0x7f, 0x65]);
+}
+
+#[test]
+fn result_enumeration_is_zero_to_fifteen() {
+    // T.125 clause 7 `Result ::= ENUMERATED` rt-successful (0) to rt-user-rejected (15); X.690
+    // 8.4 encodes an ENUMERATED as an INTEGER. Sixteen is not in the BER-version type.
+    for v in 0..=15_u8 {
+        let mut d = response_with_called_id(&[0x02, 0x01, 0x00]);
+        d[12] = v;
+        assert_eq!(ConnectResponse::decode(&d).unwrap().result as u8, v);
+    }
+    let mut d = response_with_called_id(&[0x02, 0x01, 0x00]);
+    d[12] = 16;
+    assert_eq!(
+        ConnectResponse::decode(&d),
+        Err(Error::Invalid("Result value"))
+    );
+}
+
+#[test]
+fn data_tpdu_header_is_class_0_dt_with_eot() {
+    // X.224 13.7.3: octet 2 is 1111 000y with ROA 0, octet 3 is EOT (bit 8) and TPDU-NR (bits 7
+    // to 1, zero in class 0); 13.2.1: LI is 2 for this two-octet header. A TPDU with EOT clear
+    // continues a TSDU, which this crate does not reassemble.
+    let d = response_with_called_id(&[0x02, 0x01, 0x00]);
+    assert_eq!(&d[4..7], [0x02, 0xf0, 0x80]);
+    assert_eq!(ConnectResponse::decode(&d).unwrap().called_connect_id, 0);
+    let mut no_eot = d.clone();
+    no_eot[6] = 0x00;
+    assert_eq!(
+        ConnectResponse::decode(&no_eot),
+        Err(Error::Invalid("X.224 Data TPDU"))
+    );
+}
