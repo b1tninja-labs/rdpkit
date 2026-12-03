@@ -29,7 +29,9 @@ Hand-off for whoever updates `docs/sources.md`.
 
 ## Decisions
 
-- The buffer must be exactly one PDU. Shorter than `dataLen` is `Truncated`; longer is `Invalid`. Reassembly is `channel`'s job.
+- The buffer must be one PDU. Shorter than `dataLen` is `Truncated`. Longer is `Invalid`, except for exactly four extra octets, which section 6 footnote 1 says Windows Server 2003 to 2012 R2 (and Vista to 8.1) append without counting them in `dataLen`; `ClipPdu::decode` ignores them and `decode_counted` reports 4 (review finding E1). Any other excess stays `Invalid`, since the footnote names four. Reassembly is `channel`'s job.
+- `ClipCaps::allows` refuses a File Contents range request at offset 2^31 or more without the huge-file flag. Section 6 footnote 2 says Windows 10 1803/1809 and Server 1803/2019 accept such offsets regardless; the capability exchange does not reveal the peer version, so the refusal is conservative and documented as such (review finding E5), with no version-aware option.
+- The Temporary Directory encoder refuses a string containing NUL (`Invalid`), since the terminator would end it early (E6).
 - Unknown or undecoded `msgType` is `ClipPdu::Opaque` (flags and body kept), not an error, and re-encodes exactly. Chosen so a relay or a later row can handle them.
 - Flags the text fixes are enforced on decode (`MUST` be 0 for Monitor Ready, Capabilities, Temp Directory, Format Data Request; exactly one of OK or FAIL on the three response PDUs, so both or neither is `Invalid`; Format List flags only `CB_ASCII_NAMES`, and not with long names). A peer that sends otherwise is refused.
 - `pad1` of the Capabilities PDU is dropped and written as zero. Unknown capability set types are kept as `Unknown`. A General set whose length is not 12 is `Invalid`.

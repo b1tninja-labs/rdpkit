@@ -275,6 +275,33 @@ fn soft_sync_round_trip() {
 }
 
 #[test]
+fn soft_sync_requires_tcp_flushed() {
+    // 2.2.5.1 and 3.3.5.3.1: SOFT_SYNC_TCP_FLUSHED MUST be set (review finding E3).
+    for (flags, lists) in [(0, vec![]), (SOFT_SYNC_CHANNEL_LIST_PRESENT, one_list())] {
+        let req = DvcPdu::SoftSyncRequest {
+            flags,
+            channel_lists: lists,
+        };
+        assert_eq!(
+            req.encode(),
+            Err(Error::Invalid("soft-sync TCP flushed flag"))
+        );
+    }
+    // Decode: the same rule on a request with the flag cleared.
+    let mut b = DvcPdu::SoftSyncRequest {
+        flags: SOFT_SYNC_TCP_FLUSHED,
+        channel_lists: vec![],
+    }
+    .encode()
+    .unwrap();
+    b[6] = 0;
+    assert_eq!(
+        DvcPdu::decode(&b, Sender::Server),
+        Err(Error::Invalid("soft-sync TCP flushed flag"))
+    );
+}
+
+#[test]
 fn fragment_reproduces_spec_split_and_reassembles() {
     let msg = vec![Q; 3195];
     let pdus = fragment(3, &msg, DVC_MAX_PDU_LEN).unwrap();

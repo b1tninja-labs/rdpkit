@@ -815,30 +815,54 @@ impl FormatList {
     }
 }
 
+/// The number of octets Windows Server 2003 to 2012 R2 append to a clipboard PDU without counting them
+/// in `dataLen` (MS-RDPECLIP section 6, footnote 1).
+pub const TRAILING_OCTETS: usize = 4;
+
 impl ClipPdu {
     /// Decode one clipboard PDU. `long_names` is whether both endpoints negotiated
     /// `CB_USE_LONG_FORMAT_NAMES`; it selects how a Format List body is read and is ignored for
-    /// every other PDU. The buffer must hold the header and exactly `dataLen` further octets.
+    /// every other PDU. The buffer must hold the header and `dataLen` further octets, optionally
+    /// followed by the four uncounted octets that some Windows peers append
+    /// ([`TRAILING_OCTETS`]; MS-RDPECLIP section 6, footnote 1). Those are ignored.
     ///
     /// # Errors
     ///
     /// [`Error::Truncated`] if the buffer is shorter than the header or than `dataLen` says;
-    /// [`Error::Invalid`] if `dataLen` is shorter than the buffer, a body is inconsistent with
-    /// its own lengths, or flags the specification fixes are wrong.
+    /// [`Error::Invalid`] if the buffer holds anything beyond `dataLen` other than exactly those
+    /// four octets, a body is inconsistent with its own lengths, or flags the specification fixes
+    /// are wrong.
     pub fn decode(buf: &[u8], long_names: bool) -> Result<Self, Error> {
+        Self::decode_counted(buf, long_names).map(|(pdu, _)| pdu)
+    }
+
+    /// [`ClipPdu::decode`], also reporting how many trailing octets were ignored: 0, or 4 for a
+    /// peer that appends them (MS-RDPECLIP section 6, footnote 1).
+    ///
+    /// # Errors
+    ///
+    /// As [`ClipPdu::decode`].
+    pub fn decode_counted(buf: &[u8], long_names: bool) -> Result<(Self, usize), Error> {
         if buf.len() < HEADER_LEN {
             return Err(Error::Truncated);
         }
-        let msg_type = u16_at(buf, 0);
-        let flags = u16_at(buf, 2);
         let data_len = u32_at(buf, 4) as usize;
         let body = &buf[HEADER_LEN..];
         if body.len() < data_len {
             return Err(Error::Truncated);
         }
-        if body.len() > data_len {
+        let ignored = body.len() - data_len;
+        if ignored != 0 && ignored != TRAILING_OCTETS {
             return Err(Error::Invalid("clipboard dataLen"));
         }
+        let pdu = Self::decode_exact(&buf[..HEADER_LEN + data_len], long_names)?;
+        Ok((pdu, ignored))
+    }
+
+    fn decode_exact(buf: &[u8], long_names: bool) -> Result<Self, Error> {
+        let msg_type = u16_at(buf, 0);
+        let flags = u16_at(buf, 2);
+        let body = &buf[HEADER_LEN..];
         match msg_type {
             CB_MONITOR_READY => {
                 zero_flags(flags, "Monitor Ready msgFlags")?;
@@ -919,7 +943,8 @@ impl ClipPdu {
     /// # Errors
     ///
     /// [`Error::TooLong`] if a length does not fit its field, or a Temporary Directory does not
-    /// fit 259 UTF-16 units plus the terminator.
+    /// fit 259 UTF-16 units plus the terminator; [`Error::Invalid`] if the Temporary Directory
+    /// contains a NUL, which would end the string early.
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
         let mut body = Vec::new();
         let (msg_type, flags) = match self {
@@ -929,6 +954,9 @@ impl ClipPdu {
                 (CB_CLIP_CAPS, 0)
             }
             Self::TempDirectory(dir) => {
+                if dir.contains('\0') {
+                    return Err(Error::Invalid("temporary directory NUL"));
+                }
                 for u in dir.encode_utf16() {
                     body.extend_from_slice(&u.to_le_bytes());
                 }

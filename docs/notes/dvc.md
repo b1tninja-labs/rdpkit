@@ -50,8 +50,14 @@ updates `docs/sources.md` and `ROADMAP.md`; neither was edited.
   3.1.5.2.1; the reassembler accepts chunks with or without the flag.
 - 3.1.5.2.2 says a chunk with neither FIRST nor LAST and no sequence in progress "can be dispatched" without
   reassembly. The reassembler rejects it instead (`Invalid`): after a lost start chunk it would otherwise hand
-  the middle of a message to the application as a whole message. A caller who needs the lenient reading must
-  handle that case before `push`.
+  the middle of a message to the application as a whole message. `Reassembler::with_orphan_dispatch()` selects
+  the lenient reading for that one case (a chunk with neither flag, nothing in progress, data not longer than
+  `length`); a chunk with `LAST` and no start stays an error. 2.2.6.1.1 calls the same chunk "from the middle of a
+  sequence", so the two sections disagree and strict is the default (review finding E4).
+- `CHANNEL_FLAG_SHADOW_PERSISTENT` (0x80, "unused, MUST be ignored") and `CompressionTypeMask` (0x000F0000) are
+  exported constants (E7); the reassembler ignores both, as it never decompresses.
+- Soft-sync: 2.2.5.1 and 3.3.5.3.1 say `SOFT_SYNC_TCP_FLUSHED` MUST be set, so encode and decode both refuse a
+  request without it (E3). This tightens the earlier lenient reading.
 - The 4.4 dump is sent with `SEC_ENCRYPT` under Standard RDP Security; the security header and encryption are
   not part of `channel`.
 

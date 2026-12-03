@@ -136,6 +136,49 @@ fn short_format_names_constructed() {
 }
 
 #[test]
+fn ignores_the_four_uncounted_trailing_octets() {
+    // MS-RDPECLIP section 6 footnote 1 (review finding E1): Monitor Ready with four extra octets.
+    let b = hex("01 00 00 00 00 00 00 00 de ad be ef");
+    assert_eq!(ClipPdu::decode(&b, false), Ok(ClipPdu::MonitorReady));
+    assert_eq!(
+        ClipPdu::decode_counted(&b, false),
+        Ok((ClipPdu::MonitorReady, 4))
+    );
+    // Format Data Request with a body, then four trailing octets.
+    let b = hex("04 00 00 00 04 00 00 00 0d 00 00 00 00 00 00 00");
+    assert_eq!(
+        ClipPdu::decode_counted(&b, false),
+        Ok((ClipPdu::FormatDataRequest { format_id: 0x0d }, 4))
+    );
+    // No trailing octets reports zero; any other excess is still refused.
+    assert_eq!(
+        ClipPdu::decode_counted(&hex("01 00 00 00 00 00 00 00"), false),
+        Ok((ClipPdu::MonitorReady, 0))
+    );
+    assert_eq!(
+        ClipPdu::decode(&hex("01 00 00 00 00 00 00 00 00 00 00 00 00"), false),
+        Err(Error::Invalid("clipboard dataLen"))
+    );
+    // dataLen beyond the buffer stays Truncated even when four octets follow.
+    assert_eq!(
+        ClipPdu::decode(
+            &hex("04 00 00 00 10 00 00 00 0d 00 00 00 00 00 00 00"),
+            false
+        ),
+        Err(Error::Truncated)
+    );
+}
+
+#[test]
+fn temporary_directory_with_nul_is_refused() {
+    // Review finding E6: a NUL would end the string early on the wire.
+    assert_eq!(
+        ClipPdu::TempDirectory("C:\\a\0b".into()).encode(),
+        Err(Error::Invalid("temporary directory NUL"))
+    );
+}
+
+#[test]
 fn rejects_inconsistent_lengths() {
     // dataLen longer than the buffer, then shorter.
     assert_eq!(

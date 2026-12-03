@@ -29,6 +29,22 @@ Sections of MS-RDPEWA (revision table: 3.0, pages dated 2026-03-30 and earlier) 
 - The byte layout of the cancel GUID and `transactionId` (raw 16 bytes in the dumps; no mixed-endian GUID handling is applied).
 - Whether a request with an unlisted `command` value should get an error response; `respond` returns `Error::Unsupported` instead.
 
+## E2 (review 2026-12-02): what each response dump shows, re-read on 2026-12-02
+
+Each dump is a single hexadecimal literal written with a `0x` prefix, preceded by an unprintable glyph from the page extraction; the digits after `0x` are the octets as printed. 2.2.2 says the message is a 32-bit `hresult` followed by the body.
+
+| Dump | Printed digits | Read as octets | Against a 4-octet HRESULT |
+| --- | --- | --- | --- |
+| 4.1.2 (API version) | `00000004` | `00 00 00 04` | Four octets only, yet the text calls the first 32 bits the HRESULT and adds version 4: no room for both. |
+| 4.2.2 (IUVPAA) | `00000001` | `00 00 00 01` | Four octets only; 2.2.2 wants an HRESULT plus a 4-octet Boolean. |
+| 4.3.2 (cancel) | `0000` | `00 00` | Two octets; 2.2.2 wants four. |
+| 4.4.1.2 (make credential) | `0000` then `A36A6465...` | `00 00` then a CBOR map of 3 | Two octets before a valid CBOR map. |
+| 4.5.2 (get credentials) | `0000` then `81AA0004...` | `00 00` then a CBOR array of 1 | Two octets before a valid CBOR array. |
+
+What can be said: in the CBOR dumps read here (4.4.1.2 and 4.5.2; the review counts three) the CBOR starts at octet 2, not 4. The short dumps fit a 2-octet zero prefix only if the version and the Boolean are 2-octet values, which 2.2.2 contradicts, or if the dumps are abbreviated. The byte order of the HRESULT cannot be read from any dump, because every printed HRESULT is zero.
+
+Decision: wire behaviour is unchanged. `Response::decode` reads four octets of HRESULT as 2.2.2 says. No `Response::decode_lenient` is offered, because no justified rule exists: a rule that treats a leading `00 00` followed by a CBOR initial byte as a 2-octet HRESULT also fits a genuine 4-octet HRESULT of `00 00 A3 xx` (a failure code when read little-endian), so the two readings cannot be told apart from the bytes alone. The item stays open until a trace from a real peer shows which form it sends.
+
 ## Left out
 
 - CTAP2 and U2F themselves, the inner maps, the HRESULT catalogue, and the dynamic channel framing (the `dvc` module).

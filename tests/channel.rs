@@ -95,6 +95,39 @@ fn encoder_rejects_zero_chunk_size() {
 }
 
 #[test]
+fn orphan_dispatch_option_dispatches_a_chunk_with_no_flags() {
+    // MS-RDPBCGR 3.1.5.2.2: neither FIRST nor LAST, no sequence in progress, "can be dispatched"
+    // (review finding E4). Strict stays the default, so the old behaviour is unchanged.
+    let chunks = encode_chunks(&pattern(250), 100).unwrap();
+    let mut strict = Reassembler::new(1 << 20);
+    assert!(matches!(strict.push(&chunks[1]), Err(Error::Invalid(_))));
+
+    let mut r = Reassembler::new(1 << 20).with_orphan_dispatch();
+    assert_eq!(
+        r.push(&chunks[1]).unwrap(),
+        Some(pattern(250)[100..200].to_vec())
+    );
+    assert!(!r.in_progress());
+    // A last chunk with no start is still an error.
+    assert!(matches!(r.push(&chunks[2]), Err(Error::Invalid(_))));
+    // Inside a sequence a middle chunk is still reassembled, not dispatched.
+    assert_eq!(r.push(&chunks[0]).unwrap(), None);
+    assert_eq!(r.push(&chunks[1]).unwrap(), None);
+    assert_eq!(r.push(&chunks[2]).unwrap(), Some(pattern(250)));
+    // Data longer than the announced length is refused.
+    let mut bad = chunks[1].clone();
+    bad[0] = 10;
+    assert!(matches!(r.push(&bad), Err(Error::Invalid(_))));
+}
+
+#[test]
+fn unused_and_compression_type_constants() {
+    // MS-RDPBCGR 2.2.6.1.1 (review finding E7).
+    assert_eq!(rdpkit::channel::CHANNEL_FLAG_SHADOW_PERSISTENT, 0x80);
+    assert_eq!(rdpkit::channel::CHANNEL_COMPRESSION_TYPE_MASK, 0x000F_0000);
+}
+
+#[test]
 fn reassembler_rejects_out_of_order() {
     let chunks = encode_chunks(&pattern(250), 100).unwrap();
     // Middle chunk with no start.

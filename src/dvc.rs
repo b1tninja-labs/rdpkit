@@ -327,6 +327,10 @@ fn encode_soft_sync_request(
     flags: u16,
     channel_lists: &[SoftSyncChannelList],
 ) -> Result<(), Error> {
+    // 2.2.5.1 and 3.3.5.3.1: SOFT_SYNC_TCP_FLUSHED MUST be set.
+    if flags & SOFT_SYNC_TCP_FLUSHED == 0 {
+        return Err(Error::Invalid("soft-sync TCP flushed flag"));
+    }
     let present = flags & SOFT_SYNC_CHANNEL_LIST_PRESENT != 0;
     if present == channel_lists.is_empty() {
         return Err(Error::Invalid("soft-sync channel list flag"));
@@ -390,6 +394,9 @@ fn decode_soft_sync_request(r: &mut Reader<'_>) -> Result<DvcPdu, Error> {
     let length = r.u32()?;
     let flags = r.u16()?;
     let tunnels = r.u16()?;
+    if flags & SOFT_SYNC_TCP_FLUSHED == 0 {
+        return Err(Error::Invalid("soft-sync TCP flushed flag"));
+    }
     let present = flags & SOFT_SYNC_CHANNEL_LIST_PRESENT != 0;
     if !present && tunnels != 0 {
         return Err(Error::Invalid("soft-sync tunnel count"));

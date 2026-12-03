@@ -40,6 +40,11 @@ pub const CHANNEL_FLAG_SHOW_PROTOCOL: u32 = 0x0000_0010;
 pub const CHANNEL_FLAG_SUSPEND: u32 = 0x0000_0020;
 /// `CHANNEL_FLAG_RESUME`: server-to-client traffic resume.
 pub const CHANNEL_FLAG_RESUME: u32 = 0x0000_0040;
+/// `CHANNEL_FLAG_SHADOW_PERSISTENT`: unused; its value MUST be ignored (MS-RDPBCGR 2.2.6.1.1).
+pub const CHANNEL_FLAG_SHADOW_PERSISTENT: u32 = 0x0000_0080;
+/// `CompressionTypeMask`: the bits that name the compression package (`PACKET_COMPR_TYPE_*`,
+/// MS-RDPBCGR 2.2.6.1.1). [`Reassembler`] does not decompress, so it does not read them.
+pub const CHANNEL_COMPRESSION_TYPE_MASK: u32 = 0x000F_0000;
 /// `CHANNEL_PACKET_COMPRESSED`.
 pub const CHANNEL_PACKET_COMPRESSED: u32 = 0x0020_0000;
 /// `CHANNEL_PACKET_AT_FRONT`.
@@ -150,6 +155,7 @@ fn chunk_pdu(length: u32, flags: u32, data: &[u8]) -> Vec<u8> {
 pub struct Reassembler {
     max_message: usize,
     partial: Option<Partial>,
+    dispatch_orphans: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -167,7 +173,22 @@ impl Reassembler {
         Self {
             max_message,
             partial: None,
+            dispatch_orphans: false,
         }
+    }
+
+    /// Treat a chunk with neither `FIRST` nor `LAST`, arriving when no message is in progress, as
+    /// a complete message and return its data.
+    ///
+    /// MS-RDPBCGR 3.1.5.2.2 says such data "can be dispatched" without reassembly, while 2.2.6.1.1
+    /// calls a chunk with neither flag "from the middle of a sequence". The default stays strict
+    /// (an error), because a real middle chunk whose start was lost would otherwise be handed to
+    /// the endpoint as a message. A chunk with `LAST` and no start is still an error, and so is
+    /// one whose data is longer than its `length`.
+    #[must_use]
+    pub fn with_orphan_dispatch(mut self) -> Self {
+        self.dispatch_orphans = true;
+        self
     }
 
     /// Whether a message is half-received.
@@ -182,7 +203,8 @@ impl Reassembler {
     /// # Errors
     /// [`Error::Truncated`] for a chunk shorter than its header; [`Error::Unsupported`] for a chunk
     /// flagged as compressed; [`Error::TooLong`] if the announced length exceeds the bound;
-    /// [`Error::Invalid`] for a chunk that is out of order (a middle or last chunk with no start,
+    /// [`Error::Invalid`] for a chunk that is out of order (a middle or last chunk with no start (unless
+    /// [`Reassembler::with_orphan_dispatch`] was set, which accepts the middle one),
     /// a second start, a changed `length`), for data longer than announced, or for a last chunk
     /// that leaves the message short.
     pub fn push(&mut self, chunk: &[u8]) -> Result<Option<Vec<u8>>, Error> {
@@ -224,6 +246,12 @@ impl Reassembler {
             }
             (false, last) => {
                 let Some(partial) = self.partial.as_mut() else {
+                    if self.dispatch_orphans && !last {
+                        if data.len() > total {
+                            return Err(Error::Invalid("channel chunk: data longer than length"));
+                        }
+                        return Ok(Some(data.to_vec()));
+                    }
                     return Err(Error::Invalid("channel chunk: no start chunk"));
                 };
                 if partial.total != total {
