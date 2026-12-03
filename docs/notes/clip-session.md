@@ -1,6 +1,6 @@
 # Notes: clipboard session (`clip_session`)
 
-Read through `openspecs_read` on 2026-12-03; no specification text is held here. The PDU layouts are in `clip.md`.
+Read through `openspecs_read` on 2026-12-03 (3.1.1.1, 3.1.5.4.1, 3.1.5.4.5, 2.2.5.2.3, 2.2.5.2.3.1 and 2.2.2.1.1.1 added the same day); no specification text is held here. The PDU layouts are in `clip.md`.
 
 ## What the text states
 
@@ -16,7 +16,10 @@ Read through `openspecs_read` on 2026-12-03; no specification text is held here.
 | 3.1.5.3.1, 3.1.5.3.3 | Lock after the initialization sequence, sender is the Local Clipboard Owner; Unlock only an id locked and not yet unlocked |
 | 3.1.5.3.2, 3.1.5.3.4 | Locked File Stream data kept until Unlock; an Unlock with no stored id MUST be ignored |
 | 3.1.5.4.3, 3.1.5.4.7 | A failure response has no data |
-| 3.1.5.4.5 | Size or range requests; a range MUST be within the file size |
+| 3.1.5.4.5 | Size or range requests; a range MUST be within the file size. The size comes from the File List (2.2.5.2.3.1: `fileSizeHigh` and `fileSizeLow` are valid only with `FD_FILESIZE`) or from a `FILECONTENTS_SIZE` answer; knowing it is "a prerequisite" to a range request |
+| 3.1.1.1 | The Clipboard Format ID Map translates local to remote ids and is cleared and initialized whenever a Format List is processed (3.1.5.2.2) |
+| 3.1.5.4.1 | A Format Data Request for Palette MUST carry 9 and for Metafile 3; for a File List the map is applied to the local id of the name "FileGroupDescriptorW"; every other format goes through the map |
+| 2.2.2.1.1.1 | `CB_FILECLIP_NO_FILE_PATHS`: any description of files MUST NOT include the source path of the files |
 | 3.1.5.4.6 | A File Contents Request with `clipDataId` is served from the locked data; one that cannot be served gets a FAIL response |
 | 3.1.4.1 | A local clipboard change MUST send a Format List |
 
@@ -34,9 +37,14 @@ Read through `openspecs_read` on 2026-12-03; no specification text is held here.
 - **No clock.** No timeout for a request the peer never answers; the caller owns that.
 - **Redaction.** `ClipPdu`'s `Debug` was changed to print `data_len` instead of the octets for the three payload-bearing variants; `Payload` prints only a length; errors carry static text.
 
+## Format ID Map, file sizes and file paths (this crate's reading)
+
+- **The map is computed, not stored.** `ClipSession::remote_id_for` reads the names of this end's last Format List and of the peer's last accepted one, so it is "cleared and initialized" by each Format List in either direction (the text names only the processing of one, 3.1.5.2.2). Ids 3 and 9 are returned as they are whatever name either end gave them. A named local format maps to the peer format of the same name (exact, case-sensitive compare: the text does not say how names are compared, **unverified**). An unnamed local format maps to the same id, which is how the predefined formats (13 and so on) are carried; the text read does not state this, **unverified**. `request_mapped` and `request_file_list` then go through `request_data`, so the peer must have offered the format.
+- **The File List.** The peer's format named `FileGroupDescriptorW` is the file list. A Format Data Response to a request for that id is decoded with `FileList::decode` and handed up as `Event::FileList` instead of `Event::Data`; a body that does not decode is `ClipError::Codec` and the request is consumed. The id is fixed at request time, so a Format List that arrives in between does not change how the answer is read.
+- **Range bounds.** `request_file_contents` refuses a range whose end (`offset + length`, overflow counted as beyond) is past the size, with `ClipError::Invalid`, and an index the File List does not hold with `NotAvailable`. The size is the File List's when `FD_FILESIZE` is set on the descriptor, else one learned from an answered size request for that index; a file with no known size is not bounded (the text calls the size a prerequisite but states no refusal, so this crate does not refuse). A request carrying `clipDataId` refers to the list as it was when locked, which is not kept, so it is not checked. A new remote Format List drops all learned sizes. A range request received from the peer is not checked: this end's sizes are the caller's.
+- **No file paths.** The flag counts as in effect when either end advertised it (the text says only that descriptions MUST NOT include the source path, and does not say whose flag governs, **unverified**). The text does not define "source path" either: this crate cuts a name that starts with a drive (`C:`), a UNC prefix or a separator down to its last component and keeps a relative name, because a relative name is how a directory's children could be described (**unverified**; not in the text read). The session sends no descriptors itself, so the flag is applied only to names it hands up. Names stay untrusted either way and are never interpreted as paths.
+
 ## Not modelled (rows in `ROADMAP.md`, `#[ignore]` stubs)
 
-- The Clipboard Format ID Map and the fixed ids 3 and 9 (3.1.1.1, 3.1.5.4.1: not read in full).
-- Range bounds against a file size learned from a file list (3.1.5.4.5).
-- `CB_FILECLIP_NO_FILE_PATHS` applied to descriptors.
-- Copy of the metafile, palette or file-list payload encodings: payloads stay opaque; `FileList::decode` and friends remain explicit steps for the caller.
+- The metafile and palette payload encodings: payloads stay opaque, and `PackedMetafile::decode` and `decode_palette` remain explicit steps for the caller. Only the file list is decoded by the session.
+- Range checks for a request that carries `clipDataId`, and for requests received from the peer (see above).

@@ -4,11 +4,13 @@
 
 use rdpkit::Error;
 use rdpkit::clip::{
-    CB_CAN_LOCK_CLIPDATA, CB_STREAM_FILECLIP_ENABLED, CB_USE_LONG_FORMAT_NAMES, ClipPdu,
-    FileContentsOp, FileContentsRequest, FormatList, LongFormatName, ResponseStatus,
+    CB_CAN_LOCK_CLIPDATA, CB_FILECLIP_NO_FILE_PATHS, CB_HUGE_FILE_SUPPORT_ENABLED,
+    CB_STREAM_FILECLIP_ENABLED, CB_USE_LONG_FORMAT_NAMES, ClipPdu, FD_ATTRIBUTES, FD_FILESIZE,
+    FILE_ATTRIBUTE_NORMAL, FileContentsOp, FileContentsRequest, FileDescriptor, FileList,
+    FormatList, LongFormatName, ResponseStatus,
 };
 use rdpkit::clip_session::{
-    ClipError, ClipSession, Event, Output, Policy, Role, encode_for_channel,
+    ClipError, ClipSession, Event, Output, Policy, RemoteFile, Role, encode_for_channel,
 };
 
 fn hex(s: &str) -> Vec<u8> {
@@ -790,17 +792,250 @@ fn encode_for_channel_chunks_a_large_response() {
     assert!(encode_for_channel(&pdu, 0).is_err());
 }
 
-// Open obligations, kept as stubs (ROADMAP.md): the specification states them and the session
-// does not model them.
+const FGD: &str = "FileGroupDescriptorW";
+const NO_PATHS: u32 = CB_FILECLIP_NO_FILE_PATHS;
+const HUGE: u32 = CB_HUGE_FILE_SUPPORT_ENABLED;
+
+/// `from` copies `formats` and `to` accepts the list, so `to` knows the peer's formats.
+fn copy_to(from: &mut ClipSession, to: &mut ClipSession, formats: &[LongFormatName]) {
+    let list = from.local_copy(formats).unwrap();
+    let answer = deliver(to, [list]).send;
+    deliver(from, answer);
+}
+
+fn descriptor(name: &str, size: u64, flags: u32) -> FileDescriptor {
+    FileDescriptor {
+        flags,
+        attributes: FILE_ATTRIBUTE_NORMAL,
+        last_write_time: 0,
+        size,
+        name: name.into(),
+    }
+}
+
+/// The server offers a file list; the client fetches it. Returns both ends and what the client
+/// was handed.
+fn fetched_file_list(
+    client_flags: u32,
+    server_flags: u32,
+    files: Vec<FileDescriptor>,
+) -> (ClipSession, ClipSession, Vec<RemoteFile>) {
+    let (mut client, mut server) = connected(client_flags, server_flags);
+    copy_to(&mut server, &mut client, &[fmt(0xc001, FGD)]);
+    let req = client.request_file_list().unwrap();
+    assert_eq!(req, ClipPdu::FormatDataRequest { format_id: 0xc001 });
+    deliver(&mut server, [req]);
+    let data = FileList { files }.encode().unwrap();
+    let resp = server.respond_data(0xc001, Some(data)).unwrap();
+    let mut out = deliver(&mut client, [resp]);
+    assert_eq!(out.events.len(), 1);
+    let Event::FileList(files) = out.events.remove(0) else {
+        panic!("not a file list event");
+    };
+    (client, server, files)
+}
+
+fn range_at(stream_id: u32, index: i32, offset: u64, length: u32) -> FileContentsRequest {
+    FileContentsRequest {
+        stream_id,
+        index,
+        op: FileContentsOp::Range { offset, length },
+        clip_data_id: None,
+    }
+}
 
 #[test]
-#[ignore = "not implemented: Clipboard Format ID Map for fixed ids 3 (metafile) and 9 (palette), 3.1.5.4.1"]
-fn format_id_map_applies_fixed_ids_for_metafile_and_palette() {}
+fn format_id_map_applies_fixed_ids_for_metafile_and_palette() {
+    let (mut client, mut server) = connected(ALL, ALL);
+    // The client names the metafile and the palette, as a platform with its own names might; the
+    // server lists them unnamed. 3.1.5.4.1 fixes the ids, so the names do not matter.
+    let local = [
+        fmt(0xc111, FGD),
+        fmt(0xc222, "Format X"),
+        fmt(0xc333, "Only Here"),
+        fmt(3, "LocalMetafile"),
+        fmt(9, "LocalPalette"),
+        fmt(13, ""),
+    ];
+    let remote = [
+        fmt(0xc999, FGD),
+        fmt(0xc888, "Format X"),
+        fmt(3, ""),
+        fmt(9, ""),
+        fmt(13, ""),
+    ];
+    copy_to(&mut client, &mut server, &local);
+    copy_to(&mut server, &mut client, &remote);
+
+    assert_eq!(client.remote_id_for(3), Some(3));
+    assert_eq!(client.remote_id_for(9), Some(9));
+    // A named format maps by name, the file list included.
+    assert_eq!(client.remote_id_for(0xc111), Some(0xc999));
+    assert_eq!(client.remote_id_for(0xc222), Some(0xc888));
+    // An unnamed (predefined) format keeps its id; a name the peer lacks has no mapping.
+    assert_eq!(client.remote_id_for(13), Some(13));
+    assert_eq!(client.remote_id_for(0xc333), None);
+
+    assert_eq!(
+        client.request_mapped(9).unwrap(),
+        ClipPdu::FormatDataRequest { format_id: 9 }
+    );
+    assert_eq!(
+        client.request_mapped(3).unwrap(),
+        ClipPdu::FormatDataRequest { format_id: 3 }
+    );
+    assert_eq!(
+        client.request_mapped(0xc222).unwrap(),
+        ClipPdu::FormatDataRequest { format_id: 0xc888 }
+    );
+    assert_eq!(
+        client.request_file_list().unwrap(),
+        ClipPdu::FormatDataRequest { format_id: 0xc999 }
+    );
+    assert!(matches!(
+        client.request_mapped(0xc333),
+        Err(ClipError::NotAvailable(_))
+    ));
+
+    // 3.1.1.1: a new Format List clears the map. The server now offers no file list and renames
+    // "Format X".
+    copy_to(&mut server, &mut client, &[fmt(0xc777, "Format X")]);
+    assert_eq!(client.remote_id_for(0xc111), None);
+    assert_eq!(client.remote_id_for(0xc222), Some(0xc777));
+    assert!(matches!(
+        client.request_file_list(),
+        Err(ClipError::NotAvailable(_))
+    ));
+    // The fixed ids are still fixed, but the peer must have offered the format.
+    assert!(matches!(
+        client.request_mapped(9),
+        Err(ClipError::NotAvailable(_))
+    ));
+}
 
 #[test]
-#[ignore = "not implemented: a File Contents range checked against the size learned from a file list, 3.1.5.4.5"]
-fn file_range_is_checked_against_the_known_file_size() {}
+fn file_range_is_checked_against_the_known_file_size() {
+    let sized = FD_FILESIZE | FD_ATTRIBUTES;
+    let files = vec![
+        descriptor("a.bin", 100, sized),
+        descriptor("b.bin", 7, FD_ATTRIBUTES),
+    ];
+    let (mut client, mut server, got) = fetched_file_list(ALL | HUGE, ALL | HUGE, files);
+    assert_eq!(
+        got,
+        vec![
+            RemoteFile {
+                name: "a.bin".into(),
+                size: Some(100),
+                attributes: Some(FILE_ATTRIBUTE_NORMAL),
+            },
+            RemoteFile {
+                name: "b.bin".into(),
+                size: None,
+                attributes: Some(FILE_ATTRIBUTE_NORMAL),
+            },
+        ]
+    );
+
+    // File 0 is 100 octets: the last octet is reachable, one more is not (2.2.5.2.3.1, 3.1.5.4.5).
+    assert!(client.request_file_contents(range_at(1, 0, 90, 10)).is_ok());
+    assert!(client.request_file_contents(range_at(2, 0, 100, 0)).is_ok());
+    for (stream, offset, length) in [(3, 90, 11), (3, 101, 0), (3, 0, 101), (3, u64::MAX, 1)] {
+        assert!(
+            matches!(
+                client.request_file_contents(range_at(stream, 0, offset, length)),
+                Err(ClipError::Invalid(_))
+            ),
+            "{offset}+{length}"
+        );
+    }
+    // An index the list does not have.
+    for index in [2, -1] {
+        assert!(matches!(
+            client.request_file_contents(range_at(3, index, 0, 1)),
+            Err(ClipError::NotAvailable(_))
+        ));
+    }
+    // A refused request is not kept: its streamId is free.
+    assert!(client.request_file_contents(range_at(3, 0, 0, 1)).is_ok());
+
+    // File 1 has no valid size in the list, so nothing bounds it until a size request is answered.
+    assert!(
+        client
+            .request_file_contents(range_at(4, 1, 0, 1000))
+            .is_ok()
+    );
+    let ask = FileContentsRequest {
+        stream_id: 5,
+        index: 1,
+        op: FileContentsOp::Size,
+        clip_data_id: None,
+    };
+    let q = client.request_file_contents(ask).unwrap();
+    deliver(&mut server, [q]);
+    let a = server.respond_file_size(5, 50).unwrap();
+    deliver(&mut client, [a]);
+    assert!(client.request_file_contents(range_at(6, 1, 40, 10)).is_ok());
+    assert!(matches!(
+        client.request_file_contents(range_at(7, 1, 40, 11)),
+        Err(ClipError::Invalid(_))
+    ));
+
+    // A new Format List from the peer replaces the clipboard and the sizes with it.
+    copy_to(&mut server, &mut client, &[fmt(1, "")]);
+    assert!(
+        client
+            .request_file_contents(range_at(8, 0, 1000, 1000))
+            .is_ok()
+    );
+}
 
 #[test]
-#[ignore = "not implemented: CB_FILECLIP_NO_FILE_PATHS applied to descriptor names, 2.2.2.1.1.1"]
-fn no_file_paths_flag_is_applied_to_descriptors() {}
+fn no_file_paths_flag_is_applied_to_descriptors() {
+    let names = [
+        "C:\\Users\\me\\a.txt",
+        "\\\\srv\\share\\dir\\b.txt",
+        "/home/me/c.txt",
+        "C:\\Users\\me\\",
+        "C:d.txt",
+        "sub\\e.txt",
+        "plain.txt",
+    ];
+    let files = || {
+        names
+            .iter()
+            .map(|n| descriptor(n, 1, FD_FILESIZE))
+            .collect::<Vec<_>>()
+    };
+    let names_of = |v: Vec<RemoteFile>| v.into_iter().map(|f| f.name).collect::<Vec<_>>();
+
+    // With the flag, an absolute source path is cut to its last component; a relative name, which
+    // describes a directory's child, stays.
+    let (_, _, got) = fetched_file_list(ALL | NO_PATHS, ALL | NO_PATHS, files());
+    assert_eq!(
+        names_of(got),
+        [
+            "a.txt",
+            "b.txt",
+            "c.txt",
+            "me",
+            "d.txt",
+            "sub\\e.txt",
+            "plain.txt"
+        ]
+    );
+    // One end advertising it is enough.
+    let (_, _, got) = fetched_file_list(ALL, ALL | NO_PATHS, files());
+    assert_eq!(names_of(got)[0], "a.txt");
+    // Without it the peer's names pass through unchanged.
+    let (_, _, got) = fetched_file_list(ALL, ALL, files());
+    assert_eq!(names_of(got), names);
+
+    // A file list that does not decode is an error and surfaces no data.
+    let (mut client, mut server) = connected(ALL, ALL);
+    copy_to(&mut server, &mut client, &[fmt(0xc001, FGD)]);
+    let req = client.request_file_list().unwrap();
+    deliver(&mut server, [req]);
+    let resp = server.respond_data(0xc001, Some(vec![1, 2, 3])).unwrap();
+    assert!(matches!(client.receive(resp), Err(ClipError::Codec(_))));
+}

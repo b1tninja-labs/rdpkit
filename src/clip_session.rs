@@ -16,6 +16,11 @@
 //!   File Contents Requests by `streamId`. A response that pairs with nothing is
 //!   [`ClipError::Unsolicited`]; no data is surfaced for it.
 //! - **Capability gating** both ways, through [`ClipCaps::allows`].
+//! - **The Clipboard Format ID Map** (3.1.1.1, 3.1.5.4.1): [`ClipSession::request_mapped`] and
+//!   [`ClipSession::request_file_list`] turn a local format into the peer's id.
+//! - **File sizes**: the sizes of a File List the session fetched bound later range requests
+//!   ([`ClipSession::request_file_contents`]), and `CB_FILECLIP_NO_FILE_PATHS` is applied to the
+//!   names it hands up ([`Event::FileList`]).
 //! - **Caps** from [`Policy`]: format count, outstanding requests of each kind, locks, and the
 //!   size of a Format Data Response and of a File Contents response.
 //!
@@ -38,9 +43,17 @@ use core::fmt;
 use crate::Error;
 use crate::channel;
 use crate::clip::{
-    CB_CAPS_VERSION_2, CB_USE_LONG_FORMAT_NAMES, CapabilitySet, ClipCaps, ClipPdu, FileContentsOp,
-    FileContentsRequest, FormatList, LongFormatName, ResponseStatus, ShortFormatName,
+    CB_CAPS_VERSION_2, CB_FILECLIP_NO_FILE_PATHS, CB_USE_LONG_FORMAT_NAMES, CapabilitySet,
+    ClipCaps, ClipPdu, FD_ATTRIBUTES, FD_FILESIZE, FileContentsOp, FileContentsRequest, FileList,
+    FormatList, LongFormatName, ResponseStatus, ShortFormatName,
 };
+
+/// The Clipboard Format ID of Metafile data, fixed on both ends (3.1.5.4.1).
+pub const FORMAT_ID_METAFILE: u32 = 3;
+/// The Clipboard Format ID of Palette data, fixed on both ends (3.1.5.4.1).
+pub const FORMAT_ID_PALETTE: u32 = 9;
+/// The format name whose remote id requests a File List (3.1.5.4.1).
+pub const FILE_GROUP_DESCRIPTOR_W: &str = "FileGroupDescriptorW";
 
 /// Which end of the channel this session is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,6 +144,18 @@ pub struct RemoteFormat {
     pub name: String,
 }
 
+/// One entry of a peer's File List, as handed up. Never interpreted as a path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteFile {
+    /// The file name. If `CB_FILECLIP_NO_FILE_PATHS` is in effect, an absolute source path has been
+    /// cut down to its last component. Untrusted.
+    pub name: String,
+    /// The size, only if the descriptor marked it valid (`FD_FILESIZE`). The peer's claim.
+    pub size: Option<u64>,
+    /// `fileAttributes`, only if the descriptor marked it valid (`FD_ATTRIBUTES`).
+    pub attributes: Option<u32>,
+}
+
 /// Why the session refused an input. Carries no clipboard content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipError {
@@ -148,7 +173,8 @@ pub enum ClipError {
     NotAvailable(&'static str),
     /// An id that is already in use.
     Duplicate(&'static str),
-    /// A response that does not fit its request.
+    /// A response that does not fit its request, or a request outside what is known (a range
+    /// beyond the file size).
     Invalid(&'static str),
 }
 
@@ -200,6 +226,10 @@ pub enum Event {
         /// `requestedFormatId`.
         format_id: u32,
     },
+    /// The File List the peer sent in answer to [`ClipSession::request_file_list`], decoded.
+    /// Replaces [`Event::Data`] for that response. The sizes are kept to bound range requests.
+    /// Untrusted.
+    FileList(Vec<RemoteFile>),
     /// The data of a requested format. Untrusted.
     Data {
         /// The format it answers.
@@ -283,9 +313,13 @@ pub struct ClipSession {
     saw_format_list: bool,
     local_formats: Option<Vec<u32>>,
     remote_formats: Option<Vec<u32>>,
+    local_names: Vec<(u32, String)>,
+    remote_names: Vec<(u32, String)>,
+    file_sizes: Option<Vec<Option<u64>>>,
+    learned_sizes: Vec<(i32, u64)>,
     lists_pending: usize,
     list_failed: bool,
-    requests_out: Vec<u32>,
+    requests_out: Vec<(u32, bool)>,
     requests_in: Vec<u32>,
     files_out: Vec<FileContentsRequest>,
     files_in: Vec<FileContentsRequest>,
@@ -325,6 +359,21 @@ fn short_name(name: &str) -> [u8; 32] {
         out[i * 2..i * 2 + 2].copy_from_slice(&u.to_le_bytes());
     }
     out
+}
+
+/// Cut an absolute source path (a drive, a UNC share or a leading separator) down to its last
+/// component. A relative name, which is how a directory's children are described, is kept.
+fn strip_source_path(name: &str) -> String {
+    let b = name.as_bytes();
+    let drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+    let absolute = drive || name.starts_with(['\\', '/']);
+    if !absolute {
+        return String::from(name);
+    }
+    // A drive letter is not a component: "C:file" is "file", a bare "C:" is empty.
+    let rest = if drive { &name[2..] } else { name };
+    let trimmed = rest.trim_end_matches(['\\', '/']);
+    String::from(trimmed.rsplit(['\\', '/']).next().unwrap_or(""))
 }
 
 fn remote_formats_of(list: &FormatList) -> Vec<RemoteFormat> {
@@ -370,6 +419,10 @@ impl ClipSession {
             saw_format_list: false,
             local_formats: None,
             remote_formats: None,
+            local_names: Vec::new(),
+            remote_names: Vec::new(),
+            file_sizes: None,
+            learned_sizes: Vec::new(),
             lists_pending: 0,
             list_failed: false,
             requests_out: Vec::new(),
@@ -525,6 +578,10 @@ impl ClipSession {
 
     fn send_format_list_inner(&mut self, formats: &[LongFormatName]) -> ClipPdu {
         self.local_formats = Some(formats.iter().map(|f| f.format_id).collect());
+        self.local_names = formats
+            .iter()
+            .map(|f| (f.format_id, f.name.clone()))
+            .collect();
         self.lists_pending += 1;
         self.list_failed = false;
         if self.long_names() {
@@ -547,6 +604,11 @@ impl ClipSession {
         let mut out = Output::default();
         let formats = remote_formats_of(list);
         self.saw_format_list = true;
+        // 3.1.1.1: the map is cleared whenever a Format List is processed; a new clipboard also
+        // drops the file sizes learned from the old one.
+        self.remote_names.clear();
+        self.file_sizes = None;
+        self.learned_sizes.clear();
         let refuse = if formats.len() > self.policy.max_formats {
             Some("too many formats")
         } else if !self.policy.accept_remote_formats {
@@ -562,6 +624,7 @@ impl ClipSession {
             return out;
         }
         self.remote_formats = Some(formats.iter().map(|f| f.id).collect());
+        self.remote_names = formats.iter().map(|f| (f.id, f.name.clone())).collect();
         out.send
             .push(ClipPdu::FormatListResponse(ResponseStatus::Ok));
         out.events.push(Event::RemoteFormats(formats));
@@ -629,11 +692,14 @@ impl ClipSession {
         if self.requests_out.is_empty() {
             return Err(ClipError::Unsolicited("Format Data Response"));
         }
-        let format_id = self.requests_out.remove(0);
+        let (format_id, is_file_list) = self.requests_out.remove(0);
         let event = if status == ResponseStatus::Fail {
             Event::DataFailed { format_id }
         } else if data.len() > self.policy.max_format_data {
             return Err(ClipError::LimitExceeded("Format Data Response size"));
+        } else if is_file_list {
+            let list = FileList::decode(&data)?;
+            Event::FileList(self.accept_file_list(&list))
         } else {
             Event::Data {
                 format_id,
@@ -644,6 +710,53 @@ impl ClipSession {
             send: Vec::new(),
             events: alloc::vec![event],
         })
+    }
+
+    /// Whether file descriptions must not carry the source path: either end advertised
+    /// `CB_FILECLIP_NO_FILE_PATHS` (2.2.2.1.1.1 says only that descriptions MUST NOT include it).
+    fn no_file_paths(&self) -> bool {
+        (self.local_flags | self.remote_flags) & CB_FILECLIP_NO_FILE_PATHS != 0
+    }
+
+    /// Remember the sizes of a File List and hand its entries up.
+    fn accept_file_list(&mut self, list: &FileList) -> Vec<RemoteFile> {
+        let strip = self.no_file_paths();
+        self.file_sizes = Some(
+            list.files
+                .iter()
+                .map(|f| (f.flags & FD_FILESIZE != 0).then_some(f.size))
+                .collect(),
+        );
+        list.files
+            .iter()
+            .map(|f| RemoteFile {
+                name: if strip {
+                    strip_source_path(&f.name)
+                } else {
+                    f.name.clone()
+                },
+                size: (f.flags & FD_FILESIZE != 0).then_some(f.size),
+                attributes: (f.flags & FD_ATTRIBUTES != 0).then_some(f.attributes),
+            })
+            .collect()
+    }
+
+    /// The size known for file `index` of the peer's clipboard, if any: from the File List when
+    /// the descriptor marked it valid, else from an answered size request.
+    fn known_size(&self, index: i32) -> Result<Option<u64>, ClipError> {
+        if let Some(sizes) = &self.file_sizes {
+            let Some(entry) = usize::try_from(index).ok().and_then(|i| sizes.get(i)) else {
+                return Err(ClipError::NotAvailable("file index not in the File List"));
+            };
+            if entry.is_some() {
+                return Ok(*entry);
+            }
+        }
+        Ok(self
+            .learned_sizes
+            .iter()
+            .find(|(i, _)| *i == index)
+            .map(|(_, s)| *s))
     }
 
     fn local_caps(&self) -> ClipCaps {
@@ -740,6 +853,10 @@ impl ClipSession {
                 FileContentsOp::Size => {
                     let size = crate::clip::file_size_from_response(&data)
                         .map_err(|_| ClipError::Invalid("file size response is not 8 octets"))?;
+                    if req.clip_data_id.is_none() {
+                        self.learned_sizes.retain(|(i, _)| *i != req.index);
+                        self.learned_sizes.push((req.index, size));
+                    }
                     Event::FileSize { stream_id, size }
                 }
                 FileContentsOp::Range { length, .. } => {
@@ -804,8 +921,68 @@ impl ClipSession {
         if self.requests_out.len() >= self.policy.max_outstanding {
             return Err(ClipError::LimitExceeded("outstanding Format Data Requests"));
         }
-        self.requests_out.push(format_id);
+        let is_file_list = self.file_list_id() == Some(format_id);
+        self.requests_out.push((format_id, is_file_list));
         Ok(ClipPdu::FormatDataRequest { format_id })
+    }
+
+    fn file_list_id(&self) -> Option<u32> {
+        self.remote_names
+            .iter()
+            .find(|(_, n)| n == FILE_GROUP_DESCRIPTOR_W)
+            .map(|(id, _)| *id)
+    }
+
+    /// The Clipboard Format ID Map (3.1.1.1, 3.1.5.4.1): the peer's id for the local format
+    /// `local_id`. Metafile (3) and Palette (9) are fixed. A format this end named in its last
+    /// Format List maps to the peer's format of the same name. An unnamed format maps to the same
+    /// id (the predefined formats; the text read does not state this). `None` when the peer has no
+    /// such format.
+    #[must_use]
+    pub fn remote_id_for(&self, local_id: u32) -> Option<u32> {
+        if local_id == FORMAT_ID_METAFILE || local_id == FORMAT_ID_PALETTE {
+            return Some(local_id);
+        }
+        let name = self
+            .local_names
+            .iter()
+            .find(|(id, _)| *id == local_id)
+            .map(|(_, n)| n.as_str())
+            .filter(|n| !n.is_empty());
+        match name {
+            None => Some(local_id),
+            Some(name) => self
+                .remote_names
+                .iter()
+                .find(|(_, n)| n == name)
+                .map(|(id, _)| *id),
+        }
+    }
+
+    /// Ask for the data of this end's format `local_id`, mapped to the peer's id by
+    /// [`remote_id_for`](Self::remote_id_for) (3.1.5.4.1).
+    ///
+    /// # Errors
+    /// [`ClipError::NotAvailable`] if the peer has no such format; otherwise as
+    /// [`request_data`](Self::request_data).
+    pub fn request_mapped(&mut self, local_id: u32) -> Result<ClipPdu, ClipError> {
+        let remote = self
+            .remote_id_for(local_id)
+            .ok_or(ClipError::NotAvailable("no peer format of that name"))?;
+        self.request_data(remote)
+    }
+
+    /// Ask for the peer's File List: the format it named `FileGroupDescriptorW` (3.1.5.4.1). The
+    /// answer arrives as [`Event::FileList`].
+    ///
+    /// # Errors
+    /// [`ClipError::NotAvailable`] if the peer's list has no such format; otherwise as
+    /// [`request_data`](Self::request_data).
+    pub fn request_file_list(&mut self) -> Result<ClipPdu, ClipError> {
+        let id = self
+            .file_list_id()
+            .ok_or(ClipError::NotAvailable("peer offered no file list"))?;
+        self.request_data(id)
     }
 
     /// Answer the oldest [`Event::DataRequested`]. `None` answers with failure and no data
@@ -909,6 +1086,19 @@ impl ClipSession {
             .is_some_and(|id| !self.locks_sent.contains(&id))
         {
             return Err(ClipError::NotAvailable("clipDataId was not locked"));
+        }
+        // 3.1.5.4.5: a range MUST be within the file size. A request tied to locked data refers
+        // to the list as it was at lock time, which is not kept, so it is not checked; neither is
+        // a file whose size is not known.
+        if let FileContentsOp::Range { offset, length } = req.op {
+            if req.clip_data_id.is_none() {
+                if let Some(size) = self.known_size(req.index)? {
+                    let end = offset.checked_add(u64::from(length));
+                    if end.is_none_or(|e| e > size) {
+                        return Err(ClipError::Invalid("range beyond the file size"));
+                    }
+                }
+            }
         }
         if self.files_out.iter().any(|r| r.stream_id == req.stream_id) {
             return Err(ClipError::Duplicate("streamId"));
