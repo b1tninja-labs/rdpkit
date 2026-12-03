@@ -9,9 +9,11 @@
 
 use rdpkit::Error;
 use rdpkit::credssp::{
-    AuthInputs, AuthenticateMessage, AvPair, ChallengeMessage, Credentials, NegotiateMessage,
-    NtlmClient, TsCredentials, TsPasswordCreds, TsRequest, Version, av, compute_mic,
-    compute_ntlmv2_response, crypto, encode_av_pairs, flag, ntowf_v2, parse_av_pairs,
+    AuthInputs, AuthenticateMessage, AvPair, ChallengeMessage, CredSsp, CredSspConfig, Credentials,
+    NegotiateMessage, NtlmClient, NtlmSession, Role, SecretKey, TsCredentials, TsPasswordCreds,
+    TsRequest, Version, av, client_binding_hash, compute_mic, compute_ntlmv2_response, crypto,
+    encode_av_pairs, flag, ntowf_v2, parse_av_pairs, public_key_plus_one, seal_key,
+    server_binding_hash, sign_key, subject_public_key,
 };
 
 fn hex(s: &str) -> Vec<u8> {
@@ -693,6 +695,51 @@ fn no_credential_in_logs_or_exceptions() {
     .unwrap();
     seen.push(both(&resp));
     seen.push(both(&resp.session_base_key));
+
+    // Session security and the CredSSP state machine, at every stage, with the password in scope.
+    let rsk = SecretKey::new([0x55; 16]);
+    seen.push(both(&seal_key(0xe288_8235, &rsk, Role::Client)));
+    seen.push(both(&sign_key(0xe288_8235, &rsk, Role::Client)));
+    seen.push(both(&crypto::Rc4::new(&[1, 2, 3])));
+    let mut session = NtlmSession::new(&rsk, 0xe288_8235, Role::Client).unwrap();
+    seen.push(both(&session));
+    let sealed = session.seal_message(&der).unwrap();
+    seen.push(both(&session));
+    let mut errors2: Vec<Error> = vec![session.unseal_message(&sealed).unwrap_err()];
+    errors2.push(session.unseal_message(&sealed[..4]).unwrap_err());
+    let key = fake_public_key();
+    let mut cs = CredSsp::new(CredSspConfig {
+        credentials: creds.clone(),
+        ..cs_config(6, &key)
+    })
+    .unwrap();
+    seen.push(both(&cs));
+    cs.start().unwrap();
+    seen.push(both(&cs));
+    let mut chal_req = TsRequest::new(6);
+    chal_req.nego_tokens = Some(vec![spec_challenge()]);
+    let second = cs.receive(&chal_req.encode().unwrap()).unwrap();
+    seen.push(both(&cs));
+    // The sealed pubKeyAuth leaves with the AUTHENTICATE, never with the password.
+    assert!(!leaks(&to_hex(&second), PW));
+    let mut bad = TsRequest::new(6);
+    bad.pub_key_auth = Some(vec![0; 40]);
+    errors2.push(cs.receive(&bad.encode().unwrap()).unwrap_err());
+    errors2.push(cs.receive(&bad.encode().unwrap()).unwrap_err());
+    seen.push(both(&cs));
+    let mut cs = CredSsp::new(CredSspConfig {
+        credentials: creds.clone(),
+        ..cs_config(6, &key)
+    })
+    .unwrap();
+    cs.start().unwrap();
+    let mut e = TsRequest::new(6);
+    e.error_code = Some(0xC000_006D);
+    errors2.push(cs.receive(&e.encode().unwrap()).unwrap_err());
+    for e in &errors2 {
+        seen.push(format!("{e}"));
+        seen.push(both(e));
+    }
     // The wire form of the NTLM AUTHENTICATE must not hold the password either (it holds a proof).
     assert!(
         !out.message
@@ -756,6 +803,415 @@ fn no_credential_in_logs_or_exceptions() {
     assert!(seen[1].contains("redacted"));
 }
 
+// ---- SHA-256 and CRC-32 ----------------------------------------------------------------------
+
+/// RFC 6234 section 8.5 SHA-256 test vectors 1 to 4 and 6 (the bit-length vectors 5, 7 to 10 need
+/// partial-byte input, which `sha256` does not take).
 #[test]
-#[ignore = "not implemented: NTLM sign/seal, pubKeyAuth and authInfo, SPNEGO, CredSSP state machine"]
-fn credssp_exchange_with_sealed_pub_key_auth() {}
+fn sha256_rfc6234_vectors() {
+    let d = |m: &[u8]| to_hex(&crypto::sha256(m)).to_uppercase();
+    assert_eq!(
+        d(b"abc"),
+        "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
+    );
+    assert_eq!(
+        d(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+        "248D6A61D20638B8E5C026930C3E6039A33CE45964FF2167F6ECEDD419DB06C1"
+    );
+    assert_eq!(
+        d(&vec![b'a'; 1_000_000]),
+        "CDC76E5C9914FB9281A1C7E284D73E67F1809A48A497200E046D39CCC7112CD0"
+    );
+    let t4 = "01234567012345670123456701234567".repeat(2).repeat(10);
+    assert_eq!(
+        d(t4.as_bytes()),
+        "594847328451BDFA85056225462CC1D867D877FB388DF0CE35F25AB5562BFBB5"
+    );
+    assert_eq!(
+        d(&[0x19]),
+        "68AA2E2EE5DFF96E3355E6C7EE373E3D6A4E17F75F9518D843709C0C9BC3E3D4"
+    );
+    // Padding boundaries (55, 56, 63, 64 octets) must not panic and must differ.
+    let mut seen = Vec::new();
+    for n in [0usize, 55, 56, 63, 64, 65] {
+        seen.push(crypto::sha256(&vec![0x61; n]));
+    }
+    for i in 0..seen.len() {
+        for j in 0..i {
+            assert_ne!(seen[i], seen[j]);
+        }
+    }
+}
+
+// ---- NTLM sealing: MS-NLMP 3.4 and the 4.2.x GSS_WrapEx vectors ------------------------------------
+
+/// "Plaintext" in UTF-16LE, the plaintext of 4.2.2.4, 4.2.3.4 and 4.2.4.4.
+fn wrap_plaintext() -> Vec<u8> {
+    hex("50 00 6c 00 61 00 69 00 6e 00 74 00 65 00 78 00 74 00")
+}
+
+/// MS-NLMP 4.2.4.4: NTLMv2 with key exchange, 128-bit, extended session security.
+#[test]
+fn ntlm_seal_ms_nlmp_4_2_4_4() {
+    let rsk = SecretKey::new([0x55; 16]);
+    let flags = 0xe288_8235; // the AUTHENTICATE flags of 4.2.4.3
+    assert_eq!(
+        to_hex(seal_key(flags, &rsk, Role::Client).expose()),
+        "59f600973cc4960a25480a7c196e4c58",
+        "SEALKEY"
+    );
+    assert_eq!(
+        to_hex(sign_key(flags, &rsk, Role::Client).unwrap().expose()),
+        "4788dc861b4782f35d43fd98fe1a2d39",
+        "SIGNKEY"
+    );
+    let mut client = NtlmSession::new(&rsk, flags, Role::Client).unwrap();
+    let (sig, ct) = client.seal(&wrap_plaintext()).unwrap();
+    assert_eq!(to_hex(&ct), "54e50165bf1936dc996020c1811b0f06fb5f");
+    assert_eq!(to_hex(&sig), "010000007fb38ec5c55d497600000000");
+
+    // The server opens it with the server-side handles, then answers; sequence numbers advance.
+    let mut server = NtlmSession::new(&rsk, flags, Role::Server).unwrap();
+    assert_eq!(server.unseal(&sig, &ct).unwrap(), wrap_plaintext());
+    let reply = server.seal_message(b"second").unwrap();
+    assert_eq!(client.unseal_message(&reply).unwrap(), b"second");
+    let (sig2, ct2) = client.seal(b"third").unwrap();
+    assert_eq!(&sig2[12..], &[1, 0, 0, 0], "client sequence number is 1");
+    assert_eq!(server.unseal(&sig2, &ct2).unwrap(), b"third");
+}
+
+/// MS-NLMP 4.2.3.4: extended session security, 56-bit, no key exchange (checksum not encrypted).
+/// The vector's keys follow from the key exchange key `eb93...`, not from the `RandomSessionKey`
+/// the page names; see `docs/notes/credssp.md`.
+#[test]
+fn ntlm_seal_ms_nlmp_4_2_3_4() {
+    let kxkey = SecretKey::new([
+        0xeb, 0x93, 0x42, 0x9a, 0x8b, 0xd9, 0x52, 0xf8, 0xb8, 0x9c, 0x55, 0xb8, 0x7f, 0x47, 0x5e,
+        0xdc,
+    ]);
+    let flags = flag::NEGOTIATE_EXTENDED_SESSIONSECURITY
+        | flag::NEGOTIATE_56
+        | flag::NEGOTIATE_SEAL
+        | flag::NEGOTIATE_SIGN
+        | flag::NEGOTIATE_UNICODE;
+    assert_eq!(
+        to_hex(seal_key(flags, &kxkey, Role::Client).expose()),
+        "04dd7f014d8504d265a25cc86a3a7c06"
+    );
+    assert_eq!(
+        to_hex(sign_key(flags, &kxkey, Role::Client).unwrap().expose()),
+        "60e799be5c72fc92922ae8ebe961fb8d"
+    );
+    let mut s = NtlmSession::new(&kxkey, flags, Role::Client).unwrap();
+    let (sig, ct) = s.seal(&wrap_plaintext()).unwrap();
+    assert_eq!(to_hex(&ct), "a02372f6530273f3aa1eb90190ce5200c99d");
+    assert_eq!(to_hex(&sig), "01000000ff2aeb52f681793a00000000");
+}
+
+/// MS-NLMP 4.2.2.4: no extended session security, CRC-32 and the RC4-encrypted pad, checksum and
+/// sequence number. The page does not give the sealing key or the flags; the 16-octet
+/// `RandomSessionKey` as sealing key (no `LM_KEY`, so SEALKEY's last branch) reproduces every
+/// printed value, which is how the key was identified.
+#[test]
+fn ntlm_seal_ms_nlmp_4_2_2_4_without_extended_session_security() {
+    assert_eq!(
+        to_hex(&crypto::crc32(&wrap_plaintext()).to_le_bytes()),
+        "7d84aa93",
+        "CRC32(Message)"
+    );
+    let rsk = SecretKey::new([0x55; 16]);
+    let flags = flag::NEGOTIATE_SEAL | flag::NEGOTIATE_SIGN;
+    assert!(sign_key(flags, &rsk, Role::Client).is_none());
+    let mut s = NtlmSession::new(&rsk, flags, Role::Client).unwrap();
+    let (sig, ct) = s.seal(&wrap_plaintext()).unwrap();
+    assert_eq!(to_hex(&ct), "56fe04d861f9319af0d7238a2e3b4d457fb8");
+    assert_eq!(
+        to_hex(&sig),
+        "0100000045c844e509dcd1df2e459d36",
+        "assembled signature of 4.2.2.4"
+    );
+    // Half duplex: the single handle serves both directions, so a peer in the same state opens it.
+    let mut peer = NtlmSession::new(&rsk, flags, Role::Server).unwrap();
+    assert_eq!(peer.unseal(&sig, &ct).unwrap(), wrap_plaintext());
+}
+
+/// The two non-vector `SEALKEY` branches (LM key, 56 and 40 bit) by their stated constants.
+#[test]
+fn seal_key_branches_follow_ms_nlmp_3_4_5_3() {
+    let k = SecretKey::new(core::array::from_fn(|i| u8::try_from(i).unwrap()));
+    let lm56 = seal_key(
+        flag::NEGOTIATE_LM_KEY | flag::NEGOTIATE_56,
+        &k,
+        Role::Client,
+    );
+    assert_eq!(to_hex(lm56.expose()), "00010203040506a0");
+    let lm40 = seal_key(flag::NEGOTIATE_LM_KEY, &k, Role::Client);
+    assert_eq!(to_hex(lm40.expose()), "0001020304e538b0");
+    // ESS 40-bit uses the first 5 octets: differs from the 56-bit key.
+    let e = flag::NEGOTIATE_EXTENDED_SESSIONSECURITY;
+    assert_ne!(
+        seal_key(e, &k, Role::Client).expose(),
+        seal_key(e | flag::NEGOTIATE_56, &k, Role::Client).expose()
+    );
+    assert_ne!(
+        seal_key(e, &k, Role::Client).expose(),
+        seal_key(e, &k, Role::Server).expose()
+    );
+}
+
+#[test]
+fn ntlm_session_rejects_tampering_replay_and_unsupported_modes() {
+    let rsk = SecretKey::new([0x55; 16]);
+    let flags = 0xe288_8235;
+    let mut c = NtlmSession::new(&rsk, flags, Role::Client).unwrap();
+    let mut s = NtlmSession::new(&rsk, flags, Role::Server).unwrap();
+    let m1 = c.seal_message(b"one").unwrap();
+    let m2 = c.seal_message(b"two").unwrap();
+    // Flip a ciphertext bit: the signature check must fail.
+    let mut bad = m1.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    assert_eq!(
+        s.unseal_message(&bad),
+        Err(Error::Invalid("NTLM message signature"))
+    );
+    // A fresh server: out-of-order delivery (message 2 first) fails on the sequence number.
+    let mut s = NtlmSession::new(&rsk, flags, Role::Server).unwrap();
+    assert!(s.unseal_message(&m2).is_err());
+    // Reflecting the client's own message back at the client fails (wrong direction keys).
+    let mut c2 = NtlmSession::new(&rsk, flags, Role::Client).unwrap();
+    assert!(c2.unseal_message(&m1).is_err());
+    assert_eq!(c2.unseal_message(&m1[..15]), Err(Error::Truncated));
+    assert!(matches!(
+        NtlmSession::new(&rsk, flags | flag::NEGOTIATE_DATAGRAM, Role::Client),
+        Err(Error::Unsupported(_))
+    ));
+    assert!(matches!(
+        NtlmSession::new(&rsk, flag::NEGOTIATE_UNICODE, Role::Client),
+        Err(Error::Unsupported(_))
+    ));
+    let mut sign_only = NtlmSession::new(
+        &rsk,
+        flag::NEGOTIATE_SIGN | flag::NEGOTIATE_EXTENDED_SESSIONSECURITY,
+        Role::Client,
+    )
+    .unwrap();
+    assert!(matches!(sign_only.seal(b"x"), Err(Error::Unsupported(_))));
+    assert_eq!(sign_only.sign(b"x")[..4], [1, 0, 0, 0]);
+}
+
+// ---- pubKeyAuth values and the client state machine -------------------------------------------
+
+/// A stand-in `SubjectPublicKey`: 270 octets starting with a SEQUENCE tag, like an RSA-2048 key.
+fn fake_public_key() -> Vec<u8> {
+    let mut k = vec![0x30, 0x82, 0x01, 0x0a];
+    k.extend((0..266u16).map(|i| u8::try_from(i % 251).unwrap()));
+    k
+}
+
+#[test]
+fn binding_hashes_include_the_nul_and_order_magic_nonce_key() {
+    // No specification vector exists for these (MS-CSSP 3.1.5 gives no sample); this checks the
+    // construction against an independent concatenation, including the terminator.
+    let nonce = [9u8; 32];
+    let key = fake_public_key();
+    let mut m = b"CredSSP Client-To-Server Binding Hash\0".to_vec();
+    assert_eq!(m.len(), 38);
+    m.extend_from_slice(&nonce);
+    m.extend_from_slice(&key);
+    assert_eq!(client_binding_hash(&nonce, &key), crypto::sha256(&m));
+    let mut m2 = b"CredSSP Server-To-Client Binding Hash\0".to_vec();
+    m2.extend_from_slice(&nonce);
+    m2.extend_from_slice(&key);
+    assert_eq!(server_binding_hash(&nonce, &key), crypto::sha256(&m2));
+    assert_ne!(
+        client_binding_hash(&nonce, &key),
+        server_binding_hash(&nonce, &key)
+    );
+    // Without the NUL the digest would differ.
+    let mut no_nul = b"CredSSP Client-To-Server Binding Hash".to_vec();
+    no_nul.extend_from_slice(&nonce);
+    no_nul.extend_from_slice(&key);
+    assert_ne!(client_binding_hash(&nonce, &key), crypto::sha256(&no_nul));
+    // Version 2 to 4: first octet plus one, rest untouched.
+    let p = public_key_plus_one(&key);
+    assert_eq!(p[0], 0x31);
+    assert_eq!(p[1..], key[1..]);
+    assert_eq!(public_key_plus_one(&[]), Vec::<u8>::new());
+}
+
+#[test]
+fn subject_public_key_is_the_bit_string_contents() {
+    let key = fake_public_key();
+    let mut bits = vec![0x00];
+    bits.extend_from_slice(&key);
+    let mut body = vec![0x30, 0x03, 0x06, 0x01, 0x00]; // an AlgorithmIdentifier, content irrelevant
+    body.extend_from_slice(&[0x03, 0x82, 0x01, 0x0f]);
+    body.extend_from_slice(&bits);
+    let mut spki = vec![0x30, 0x82, 0x01, 0x18];
+    spki.extend_from_slice(&body);
+    assert_eq!(subject_public_key(&spki).unwrap(), key.as_slice());
+    let mut unused = spki.clone();
+    unused[4 + 5 + 4] = 3;
+    assert!(subject_public_key(&unused).is_err());
+    assert!(subject_public_key(&spki[..40]).is_err());
+    assert!(subject_public_key(&[]).is_err());
+}
+
+fn cs_config(version: u32, key: &[u8]) -> CredSspConfig {
+    CredSspConfig {
+        version,
+        credentials: spec_credentials(),
+        workstation: "COMPUTER".into(),
+        ntlm_version: Some(spec_version()),
+        server_public_key: key.to_vec(),
+        client_nonce: [0x42; 32],
+        auth_inputs: spec_inputs(),
+    }
+}
+
+/// A server for the tests: it has the MS-NLMP 4.2.4.3 CHALLENGE and the 4.2.1 session key, so the
+/// whole exchange is deterministic and the NTLM leg is checked against the specification dump.
+fn run_exchange(version: u32, server_version: u32) -> (CredSsp, Vec<Vec<u8>>) {
+    let key = fake_public_key();
+    let mut client = CredSsp::new(cs_config(version, &key)).unwrap();
+    let mut wire = Vec::new();
+
+    let first = client.start().unwrap();
+    let t = TsRequest::decode(&first).unwrap();
+    assert_eq!(t.version, version);
+    assert!(t.pub_key_auth.is_none() && t.auth_info.is_none() && t.client_nonce.is_none());
+    NegotiateMessage::decode(&t.nego_tokens.unwrap()[0]).unwrap();
+    wire.push(first);
+
+    let mut challenge = TsRequest::new(server_version);
+    challenge.nego_tokens = Some(vec![spec_challenge()]);
+    let second = client.receive(&challenge.encode().unwrap()).unwrap();
+    let t = TsRequest::decode(&second).unwrap();
+    let negotiated = version.min(server_version);
+    assert_eq!(t.version, negotiated);
+    assert_eq!(
+        t.nego_tokens.as_ref().unwrap()[0],
+        spec_authenticate(),
+        "AUTHENTICATE of MS-NLMP 4.2.4.3"
+    );
+    assert_eq!(t.client_nonce.is_some(), negotiated >= 5);
+    assert!(t.auth_info.is_none() && t.error_code.is_none());
+    wire.push(second);
+
+    // The server side: same session key and flags as the AUTHENTICATE dump.
+    let rsk = SecretKey::new([0x55; 16]);
+    let mut server = NtlmSession::new(&rsk, 0xe288_8235, Role::Server).unwrap();
+    let got = server
+        .unseal_message(t.pub_key_auth.as_ref().unwrap())
+        .unwrap();
+    if negotiated >= 5 {
+        assert_eq!(got, client_binding_hash(&[0x42; 32], &key));
+    } else {
+        assert_eq!(got, key, "version 2 to 4 sends the public key itself");
+    }
+    let mut reply = TsRequest::new(server_version);
+    let answer = if negotiated >= 5 {
+        server_binding_hash(&[0x42; 32], &key).to_vec()
+    } else {
+        public_key_plus_one(&key)
+    };
+    reply.pub_key_auth = Some(server.seal_message(&answer).unwrap());
+    let third = client.receive(&reply.encode().unwrap()).unwrap();
+    assert!(client.is_complete());
+    let t = TsRequest::decode(&third).unwrap();
+    assert!(t.nego_tokens.is_none() && t.pub_key_auth.is_none());
+    let creds = server.unseal_message(&t.auth_info.unwrap()).unwrap();
+    let tsc = TsCredentials::decode(&creds).unwrap();
+    assert_eq!(tsc.cred_type, 1);
+    let pw = TsPasswordCreds::decode(&tsc.credentials).unwrap();
+    assert_eq!(pw, TsPasswordCreds::from_credentials(&spec_credentials()));
+    wire.push(third);
+    (client, wire)
+}
+
+/// Roadmap row `CredSSP exchange beyond the NTLM leg`: NTLM signing and sealing, the
+/// `pubKeyAuth` and `authInfo` ciphertexts, the version 5/6 binding hash and the state machine,
+/// driven against a test server built from the same primitives and the MS-NLMP 4.2.4.3
+/// CHALLENGE. The NTLM leg and the sealing primitive are checked against the specification
+/// vectors; the `pubKeyAuth` / `authInfo` ciphertexts have no specification vector, so they are
+/// checked by an independent peer (the server side of [`NtlmSession`]) opening them.
+#[test]
+fn credssp_exchange_with_sealed_pub_key_auth() {
+    for (client_v, server_v) in [(6, 6), (5, 5), (6, 4), (4, 4), (3, 6), (2, 2)] {
+        let (client, wire) = run_exchange(client_v, server_v);
+        assert_eq!(client.negotiated_version(), client_v.min(server_v));
+        assert_eq!(wire.len(), 3);
+        // The password never appears unencrypted on the wire.
+        for w in &wire {
+            assert!(!w.windows(16).any(|x| x == utf16le("Password").as_slice()));
+        }
+    }
+}
+
+#[test]
+fn credssp_client_rejects_bad_servers() {
+    let key = fake_public_key();
+    // A server errorCode ends the exchange at once and is readable.
+    let mut c = CredSsp::new(cs_config(6, &key)).unwrap();
+    c.start().unwrap();
+    let mut e = TsRequest::new(6);
+    e.error_code = Some(0xC000_006D);
+    assert_eq!(
+        c.receive(&e.encode().unwrap()),
+        Err(Error::Invalid("server errorCode"))
+    );
+    assert_eq!(c.server_error(), Some(0xC000_006D));
+    assert!(!c.is_complete());
+    assert!(c.receive(&e.encode().unwrap()).is_err(), "failed is final");
+
+    // State order: receive before start, start twice.
+    let mut c = CredSsp::new(cs_config(6, &key)).unwrap();
+    assert!(c.receive(&[0x30, 0]).is_err());
+    let mut c = CredSsp::new(cs_config(6, &key)).unwrap();
+    c.start().unwrap();
+    assert!(c.start().is_err());
+
+    // Missing or extra tokens, garbage.
+    let mut c = CredSsp::new(cs_config(6, &key)).unwrap();
+    c.start().unwrap();
+    assert!(c.receive(&TsRequest::new(6).encode().unwrap()).is_err());
+    let mut c = CredSsp::new(cs_config(6, &key)).unwrap();
+    c.start().unwrap();
+    assert!(c.receive(&[1, 2, 3]).is_err());
+
+    // A wrong binding hash, a tampered ciphertext and a reflected client message are refused.
+    for case in 0..3 {
+        let mut c = CredSsp::new(cs_config(6, &key)).unwrap();
+        c.start().unwrap();
+        let mut ch = TsRequest::new(6);
+        ch.nego_tokens = Some(vec![spec_challenge()]);
+        let second = TsRequest::decode(&c.receive(&ch.encode().unwrap()).unwrap()).unwrap();
+        let rsk = SecretKey::new([0x55; 16]);
+        let mut server = NtlmSession::new(&rsk, 0xe288_8235, Role::Server).unwrap();
+        let mut reply = TsRequest::new(6);
+        reply.pub_key_auth = Some(match case {
+            0 => server
+                .seal_message(&server_binding_hash(&[0x43; 32], &key))
+                .unwrap(),
+            1 => {
+                let mut m = server
+                    .seal_message(&server_binding_hash(&[0x42; 32], &key))
+                    .unwrap();
+                m[20] ^= 0x80;
+                m
+            }
+            _ => second.pub_key_auth.clone().unwrap(),
+        });
+        assert!(c.receive(&reply.encode().unwrap()).is_err(), "case {case}");
+        assert!(!c.is_complete());
+    }
+
+    // Constructor checks.
+    assert!(CredSsp::new(cs_config(1, &key)).is_err());
+    assert!(CredSsp::new(cs_config(7, &key)).is_err());
+    assert!(CredSsp::new(cs_config(6, &[])).is_err());
+}
+
+#[test]
+#[ignore = "not implemented: SPNEGO (MS-SPNG) wrapping of the NTLM tokens, Kerberos"]
+fn credssp_spnego_wrapped_ntlm_exchange() {}

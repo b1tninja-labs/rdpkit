@@ -12,9 +12,12 @@
 //!   against the published vectors. They exist because NTLM needs them; they are not constant
 //!   time and are not for any other use.
 //!
-//! What is *not* here: the TLS handshake, SPNEGO wrapping (MS-SPNG), the NTLM sign/seal that
-//! produces the `pubKeyAuth` and `authInfo` ciphertexts, the SHA-256 binding hash of `CredSSP` version
-//! 5 and 6, and Kerberos. See `docs/notes/credssp.md`.
+//! Also here: [`NtlmSession`] (MS-NLMP 3.4 signing and sealing), the `pubKeyAuth` values of
+//! MS-CSSP 3.1.5 (SHA-256 binding hashes for versions 5 and 6, public key plus one below) and
+//! [`CredSsp`], the client state machine over bare NTLM tokens.
+//!
+//! What is *not* here: the TLS handshake, SPNEGO wrapping (MS-SPNG) and Kerberos. See
+//! `docs/notes/credssp.md`.
 //!
 //! Credentials: [`Credentials`] and every key type here redact on `Debug` and `Display`, and the
 //! module's only error type is the crate's [`Error`], whose payloads are `&'static str`, so no
@@ -145,7 +148,7 @@ impl fmt::Debug for Len {
 // Hash primitives
 // ---------------------------------------------------------------------------------------------
 
-/// MD4, MD5, HMAC-MD5 and RC4, as NTLM uses them.
+/// MD4, MD5, HMAC-MD5, RC4, CRC-32 and SHA-256, as NTLM and `CredSSP` use them.
 pub mod crypto {
     use alloc::vec::Vec;
 
@@ -347,21 +350,145 @@ pub mod crypto {
     /// Panics if `key` is empty.
     #[must_use]
     pub fn rc4(key: &[u8], data: &[u8]) -> Vec<u8> {
-        let mut s: [u8; 256] = core::array::from_fn(|i| u8::try_from(i).unwrap_or(0));
-        let mut j = 0u8;
-        for i in 0..256 {
-            j = j.wrapping_add(s[i]).wrapping_add(key[i % key.len()]);
-            s.swap(i, usize::from(j));
+        Rc4::new(key).apply(data)
+    }
+
+    /// RC4 key state: the "handle" of MS-NLMP 3.4, which keeps its position across calls.
+    pub struct Rc4 {
+        s: [u8; 256],
+        i: u8,
+        j: u8,
+    }
+
+    impl core::fmt::Debug for Rc4 {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("Rc4(<redacted>)")
         }
-        let (mut i, mut j) = (0u8, 0u8);
-        data.iter()
-            .map(|&byte| {
-                i = i.wrapping_add(1);
-                j = j.wrapping_add(s[usize::from(i)]);
-                s.swap(usize::from(i), usize::from(j));
-                byte ^ s[usize::from(s[usize::from(i)].wrapping_add(s[usize::from(j)]))]
-            })
-            .collect()
+    }
+
+    impl Drop for Rc4 {
+        fn drop(&mut self) {
+            super::wipe(&mut self.s);
+            self.i = 0;
+            self.j = 0;
+        }
+    }
+
+    impl Rc4 {
+        /// Key schedule.
+        ///
+        /// # Panics
+        ///
+        /// Panics if `key` is empty.
+        #[must_use]
+        pub fn new(key: &[u8]) -> Self {
+            let mut s: [u8; 256] = core::array::from_fn(|i| u8::try_from(i).unwrap_or(0));
+            let mut j = 0u8;
+            for i in 0..256 {
+                j = j.wrapping_add(s[i]).wrapping_add(key[i % key.len()]);
+                s.swap(i, usize::from(j));
+            }
+            Self { s, i: 0, j: 0 }
+        }
+
+        /// Apply the next keystream octets to `data` (encryption and decryption are the same).
+        pub fn apply(&mut self, data: &[u8]) -> Vec<u8> {
+            data.iter()
+                .map(|&byte| {
+                    self.i = self.i.wrapping_add(1);
+                    self.j = self.j.wrapping_add(self.s[usize::from(self.i)]);
+                    self.s.swap(usize::from(self.i), usize::from(self.j));
+                    let k = self.s[usize::from(self.i)].wrapping_add(self.s[usize::from(self.j)]);
+                    byte ^ self.s[usize::from(k)]
+                })
+                .collect()
+        }
+    }
+
+    /// CRC-32 as MS-NLMP 6 names `CRC32(M)`. The polynomial and bit order are not stated in the
+    /// pages read; the reflected IEEE polynomial reproduces the MS-NLMP 4.2.2.4 checksum.
+    #[must_use]
+    pub fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    /// SHA-256 (RFC 6234; the constants are those of the RFC 6234 C code, section 8.2.2).
+    #[must_use]
+    #[allow(clippy::many_single_char_names, clippy::unreadable_literal)]
+    pub fn sha256(data: &[u8]) -> [u8; 32] {
+        const K: [u32; 64] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+            0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+            0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+            0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+            0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+            0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+            0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+            0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+            0xc67178f2,
+        ];
+        let mut h: [u32; 8] = [
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+            0x5be0cd19,
+        ];
+        let mut m = data.to_vec();
+        m.push(0x80);
+        while m.len() % 64 != 56 {
+            m.push(0);
+        }
+        m.extend_from_slice(&(data.len() as u64).wrapping_mul(8).to_be_bytes());
+        for block in m.chunks_exact(64) {
+            let mut w = [0u32; 64];
+            for (t, c) in block.chunks_exact(4).enumerate() {
+                w[t] = u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
+            }
+            for t in 16..64 {
+                let s0 = w[t - 15].rotate_right(7) ^ w[t - 15].rotate_right(18) ^ (w[t - 15] >> 3);
+                let s1 = w[t - 2].rotate_right(17) ^ w[t - 2].rotate_right(19) ^ (w[t - 2] >> 10);
+                w[t] = s1
+                    .wrapping_add(w[t - 7])
+                    .wrapping_add(s0)
+                    .wrapping_add(w[t - 16]);
+            }
+            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+            for t in 0..64 {
+                let t1 = hh
+                    .wrapping_add(e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25))
+                    .wrapping_add((e & f) ^ (!e & g))
+                    .wrapping_add(K[t])
+                    .wrapping_add(w[t]);
+                let t2 = (a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22))
+                    .wrapping_add((a & b) ^ (a & c) ^ (b & c));
+                hh = g;
+                g = f;
+                f = e;
+                e = d.wrapping_add(t1);
+                d = c;
+                c = b;
+                b = a;
+                a = t1.wrapping_add(t2);
+            }
+            for (x, y) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+                *x = x.wrapping_add(y);
+            }
+        }
+        let mut out = [0u8; 32];
+        for (o, x) in out.chunks_exact_mut(4).zip(h) {
+            o.copy_from_slice(&x.to_be_bytes());
+        }
+        out
     }
 }
 
@@ -865,6 +992,10 @@ pub mod flag {
     pub const TARGET_TYPE_SERVER: u32 = 0x0002_0000;
     /// `NTLMSSP_TARGET_TYPE_DOMAIN`.
     pub const TARGET_TYPE_DOMAIN: u32 = 0x0001_0000;
+    /// `NTLMSSP_NEGOTIATE_LM_KEY` (bit G of MS-NLMP 2.2.2.5).
+    pub const NEGOTIATE_LM_KEY: u32 = 0x0000_0080;
+    /// `NTLMSSP_NEGOTIATE_DATAGRAM` (bit F).
+    pub const NEGOTIATE_DATAGRAM: u32 = 0x0000_0040;
     /// `NTLMSSP_NEGOTIATE_ALWAYS_SIGN`.
     pub const NEGOTIATE_ALWAYS_SIGN: u32 = 0x0000_8000;
     /// `NTLMSSP_NEGOTIATE_OEM_WORKSTATION_SUPPLIED`.
@@ -1695,5 +1826,565 @@ impl NtlmClient {
             message,
             exported_session_key: exported,
         })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// NTLM session security (MS-NLMP 3.4)
+// ---------------------------------------------------------------------------------------------
+
+/// Secret octets of any length (signing and sealing keys). Redacts on `Debug`, wiped on drop.
+pub struct SecretBytes(Vec<u8>);
+
+impl SecretBytes {
+    /// The octets. Do not log them.
+    #[must_use]
+    pub fn expose(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for SecretBytes {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
+impl fmt::Debug for SecretBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretBytes(<redacted>)")
+    }
+}
+
+/// `Mode` of MS-NLMP 3.4.5.2 and 3.4.5.3: which machine computes the key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// The client; its sending keys use the "client-to-server" constants.
+    Client,
+    /// The server; its sending keys use the "server-to-client" constants.
+    Server,
+}
+
+impl Role {
+    fn peer(self) -> Self {
+        match self {
+            Self::Client => Self::Server,
+            Self::Server => Self::Client,
+        }
+    }
+}
+
+// The constants are null-terminated ASCII (MS-NLMP 3.4.5.2: "null-terminated ASCII constants");
+// the terminator is confirmed by the 4.2.4.4 signing and sealing key vectors.
+const SIGN_MAGIC_C2S: &[u8] = b"session key to client-to-server signing key magic constant\0";
+const SIGN_MAGIC_S2C: &[u8] = b"session key to server-to-client signing key magic constant\0";
+const SEAL_MAGIC_C2S: &[u8] = b"session key to client-to-server sealing key magic constant\0";
+const SEAL_MAGIC_S2C: &[u8] = b"session key to server-to-client sealing key magic constant\0";
+
+fn md5_concat(key: &[u8], magic: &[u8]) -> [u8; 16] {
+    let mut v = Vec::with_capacity(key.len() + magic.len());
+    v.extend_from_slice(key);
+    v.extend_from_slice(magic);
+    let out = crypto::md5(&v);
+    wipe(&mut v);
+    out
+}
+
+/// `SIGNKEY(NegFlg, ExportedSessionKey, Mode)` (MS-NLMP 3.4.5.2). `None` when extended session
+/// security is not negotiated (no signing key exists then).
+#[must_use]
+pub fn sign_key(flags: u32, exported: &SecretKey, mode: Role) -> Option<SecretBytes> {
+    if flags & flag::NEGOTIATE_EXTENDED_SESSIONSECURITY == 0 {
+        return None;
+    }
+    let magic = match mode {
+        Role::Client => SIGN_MAGIC_C2S,
+        Role::Server => SIGN_MAGIC_S2C,
+    };
+    Some(SecretBytes(md5_concat(exported.expose(), magic).to_vec()))
+}
+
+/// `SEALKEY(NegFlg, ExportedSessionKey, Mode)` (MS-NLMP 3.4.5.3), all three branches.
+#[must_use]
+pub fn seal_key(flags: u32, exported: &SecretKey, mode: Role) -> SecretBytes {
+    let k = exported.expose();
+    if flags & flag::NEGOTIATE_EXTENDED_SESSIONSECURITY != 0 {
+        let base: &[u8] = if flags & flag::NEGOTIATE_128 != 0 {
+            &k[..]
+        } else if flags & flag::NEGOTIATE_56 != 0 {
+            &k[..7]
+        } else {
+            &k[..5]
+        };
+        let magic = match mode {
+            Role::Client => SEAL_MAGIC_C2S,
+            Role::Server => SEAL_MAGIC_S2C,
+        };
+        SecretBytes(md5_concat(base, magic).to_vec())
+    } else if flags & (flag::NEGOTIATE_LM_KEY | flag::NEGOTIATE_DATAGRAM) != 0 {
+        // The specification adds "and NTLMRevisionCurrent >= NTLMSSP_REVISION_W2K3" to the
+        // datagram case; the revision is not an input here, so the datagram flag alone selects it.
+        let mut v = Vec::with_capacity(8);
+        if flags & flag::NEGOTIATE_56 != 0 {
+            v.extend_from_slice(&k[..7]);
+            v.push(0xa0);
+        } else {
+            v.extend_from_slice(&k[..5]);
+            v.extend_from_slice(&[0xe5, 0x38, 0xb0]);
+        }
+        SecretBytes(v)
+    } else {
+        SecretBytes(k.to_vec())
+    }
+}
+
+const SEND: usize = 0;
+const RECV: usize = 1;
+
+/// Connection-oriented NTLM signing and sealing (MS-NLMP 3.4.2, 3.4.3, 3.4.4): the part of the
+/// security context that `GSS_WrapEx` and `GSS_UnwrapEx` use. Holds the RC4 handles and the
+/// sequence numbers; a failed [`NtlmSession::unseal`] leaves it unusable (the RC4 state has
+/// advanced). Debug output shows no key material.
+#[derive(Debug)]
+pub struct NtlmSession {
+    flags: u32,
+    sign: [Option<SecretBytes>; 2],
+    rc4_send: crypto::Rc4,
+    /// `None` without extended session security: one handle serves both directions (3.4).
+    rc4_recv: Option<crypto::Rc4>,
+    seq: [u32; 2],
+}
+
+impl NtlmSession {
+    /// Derive the keys for `role` from the exported session key and the negotiated `flags`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] for the datagram (connectionless) mode, and when neither
+    /// `NTLMSSP_NEGOTIATE_SIGN` nor `NTLMSSP_NEGOTIATE_SEAL` was negotiated.
+    pub fn new(exported: &SecretKey, flags: u32, role: Role) -> Result<Self, Error> {
+        if flags & flag::NEGOTIATE_DATAGRAM != 0 {
+            return Err(Error::Unsupported("connectionless NTLM"));
+        }
+        if flags & (flag::NEGOTIATE_SIGN | flag::NEGOTIATE_SEAL) == 0 {
+            return Err(Error::Unsupported("NTLM without session security"));
+        }
+        let ess = flags & flag::NEGOTIATE_EXTENDED_SESSIONSECURITY != 0;
+        Ok(Self {
+            flags,
+            sign: [
+                sign_key(flags, exported, role),
+                sign_key(flags, exported, role.peer()),
+            ],
+            rc4_send: crypto::Rc4::new(seal_key(flags, exported, role).expose()),
+            rc4_recv: ess
+                .then(|| crypto::Rc4::new(seal_key(flags, exported, role.peer()).expose())),
+            seq: [0, 0],
+        })
+    }
+
+    fn handle(&mut self, dir: usize) -> &mut crypto::Rc4 {
+        match (dir, self.rc4_recv.as_mut()) {
+            (RECV, Some(r)) => r,
+            _ => &mut self.rc4_send,
+        }
+    }
+
+    /// `MAC(Handle, SigningKey, SeqNum, Message)`: 3.4.4.2 with extended session security, 3.4.4.1
+    /// without. Advances the sequence number of `dir`.
+    fn mac(&mut self, dir: usize, msg: &[u8]) -> [u8; 16] {
+        let seq = self.seq[dir];
+        self.seq[dir] = seq.wrapping_add(1);
+        let mut sig = [0u8; 16];
+        sig[..4].copy_from_slice(&1u32.to_le_bytes());
+        if self.flags & flag::NEGOTIATE_EXTENDED_SESSIONSECURITY != 0 {
+            let mut data = Vec::with_capacity(4 + msg.len());
+            data.extend_from_slice(&seq.to_le_bytes());
+            data.extend_from_slice(msg);
+            let key: &[u8] = self.sign[dir].as_ref().map_or(&[], SecretBytes::expose);
+            let full = crypto::hmac_md5(key, &data);
+            let mut checksum = full[..8].to_vec();
+            if self.flags & flag::NEGOTIATE_KEY_EXCH != 0 {
+                checksum = self.handle(dir).apply(&checksum);
+            }
+            sig[4..12].copy_from_slice(&checksum);
+            sig[12..].copy_from_slice(&seq.to_le_bytes());
+        } else {
+            // RandomPad is 0 ("typically 0"); it is encrypted and sent as such, as the
+            // MS-NLMP 4.2.2.4 vector shows (the pseudo-code's last step zeroes it instead).
+            let crc = crypto::crc32(msg).to_le_bytes();
+            let h = self.handle(dir);
+            let pad = h.apply(&[0; 4]);
+            let checksum = h.apply(&crc);
+            let sq = h.apply(&[0; 4]);
+            let enc_seq = u32::from_le_bytes([sq[0], sq[1], sq[2], sq[3]]) ^ seq;
+            sig[4..8].copy_from_slice(&pad);
+            sig[8..12].copy_from_slice(&checksum);
+            sig[12..].copy_from_slice(&enc_seq.to_le_bytes());
+        }
+        sig
+    }
+
+    /// `SEAL`: encrypt `msg`, then compute the signature over the plaintext (3.4.3). Returns the
+    /// 16-octet `NTLMSSP_MESSAGE_SIGNATURE` and the ciphertext.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] if `NTLMSSP_NEGOTIATE_SEAL` was not negotiated.
+    pub fn seal(&mut self, msg: &[u8]) -> Result<([u8; 16], Vec<u8>), Error> {
+        if self.flags & flag::NEGOTIATE_SEAL == 0 {
+            return Err(Error::Unsupported("sealing not negotiated"));
+        }
+        let ct = self.handle(SEND).apply(msg);
+        let sig = self.mac(SEND, msg);
+        Ok((sig, ct))
+    }
+
+    /// [`NtlmSession::seal`] as the `CredSSP` fields carry it: signature, then ciphertext
+    /// (MS-CSSP 2.2.1, `authInfo` and `pubKeyAuth`).
+    ///
+    /// # Errors
+    ///
+    /// As [`NtlmSession::seal`].
+    pub fn seal_message(&mut self, msg: &[u8]) -> Result<Vec<u8>, Error> {
+        let (sig, ct) = self.seal(msg)?;
+        let mut out = Vec::with_capacity(16 + ct.len());
+        out.extend_from_slice(&sig);
+        out.extend_from_slice(&ct);
+        Ok(out)
+    }
+
+    /// Decrypt `ct` with the peer's sealing handle and check `sig` (including the sequence number).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] without `NTLMSSP_NEGOTIATE_SEAL`; [`Error::Invalid`] when the
+    /// signature does not match. The plaintext is not returned in that case.
+    pub fn unseal(&mut self, sig: &[u8; 16], ct: &[u8]) -> Result<Vec<u8>, Error> {
+        if self.flags & flag::NEGOTIATE_SEAL == 0 {
+            return Err(Error::Unsupported("sealing not negotiated"));
+        }
+        let mut pt = self.handle(RECV).apply(ct);
+        let expected = self.mac(RECV, &pt);
+        let diff = expected.iter().zip(sig).fold(0u8, |a, (x, y)| a | (x ^ y));
+        if diff == 0 {
+            Ok(pt)
+        } else {
+            wipe(&mut pt);
+            Err(Error::Invalid("NTLM message signature"))
+        }
+    }
+
+    /// [`NtlmSession::unseal`] on a signature-then-ciphertext buffer.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Truncated`] under 16 octets, else as [`NtlmSession::unseal`].
+    pub fn unseal_message(&mut self, token: &[u8]) -> Result<Vec<u8>, Error> {
+        if token.len() < 16 {
+            return Err(Error::Truncated);
+        }
+        let (sig, ct) = token.split_at(16);
+        let sig: [u8; 16] = sig.try_into().map_err(|_| Error::Truncated)?;
+        self.unseal(&sig, ct)
+    }
+
+    /// `SIGN` without confidentiality: the signature over `msg` (3.4.2).
+    #[must_use]
+    pub fn sign(&mut self, msg: &[u8]) -> [u8; 16] {
+        self.mac(SEND, msg)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// CredSSP pubKeyAuth and the client state machine (MS-CSSP 3.1.5)
+// ---------------------------------------------------------------------------------------------
+
+/// `ClientServerHashMagic`, with its null terminator (MS-CSSP 3.1.5, step 3: "MUST include the
+/// null terminator").
+const CLIENT_SERVER_HASH_MAGIC: &[u8] = b"CredSSP Client-To-Server Binding Hash\0";
+/// `ServerClientHashMagic`, with its null terminator (step 4).
+const SERVER_CLIENT_HASH_MAGIC: &[u8] = b"CredSSP Server-To-Client Binding Hash\0";
+
+fn binding_hash(magic: &[u8], nonce: &[u8; 32], subject_public_key: &[u8]) -> [u8; 32] {
+    let mut v = Vec::with_capacity(magic.len() + 32 + subject_public_key.len());
+    v.extend_from_slice(magic);
+    v.extend_from_slice(nonce);
+    v.extend_from_slice(subject_public_key);
+    crypto::sha256(&v)
+}
+
+/// `ClientServerHash = SHA256(ClientServerHashMagic, Nonce, SubjectPublicKey)`, versions 5 and 6.
+/// The prose of 3.1.5 lists the pieces in a different order; this follows the pseudo-code.
+#[must_use]
+pub fn client_binding_hash(nonce: &[u8; 32], subject_public_key: &[u8]) -> [u8; 32] {
+    binding_hash(CLIENT_SERVER_HASH_MAGIC, nonce, subject_public_key)
+}
+
+/// `ServerClientHash = SHA256(ServerClientHashMagic, Nonce, SubjectPublicKey)`, versions 5 and 6.
+#[must_use]
+pub fn server_binding_hash(nonce: &[u8; 32], subject_public_key: &[u8]) -> [u8; 32] {
+    binding_hash(SERVER_CLIENT_HASH_MAGIC, nonce, subject_public_key)
+}
+
+/// The version 2 to 4 server reply: the public key with 1 added to its first octet (3.1.5, step 4).
+#[must_use]
+pub fn public_key_plus_one(subject_public_key: &[u8]) -> Vec<u8> {
+    let mut v = subject_public_key.to_vec();
+    if let Some(first) = v.first_mut() {
+        *first = first.wrapping_add(1);
+    }
+    v
+}
+
+const TAG_BIT_STRING: u8 = 0x03;
+
+/// The `subjectPublicKey` octets of a DER `SubjectPublicKeyInfo`: the contents of its BIT STRING
+/// without the unused-bits octet (for RSA, the DER of `RSAPublicKey`). MS-CSSP 3.1.5 says only
+/// "the ASN.1-encoded `SubjectPublicKey` sub-field"; whether a peer hashes the contents or the whole
+/// BIT STRING element is unverified (see `docs/notes/credssp.md`).
+///
+/// # Errors
+///
+/// [`Error::Truncated`] or [`Error::Invalid`] for malformed DER, a BIT STRING with unused bits or
+/// trailing octets.
+pub fn subject_public_key(spki: &[u8]) -> Result<&[u8], Error> {
+    let mut outer = Reader::new(spki);
+    let body = outer.take(TAG_SEQUENCE, "SubjectPublicKeyInfo tag")?;
+    outer.finish()?;
+    let mut r = Reader::new(body);
+    r.take(TAG_SEQUENCE, "AlgorithmIdentifier tag")?;
+    let bits = r.take(TAG_BIT_STRING, "subjectPublicKey tag")?;
+    r.finish()?;
+    match bits.split_first() {
+        Some((0, key)) => Ok(key),
+        Some(_) => Err(Error::Invalid("subjectPublicKey unused bits")),
+        None => Err(Error::Truncated),
+    }
+}
+
+/// What a [`CredSsp`] client needs from its caller: everything that is not a pure function of the
+/// messages. Randomness, the clock and the TLS public key are inputs.
+pub struct CredSspConfig {
+    /// Highest `CredSSP` version to offer, 2 to 6.
+    pub version: u32,
+    /// Account to delegate.
+    pub credentials: Credentials,
+    /// `NetBIOS` workstation name for NTLM.
+    pub workstation: String,
+    /// NTLM `VERSION`, if sent.
+    pub ntlm_version: Option<Version>,
+    /// `SubjectPublicKey` of the server certificate seen in the TLS handshake (see
+    /// [`subject_public_key`]).
+    pub server_public_key: Vec<u8>,
+    /// `clientNonce`, 32 random octets (used when the negotiated version is 5 or 6).
+    pub client_nonce: [u8; 32],
+    /// NTLM randomness and clock.
+    pub auth_inputs: AuthInputs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CsState {
+    Start,
+    AwaitChallenge,
+    AwaitPubKeyAuth,
+    Done,
+    Failed,
+}
+
+/// `CredSSP` client over NTLM, sans I/O: [`CredSsp::start`] yields the first `TSRequest`, each
+/// server `TSRequest` goes into [`CredSsp::receive`], which yields the next client `TSRequest`.
+/// Three messages leave the client: NEGOTIATE; AUTHENTICATE with `pubKeyAuth`; `authInfo`.
+///
+/// The NTLM tokens travel bare in `negoTokens`; SPNEGO wrapping (MS-SPNG) is not implemented, so
+/// this speaks to a server that accepts raw NTLM only. The caller owns the TLS channel and
+/// frames; nothing here reads a socket or a clock.
+pub struct CredSsp {
+    state: CsState,
+    version: u32,
+    negotiated: u32,
+    credentials: Credentials,
+    ntlm: NtlmClient,
+    public_key: Vec<u8>,
+    nonce: [u8; 32],
+    inputs: AuthInputs,
+    session: Option<NtlmSession>,
+    server_error: Option<u32>,
+}
+
+impl fmt::Debug for CredSsp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CredSsp")
+            .field("state", &self.state)
+            .field("version", &self.version)
+            .field("negotiated", &self.negotiated)
+            .field("credentials", &self.credentials)
+            .field("session", &self.session)
+            .field("server_error", &self.server_error)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CredSsp {
+    /// A client in its initial state.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a version outside 2 to 6 or an empty public key.
+    pub fn new(config: CredSspConfig) -> Result<Self, Error> {
+        if !(2..=6).contains(&config.version) {
+            return Err(Error::Invalid("CredSSP version"));
+        }
+        if config.server_public_key.is_empty() {
+            return Err(Error::Invalid("server public key"));
+        }
+        Ok(Self {
+            state: CsState::Start,
+            version: config.version,
+            negotiated: config.version,
+            ntlm: NtlmClient::new(
+                config.credentials.clone(),
+                &config.workstation,
+                config.ntlm_version,
+            ),
+            credentials: config.credentials,
+            public_key: config.server_public_key,
+            nonce: config.client_nonce,
+            inputs: config.auth_inputs,
+            session: None,
+            server_error: None,
+        })
+    }
+
+    /// The first `TSRequest`: the NTLM NEGOTIATE in `negoTokens`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when called twice.
+    pub fn start(&mut self) -> Result<Vec<u8>, Error> {
+        if self.state != CsState::Start {
+            return Err(Error::Invalid("CredSSP state"));
+        }
+        let mut req = TsRequest::new(self.version);
+        req.nego_tokens = Some(alloc::vec![self.ntlm.negotiate()?]);
+        self.state = CsState::AwaitChallenge;
+        req.encode()
+    }
+
+    /// Whether the `authInfo` message has been produced.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.state == CsState::Done
+    }
+
+    /// The `errorCode` of a server `TSRequest` that made [`CredSsp::receive`] fail, if any.
+    #[must_use]
+    pub fn server_error(&self) -> Option<u32> {
+        self.server_error
+    }
+
+    /// The version in force after the server's first reply: the lower of the two (MS-CSSP 2.2.1
+    /// says to treat a higher peer version as the one understood; taking the minimum is this
+    /// crate's reading).
+    #[must_use]
+    pub fn negotiated_version(&self) -> u32 {
+        self.negotiated
+    }
+
+    /// Feed one server `TSRequest` (DER) and get the client's reply (DER). Any error ends the
+    /// exchange; the state machine does not recover.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a malformed or unexpected message, a server `errorCode` (read it
+    /// with [`CredSsp::server_error`]; the client fails at once, MS-CSSP 3.1.5), a signature that
+    /// does not verify or a public-key binding that does not match; [`Error::Unsupported`] for
+    /// NTLM parameters this crate does not do.
+    pub fn receive(&mut self, bytes: &[u8]) -> Result<Vec<u8>, Error> {
+        let r = self.receive_inner(bytes);
+        if r.is_err() {
+            self.state = CsState::Failed;
+        }
+        r
+    }
+
+    fn receive_inner(&mut self, bytes: &[u8]) -> Result<Vec<u8>, Error> {
+        if !matches!(
+            self.state,
+            CsState::AwaitChallenge | CsState::AwaitPubKeyAuth
+        ) {
+            return Err(Error::Invalid("CredSSP state"));
+        }
+        let req = TsRequest::decode(bytes)?;
+        if let Some(code) = req.error_code {
+            self.server_error = Some(code);
+            return Err(Error::Invalid("server errorCode"));
+        }
+        match self.state {
+            CsState::AwaitChallenge => self.on_challenge(&req),
+            _ => self.on_pub_key_auth(&req),
+        }
+    }
+
+    fn on_challenge(&mut self, req: &TsRequest) -> Result<Vec<u8>, Error> {
+        self.negotiated = self.version.min(req.version);
+        let tokens = req
+            .nego_tokens
+            .as_ref()
+            .ok_or(Error::Invalid("negoTokens missing"))?;
+        let [challenge] = tokens.as_slice() else {
+            return Err(Error::Invalid("negoTokens count"));
+        };
+        let out = self.ntlm.authenticate(challenge, &self.inputs)?;
+        let sent_flags = AuthenticateMessage::decode(&out.message)?.flags;
+        let mut session = NtlmSession::new(&out.exported_session_key, sent_flags, Role::Client)?;
+        let mut plain = if self.negotiated >= 5 {
+            client_binding_hash(&self.nonce, &self.public_key).to_vec()
+        } else {
+            self.public_key.clone()
+        };
+        let sealed = session.seal_message(&plain);
+        wipe(&mut plain);
+        let mut next = TsRequest::new(self.negotiated);
+        next.nego_tokens = Some(alloc::vec![out.message]);
+        next.pub_key_auth = Some(sealed?);
+        if self.negotiated >= 5 {
+            next.client_nonce = Some(self.nonce);
+        }
+        self.session = Some(session);
+        self.state = CsState::AwaitPubKeyAuth;
+        next.encode()
+    }
+
+    fn on_pub_key_auth(&mut self, req: &TsRequest) -> Result<Vec<u8>, Error> {
+        let sealed = req
+            .pub_key_auth
+            .as_deref()
+            .ok_or(Error::Invalid("pubKeyAuth missing"))?;
+        let session = self
+            .session
+            .as_mut()
+            .ok_or(Error::Invalid("CredSSP state"))?;
+        let mut got = session.unseal_message(sealed)?;
+        let expected = if self.negotiated >= 5 {
+            server_binding_hash(&self.nonce, &self.public_key).to_vec()
+        } else {
+            public_key_plus_one(&self.public_key)
+        };
+        let diff = got.len() != expected.len()
+            || got.iter().zip(&expected).fold(0u8, |a, (x, y)| a | (x ^ y)) != 0;
+        wipe(&mut got);
+        if diff {
+            return Err(Error::Invalid("server public key binding"));
+        }
+        let mut creds =
+            TsCredentials::from_password(&TsPasswordCreds::from_credentials(&self.credentials))?
+                .encode()?;
+        let sealed = session.seal_message(&creds);
+        wipe(&mut creds);
+        let mut next = TsRequest::new(self.negotiated);
+        next.auth_info = Some(sealed?);
+        self.state = CsState::Done;
+        next.encode()
     }
 }

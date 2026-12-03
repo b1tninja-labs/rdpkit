@@ -9,18 +9,27 @@ This file is a hand-off for whoever updates `docs/sources.md` and `ROADMAP.md`.
 | MS-CSSP 2.2.1.1 (NegoData) | read | `SEQUENCE OF SEQUENCE { negoToken [0] OCTET STRING }` |
 | MS-CSSP 2.2.1.2, 2.2.1.2.1 | read | `TSCredentials` (`credType` 1, 2, 6) and `TSPasswordCreds` ASN.1 |
 | MS-CSSP 2.2.1.2.2, 2.2.1.2.3 | not read | smart-card and remote-guard bodies are carried as opaque octets |
-| MS-CSSP 3.1.5 | read | message sequence; version 5/6 hash `SHA256(magic NUL, nonce, SubjectPublicKey)`; version 2 to 4 public key plus one; `errorCode` aborts the client |
+| MS-CSSP 3.1.5 | read | message sequence; version 5/6 hash `SHA256(magic NUL, nonce, SubjectPublicKey)` with the magics "CredSSP Client-To-Server Binding Hash" and "CredSSP Server-To-Client Binding Hash"; version 2 to 4 public key plus one; `errorCode` aborts the client |
 | MS-CSSP 4 | read | the unencrypted `authInfo` dump (275 octets) is a decode and byte-exact re-encode vector |
 | MS-NLMP 2.2.1.1, 2.2.1.2, 2.2.1.3 | read | NEGOTIATE, CHALLENGE and AUTHENTICATE layouts, field triples, payload rules |
 | MS-NLMP 2.2.2.1 | read | AV_PAIR layout, ids 0 to 10, `MsvAvFlags` bit 0x2 means MIC provided |
 | MS-NLMP 2.2.2.5 | read | NegotiateFlags; masks derived from the field diagram (bit 0 is the most significant) |
 | MS-NLMP 2.2.2.7, 2.2.2.8, 2.2.2.10 | read | `NTLMv2_CLIENT_CHALLENGE`, `NTLMv2_RESPONSE`, `VERSION` |
-| MS-NLMP 2.2.2.2, 2.2.2.3, 2.2.2.4, 2.2.2.6, 2.2.2.9 | not read | `Single_Host_Data`, LM/NTLMv1 responses, message signature |
+| MS-NLMP 2.2.2.2, 2.2.2.3, 2.2.2.4, 2.2.2.6 | not read | `Single_Host_Data`, LM/NTLMv1 responses |
 | MS-NLMP 3.1.5.1.1, 3.1.5.1.2 | read | client NEGOTIATE flags; AUTHENTICATE construction, timestamp rule, Z(24) LM rule, key exchange, MIC |
 | MS-NLMP 3.3.2 (NTLM v2 Authentication, ref `3.3.2-2`) | read | NTOWFv2, ComputeResponse, NTProofStr, SessionBaseKey |
 | MS-NLMP 3.4.5.1 | read | NTLM v2 KXKEY is the session base key |
 | MS-NLMP 4.2.1, 4.2.4.1.1 to 4.2.4.1.3, 4.2.4.2.1 to 4.2.4.2.3, 4.2.4.3 | read | the worked example, used as vectors for every step and for the whole AUTHENTICATE_MESSAGE |
-| MS-NLMP 3.4.1 to 3.4.9 (SIGNKEY, SEALKEY, GSS_WrapEx) | not read | sign/seal is not implemented |
+| MS-NLMP 2.2.2.9, 2.2.2.9.1, 2.2.2.9.2 | read | the 16-octet `NTLMSSP_MESSAGE_SIGNATURE` in both forms |
+| MS-NLMP 3.4, 3.4.1, 3.4.2, 3.4.3 | read | connection-oriented rules (sealing keys computed once, one handle each way), SEAL = RC4 of the message then MAC over the plaintext |
+| MS-NLMP 3.4.4.1, 3.4.4.2 | read | MAC without extended session security (CRC32, RC4-encrypted pad, checksum and sequence number) and with it (HMAC-MD5 over sequence number and message, first 8 octets, RC4-encrypted only with key exchange) |
+| MS-NLMP 3.4.5.2, 3.4.5.3 | read | SIGNKEY, all SEALKEY branches (128, 56, 40 bit; LM key; plain); magic strings null-terminated |
+| MS-NLMP 3.4.6, 3.4.6.1 | read | GSS_WrapEx: NTLMv2 signs all buffers |
+| MS-NLMP 4.2.2.4, 4.2.3.4, 4.2.4.4, 4.2.2.2.3, 4.2.3.1.3, 6 | read | the three GSS_WrapEx vectors, the keys they need, CRC32 named (polynomial not stated) |
+| MS-NLMP 3.4.4.3 (without SIGN), 3.4.7 to 3.4.9 (unwrap, MIC calls) | not read | `unseal` mirrors the wrap; no separate MIC call is built |
+| MS-CSSP 1.7, 2.2.1 (prose) | read | `authInfo` and `pubKeyAuth` "carry the message signature and then the encrypted data"; version 5+ `pubKeyAuth` holds a hash; `clientNonce` only for 5+; higher peer version treated as the one understood |
+| MS-SPNG 3.1.5.1, 3.3.5.1 | read, not built | mechListMIC input, and the RC4 key state shared by the mechListMIC and the first signed message (so a SPNEGO exchange consumes sequence number 0 before `pubKeyAuth`) |
+| RFC 6234 section 8.2.2 (K constants), 8.5 (SHA-256 vectors 1 to 4, 6) | read | SHA-256 round constants and test vectors; vectors 5 and 7 to 10 are bit-length inputs and are not run |
 | RFC 1320 Appendix A, RFC 1321 Appendix A, RFC 2202 section 2 | read | MD4 (7), MD5 (7) and HMAC-MD5 (7) vectors; all pass. `rfc_read` reports 3 verified errata on RFC 1320 and 5 on RFC 1321; none were opened and the vectors agree with the code, so none was needed |
 | RFC 2104 | not read | HMAC-MD5 construction (ipad 0x36, opad 0x5c, 64-octet block) was written from the construction already pinned by the RFC 2202 vectors; those 7 vectors include a key of 80 octets and one of 25 |
 | RC4 | no document read | no RFC defines it; the implementation is checked by the MS-NLMP 4.2.4.2.3 vector only |
@@ -31,14 +40,26 @@ This file is a hand-off for whoever updates `docs/sources.md` and `ROADMAP.md`.
 - `TsRequest`, `TsCredentials`, `TsPasswordCreds`: DER encode and decode, strict (indefinite and non-minimal lengths, non-minimal INTEGERs, out-of-order fields, trailing octets and a `clientNonce` that is not 32 octets are errors).
 - `NegotiateMessage`, `ChallengeMessage`, `AuthenticateMessage`, AV_PAIR parse and encode.
 - `ntowf_v2`, `compute_ntlmv2_response` (NTProofStr, NT and LM responses, session base key), `compute_mic`, `NtlmClient` (NEGOTIATE, then AUTHENTICATE with key exchange through RC4 and optional MIC).
-- `crypto::{md4, md5, hmac_md5, rc4}`.
-- `Credentials`, `SecretKey` and every message type redact on `Debug`; the module returns only the crate `Error`, whose payloads are `&'static str`.
+- `crypto::{md4, md5, hmac_md5, rc4, Rc4, crc32, sha256}`; `Rc4` is the stateful handle sealing needs.
+- `sign_key`, `seal_key` (all branches), `NtlmSession` (client or server role; `seal`, `unseal`, `seal_message`, `unseal_message`, `sign`; connection-oriented only; datagram mode is `Unsupported`).
+- `client_binding_hash`, `server_binding_hash`, `public_key_plus_one`, `subject_public_key` (contents of the BIT STRING of a `SubjectPublicKeyInfo`).
+- `CredSsp` client state machine over bare NTLM tokens (`start`, `receive`, `is_complete`, `server_error`, `negotiated_version`): NEGOTIATE; AUTHENTICATE plus sealed `pubKeyAuth` (and `clientNonce` for 5+); verification of the server's `pubKeyAuth`; sealed `authInfo`. `errorCode` aborts at once and is readable through `server_error`. The TLS public key, nonce, randomness and clock come from the caller (`CredSspConfig`).
+- `Credentials`, `SecretKey`, `SecretBytes`, `Rc4`, `NtlmSession`, `CredSsp` and every message type redact on `Debug`; the module returns only the crate `Error`, whose payloads are `&'static str`.
 
 ## Test status
 
 `negotiate_with_ntlm_against_recorded_server`: the "recorded server" is the CHALLENGE_MESSAGE of MS-NLMP 4.2.4.3, the only server transcript in the specifications read. The client reproduces the AUTHENTICATE_MESSAGE of the same section byte for byte (NTOWFv2, session base key, LMv2, NTLMv2 response, RC4-encrypted session key all match their own vectors too), and both tokens round-trip inside a `TSRequest`. This is the NTLM leg of CredSSP negotiation only. A capture of a real server, SPNEGO wrapping and the `pubKeyAuth` / `authInfo` ciphertexts are not covered; see Not built.
 
-`no_credential_in_logs_or_exceptions`: a distinctive password is pushed through every type's `Debug` and `{:#?}`, `Credentials` `Display`, and 100+ error values; the check covers the text, the decimal byte list, and hex, in UTF-8 and UTF-16LE. The detector is itself asserted to fire on known leaks. Broken once on purpose (a `Debug` printing the password, a `Debug` printing the UTF-16LE bytes): the test failed both times, then was reverted.
+Sealing and `CredSsp`:
+
+- `ntlm_seal_ms_nlmp_4_2_4_4`, `ntlm_seal_ms_nlmp_4_2_3_4`, `ntlm_seal_ms_nlmp_4_2_2_4_without_extended_session_security`: the sealing key, signing key, ciphertext, checksum and signature of each GSS_WrapEx example, byte for byte (all three MAC variants). `sha256_rfc6234_vectors`: RFC 6234 vectors 1 to 4 and 6.
+- `credssp_exchange_with_sealed_pub_key_auth` (the former stub, now real): a full exchange for version pairs (6,6), (5,5), (6,4), (4,4), (3,6), (2,2) against a test server built from `NtlmSession` in the server role and the 4.2.4.3 CHALLENGE. The client's AUTHENTICATE equals the specification dump; the server opens `pubKeyAuth` and `authInfo` and decodes the `TSPasswordCreds`.
+- **No specification vector exists for the `pubKeyAuth` or `authInfo` ciphertexts, the binding hash or the public key plus one.** MS-CSSP 4 shows an unencrypted smart-card `authInfo` only. Those steps are tested for self-consistency: an independent construction in the test (`binding_hashes_include_the_nul_and_order_magic_nonce_key`), and a peer opening what the client sealed. A mistake that both sides of this crate share (for example the NUL, or which octets the public key covers) would pass; the NUL and order are pinned by the test against a hand concatenation, and a mutation dropping the NUL failed that test (and not the exchange test, as expected).
+- Mutation check: sealing with the MAC computed before the encryption failed the 4.2.4.4 and 4.2.2.4 tests and the exchange; reverted.
+- `credssp_client_rejects_bad_servers`: server `errorCode`, wrong state order, missing token, wrong nonce hash, flipped ciphertext bit, reflected client message, bad constructor input.
+- `credssp_spnego_wrapped_ntlm_exchange` stays `#[ignore]`: SPNEGO is not built.
+
+`no_credential_in_logs_or_exceptions` (now also covers `NtlmSession`, `Rc4`, `SecretBytes`, `CredSsp` at each stage, the sealed token and `CredSsp` errors): a distinctive password is pushed through every type's `Debug` and `{:#?}`, `Credentials` `Display`, and 100+ error values; the check covers the text, the decimal byte list, and hex, in UTF-8 and UTF-16LE. The detector is itself asserted to fire on known leaks. Broken once on purpose (a `Debug` printing the password, a `Debug` printing the UTF-16LE bytes): the test failed both times, then was reverted.
 
 ## Decisions
 
@@ -59,6 +80,13 @@ This file is a hand-off for whoever updates `docs/sources.md` and `ROADMAP.md`.
 - MS-NLMP 2.2.2.5: the AUTHENTICATE `NegotiateFlags` description for connection-oriented mode says "the set of bit flags negotiated in the previous messages"; whether that is the CHALLENGE's flags verbatim is not stated.
 - MS-CSSP 2.2.1: `errorCode` is "a 32-bit value encoded as an ASN.1 INTEGER". An NTSTATUS failure code has the top bit set, so the unsigned and signed readings differ (`02 04 c0 ..` against `02 05 00 c0 ..`). This crate encodes the signed 32-bit reading and decodes both. Which one a peer sends is unverified.
 - MS-CSSP 4: the dump's printed `creds_len` of 262 is the length of the `[1]` wrapper (the OCTET STRING inside is 258). Consistent with the DER, but a naive reader takes 262 as the body length.
+- MS-NLMP 4.2.3.4 prints the signing key as made from `RandomSessionKey` (and the sealing key from "key exchange key cut to 56 bits"). With `RandomSessionKey` = 55..55 the signing key is the 4.2.4.4 one (`4788...`), not the 4.2.3.4 one (`60e7...`); the printed keys and signature follow only from the key exchange key `eb93...` (no key exchange in 4.2.3, so it is the exported session key). The test uses the key exchange key.
+- MS-NLMP 4.2.2.4 gives neither flags nor the sealing key. The 16-octet `RandomSessionKey` as sealing key (SEALKEY's final branch, no LM key flag) reproduces all values; the 56-bit flag alone does not change the result since only the LM-key and datagram branches truncate. Identified by trial, not stated.
+- MS-NLMP 3.4.4.1 ends with "Set RandomPad to 0", but the 4.2.2.4 assembled signature carries the RC4-encrypted pad (`45c844e5`). The code follows the vector.
+- MS-NLMP 3.4.5.3: the datagram branch also requires `NTLMRevisionCurrent >= NTLMSSP_REVISION_W2K3`; the revision is not an input of `seal_key`, so the flag alone selects the branch (datagram sessions are refused anyway).
+- MS-CSSP 3.1.5 step 3 prose says the hash covers the SubjectPublicKey "concatenated with" the magic and the nonce; the pseudo-code lists magic, nonce, SubjectPublicKey. The code follows the pseudo-code (unverified against a real peer).
+- MS-CSSP 2.2.1 says `errorCode` is used when the negotiated version is 3, 4 or 6; 3.1.5 says "3 or greater". The client honours `errorCode` at any version.
+- MS-CSSP 3.1.5 step 4 for version 2 to 4: "adds 1 to the first byte"; overflow of 0xff is not addressed (wrapping add is used).
 - MS-CSSP 3.1.5 step numbering restarts at 1 after the version-dependent blocks in the rendering read; the sequence was taken from the content, not the numbers.
 
 ## Unverified
@@ -69,9 +97,15 @@ This file is a hand-off for whoever updates `docs/sources.md` and `ROADMAP.md`.
 - Header length of an AUTHENTICATE with a MIC (88 octets) is derived from the 2.2.1.3 layout.
 - The Windows behaviour behind `<N>` product notes (for example footnote 25 on `NTLMSSP_NEGOTIATE_VERSION`) was not read.
 
+- What "SubjectPublicKey" covers. MS-CSSP 3.1.5 says "the ASN.1-encoded SubjectPublicKey sub-field of SubjectPublicKeyInfo". `subject_public_key` returns the BIT STRING contents without tag, length and unused-bits octet (the DER of `RSAPublicKey` for RSA); the whole BIT STRING element is the other reading. Not settled by anything read. The caller supplies the bytes, so either is possible.
+- That the version sent after the server's first reply is the minimum of the two (2.2.1 says only to treat a higher peer as the version understood), and that the first message carries the client's own version.
+- The NTLM keys and signature when the server's CHALLENGE flags differ from the AUTHENTICATE flags: the session uses the flags the client sent.
+- Sequence numbers: `pubKeyAuth` is the client's sequence 0 and `authInfo` sequence 1, the server's reply its sequence 0. That holds for bare NTLM tokens only; under SPNEGO the mechListMIC takes the first signed message (MS-SPNG 3.3.5.1).
+- Raw NTLM in `negoTokens` against a real server: MS-CSSP 3.1.5 describes SPNEGO, Kerberos or NTLM messages and 2.2.1.1 only says "SPNEGO tokens or Kerberos/NTLM messages", but whether a given server accepts a bare NTLM token was not established.
+- That RC4 sealing with a 40- or 56-bit key (non-ESS) works as the code does: only the 128-bit ESS branch and 56-bit ESS and plain-16-octet branches are vectors; the LM-key branches are tested by their stated constants only.
+
 ## Not built
 
-- NTLM sign and seal (SIGNKEY, SEALKEY, GSS_WrapEx, 3.4.x) and therefore the encrypted `pubKeyAuth` and `authInfo`.
-- The SHA-256 binding hash and nonce handling of CredSSP versions 5 and 6 (needs SHA-256, not written), and the version 2 to 4 public-key-plus-one check.
-- A CredSSP client state machine (TLS key extraction, retry on `errorCode`).
-- SPNEGO (MS-SPNG), Kerberos (MS-KILE), NTLM v1, anonymous NTLM, the channel-binding and target-name AV_PAIRs of 3.1.5.1.2, the smart-card and remote-guard credential bodies.
+- SPNEGO (MS-SPNG, RFC 4178): the NegTokenInit/NegTokenResp wrapping, the NTLM OID, mechListMIC and the shared RC4 key state. MS-SPNG 3.1.5.1 and 3.3.5.1 were read and there is no vector for any of it, so it was left out rather than written blind.
+- Kerberos (MS-KILE), NTLM v1 authentication, anonymous NTLM, connectionless (datagram) signing, the channel-binding and target-name AV_PAIRs of 3.1.5.1.2, the smart-card and remote-guard credential bodies, a client that retries after `errorCode` with a lower version.
+- The server side of CredSSP (only `NtlmSession`'s server role exists, used by the tests).
