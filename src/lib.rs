@@ -170,6 +170,7 @@ pub mod channel;
 pub mod clearcodec;
 pub mod clip;
 pub mod credssp;
+pub mod credssp_server;
 pub mod disp;
 pub mod display;
 pub mod dvc;

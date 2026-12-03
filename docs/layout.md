@@ -23,7 +23,7 @@ The list grows with the matrix; the crate documentation in `src/lib.rs` is the m
 | Updates | `fastpath`, `update`, `orders`, `display`, `input`, `touch` |
 | Codecs | `nscodec`, `rfx`, `clearcodec`, `bulk`, `egfx` |
 | Channels | `channel`, `dvc`, `dvc_manager`, `clip`, `disp`, `webauthn`, `usb` |
-| Authentication | `credssp`, `spnego`, `kerberos` |
+| Authentication | `credssp`, `credssp_server`, `spnego`, `kerberos` |
 | Support | `error` (private; `Error` is re-exported), `provenance`, `screen` |
 
 ## Tests
@@ -52,6 +52,7 @@ notes file is added):
 - `clearcodec.md`: RDP 8.0 bulk decompression and ClearCodec.
 - `clip.md`: the MS-RDPECLIP clipboard PDUs (`clip`).
 - `credssp.md`: CredSSP `TSRequest` and the NTLMv2 client, and the no-credential-leak rule (`credssp`).
+- `credssp-server.md`: the CredSSP server side: NTLM, SPNEGO with mechanism fallback, Kerberos AP-REQ acceptance (`credssp_server`).
 - `disp.md`: display control (MS-RDPEDISP, `disp`).
 - `display.md`: the framebuffer, bitmap, planar and interleaved RLE codecs and provenance (`display`, `provenance`).
 - `dvc.md`: static channel framing (`channel`), the dynamic channel PDUs (`dvc`) and the manager (`dvc_manager`).

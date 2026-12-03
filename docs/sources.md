@@ -54,6 +54,8 @@ FIPS 46-3 (IP, IP-1, E, P, the eight S-boxes, PC-1, PC-2, the shift schedule and
 
 X.509 and screen limits, 2026-12-02: RFC 5280 4.2.1.12, 6.1.1 and 7.1 (a bounded subset of the name rules: ASCII case folding and the PrintableString/UTF8String equivalence), RFC 4518 2.6.1, RFC 8017 3.1 (the public exponent is odd) and 9.2, and MS-RDPEGFX 2.2.2.14 (the desktop size limit); the errata for RFC 5280 7.1 and RFC 4518 2.6.1 were not read (`docs/notes/x509.md`, `docs/notes/screen.md`).
 
+CredSSP server side, 2026-12-03 (`docs/notes/credssp-server.md`): MS-CSSP 3.1.5 (steps 2 to 5 re-read for the server), MS-NLMP 3.2.5.1.2, MS-SPNG 3.2.5.1, MS-KILE 3.1.1.2, MS-ERREF 2.3.1 (two status codes), RFC 4178 3.1 and 5 (local mirror text, `rfc_read` returned an error). **Not read:** RFC 4178 3.2, RFC 4120 3.2.3, 5.5.1 and 5.5.2 in this pass, and MS-KILE acceptor sections beyond 3.1.1.2.
+
 ## Not found
 
 - **No official document of the Enhanced Session transport.** The catalogue's Hyper-V entries were listed by the

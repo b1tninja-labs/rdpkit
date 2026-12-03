@@ -1,0 +1,933 @@
+//! The `CredSSP` server side (MS-CSSP 3.1.5), sans I/O: NTLM, SPNEGO with mechanism fallback, and
+//! Kerberos AP-REQ acceptance.
+//!
+//! [`CredSspServer`] is the counterpart of [`crate::credssp::CredSsp`]. Each client `TSRequest` goes
+//! into [`CredSspServer::receive`], which yields the next server `TSRequest`; the last one (the
+//! `authInfo`) yields `None` and leaves the delegated [`TsCredentials`] in
+//! [`CredSspServer::credentials`]. The caller owns the TLS channel and supplies the
+//! `SubjectPublicKey` of the certificate it presented ([`CredSspServerConfig::public_key`]), the clock
+//! and every random value; nothing here reads a socket, a clock or an RNG.
+//!
+//! What the caller provides, as traits so that no credential store is built in:
+//!
+//! * [`CredentialLookup`] answers, per account, with the `NTOWFv2` key (MS-NLMP 3.3.2), never the
+//!   password, and the server validates the `NTLMv2_RESPONSE` and the MIC against it.
+//! * [`KerberosAcceptor`] opens the ticket with the service key ([`AcceptedTicket`]) and keeps the
+//!   replay cache. The crate has no `EncTicketPart` decoder, so ticket decryption, the ticket's
+//!   validity period and flags, and the PAC are the implementor's (`docs/notes/credssp-server.md`).
+//!
+//! SPNEGO is detected from the first token: a framed `NegTokenInit` selects SPNEGO (RFC 4178), a
+//! bare `NTLMSSP` NEGOTIATE selects bare NTLM. The acceptor takes the first mechanism of the
+//! initiator's list that it supports; when that is not the initiator's first choice it answers with
+//! `supportedMech` and no token (RFC 4178 section 3.2) and waits for the initiator to send the
+//! mechanism's first token again, and the `mechListMIC` is then required (RFC 4178 section 5).
+//!
+//! Failures: every error ends the exchange. When the client offered version 3 or higher,
+//! [`CredSspServer::error_response`] gives the `TSRequest` with `errorCode` that MS-CSSP 3.1.5
+//! step 2 says the server SHOULD send. No error carries a credential: payloads are `&'static str`.
+//!
+//! Self-consistency only: tested against [`crate::credssp::CredSsp`], which shares the primitives
+//! and the readings of the specifications. Nothing was checked against a Windows client.
+
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
+
+use crate::Error;
+use crate::credssp::{
+    AV_FLAG_MIC_PROVIDED, AuthenticateMessage, AvPair, ChallengeMessage, NegotiateMessage,
+    NtlmSession, Role, STRENGTH_FLAGS, SecretKey, TsCredentials, TsRequest, Version, Wiped, av,
+    client_binding_hash, compute_mic, crypto, encode_av_pairs, flag, parse_av_pairs,
+    public_key_plus_one, server_binding_hash,
+};
+use crate::kerberos::{
+    ApRep, ApReq, Authenticator, CKSUM_GSS, EncApRepPart, EncryptedData, EncryptionKey, GssContext,
+    KerberosTime, OID_MS_KERBEROS_V5, PrincipalName, TOK_AP_REP, TOK_AP_REQ, Ticket, WrapStyle,
+    flag as krb_flag, gss_flag, gss_frame, gss_unframe, names_eq, principals_eq, usage,
+};
+use crate::spnego::{
+    NegState, NegTokenResp, NegotiationToken, OID_KERBEROS_V5, OID_NTLM,
+    decode_initial_context_token, decode_negotiation_token, mech_list_der,
+};
+
+/// `STATUS_LOGON_FAILURE` (MS-ERREF 2.3.1), the `errorCode` sent for every failure.
+pub const STATUS_LOGON_FAILURE: u32 = 0xC000_006D;
+
+/// Which mechanism authenticated the client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mechanism {
+    /// NTLM (MS-NLMP), bare or under SPNEGO.
+    Ntlm,
+    /// Kerberos (MS-KILE), under SPNEGO.
+    Kerberos,
+}
+
+/// Who the client proved to be.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerIdentity {
+    /// The mechanism that authenticated it.
+    pub mechanism: Mechanism,
+    /// The NTLM `DomainName` as sent, or the Kerberos realm.
+    pub realm_or_domain: String,
+    /// The NTLM `UserName` as sent, or the Kerberos principal's components joined with `/`.
+    pub name: String,
+}
+
+// ---------------------------------------------------------------------------------------------
+// What the caller provides
+// ---------------------------------------------------------------------------------------------
+
+/// The account database of the NTLM leg. Return the `NTOWFv2` of the account (MS-NLMP 3.3.2), which
+/// [`crate::credssp::ntowf_v2`] computes from a [`crate::credssp::Credentials`]. `user` and `domain`
+/// are exactly what the client sent in its AUTHENTICATE, which is also what `NTOWFv2` is keyed on.
+///
+/// An unknown account and a wrong password produce the same error, so the lookup result does not
+/// distinguish them to the peer.
+pub trait CredentialLookup {
+    /// The key for `user` in `domain`, or `None` for an unknown account.
+    fn ntowf_v2(&self, user: &str, domain: &str) -> Option<SecretKey>;
+}
+
+/// What [`KerberosAcceptor::open_ticket`] returns after decrypting a ticket with the service key.
+pub struct AcceptedTicket {
+    /// The ticket's session key (`key` of `EncTicketPart`).
+    pub session_key: EncryptionKey,
+    /// The client realm of the ticket (`crealm`).
+    pub crealm: String,
+    /// The client name of the ticket (`cname`).
+    pub cname: PrincipalName,
+}
+
+impl fmt::Debug for AcceptedTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AcceptedTicket")
+            .field("session_key", &self.session_key)
+            .field("crealm", &self.crealm)
+            .field("cname", &self.cname)
+            .finish()
+    }
+}
+
+/// The service side of the Kerberos AP exchange (RFC 4120 3.2.3 to 3.2.4), minus the parts this
+/// crate has no decoder for.
+pub trait KerberosAcceptor {
+    /// Decrypt `ticket` with the service key and return its session key and client name. The
+    /// implementor checks everything inside `EncTicketPart`: validity period, flags, transited
+    /// realms, and what it will do with the PAC. An error refuses the client.
+    ///
+    /// # Errors
+    ///
+    /// Any [`Error`]; the exchange fails.
+    fn open_ticket(&mut self, ticket: &Ticket) -> Result<AcceptedTicket, Error>;
+
+    /// Whether an authenticator with this client and time was seen before, recording it if not
+    /// (RFC 4120 3.2.3: the replay cache). Called only after the authenticator decrypted under the
+    /// session key and matched the ticket.
+    fn replayed(
+        &mut self,
+        crealm: &str,
+        cname: &PrincipalName,
+        ctime: KerberosTime,
+        cusec: u32,
+    ) -> bool;
+}
+
+/// The NTLM leg of a [`CredSspServer`].
+pub struct NtlmServerConfig {
+    /// The account database.
+    pub lookup: Box<dyn CredentialLookup>,
+    /// `ServerChallenge`: 8 random octets, fresh for every connection.
+    pub server_challenge: [u8; 8],
+    /// The current time as a FILETIME, sent as `MsvAvTimestamp`. With a timestamp the client must
+    /// answer with a MIC (MS-NLMP 3.1.5.1.2), and the server rejects an AUTHENTICATE without one:
+    /// that closes the downgrade where the client strips the timestamp.
+    pub timestamp: Option<u64>,
+    /// The `NetBIOS` computer name, `MsvAvNbComputerName` and `TargetName`.
+    pub nb_computer_name: String,
+    /// The `NetBIOS` domain name, `MsvAvNbDomainName`.
+    pub nb_domain_name: String,
+    /// `NTLM` `VERSION` sent when the client asks for it.
+    pub version: Option<Version>,
+    /// Refuse a client that did not negotiate 128-bit keys.
+    pub require_128bit: bool,
+}
+
+impl fmt::Debug for NtlmServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NtlmServerConfig")
+            .field("lookup", &"<account database>")
+            .field("timestamp", &self.timestamp)
+            .field("nb_computer_name", &self.nb_computer_name)
+            .field("nb_domain_name", &self.nb_domain_name)
+            .field("require_128bit", &self.require_128bit)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The Kerberos leg of a [`CredSspServer`].
+pub struct KerberosServerConfig {
+    /// Ticket opening and the replay cache.
+    pub acceptor: Box<dyn KerberosAcceptor>,
+    /// The current time, for the clock-skew check.
+    pub now: KerberosTime,
+    /// The permitted difference between `now` and the authenticator's `ctime`, in seconds. No
+    /// default: the policy is the caller's (RFC 4120 3.2.3 leaves the tolerance to the server).
+    pub max_skew_secs: i64,
+    /// The acceptor's subkey, if it asserts one (RFC 4121 2: tokens then use it).
+    pub subkey: Option<EncryptionKey>,
+    /// The acceptor's first sequence number (`seq-number` of the AP-REP).
+    pub seq_number: u32,
+    /// Confounder of the AP-REP encryption (the first 16 or 8 octets are used, by cipher).
+    ///
+    /// # Reuse hazard
+    ///
+    /// Both confounders are drawn afresh from a secure generator for every connection and are
+    /// never equal to each other, as for [`crate::credssp::KerberosConfig::confounders`].
+    pub ap_rep_confounder: [u8; 16],
+    /// Confounder of the sealed `pubKeyAuth` token.
+    pub wrap_confounder: [u8; 16],
+    /// How the sealed tokens this side sends are rotated ([`WrapStyle`]).
+    pub wrap_style: WrapStyle,
+}
+
+impl fmt::Debug for KerberosServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KerberosServerConfig")
+            .field("now", &self.now)
+            .field("max_skew_secs", &self.max_skew_secs)
+            .field("subkey", &self.subkey)
+            .field("wrap_style", &self.wrap_style)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a [`CredSspServer`] needs from its caller.
+#[derive(Debug)]
+pub struct CredSspServerConfig {
+    /// Highest `CredSSP` version to speak, 2 to 6.
+    pub version: u32,
+    /// The `SubjectPublicKey` of the certificate used in the TLS handshake (see
+    /// [`crate::credssp::subject_public_key`]).
+    pub public_key: Vec<u8>,
+    /// NTLM, if offered.
+    pub ntlm: Option<NtlmServerConfig>,
+    /// Kerberos, if offered. Only inside SPNEGO.
+    pub kerberos: Option<KerberosServerConfig>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// The state machine
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    /// Waiting for the first `TSRequest`.
+    Start,
+    /// SPNEGO fallback: the mechanism is named, its first token is awaited.
+    AwaitMechToken(Mechanism),
+    /// NTLM CHALLENGE sent, AUTHENTICATE awaited.
+    AwaitNtlmAuth,
+    /// Kerberos AP-REP sent, the initiator's MIC and `pubKeyAuth` awaited.
+    AwaitKerberosFinal,
+    /// `pubKeyAuth` answered, `authInfo` awaited.
+    AwaitAuthInfo,
+    Done,
+    Failed,
+}
+
+enum Ctx {
+    Ntlm(Box<NtlmSession>),
+    /// The context and the confounder length of its key type (16 for AES, 8 for RC4-HMAC).
+    Kerberos(GssContext, usize),
+}
+
+impl Ctx {
+    fn seal(&mut self, plain: &[u8], confounder: &[u8; 16]) -> Result<Vec<u8>, Error> {
+        match self {
+            Self::Ntlm(s) => s.seal_message(plain),
+            Self::Kerberos(g, n) => g.wrap(plain, true, &confounder[..*n]),
+        }
+    }
+
+    fn unseal(&mut self, token: &[u8]) -> Result<Wiped, Error> {
+        match self {
+            Self::Ntlm(s) => s.unseal_message(token),
+            Self::Kerberos(g, _) => g.unwrap_sealed(token),
+        }
+        .map(Wiped::from)
+    }
+}
+
+/// `CredSSP` server over NTLM, SPNEGO and Kerberos, sans I/O. See the module documentation.
+#[allow(clippy::struct_excessive_bools)] // independent protocol facts, each set by a different step
+pub struct CredSspServer {
+    state: State,
+    config_version: u32,
+    negotiated: u32,
+    client_version: Option<u32>,
+    public_key: Vec<u8>,
+    ntlm: Option<NtlmServerConfig>,
+    krb: Option<KerberosServerConfig>,
+    spnego: bool,
+    /// DER of the initiator's `MechTypeList`, the `mechListMIC` input.
+    mech_list: Vec<u8>,
+    /// The `mechListMIC` is required (the chosen mechanism is not the initiator's first).
+    mic_required: bool,
+    /// The OID the acceptor names in `supportedMech`.
+    chosen_oid: Vec<u8>,
+    /// `supportedMech` has not been sent yet.
+    first_reply_pending: bool,
+    ntlm_negotiate: Vec<u8>,
+    ntlm_challenge: Vec<u8>,
+    ntlm_challenge_flags: u32,
+    ctx: Option<Ctx>,
+    mic_exchanged: bool,
+    identity: Option<PeerIdentity>,
+    credentials: Option<TsCredentials>,
+}
+
+impl fmt::Debug for CredSspServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CredSspServer")
+            .field("state", &self.state)
+            .field("negotiated", &self.negotiated)
+            .field("spnego", &self.spnego)
+            .field("identity", &self.identity)
+            .field("credentials", &self.credentials)
+            .finish_non_exhaustive()
+    }
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn from_utf16le(b: &[u8]) -> Result<String, Error> {
+    if b.len() % 2 != 0 {
+        return Err(Error::Invalid("NTLM name encoding"));
+    }
+    let units = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]));
+    char::decode_utf16(units)
+        .collect::<Result<String, _>>()
+        .map_err(|_| Error::Invalid("NTLM name encoding"))
+}
+
+fn utf16le(s: &str) -> Vec<u8> {
+    s.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+const NTLM_LOGON_FAILURE: Error = Error::Invalid("NTLM logon failure");
+
+impl CredSspServer {
+    /// A server in its initial state.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a version outside 2 to 6, an empty public key or no mechanism at
+    /// all.
+    pub fn new(config: CredSspServerConfig) -> Result<Self, Error> {
+        if !(2..=6).contains(&config.version) {
+            return Err(Error::Invalid("CredSSP version"));
+        }
+        if config.public_key.is_empty() {
+            return Err(Error::Invalid("server public key"));
+        }
+        if config.ntlm.is_none() && config.kerberos.is_none() {
+            return Err(Error::Invalid("no authentication mechanism configured"));
+        }
+        Ok(Self {
+            state: State::Start,
+            config_version: config.version,
+            negotiated: config.version,
+            client_version: None,
+            public_key: config.public_key,
+            ntlm: config.ntlm,
+            krb: config.kerberos,
+            spnego: false,
+            mech_list: Vec::new(),
+            mic_required: false,
+            chosen_oid: Vec::new(),
+            first_reply_pending: false,
+            ntlm_negotiate: Vec::new(),
+            ntlm_challenge: Vec::new(),
+            ntlm_challenge_flags: 0,
+            ctx: None,
+            mic_exchanged: false,
+            identity: None,
+            credentials: None,
+        })
+    }
+
+    /// Whether `authInfo` has been received and decrypted.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.state == State::Done
+    }
+
+    /// The version in force: the lower of the client's and ours, known after the first
+    /// `TSRequest`.
+    #[must_use]
+    pub fn negotiated_version(&self) -> u32 {
+        self.negotiated
+    }
+
+    /// Who authenticated, once the mechanism exchange verified (before `authInfo` arrives).
+    #[must_use]
+    pub fn identity(&self) -> Option<&PeerIdentity> {
+        self.identity.as_ref()
+    }
+
+    /// The delegated credentials, once [`CredSspServer::is_complete`]. `Debug` of the value
+    /// redacts the secret.
+    #[must_use]
+    pub fn credentials(&self) -> Option<&TsCredentials> {
+        self.credentials.as_ref()
+    }
+
+    /// The `TSRequest` with `errorCode` to send after [`CredSspServer::receive`] failed, if the
+    /// client's version was 3 or higher (MS-CSSP 3.1.5 step 2: the server SHOULD).
+    #[must_use]
+    pub fn error_response(&self) -> Option<Vec<u8>> {
+        if self.state != State::Failed || self.client_version.is_none_or(|v| v < 3) {
+            return None;
+        }
+        let mut t = TsRequest::new(self.negotiated);
+        t.error_code = Some(STATUS_LOGON_FAILURE);
+        t.encode().ok()
+    }
+
+    /// Feed one client `TSRequest` (DER); the result is the server's `TSRequest` to send, or
+    /// `None` after the last client message (`authInfo`). Any error ends the exchange.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a malformed or unexpected message, an authentication failure (wrong
+    /// account, wrong password, bad MIC, replayed authenticator, clock skew, ticket refused by the
+    /// acceptor) or a public-key binding that does not match; [`Error::Unsupported`] for an NTLM
+    /// client that cannot do what the server requires. Errors never carry a credential.
+    pub fn receive(&mut self, bytes: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        let r = self.receive_inner(bytes);
+        if r.is_err() {
+            self.state = State::Failed;
+            self.ctx = None;
+        }
+        r
+    }
+
+    fn receive_inner(&mut self, bytes: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        let req = TsRequest::decode(bytes)?;
+        if req.error_code.is_some() {
+            return Err(Error::Invalid("client errorCode"));
+        }
+        match self.state {
+            State::Start => {
+                self.client_version = Some(req.version);
+                self.negotiated = self.config_version.min(req.version);
+                self.on_first(&req).map(Some)
+            }
+            State::AwaitMechToken(m) => self.on_mech_token(m, &req).map(Some),
+            State::AwaitNtlmAuth => self.on_ntlm_auth(&req).map(Some),
+            State::AwaitKerberosFinal => self.on_kerberos_final(&req).map(Some),
+            State::AwaitAuthInfo => {
+                self.on_auth_info(&req)?;
+                Ok(None)
+            }
+            State::Done | State::Failed => Err(Error::Invalid("CredSSP state")),
+        }
+    }
+
+    fn reply(
+        &self,
+        token: Option<Vec<u8>>,
+        pub_key_auth: Option<Vec<u8>>,
+    ) -> Result<Vec<u8>, Error> {
+        let mut t = TsRequest::new(self.negotiated);
+        t.nego_tokens = token.map(|t| alloc::vec![t]);
+        t.pub_key_auth = pub_key_auth;
+        t.encode()
+    }
+
+    fn supported(&self, oid: &[u8]) -> Option<Mechanism> {
+        if oid == OID_NTLM && self.ntlm.is_some() {
+            Some(Mechanism::Ntlm)
+        } else if (oid == OID_KERBEROS_V5 || oid == OID_MS_KERBEROS_V5) && self.krb.is_some() {
+            Some(Mechanism::Kerberos)
+        } else {
+            None
+        }
+    }
+
+    fn single_token(req: &TsRequest) -> Result<&[u8], Error> {
+        let tokens = req
+            .nego_tokens
+            .as_ref()
+            .ok_or(Error::Invalid("negoTokens missing"))?;
+        let [t] = tokens.as_slice() else {
+            return Err(Error::Invalid("negoTokens count"));
+        };
+        Ok(t)
+    }
+
+    // ----- first message -------------------------------------------------------------------
+
+    fn on_first(&mut self, req: &TsRequest) -> Result<Vec<u8>, Error> {
+        let token = Self::single_token(req)?;
+        if req.pub_key_auth.is_some() || req.auth_info.is_some() {
+            return Err(Error::Invalid("unexpected field in first TSRequest"));
+        }
+        if token.first() != Some(&0x60) {
+            // Bare NTLM.
+            if self.ntlm.is_none() {
+                return Err(Error::Invalid("NTLM not offered"));
+            }
+            return self.ntlm_negotiate(token);
+        }
+        self.spnego = true;
+        let init = decode_initial_context_token(token)?;
+        self.mech_list = mech_list_der(&init.mech_types)?;
+        let (idx, mech, oid) = init
+            .mech_types
+            .iter()
+            .enumerate()
+            .find_map(|(i, m)| self.supported(m).map(|k| (i, k, m.clone())))
+            .ok_or(Error::Invalid("no common SPNEGO mechanism"))?;
+        self.chosen_oid = oid;
+        self.first_reply_pending = true;
+        self.mic_required = idx != 0;
+        if let (0, Some(t)) = (idx, &init.mech_token) {
+            return self.start_mech(mech, t);
+        }
+        // Not the initiator's first choice (RFC 4178 section 3.2), or no optimistic token: name
+        // the mechanism, no token, and wait for its first token.
+        let resp = NegTokenResp {
+            neg_state: Some(NegState::AcceptIncomplete),
+            supported_mech: Some(self.chosen_oid.clone()),
+            ..NegTokenResp::default()
+        };
+        self.first_reply_pending = false;
+        self.state = State::AwaitMechToken(mech);
+        self.reply(Some(resp.encode()?), None)
+    }
+
+    fn on_mech_token(&mut self, mech: Mechanism, req: &TsRequest) -> Result<Vec<u8>, Error> {
+        let token = Self::single_token(req)?;
+        let NegotiationToken::Resp(resp) = decode_negotiation_token(token)? else {
+            return Err(Error::Invalid("SPNEGO token is not NegTokenResp"));
+        };
+        let t = resp
+            .response_token
+            .ok_or(Error::Invalid("SPNEGO responseToken missing"))?;
+        self.start_mech(mech, &t)
+    }
+
+    fn start_mech(&mut self, mech: Mechanism, token: &[u8]) -> Result<Vec<u8>, Error> {
+        match mech {
+            Mechanism::Ntlm => self.ntlm_negotiate(token),
+            Mechanism::Kerberos => self.kerberos_accept(token),
+        }
+    }
+
+    fn spnego_resp(
+        &mut self,
+        state: NegState,
+        response_token: Option<Vec<u8>>,
+        mic: Option<Vec<u8>>,
+    ) -> Result<Vec<u8>, Error> {
+        let supported_mech = self.first_reply_pending.then(|| self.chosen_oid.clone());
+        self.first_reply_pending = false;
+        NegTokenResp {
+            neg_state: Some(state),
+            supported_mech,
+            response_token,
+            mech_list_mic: mic,
+        }
+        .encode()
+    }
+
+    // ----- NTLM ----------------------------------------------------------------------------
+
+    fn ntlm_negotiate(&mut self, msg: &[u8]) -> Result<Vec<u8>, Error> {
+        let cfg = self
+            .ntlm
+            .as_ref()
+            .ok_or(Error::Invalid("NTLM not offered"))?;
+        let neg = NegotiateMessage::decode(msg)?;
+        let need = flag::NEGOTIATE_UNICODE
+            | flag::NEGOTIATE_EXTENDED_SESSIONSECURITY
+            | flag::NEGOTIATE_SEAL;
+        if neg.flags & need != need {
+            return Err(Error::Unsupported(
+                "NTLM client without Unicode, ESS and sealing",
+            ));
+        }
+        if cfg.require_128bit && neg.flags & flag::NEGOTIATE_128 == 0 {
+            return Err(Error::Unsupported("NTLM 128-bit encryption not offered"));
+        }
+        let offered = flag::NEGOTIATE_UNICODE
+            | flag::NEGOTIATE_NTLM
+            | flag::NEGOTIATE_ALWAYS_SIGN
+            | flag::NEGOTIATE_SIGN
+            | flag::NEGOTIATE_SEAL
+            | flag::NEGOTIATE_KEY_EXCH
+            | flag::NEGOTIATE_EXTENDED_SESSIONSECURITY
+            | flag::NEGOTIATE_128
+            | flag::NEGOTIATE_56
+            | flag::NEGOTIATE_VERSION
+            | flag::REQUEST_TARGET;
+        let mut flags = (neg.flags & offered) | flag::NEGOTIATE_TARGET_INFO;
+        let mut target_name = Vec::new();
+        if flags & flag::REQUEST_TARGET != 0 {
+            flags |= flag::TARGET_TYPE_SERVER;
+            target_name = utf16le(&cfg.nb_computer_name);
+        }
+        let mut pairs = alloc::vec![
+            AvPair {
+                id: av::NB_COMPUTER_NAME,
+                value: utf16le(&cfg.nb_computer_name),
+            },
+            AvPair {
+                id: av::NB_DOMAIN_NAME,
+                value: utf16le(&cfg.nb_domain_name),
+            },
+        ];
+        if let Some(t) = cfg.timestamp {
+            pairs.push(AvPair {
+                id: av::TIMESTAMP,
+                value: t.to_le_bytes().to_vec(),
+            });
+        }
+        let challenge = ChallengeMessage {
+            flags,
+            server_challenge: cfg.server_challenge,
+            target_name,
+            target_info: encode_av_pairs(&pairs)?,
+            version: cfg.version,
+        }
+        .encode()?;
+        self.ntlm_negotiate = msg.to_vec();
+        self.ntlm_challenge.clone_from(&challenge);
+        self.ntlm_challenge_flags = flags;
+        self.state = State::AwaitNtlmAuth;
+        if self.spnego {
+            let t = self.spnego_resp(NegState::AcceptIncomplete, Some(challenge), None)?;
+            self.reply(Some(t), None)
+        } else {
+            self.reply(Some(challenge), None)
+        }
+    }
+
+    fn on_ntlm_auth(&mut self, req: &TsRequest) -> Result<Vec<u8>, Error> {
+        let token = Self::single_token(req)?;
+        let (auth_bytes, client_mic) = if self.spnego {
+            let NegotiationToken::Resp(resp) = decode_negotiation_token(token)? else {
+                return Err(Error::Invalid("SPNEGO token is not NegTokenResp"));
+            };
+            (
+                resp.response_token
+                    .ok_or(Error::Invalid("SPNEGO responseToken missing"))?,
+                resp.mech_list_mic,
+            )
+        } else {
+            (token.to_vec(), None)
+        };
+        let mut session = self.verify_ntlm_authenticate(&auth_bytes)?;
+        // The mechListMIC is the session's first signature; the RC4 state is restored so that it
+        // and the first sealed message start from the same key state (MS-SPNG 3.2.5.1).
+        let mut closing = None;
+        if self.spnego {
+            match client_mic {
+                Some(m) => {
+                    let sig: [u8; 16] = m
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| Error::Invalid("mechListMIC length"))?;
+                    session.verify_restoring_handle(&sig, &self.mech_list)?;
+                    self.mic_exchanged = true;
+                }
+                None if self.mic_required => return Err(Error::Invalid("mechListMIC missing")),
+                None => {}
+            }
+            let mic = self
+                .mic_exchanged
+                .then(|| session.sign_restoring_handle(&self.mech_list).to_vec());
+            closing = Some(
+                NegTokenResp {
+                    neg_state: Some(NegState::AcceptCompleted),
+                    mech_list_mic: mic,
+                    ..NegTokenResp::default()
+                }
+                .encode()?,
+            );
+        }
+        self.ctx = Some(Ctx::Ntlm(Box::new(session)));
+        self.pub_key_exchange(req, closing)
+    }
+
+    fn verify_ntlm_authenticate(&mut self, msg: &[u8]) -> Result<NtlmSession, Error> {
+        let cfg = self
+            .ntlm
+            .as_ref()
+            .ok_or(Error::Invalid("NTLM not offered"))?;
+        let auth = AuthenticateMessage::decode(msg)?;
+        let need = flag::NEGOTIATE_UNICODE
+            | flag::NEGOTIATE_EXTENDED_SESSIONSECURITY
+            | flag::NEGOTIATE_SEAL;
+        if auth.flags & need != need
+            || auth.flags & STRENGTH_FLAGS & !self.ntlm_challenge_flags != 0
+            || (cfg.require_128bit && auth.flags & flag::NEGOTIATE_128 == 0)
+        {
+            return Err(Error::Invalid("NTLM flags"));
+        }
+        let user = from_utf16le(&auth.user)?;
+        let domain = from_utf16le(&auth.domain)?;
+        // MS-NLMP: the anonymous case is not served.
+        if user.is_empty() || auth.nt_response.len() < 16 + 28 + 4 {
+            return Err(NTLM_LOGON_FAILURE);
+        }
+        let (proof, temp) = auth.nt_response.split_at(16);
+        if temp[0] != 1 || temp[1] != 1 {
+            return Err(Error::Invalid("NTLMv2_CLIENT_CHALLENGE version"));
+        }
+        let client_pairs = parse_av_pairs(&temp[28..])?;
+        let key = cfg.lookup.ntowf_v2(&user, &domain);
+        // Run the computation for an unknown account too, so timing does not tell it apart.
+        let zero = SecretKey::new([0; 16]);
+        let key_ref = key.as_ref().unwrap_or(&zero);
+        let mut input = Wiped::with_capacity(8 + temp.len());
+        input.extend_from_slice(&cfg.server_challenge);
+        input.extend_from_slice(temp);
+        let expected = crypto::hmac_md5(key_ref.expose(), &input);
+        if key.is_none() || !ct_eq(&expected, proof) {
+            return Err(NTLM_LOGON_FAILURE);
+        }
+        let base = SecretKey::new(crypto::hmac_md5(key_ref.expose(), &expected));
+        let key_exch = auth.flags & flag::NEGOTIATE_KEY_EXCH != 0
+            && auth.flags & (flag::NEGOTIATE_SIGN | flag::NEGOTIATE_SEAL) != 0;
+        let exported = if key_exch {
+            let enc: [u8; 16] = auth
+                .encrypted_session_key
+                .as_slice()
+                .try_into()
+                .map_err(|_| Error::Invalid("EncryptedRandomSessionKey length"))?;
+            let mut k: [u8; 16] = crypto::rc4(base.expose(), &enc)
+                .as_slice()
+                .try_into()
+                .map_err(|_| Error::Invalid("EncryptedRandomSessionKey length"))?;
+            let out = SecretKey::new(k);
+            k.fill(0);
+            out
+        } else {
+            if !auth.encrypted_session_key.is_empty() {
+                return Err(Error::Invalid(
+                    "EncryptedRandomSessionKey without key exchange",
+                ));
+            }
+            base
+        };
+        // MIC (MS-NLMP 3.2.5.1.2): required when we sent a timestamp, verified when present.
+        let mic_flag = client_pairs
+            .iter()
+            .find(|p| p.id == av::FLAGS)
+            .and_then(|p| <[u8; 4]>::try_from(p.value.as_slice()).ok())
+            .is_some_and(|b| u32::from_le_bytes(b) & AV_FLAG_MIC_PROVIDED != 0);
+        match auth.mic {
+            Some(mic) if mic_flag => {
+                let mut zeroed = msg.to_vec();
+                zeroed.get_mut(72..88).ok_or(Error::Truncated)?.fill(0);
+                let want = compute_mic(
+                    &exported,
+                    &self.ntlm_negotiate,
+                    &self.ntlm_challenge,
+                    &zeroed,
+                );
+                if !ct_eq(&want, &mic) {
+                    return Err(Error::Invalid("NTLM MIC"));
+                }
+            }
+            _ if cfg.timestamp.is_some() => return Err(Error::Invalid("NTLM MIC missing")),
+            _ => {}
+        }
+        let session = NtlmSession::new(&exported, auth.flags, Role::Server)?;
+        self.identity = Some(PeerIdentity {
+            mechanism: Mechanism::Ntlm,
+            realm_or_domain: domain,
+            name: user,
+        });
+        Ok(session)
+    }
+
+    // ----- Kerberos ------------------------------------------------------------------------
+
+    fn kerberos_accept(&mut self, token: &[u8]) -> Result<Vec<u8>, Error> {
+        let cfg = self
+            .krb
+            .as_mut()
+            .ok_or(Error::Invalid("Kerberos not offered"))?;
+        let g = gss_unframe(token)?;
+        if g.mech != OID_KERBEROS_V5 && g.mech != OID_MS_KERBEROS_V5 {
+            return Err(Error::Invalid("AP-REQ mechanism"));
+        }
+        if g.tok_id != TOK_AP_REQ {
+            return Err(Error::Invalid("AP-REQ token id"));
+        }
+        let ap = ApReq::decode(&g.message)?;
+        // CredSSP needs the AP-REP: mutual authentication is the only mode served.
+        if ap.ap_options & krb_flag::MUTUAL_REQUIRED == 0 {
+            return Err(Error::Invalid("AP-REQ without mutual-required"));
+        }
+        let opened = cfg.acceptor.open_ticket(&ap.ticket)?;
+        let session = &opened.session_key;
+        if ap.authenticator.etype != session.keytype {
+            return Err(Error::Invalid("AP-REQ encryption type"));
+        }
+        let plain = session.decrypt(usage::AP_REQ_AUTH, &ap.authenticator.cipher)?;
+        let auth = Authenticator::decode(&plain)?;
+        if !names_eq(&auth.crealm, &opened.crealm) || !principals_eq(&auth.cname, &opened.cname) {
+            return Err(Error::Invalid("authenticator does not match the ticket"));
+        }
+        if cfg.now.unix().abs_diff(auth.ctime.unix()) > cfg.max_skew_secs.unsigned_abs() {
+            return Err(Error::Invalid("Kerberos clock skew"));
+        }
+        // RFC 4121 4.1.1: checksum type 0x8003, `Lgth` 16, and the flags of the services in use.
+        let ck = auth
+            .cksum
+            .as_ref()
+            .ok_or(Error::Invalid("authenticator checksum missing"))?;
+        let c = &ck.checksum;
+        if ck.cksumtype != CKSUM_GSS || c.len() < 24 || c[..4] != 16u32.to_le_bytes() {
+            return Err(Error::Invalid("authenticator GSS checksum"));
+        }
+        let gflags = u32::from_le_bytes([c[20], c[21], c[22], c[23]]);
+        let needed = gss_flag::INTEG | gss_flag::CONF | gss_flag::MUTUAL;
+        if gflags & needed != needed || gflags & gss_flag::DELEG != 0 {
+            return Err(Error::Invalid("authenticator GSS flags"));
+        }
+        let client_seq = auth
+            .seq_number
+            .ok_or(Error::Invalid("authenticator sequence number missing"))?;
+        if cfg
+            .acceptor
+            .replayed(&auth.crealm, &auth.cname, auth.ctime, auth.cusec)
+        {
+            return Err(Error::Invalid("replayed authenticator"));
+        }
+        // The AP-REP (RFC 4120 5.5.2), encrypted under the session key with usage 12.
+        let part = EncApRepPart {
+            ctime: auth.ctime,
+            cusec: auth.cusec,
+            subkey: cfg.subkey.clone(),
+            seq_number: Some(cfg.seq_number),
+        }
+        .encode()?;
+        let n = session.enc_type()?.confounder_len();
+        let cipher = session.encrypt(usage::AP_REP_ENC_PART, &cfg.ap_rep_confounder[..n], &part)?;
+        let rep = ApRep {
+            enc_part: EncryptedData {
+                etype: session.keytype,
+                kvno: None,
+                cipher,
+            },
+        }
+        .encode()?;
+        let framed = gss_frame(&self.chosen_oid, TOK_AP_REP, &rep)?;
+        let acceptor_subkey = cfg.subkey.is_some();
+        let key = cfg
+            .subkey
+            .clone()
+            .or_else(|| auth.subkey.clone())
+            .unwrap_or_else(|| session.clone());
+        let mut ctx = GssContext::new(
+            key,
+            false,
+            acceptor_subkey,
+            u64::from(cfg.seq_number),
+            u64::from(client_seq),
+        )?
+        .with_wrap_style(cfg.wrap_style);
+        // RFC 4178 section 5 case b: the acceptor sent the last mechanism token, and the MIC
+        // exchange is therefore ours to start.
+        let mic = ctx.get_mic(&self.mech_list)?;
+        self.identity = Some(PeerIdentity {
+            mechanism: Mechanism::Kerberos,
+            realm_or_domain: auth.crealm,
+            name: auth.cname.name_string.join("/"),
+        });
+        self.ctx = Some(Ctx::Kerberos(ctx, n));
+        self.state = State::AwaitKerberosFinal;
+        let t = self.spnego_resp(NegState::AcceptIncomplete, Some(framed), Some(mic))?;
+        self.reply(Some(t), None)
+    }
+
+    fn on_kerberos_final(&mut self, req: &TsRequest) -> Result<Vec<u8>, Error> {
+        let token = Self::single_token(req)?;
+        let NegotiationToken::Resp(resp) = decode_negotiation_token(token)? else {
+            return Err(Error::Invalid("SPNEGO token is not NegTokenResp"));
+        };
+        if !matches!(resp.neg_state, None | Some(NegState::AcceptCompleted))
+            || resp.response_token.is_some()
+        {
+            return Err(Error::Invalid("SPNEGO closing token"));
+        }
+        let mic = resp
+            .mech_list_mic
+            .ok_or(Error::Invalid("mechListMIC missing"))?;
+        let Some(Ctx::Kerberos(g, _)) = self.ctx.as_mut() else {
+            return Err(Error::Invalid("CredSSP state"));
+        };
+        g.verify_mic(&mic, &self.mech_list)?;
+        self.mic_exchanged = true;
+        self.pub_key_exchange(req, None)
+    }
+
+    // ----- pubKeyAuth and authInfo ---------------------------------------------------------
+
+    fn pub_key_exchange(
+        &mut self,
+        req: &TsRequest,
+        closing: Option<Vec<u8>>,
+    ) -> Result<Vec<u8>, Error> {
+        let sealed = req
+            .pub_key_auth
+            .as_deref()
+            .ok_or(Error::Invalid("pubKeyAuth missing"))?;
+        let nonce = if self.negotiated >= 5 {
+            Some(
+                req.client_nonce
+                    .ok_or(Error::Invalid("clientNonce missing"))?,
+            )
+        } else {
+            None
+        };
+        let confounder = self.krb.as_ref().map_or([0; 16], |k| k.wrap_confounder);
+        let ctx = self.ctx.as_mut().ok_or(Error::Invalid("CredSSP state"))?;
+        let got = ctx.unseal(sealed)?;
+        let expected = match &nonce {
+            Some(n) => client_binding_hash(n, &self.public_key).to_vec(),
+            None => self.public_key.clone(),
+        };
+        if !ct_eq(&got, &expected) {
+            return Err(Error::Invalid("client public key binding"));
+        }
+        let answer = Wiped::from(match &nonce {
+            Some(n) => server_binding_hash(n, &self.public_key).to_vec(),
+            None => public_key_plus_one(&self.public_key),
+        });
+        let out = ctx.seal(&answer, &confounder)?;
+        self.state = State::AwaitAuthInfo;
+        self.reply(closing, Some(out))
+    }
+
+    fn on_auth_info(&mut self, req: &TsRequest) -> Result<(), Error> {
+        let sealed = req
+            .auth_info
+            .as_deref()
+            .ok_or(Error::Invalid("authInfo missing"))?;
+        let ctx = self.ctx.as_mut().ok_or(Error::Invalid("CredSSP state"))?;
+        let plain = ctx.unseal(sealed)?;
+        self.credentials = Some(TsCredentials::decode(&plain)?);
+        self.ctx = None;
+        self.state = State::Done;
+        Ok(())
+    }
+}
