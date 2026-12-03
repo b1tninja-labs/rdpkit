@@ -351,3 +351,63 @@ fn register_refuses_empty_duplicate_and_nul_names() {
 #[test]
 #[ignore = "not implemented: tunnelled DVC data, soft-sync tunnel switching, priority-class scheduling and compressed data (MS-RDPEMT, D6)"]
 fn soft_sync_switches_dvc_data_to_a_tunnel() {}
+
+/// A handler that sends a greeting once open and asks to be closed once it has seen a message.
+struct Greeter {
+    log: Rc<RefCell<Log>>,
+}
+
+impl DvcHandler for Greeter {
+    fn open(&mut self, _channel_id: u32, _priority: u8) -> bool {
+        true
+    }
+    fn message(&mut self, channel_id: u32, data: &[u8]) -> Vec<Vec<u8>> {
+        self.log
+            .borrow_mut()
+            .messages
+            .push((channel_id, data.to_vec()));
+        vec![data.to_vec()]
+    }
+    fn closed(&mut self, channel_id: u32) {
+        self.log.borrow_mut().closed.push(channel_id);
+    }
+    fn initial_messages(&mut self, _channel_id: u32) -> Vec<Vec<u8>> {
+        vec![b"hi".to_vec()]
+    }
+    fn close_requested(&mut self, _channel_id: u32) -> bool {
+        !self.log.borrow().messages.is_empty()
+    }
+}
+
+/// The follow-ups of `docs/notes/egfx-client.md`: initial messages go out after the create response,
+/// and a handler can have the manager close its channel after its replies. Handlers that implement
+/// neither (`Echo`) are unchanged, which every test above shows.
+#[test]
+fn a_handler_can_send_first_and_ask_the_manager_to_close() {
+    let log = Rc::new(RefCell::new(Log::default()));
+    let mut m = DvcManager::new(DvcLimits::default());
+    m.register(b"testdvc", Box::new(Greeter { log: log.clone() }))
+        .unwrap();
+    m.handle(&CAPS_V2).unwrap();
+    let out = m.handle(&CREATE_REQ).unwrap();
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0], CREATE_RSP.to_vec());
+    assert_eq!(
+        client_pdu(&out[1]),
+        DvcPdu::Data {
+            channel_id: 3,
+            data: b"hi".to_vec()
+        }
+    );
+    assert!(m.is_open(3), "no message yet, so no close request");
+    // The message is answered, then the channel closes and the handler hears of it.
+    let data = enc(DvcPdu::Data {
+        channel_id: 3,
+        data: b"x".to_vec(),
+    });
+    let out = m.handle(&data).unwrap();
+    assert_eq!(out.len(), 2);
+    assert_eq!(client_pdu(&out[1]), DvcPdu::Close { channel_id: 3 });
+    assert!(!m.is_open(3));
+    assert_eq!(log.borrow().closed, vec![3]);
+}

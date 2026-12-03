@@ -12,11 +12,17 @@
 //!
 //! # Pixels
 //!
-//! Decoded: `Uncompressed`, `ClearCodec` ([`crate::clearcodec`]), `RemoteFX` ([`crate::rfx`]) and
+//! Decoded: `Uncompressed`, `ClearCodec` ([`crate::clearcodec`]), `RemoteFX` ([`crate::rfx`]),
+//! planar ([`crate::planar`], rows bottom-up as on the Bitmap Update path) and
 //! `RemoteFX` Progressive ([`crate::progressive`]) for tiles the existing decoder turns into pixels.
-//! Everything else (planar, alpha, `AVC420`, `AVC444`, `AVC444v2`, map-to-window, scaled output, a
+//! Everything else (alpha, `AVC420`, `AVC444`, `AVC444v2`, a
 //! Reduce-Extrapolate progressive tile, an unlisted codec id) produces an
 //! [`Event::Unsupported`], leaves the surface untouched and marks the frame as not fully decoded.
+//! Scaled output mappings are applied (nearest neighbour); window mappings are recorded
+//! ([`EgfxClient::window_mappings`]). A persistent cache can be offered and imported
+//! ([`EgfxConfig::with_persistent_cache`]), the capabilities re-advertised after a 10.3 or later
+//! confirmation ([`EgfxClient::readvertise`]) and `QoE` acknowledgements sent
+//! ([`EgfxConfig::with_qoe`]).
 //! AVC is never advertised: [`EgfxConfig::new`] forces `AVC_DISABLED` on every capability set that
 //! has the bit and refuses a set that cannot disable AVC (version 10.1) or asks for it.
 //!
@@ -57,12 +63,12 @@ use crate::bulk::Rdp8Decompressor;
 use crate::clearcodec::ClearCodec;
 use crate::dvc_manager::DvcHandler;
 use crate::egfx::{
-    self, CAPS_FLAG_AVC_DISABLED, CAPS_FLAG_AVC_THINCLIENT, CAPS_FLAG_AVC420_ENABLED,
-    CAPS_FLAG_SCALEDMAP_DISABLE, CAPS_FLAG_SMALL_CACHE, CAPS_FLAG_THINCLIENT, CapSet, CodecId,
-    Header, MAX_GRAPHICS_DIMENSION, Pdu, PixelFormat, SUSPEND_FRAME_ACKNOWLEDGEMENT, SegmentedData,
-    WireToSurface1,
+    self, CACHE_ENTRIES_LIMIT, CAPS_FLAG_AVC_DISABLED, CAPS_FLAG_AVC_THINCLIENT,
+    CAPS_FLAG_AVC420_ENABLED, CAPS_FLAG_SCALEDMAP_DISABLE, CAPS_FLAG_SMALL_CACHE,
+    CAPS_FLAG_THINCLIENT, CacheEntryMetadata, CapSet, CodecId, Header, MAX_GRAPHICS_DIMENSION, Pdu,
+    PixelFormat, SUSPEND_FRAME_ACKNOWLEDGEMENT, SegmentedData, WireToSurface1,
 };
-use crate::{progressive, rfx};
+use crate::{planar, progressive, rfx};
 
 /// Size of the bitmap cache with the default flags (3.3.1.4).
 const CACHE_LARGE: usize = 100 << 20;
@@ -138,6 +144,51 @@ pub struct EgfxConfig {
     queue_depth: QueueDepthPolicy,
     ack_undecoded: bool,
     limits: EgfxLimits,
+    qoe: bool,
+    persistent: Vec<PersistentEntry>,
+}
+
+/// One bitmap of the caller's persistent cache (3.3.1.5, offline storage that outlives the connection).
+///
+/// The specification gives an entry a `cacheKey` and a `bitmapLength` (2.2.2.16.1) and does not say
+/// how the bitmap is stored; this driver holds it as `width * height * 4` octets B, G, R, A, rows
+/// from the top (unverified against a live peer), and offers `bitmapLength` as that octet count.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PersistentEntry {
+    /// `cacheKey`.
+    pub key: u64,
+    /// Bitmap width in pixels.
+    pub width: u16,
+    /// Bitmap height in pixels.
+    pub height: u16,
+    /// `width * height * 4` octets, B, G, R, A.
+    pub bgra: Vec<u8>,
+}
+
+impl core::fmt::Debug for PersistentEntry {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PersistentEntry")
+            .field("key", &self.key)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A surface-to-window mapping (3.3.1.15, 3.3.5.20, 3.3.5.23). The driver records it; the RAIL window
+/// itself is not modelled here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowMapping {
+    /// `surfaceId`.
+    pub surface_id: u16,
+    /// `windowId` (a RAIL window).
+    pub window_id: u64,
+    /// `mappedWidth`.
+    pub mapped_width: u32,
+    /// `mappedHeight`.
+    pub mapped_height: u32,
+    /// `targetWidth` and `targetHeight` of a scaled mapping, `None` for an unscaled one.
+    pub target: Option<(u32, u32)>,
 }
 
 impl EgfxConfig {
@@ -167,7 +218,37 @@ impl EgfxConfig {
             queue_depth: QueueDepthPolicy::Unavailable,
             ack_undecoded: true,
             limits: EgfxLimits::default(),
+            qoe: false,
+            persistent: Vec::new(),
         })
+    }
+
+    /// Send a `RDPGFX_QOE_FRAME_ACKNOWLEDGE_PDU` after the acknowledgement of every end-frame
+    /// (default false). Only sent once a version 10, 10.2 or later set is confirmed (2.2.2.21 forbids
+    /// it otherwise). Timestamps come from [`EgfxDriver::set_time_ms`].
+    #[must_use]
+    pub fn with_qoe(mut self, on: bool) -> Self {
+        self.qoe = on;
+        self
+    }
+
+    /// The persistent bitmap cache to offer (3.3.5.16) right after each capabilities confirmation.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] for `CACHE_ENTRIES_LIMIT` or more entries, an entry with a zero side or
+    /// whose octets are not `width * height * 4`.
+    pub fn with_persistent_cache(mut self, entries: Vec<PersistentEntry>) -> Result<Self, Error> {
+        if entries.len() >= usize::from(CACHE_ENTRIES_LIMIT) {
+            return Err(Error::Invalid("persistent cache entry count"));
+        }
+        for e in &entries {
+            let n = usize::from(e.width) * usize::from(e.height) * 4;
+            if n == 0 || e.bgra.len() != n {
+                return Err(Error::Invalid("persistent cache entry size"));
+            }
+        }
+        self.persistent = entries;
+        Ok(self)
     }
 
     /// The `queueDepth` policy (default [`QueueDepthPolicy::Unavailable`]).
@@ -296,6 +377,13 @@ pub enum Event {
         /// Why.
         reason: &'static str,
     },
+    /// The persistent cache reply was applied: this many entries now sit in their slots.
+    CacheImported {
+        /// Entries copied from the persistent cache into the bitmap cache.
+        entries: usize,
+    },
+    /// The capabilities were advertised again and the channel state reset (3.3.5.19).
+    Readvertised,
     /// A command or payload this driver does not decode. The pixels were not drawn.
     Unsupported {
         /// The target surface, where the command names one.
@@ -501,6 +589,7 @@ struct CacheEntry {
 struct Frame {
     id: u32,
     incomplete: u32,
+    start_ms: u32,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -525,6 +614,10 @@ pub struct EgfxDriver {
     cache_limit: usize,
     cache_slots: u16,
     mapped: BTreeMap<u16, (u32, u32)>,
+    scaled: BTreeMap<u16, (u32, u32)>,
+    windows: BTreeMap<u64, WindowMapping>,
+    offered: usize,
+    now_ms: u32,
     touched: BTreeMap<u16, Area>,
     output: Option<Bitmap>,
     damage: Vec<OutputRect>,
@@ -567,6 +660,10 @@ impl EgfxDriver {
             cache_limit: 0,
             cache_slots: 0,
             mapped: BTreeMap::new(),
+            scaled: BTreeMap::new(),
+            windows: BTreeMap::new(),
+            offered: 0,
+            now_ms: 0,
             touched: BTreeMap::new(),
             output: None,
             damage: Vec::new(),
@@ -615,6 +712,55 @@ impl EgfxDriver {
         }
     }
 
+    /// Advertise the capabilities again and reset the channel state (3.3.5.19). Allowed only while
+    /// the channel is open and a version 10.3 or later set is confirmed. The advertisement waits in
+    /// [`Self::take_outgoing`]; every server message is ignored (with an event) until the next
+    /// confirmation. Surfaces, cache, mappings, output and codec state are dropped; the persistent
+    /// cache of the configuration is kept and offered again after the new confirmation.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] when the channel is not open, the driver ended, or the confirmed set is
+    /// older than 10.3.
+    pub fn readvertise(&mut self) -> Result<(), Error> {
+        let allowed = self.channel.is_some()
+            && !self.failed
+            && matches!(
+                self.confirmed,
+                Some(
+                    CapSet::V103(_)
+                        | CapSet::V104(_)
+                        | CapSet::V105(_)
+                        | CapSet::V106(_)
+                        | CapSet::V107(_)
+                )
+            );
+        if !allowed {
+            return Err(Error::Invalid(
+                "re-advertise needs an open channel and a 10.3 or later confirmation",
+            ));
+        }
+        let bytes = Pdu::CapsAdvertise {
+            caps_sets: self.cfg.caps.clone(),
+        }
+        .encode()?;
+        self.reset_state();
+        self.outgoing.push(bytes);
+        self.push_event(Event::Readvertised);
+        Ok(())
+    }
+
+    /// The caller's clock in milliseconds, read at each start-frame and end-frame for the `QoE`
+    /// acknowledgement. Only differences matter; the first value sent defines the origin (2.2.2.21).
+    pub fn set_time_ms(&mut self, now: u32) {
+        self.now_ms = now;
+    }
+
+    /// The surface-to-window mappings, by window id.
+    #[must_use]
+    pub fn window_mappings(&self) -> Vec<WindowMapping> {
+        self.windows.values().copied().collect()
+    }
+
     fn reset_state(&mut self) {
         self.confirmed = None;
         self.outgoing.clear();
@@ -627,6 +773,9 @@ impl EgfxDriver {
         self.cache_limit = 0;
         self.cache_slots = 0;
         self.mapped.clear();
+        self.scaled.clear();
+        self.windows.clear();
+        self.offered = 0;
         self.touched.clear();
         self.output = None;
         self.damage.clear();
@@ -830,7 +979,7 @@ impl EgfxDriver {
     #[allow(clippy::too_many_lines)] // one flat arm per command, as in the specification
     fn apply(&mut self, pdu: Pdu, remaining: usize, out: &mut Vec<Vec<u8>>) {
         if let Pdu::CapsConfirm { caps_set } = pdu {
-            self.confirm(caps_set);
+            self.confirm(caps_set, out);
             return;
         }
         if self.confirmed.is_none() {
@@ -855,6 +1004,8 @@ impl EgfxDriver {
                 }
                 self.surface_formats.remove(&surface_id);
                 self.mapped.remove(&surface_id);
+                self.scaled.remove(&surface_id);
+                self.windows.retain(|_, m| m.surface_id != surface_id);
                 self.touched.remove(&surface_id);
                 self.contexts.retain(|&(s, _), _| s != surface_id);
             }
@@ -872,20 +1023,49 @@ impl EgfxDriver {
                     };
                     self.mapped
                         .insert(surface_id, (output_origin_x, output_origin_y));
+                    self.scaled.remove(&surface_id);
                     self.touch(surface_id, Some(full));
                 } else {
                     self.incomplete(Event::Dropped("map of an unknown surface"));
                 }
             }
-            Pdu::MapSurfaceToWindow { surface_id, .. }
-            | Pdu::MapSurfaceToScaledOutput { surface_id, .. }
-            | Pdu::MapSurfaceToScaledWindow { surface_id, .. } => {
-                self.incomplete(Event::Unsupported {
-                    surface_id: Some(surface_id),
-                    codec: None,
-                    what: "window or scaled mapping",
-                });
-            }
+            Pdu::MapSurfaceToScaledOutput {
+                surface_id,
+                output_origin_x,
+                output_origin_y,
+                target_width,
+                target_height,
+            } => self.map_scaled_output(
+                surface_id,
+                (output_origin_x, output_origin_y),
+                (target_width, target_height),
+            ),
+            Pdu::MapSurfaceToWindow {
+                surface_id,
+                window_id,
+                mapped_width,
+                mapped_height,
+            } => self.map_window(WindowMapping {
+                surface_id,
+                window_id,
+                mapped_width,
+                mapped_height,
+                target: None,
+            }),
+            Pdu::MapSurfaceToScaledWindow {
+                surface_id,
+                window_id,
+                mapped_width,
+                mapped_height,
+                target_width,
+                target_height,
+            } => self.map_window(WindowMapping {
+                surface_id,
+                window_id,
+                mapped_width,
+                mapped_height,
+                target: Some((target_width, target_height)),
+            }),
             Pdu::SolidFill {
                 surface_id,
                 fill_pixel,
@@ -943,13 +1123,12 @@ impl EgfxDriver {
                 self.frame = Some(Frame {
                     id: frame_id,
                     incomplete: 0,
+                    start_ms: self.now_ms,
                 });
             }
             Pdu::EndFrame { frame_id } => self.end_frame(frame_id, remaining, out),
-            // Client-to-server PDUs and the persistent cache exchange: nothing to apply.
-            Pdu::CacheImportReply { .. } => {
-                self.push_event(Event::Protocol("cache import reply without an offer"));
-            }
+            Pdu::CacheImportReply { cache_slots } => self.import_reply(&cache_slots),
+            // Client-to-server PDUs: nothing to apply.
             Pdu::FrameAcknowledge { .. }
             | Pdu::CacheImportOffer { .. }
             | Pdu::CapsAdvertise { .. }
@@ -960,7 +1139,7 @@ impl EgfxDriver {
         }
     }
 
-    fn confirm(&mut self, caps_set: CapSet) {
+    fn confirm(&mut self, caps_set: CapSet, out: &mut Vec<Vec<u8>>) {
         if self.confirmed.is_some() {
             self.push_event(Event::Protocol("repeated capabilities confirmation"));
             return;
@@ -983,6 +1162,110 @@ impl EgfxDriver {
         self.cache_slots = slots;
         self.push_event(Event::CapsConfirmed(caps_set.clone()));
         self.confirmed = Some(caps_set);
+        self.offer_persistent_cache(out);
+    }
+
+    /// 3.3.5.16: enumerate the persistent cache in an offer. When it is sent is a choice (the text
+    /// is silent): right after the confirmation, so the cache size it refers to is settled.
+    fn offer_persistent_cache(&mut self, out: &mut Vec<Vec<u8>>) {
+        if self.cfg.persistent.is_empty() {
+            return;
+        }
+        let entries: Vec<CacheEntryMetadata> = self
+            .cfg
+            .persistent
+            .iter()
+            .map(|e| CacheEntryMetadata {
+                cache_key: e.key,
+                bitmap_length: u32::try_from(e.bgra.len()).unwrap_or(u32::MAX),
+            })
+            .collect();
+        let n = entries.len();
+        match (Pdu::CacheImportOffer { entries }).encode() {
+            Ok(b) => {
+                out.push(b);
+                self.offered = n;
+            }
+            Err(_) => self.push_event(Event::Dropped("cache import offer")),
+        }
+    }
+
+    /// 3.3.5.17: the first `importedEntriesCount` offered entries go to the slots the reply names.
+    fn import_reply(&mut self, slots: &[u16]) {
+        if self.offered == 0 {
+            self.push_event(Event::Protocol("cache import reply without an offer"));
+            return;
+        }
+        if slots.len() > self.offered {
+            self.push_event(Event::Protocol("cache import reply names too many entries"));
+            return;
+        }
+        self.offered = 0;
+        let mut imported = 0usize;
+        for (i, &slot) in slots.iter().enumerate() {
+            let Some(e) = self.cfg.persistent.get(i) else {
+                break;
+            };
+            if slot == 0 || slot > self.cache_slots {
+                self.push_event(Event::Dropped("cache slot out of range"));
+                continue;
+            }
+            let old = self.cache.get(&slot).map_or(0, |c| c.bitmap.bytes());
+            if self.cache_bytes() - old + e.bgra.len() > self.cache_limit {
+                self.push_event(Event::Dropped("bitmap cache above its size"));
+                continue;
+            }
+            let bitmap = Bitmap {
+                w: usize::from(e.width),
+                h: usize::from(e.height),
+                xrgb: false,
+                data: e.bgra.clone(),
+            };
+            self.cache.insert(slot, CacheEntry { bitmap });
+            imported += 1;
+        }
+        self.push_event(Event::CacheImported { entries: imported });
+    }
+
+    /// 3.3.5.22: map a surface to the output buffer scaled to `target`. The scaling is nearest
+    /// neighbour (the text names no filter).
+    fn map_scaled_output(&mut self, id: u16, origin: (u32, u32), target: (u32, u32)) {
+        let Some(s) = self.surfaces.get(&id) else {
+            self.incomplete(Event::Dropped("map of an unknown surface"));
+            return;
+        };
+        if target.0 == 0 || target.1 == 0 {
+            self.incomplete(Event::Dropped("scaled mapping target size"));
+            return;
+        }
+        let full = Area {
+            left: 0,
+            top: 0,
+            right: s.w,
+            bottom: s.h,
+        };
+        self.mapped.insert(id, origin);
+        self.scaled.insert(id, target);
+        self.touch(id, Some(full));
+    }
+
+    /// 3.3.5.20 and 3.3.5.23: record the mapping of a surface region to a RAIL window.
+    fn map_window(&mut self, m: WindowMapping) {
+        if !self.surfaces.contains_key(&m.surface_id) {
+            self.incomplete(Event::Dropped("window map of an unknown surface"));
+            return;
+        }
+        if m.target.is_some_and(|(w, h)| w == 0 || h == 0) {
+            self.incomplete(Event::Dropped("scaled mapping target size"));
+            return;
+        }
+        if !self.windows.contains_key(&m.window_id)
+            && self.windows.len() >= self.cfg.limits.max_surfaces
+        {
+            self.incomplete(Event::Dropped("too many window mappings"));
+            return;
+        }
+        self.windows.insert(m.window_id, m);
     }
 
     /// Why a confirmation is refused, or `None`. Beyond "the version was advertised" (3.2.5.19)
@@ -1300,10 +1583,23 @@ impl EgfxDriver {
                     return;
                 }
             },
-            CodecId::Planar => {
-                self.unsupported(id, Some(w.codec), "planar codec");
-                return;
-            }
+            CodecId::Planar => match planar::decode(&w.bitmap_data, pw, ph) {
+                Ok(stream_order) => {
+                    // The stream's first row is the bottom row (docs/notes/display.md: the
+                    // specification is silent for this codec, a live-peer question).
+                    let mut px = Vec::with_capacity(stream_order.len());
+                    for row in stream_order.chunks_exact(pw * 4).rev() {
+                        px.extend_from_slice(row);
+                    }
+                    self.surfaces
+                        .get_mut(&id)
+                        .and_then(|s| s.blit(x, y, pw, ph, &px, true))
+                }
+                Err(_) => {
+                    self.incomplete(Event::Dropped("planar stream"));
+                    return;
+                }
+            },
             CodecId::Alpha => {
                 self.unsupported(id, Some(w.codec), "alpha codec");
                 return;
@@ -1457,16 +1753,16 @@ impl EgfxDriver {
     }
 
     fn end_frame(&mut self, frame_id: u32, remaining: usize, out: &mut Vec<Vec<u8>>) {
-        let incomplete = match self.frame.take() {
+        let (incomplete, start_ms) = match self.frame.take() {
             Some(f) => {
                 if f.id != frame_id {
                     self.push_event(Event::Protocol("end-frame id differs from the start-frame"));
                 }
-                f.incomplete
+                (f.incomplete, f.start_ms)
             }
             None => {
                 self.push_event(Event::Protocol("end-frame without a start-frame"));
-                0
+                (0, self.now_ms)
             }
         };
         // 3.3.5.12: the output copy comes first, then the acknowledgement.
@@ -1475,6 +1771,50 @@ impl EgfxDriver {
         if complete {
             self.total_frames = self.total_frames.wrapping_add(1);
         }
+        self.acknowledge(frame_id, complete, remaining, out);
+        self.qoe_acknowledge(frame_id, start_ms, out);
+    }
+
+    /// 3.3.5.21: the `QoE` acknowledgement follows the frame acknowledgement. Chosen: the render time
+    /// (`timeDiffEDR`) is 0 because a sans-I/O driver cannot observe it; `timeDiffSE` is 0 when
+    /// above 65 seconds (the SHOULD of 2.2.2.21).
+    fn qoe_acknowledge(&mut self, frame_id: u32, start_ms: u32, out: &mut Vec<Vec<u8>>) {
+        let allowed = self.cfg.qoe
+            && matches!(
+                self.confirmed,
+                Some(
+                    CapSet::V10(_)
+                        | CapSet::V102(_)
+                        | CapSet::V103(_)
+                        | CapSet::V104(_)
+                        | CapSet::V105(_)
+                        | CapSet::V106(_)
+                        | CapSet::V107(_)
+                )
+            );
+        if !allowed {
+            return;
+        }
+        let se = u16::try_from(self.now_ms.wrapping_sub(start_ms)).unwrap_or(0);
+        let pdu = Pdu::QoeFrameAcknowledge {
+            frame_id,
+            timestamp: start_ms,
+            time_diff_se: se,
+            time_diff_edr: 0,
+        };
+        match pdu.encode() {
+            Ok(b) => out.push(b),
+            Err(_) => self.fail("QoE acknowledgement encode"),
+        }
+    }
+
+    fn acknowledge(
+        &mut self,
+        frame_id: u32,
+        complete: bool,
+        remaining: usize,
+        out: &mut Vec<Vec<u8>>,
+    ) {
         if !complete && !self.cfg.ack_undecoded {
             self.push_event(Event::FrameNotAcknowledged {
                 frame_id,
@@ -1531,6 +1871,27 @@ impl EgfxDriver {
                 continue;
             };
             let (ox, oy) = (i64::from(ox), i64::from(oy));
+            if let Some(&(tw, th)) = self.scaled.get(&id) {
+                let (Ok(tw), Ok(th)) = (usize::try_from(tw), usize::try_from(th)) else {
+                    continue;
+                };
+                // Any change redraws the whole scaled surface; the cost is the clipped target.
+                let cost = out.clip(ox, oy, tw, th).map_or(0, Area::pixels);
+                if cost > self.work {
+                    self.events.push_back(Event::Dropped("work budget"));
+                    continue;
+                }
+                self.work -= cost;
+                if let Some(d) = blit_scaled(out, s, ox, oy, tw, th) {
+                    self.damage.push(OutputRect {
+                        left: u32::try_from(d.left).unwrap_or(u32::MAX),
+                        top: u32::try_from(d.top).unwrap_or(u32::MAX),
+                        right: u32::try_from(d.right).unwrap_or(u32::MAX),
+                        bottom: u32::try_from(d.bottom).unwrap_or(u32::MAX),
+                    });
+                }
+                continue;
+            }
             let w = a.right.min(s.w).saturating_sub(a.left);
             let h = a.bottom.min(s.h).saturating_sub(a.top);
             if w == 0 || h == 0 {
@@ -1568,6 +1929,38 @@ impl EgfxDriver {
             self.damage.push(b);
         }
     }
+}
+
+/// Copy all of `src` into `dst` scaled to `tw` by `th` at `(x, y)`, nearest neighbour, RGB only.
+fn blit_scaled(
+    dst: &mut Bitmap,
+    src: &Bitmap,
+    x: i64,
+    y: i64,
+    tw: usize,
+    th: usize,
+) -> Option<Area> {
+    let a = dst.clip(x, y, tw, th)?;
+    let (wide, high) = (to_u64(tw), to_u64(th));
+    for row in a.top..a.bottom {
+        let dy = u64::try_from(to_i64(row) - y).ok()?;
+        let sy = usize::try_from(dy * to_u64(src.h) / high)
+            .ok()?
+            .min(src.h - 1);
+        for col in a.left..a.right {
+            let dx = u64::try_from(to_i64(col) - x).ok()?;
+            let sx = usize::try_from(dx * to_u64(src.w) / wide)
+                .ok()?
+                .min(src.w - 1);
+            let s = (sy * src.w + sx) * 4;
+            let d = (row * dst.w + col) * 4;
+            dst.data[d..d + 3].copy_from_slice(&src.data[s..s + 3]);
+            if dst.xrgb {
+                dst.data[d + 3] = 0xFF;
+            }
+        }
+    }
+    Some(a)
 }
 
 /// As [`Bitmap::blit`] with RGB only, writing the pixels whose `keep` flag is set.
@@ -1622,6 +2015,7 @@ impl core::fmt::Debug for EgfxClient {
 
 struct Handler {
     inner: Rc<RefCell<EgfxDriver>>,
+    auto: bool,
 }
 
 impl DvcHandler for Handler {
@@ -1643,6 +2037,20 @@ impl DvcHandler for Handler {
             d.closed(channel_id);
         }
     }
+
+    fn initial_messages(&mut self, _channel_id: u32) -> Vec<Vec<u8>> {
+        if !self.auto {
+            return Vec::new();
+        }
+        self.inner
+            .try_borrow_mut()
+            .map(|mut d| d.take_outgoing())
+            .unwrap_or_default()
+    }
+
+    fn close_requested(&mut self, _channel_id: u32) -> bool {
+        self.auto && self.inner.try_borrow().is_ok_and(|d| d.is_failed())
+    }
 }
 
 impl EgfxClient {
@@ -1661,7 +2069,48 @@ impl EgfxClient {
     pub fn handler(&self) -> Box<dyn DvcHandler> {
         Box::new(Handler {
             inner: Rc::clone(&self.inner),
+            auto: false,
         })
+    }
+
+    /// As [`Self::handler`], and the handler also sends the capabilities advertisement itself
+    /// right after the create response ([`DvcHandler::initial_messages`]) and asks the manager to
+    /// close the channel once the driver has ended ([`DvcHandler::close_requested`]). With this
+    /// handler [`Self::take_outgoing`] has nothing to send after the open.
+    #[must_use]
+    pub fn handler_with_initial_messages(&self) -> Box<dyn DvcHandler> {
+        Box::new(Handler {
+            inner: Rc::clone(&self.inner),
+            auto: true,
+        })
+    }
+
+    /// Advertise again and reset the channel state; see [`EgfxDriver::readvertise`]. Send the
+    /// result of [`Self::take_outgoing`] afterwards.
+    ///
+    /// # Errors
+    /// As [`EgfxDriver::readvertise`]; also [`Error::Invalid`] when the driver is busy.
+    pub fn readvertise(&self) -> Result<(), Error> {
+        self.inner
+            .try_borrow_mut()
+            .map_err(|_| Error::Invalid("driver busy"))?
+            .readvertise()
+    }
+
+    /// The caller's clock in milliseconds; see [`EgfxDriver::set_time_ms`].
+    pub fn set_time_ms(&self, now: u32) {
+        if let Ok(mut d) = self.inner.try_borrow_mut() {
+            d.set_time_ms(now);
+        }
+    }
+
+    /// The surface-to-window mappings, by window id.
+    #[must_use]
+    pub fn window_mappings(&self) -> Vec<WindowMapping> {
+        self.inner
+            .try_borrow()
+            .map(|d| d.window_mappings())
+            .unwrap_or_default()
     }
 
     /// The messages to send on the channel unprompted (the capabilities advertisement); see

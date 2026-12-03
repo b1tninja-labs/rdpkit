@@ -36,6 +36,19 @@ pub trait DvcHandler {
     fn message(&mut self, channel_id: u32, data: &[u8]) -> Vec<Vec<u8>>;
     /// The channel closed, by the peer or because the manager closed it.
     fn closed(&mut self, channel_id: u32);
+    /// Messages to send on the channel as soon as it is open, after the create response (the
+    /// advertisement of a client-first protocol, say). Default: none.
+    fn initial_messages(&mut self, channel_id: u32) -> Vec<Vec<u8>> {
+        let _ = channel_id;
+        Vec::new()
+    }
+    /// Asked after every call to [`Self::initial_messages`] and [`Self::message`]: return true to have
+    /// the manager close the channel (a `DYNVC_CLOSE` follows the replies and [`Self::closed`] is
+    /// called). Default: never.
+    fn close_requested(&mut self, channel_id: u32) -> bool {
+        let _ = channel_id;
+        false
+    }
 }
 
 /// Bounds and version for a [`DvcManager`].
@@ -186,6 +199,9 @@ impl DvcManager {
                 }
                 let status = self.create(channel_id, priority, &name);
                 out.push(DvcPdu::CreateResponse { channel_id, status }.encode()?);
+                if status == 0 {
+                    self.after_handler(channel_id, true, &[], &mut out)?;
+                }
             }
             DvcPdu::Data { channel_id, .. } | DvcPdu::DataFirst { channel_id, .. } => {
                 self.data(channel_id, &pdu, &mut out)?;
@@ -254,9 +270,36 @@ impl DvcManager {
         if let Some(msg) = msg {
             let handler = self.open[pos].handler;
             let replies = self.handlers[handler].1.message(channel_id, &msg);
-            for reply in replies {
-                self.send_into(channel_id, &reply, out)?;
-            }
+            self.after_handler(channel_id, false, &replies, out)?;
+        }
+        Ok(())
+    }
+
+    /// Send what a handler produced (`initial` messages, or the replies to a message), then close
+    /// the channel if the handler asks.
+    fn after_handler(
+        &mut self,
+        channel_id: u32,
+        initial: bool,
+        replies: &[Vec<u8>],
+        out: &mut Vec<Vec<u8>>,
+    ) -> Result<(), Error> {
+        let Some(pos) = self.open.iter().position(|o| o.id == channel_id) else {
+            return Ok(());
+        };
+        let handler = self.open[pos].handler;
+        let first = if initial {
+            self.handlers[handler].1.initial_messages(channel_id)
+        } else {
+            Vec::new()
+        };
+        for reply in first.iter().chain(replies) {
+            self.send_into(channel_id, reply, out)?;
+        }
+        if self.handlers[handler].1.close_requested(channel_id) {
+            let o = self.open.remove(pos);
+            self.handlers[o.handler].1.closed(channel_id);
+            out.push(DvcPdu::Close { channel_id }.encode()?);
         }
         Ok(())
     }

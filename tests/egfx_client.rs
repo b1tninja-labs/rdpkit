@@ -12,7 +12,8 @@ use rdpkit::egfx::{
     Color32, Pdu, PixelFormat, Point16, Rect16, Segment, SegmentedData, WireToSurface1,
 };
 use rdpkit::egfx_client::{
-    EgfxClient, EgfxConfig, EgfxLimits, Event, OutputRect, QueueDepthPolicy,
+    EgfxClient, EgfxConfig, EgfxLimits, Event, OutputRect, PersistentEntry, QueueDepthPolicy,
+    WindowMapping,
 };
 
 const CHANNEL: u32 = 5;
@@ -596,7 +597,7 @@ fn undecoded_codecs_are_events_and_the_frame_says_so() {
         }),
         Pdu::WireToSurface1(WireToSurface1 {
             surface_id: 1,
-            codec: CodecId::Planar,
+            codec: CodecId::Alpha,
             pixel_format: PixelFormat::Xrgb8888,
             dest_rect: rect(0, 0, 16, 16),
             bitmap_data: vec![1, 2, 3],
@@ -615,8 +616,8 @@ fn undecoded_codecs_are_events_and_the_frame_says_so() {
     }));
     assert!(ev.contains(&Event::Unsupported {
         surface_id: Some(1),
-        codec: Some(CodecId::Planar),
-        what: "planar codec"
+        codec: Some(CodecId::Alpha),
+        what: "alpha codec"
     }));
     assert!(ev.contains(&Event::FrameAcknowledged {
         frame_id: 9,
@@ -1026,10 +1027,60 @@ fn debug_output_shows_no_pixels() {
 
 // ---- stubs for what stays open ----
 
+/// A planar rectangle through `WIRE_TO_SURFACE_PDU_1`. The stream is the uncompressed form of
+/// MS-RDPEGDI 2.2.2.5.1 built by hand (header octet 0x20: no alpha plane, no RLE, no color loss; then
+/// the red, green and blue planes; then one pad octet), 2 by 2. Stream row 0 is the bottom row, the
+/// choice of `docs/notes/display.md` (the specification is silent: a live-peer question).
 #[test]
-#[ignore = "not implemented: planar codec in WIRE_TO_SURFACE_PDU_1; the decoder is private to display.rs (docs/notes/egfx-client.md)"]
 fn planar_wire_to_surface_paints_the_surface() {
-    unimplemented!("expose the planar decoder, then paint and assert pixels");
+    let mut r = ready(config());
+    let stream = vec![
+        0x20, // FormatHeader: NA
+        10, 20, 30, 40, // red, rows in stream order
+        1, 2, 3, 4, // green
+        5, 6, 7, 8,    // blue
+        0x00, // pad
+    ];
+    let replies = r.serve_pdus(&[
+        create(1, 8, 8),
+        Pdu::StartFrame {
+            timestamp: 0,
+            frame_id: 4,
+        },
+        Pdu::WireToSurface1(WireToSurface1 {
+            surface_id: 1,
+            codec: CodecId::Planar,
+            pixel_format: PixelFormat::Argb8888,
+            dest_rect: rect(1, 1, 3, 3),
+            bitmap_data: stream.clone(),
+        }),
+        Pdu::EndFrame { frame_id: 4 },
+    ]);
+    // Surface pixels are B, G, R, A. The top row is the stream's second row.
+    assert_eq!(pixel(&r, 1, 1, 1), [7, 3, 30, 0xFF]);
+    assert_eq!(pixel(&r, 1, 2, 1), [8, 4, 40, 0xFF]);
+    assert_eq!(pixel(&r, 1, 1, 2), [5, 1, 10, 0xFF]);
+    assert_eq!(pixel(&r, 1, 2, 2), [6, 2, 20, 0xFF]);
+    assert_eq!(pixel(&r, 1, 0, 0), [0, 0, 0, 0xFF], "outside the rectangle");
+    // Every command applied: the frame is complete.
+    assert_eq!(replies, vec![ack_bytes(0, 4, 1)]);
+    // A stream with an octet too many is dropped, the surface stays and the frame is not complete.
+    let _ = r.client.take_events();
+    let mut bad = stream;
+    bad.push(0);
+    r.serve_pdus(&[Pdu::WireToSurface1(WireToSurface1 {
+        surface_id: 1,
+        codec: CodecId::Planar,
+        pixel_format: PixelFormat::Argb8888,
+        dest_rect: rect(4, 4, 6, 6),
+        bitmap_data: bad,
+    })]);
+    assert!(
+        r.client
+            .take_events()
+            .contains(&Event::Dropped("planar stream"))
+    );
+    assert_eq!(pixel(&r, 1, 4, 4), [0, 0, 0, 0xFF]);
 }
 
 #[test]
@@ -1040,16 +1091,333 @@ fn progressive_wire_to_surface_2_paints_the_surface() {
     );
 }
 
+fn persistent_entry() -> PersistentEntry {
+    PersistentEntry {
+        key: 0x1122_3344_5566_7788,
+        width: 2,
+        height: 1,
+        bgra: vec![1, 2, 3, 0xFF, 4, 5, 6, 0xFF],
+    }
+}
+
+/// The offer follows the confirmation (a choice: the text is silent on when), lists the cache by key
+/// and byte length (2.2.2.16, 2.2.2.16.1), and the reply (2.2.2.17, 3.3.5.17) puts the first N entries
+/// into the slots it names, where a cache-to-surface copy finds them. The offer octets are DERIVED:
+/// header (0x0010, 0, length 8 + 2 + 12), count 1, key, bitmapLength 8.
 #[test]
-#[ignore = "not implemented: persistent cache import offer and reply (3.3.5.16, 3.3.5.17) and re-advertising after a version 10.3+ confirmation (3.3.5.19)"]
 fn cache_import_and_readvertise() {
-    unimplemented!(
-        "offer cache keys, adopt the reply, and reset the channel on a second advertise"
+    let cfg = config()
+        .with_persistent_cache(vec![persistent_entry()])
+        .unwrap();
+    let (mut r, _) = rig(cfg);
+    let replies = r.serve_pdus(&[Pdu::CapsConfirm {
+        caps_set: CapSet::V10(CAPS_FLAG_AVC_DISABLED),
+    }]);
+    let mut offer = vec![0x10, 0x00, 0x00, 0x00, 0x16, 0x00, 0x00, 0x00, 0x01, 0x00];
+    offer.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+    offer.extend_from_slice(&8u32.to_le_bytes());
+    assert_eq!(replies, vec![offer]);
+    let _ = r.client.take_events();
+    r.serve_pdus(&[Pdu::ResetGraphics {
+        width: 16,
+        height: 16,
+        monitors: vec![],
+    }]);
+    // A reply naming more entries than were offered is refused.
+    r.serve_pdus(&[Pdu::CacheImportReply {
+        cache_slots: vec![1, 2],
+    }]);
+    assert!(r.client.take_events().contains(&Event::Protocol(
+        "cache import reply names too many entries"
+    )));
+    r.serve_pdus(&[Pdu::CacheImportReply {
+        cache_slots: vec![7],
+    }]);
+    assert!(
+        r.client
+            .take_events()
+            .contains(&Event::CacheImported { entries: 1 })
+    );
+    r.serve_pdus(&[
+        create(1, 4, 4),
+        Pdu::CacheToSurface {
+            cache_slot: 7,
+            surface_id: 1,
+            dest_pts: vec![Point16 { x: 1, y: 2 }],
+        },
+    ]);
+    assert_eq!(pixel(&r, 1, 1, 2), [1, 2, 3, 0xFF]);
+    assert_eq!(pixel(&r, 1, 2, 2), [4, 5, 6, 0xFF]);
+    // A second reply has no offer behind it.
+    r.serve_pdus(&[Pdu::CacheImportReply {
+        cache_slots: vec![7],
+    }]);
+    assert!(
+        r.client
+            .take_events()
+            .contains(&Event::Protocol("cache import reply without an offer"))
+    );
+    // Bad entries are refused when the configuration is built.
+    let mut bad = persistent_entry();
+    bad.bgra.pop();
+    assert!(config().with_persistent_cache(vec![bad]).is_err());
+
+    // Re-advertising (3.3.5.19) needs a 10.3 or later confirmation: 10 is not enough.
+    assert!(r.client.readvertise().is_err());
+
+    let cfg = EgfxConfig::new(vec![CapSet::V103(0)])
+        .unwrap()
+        .with_persistent_cache(vec![persistent_entry()])
+        .unwrap();
+    let (mut r, first_advert) = rig(cfg.clone());
+    assert!(r.client.readvertise().is_err(), "nothing confirmed yet");
+    r.serve_pdus(&[Pdu::CapsConfirm {
+        caps_set: CapSet::V103(CAPS_FLAG_AVC_DISABLED),
+    }]);
+    r.serve_pdus(&[
+        Pdu::ResetGraphics {
+            width: 8,
+            height: 8,
+            monitors: vec![],
+        },
+        create(1, 4, 4),
+    ]);
+    assert_eq!(r.client.surface_ids(), vec![1]);
+    let _ = r.client.take_events();
+    r.client.readvertise().unwrap();
+    let out = r.client.take_outgoing();
+    assert_eq!(out, vec![first_advert], "the same advertisement again");
+    assert_eq!(r.client.confirmed(), None);
+    assert_eq!(r.client.surface_ids(), Vec::<u16>::new());
+    assert!(r.client.with_output(|_| ()).is_none());
+    assert!(r.client.take_events().contains(&Event::Readvertised));
+    // Until the next confirmation every server message is ignored.
+    r.serve_pdus(&[create(2, 4, 4)]);
+    assert_eq!(r.client.surface_ids(), Vec::<u16>::new());
+    assert!(r.client.take_events().contains(&Event::Protocol(
+        "command before the capabilities confirmation"
+    )));
+    let replies = r.serve_pdus(&[Pdu::CapsConfirm {
+        caps_set: CapSet::V103(CAPS_FLAG_AVC_DISABLED),
+    }]);
+    assert_eq!(replies.len(), 1, "the cache is offered again");
+    r.serve_pdus(&[create(2, 4, 4)]);
+    assert_eq!(r.client.surface_ids(), vec![2]);
+}
+
+fn start(frame_id: u32) -> Pdu {
+    Pdu::StartFrame {
+        timestamp: 0,
+        frame_id,
+    }
+}
+
+/// DERIVED from 2.2.2.21: header (0x0016, 0, length 20), `frameId`, `timestamp`, `timeDiffSE`,
+/// `timeDiffEDR`. It follows the frame acknowledgement (3.3.5.21) and is sent only with a
+/// version 10 or later confirmation.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn qoe_and_window_mappings() {
+    let mut r = ready(config().with_qoe(true));
+    r.client.set_time_ms(1000);
+    r.serve_pdus(&[start(5)]);
+    r.client.set_time_ms(1042);
+    let replies = r.serve_pdus(&[Pdu::EndFrame { frame_id: 5 }]);
+    let mut qoe = vec![0x16, 0x00, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00];
+    qoe.extend_from_slice(&5u32.to_le_bytes());
+    qoe.extend_from_slice(&1000u32.to_le_bytes());
+    qoe.extend_from_slice(&42u16.to_le_bytes());
+    qoe.extend_from_slice(&0u16.to_le_bytes());
+    assert_eq!(replies, vec![ack_bytes(0, 5, 1), qoe]);
+    // Above 65 seconds the elapsed time is sent as zero.
+    r.client.set_time_ms(0);
+    r.serve_pdus(&[start(6)]);
+    r.client.set_time_ms(70_000);
+    let replies = r.serve_pdus(&[Pdu::EndFrame { frame_id: 6 }]);
+    assert_eq!(&replies[1][16..18], &[0, 0]);
+    // Off by default, and never with a version 8.1 confirmation.
+    let mut off = ready(config());
+    off.serve_pdus(&[start(1)]);
+    assert_eq!(off.serve_pdus(&[Pdu::EndFrame { frame_id: 1 }]).len(), 1);
+    let (mut old, _) = rig(config().with_qoe(true));
+    old.confirm(CapSet::V81(CAPS_FLAG_SMALL_CACHE));
+    old.serve_pdus(&[start(1)]);
+    assert_eq!(old.serve_pdus(&[Pdu::EndFrame { frame_id: 1 }]).len(), 1);
+
+    // Window mappings are recorded; a scaled one keeps its target; a delete drops them.
+    let mut r = ready(config());
+    r.serve_pdus(&[
+        create(1, 2, 2),
+        Pdu::MapSurfaceToWindow {
+            surface_id: 1,
+            window_id: 0x1_0000_0001,
+            mapped_width: 2,
+            mapped_height: 2,
+        },
+        Pdu::MapSurfaceToScaledWindow {
+            surface_id: 1,
+            window_id: 9,
+            mapped_width: 1,
+            mapped_height: 1,
+            target_width: 20,
+            target_height: 30,
+        },
+        Pdu::MapSurfaceToWindow {
+            surface_id: 77,
+            window_id: 10,
+            mapped_width: 1,
+            mapped_height: 1,
+        },
+        Pdu::MapSurfaceToScaledWindow {
+            surface_id: 1,
+            window_id: 11,
+            mapped_width: 1,
+            mapped_height: 1,
+            target_width: 0,
+            target_height: 30,
+        },
+    ]);
+    assert_eq!(
+        r.client.window_mappings(),
+        vec![
+            WindowMapping {
+                surface_id: 1,
+                window_id: 9,
+                mapped_width: 1,
+                mapped_height: 1,
+                target: Some((20, 30)),
+            },
+            WindowMapping {
+                surface_id: 1,
+                window_id: 0x1_0000_0001,
+                mapped_width: 2,
+                mapped_height: 2,
+                target: None,
+            },
+        ]
+    );
+    let ev = r.client.take_events();
+    assert!(ev.contains(&Event::Dropped("window map of an unknown surface")));
+    assert!(ev.contains(&Event::Dropped("scaled mapping target size")));
+    assert!(!ev.iter().any(|e| matches!(e, Event::Unsupported { .. })));
+    r.serve_pdus(&[Pdu::DeleteSurface { surface_id: 1 }]);
+    assert_eq!(r.client.window_mappings(), vec![]);
+
+    // A scaled output mapping (3.3.5.22) copies the surface to the output scaled to the target,
+    // here 2 by 2 to 4 by 4 at (10, 10), nearest neighbour (the filter is this crate's choice).
+    let mut data = Vec::new();
+    for c in [[1u8, 1, 1], [2, 2, 2], [3, 3, 3], [4, 4, 4]] {
+        data.extend_from_slice(&[c[0], c[1], c[2], 0xFF]);
+    }
+    let _ = r.client.take_damage();
+    let replies = r.serve_pdus(&[
+        create(2, 2, 2),
+        Pdu::WireToSurface1(WireToSurface1 {
+            surface_id: 2,
+            codec: CodecId::Uncompressed,
+            pixel_format: PixelFormat::Xrgb8888,
+            dest_rect: rect(0, 0, 2, 2),
+            bitmap_data: data,
+        }),
+        Pdu::MapSurfaceToScaledOutput {
+            surface_id: 2,
+            output_origin_x: 10,
+            output_origin_y: 10,
+            target_width: 4,
+            target_height: 4,
+        },
+        start(8),
+        Pdu::EndFrame { frame_id: 8 },
+    ]);
+    assert_eq!(replies, vec![ack_bytes(0, 8, 1)]);
+    let expect = [[1, 1, 2, 2], [1, 1, 2, 2], [3, 3, 4, 4], [3, 3, 4, 4]];
+    for (dy, row) in expect.iter().enumerate() {
+        for (dx, v) in row.iter().enumerate() {
+            assert_eq!(out_pixel(&r, 10 + dx, 10 + dy), [*v, *v, *v, 0xFF]);
+        }
+    }
+    assert_eq!(out_pixel(&r, 14, 10), [0, 0, 0, 0xFF]);
+    assert_eq!(
+        r.client.take_damage(),
+        vec![OutputRect {
+            left: 10,
+            top: 10,
+            right: 14,
+            bottom: 14
+        }]
+    );
+    // A zero target is refused.
+    r.serve_pdus(&[Pdu::MapSurfaceToScaledOutput {
+        surface_id: 2,
+        output_origin_x: 0,
+        output_origin_y: 0,
+        target_width: 0,
+        target_height: 4,
+    }]);
+    assert!(
+        r.client
+            .take_events()
+            .contains(&Event::Dropped("scaled mapping target size"))
     );
 }
 
+/// `handler_with_initial_messages` makes the manager send the advertisement after the create
+/// response, and close the channel when the driver ends (the `DvcHandler` follow-ups).
 #[test]
-#[ignore = "not implemented: QoE frame acknowledgements (3.3.5.21), window and scaled-output mappings (3.3.5.20, 3.3.5.22, 3.3.5.23)"]
-fn qoe_and_window_mappings() {
-    unimplemented!("answer with RDPGFX_QOE_FRAME_ACKNOWLEDGE_PDU and map surfaces to windows");
+fn the_initial_handler_advertises_and_asks_for_the_close() {
+    let client = EgfxClient::new(config());
+    let mut manager = DvcManager::new(DvcLimits::default());
+    manager
+        .register(egfx::CHANNEL_NAME, client.handler_with_initial_messages())
+        .unwrap();
+    manager
+        .handle(&DvcPdu::CapsRequest(CapsRequest::V1).encode().unwrap())
+        .unwrap();
+    let create = DvcPdu::CreateRequest {
+        channel_id: CHANNEL,
+        priority: 0,
+        name: egfx::CHANNEL_NAME.to_vec(),
+    }
+    .encode()
+    .unwrap();
+    let rsp = manager.handle(&create).unwrap();
+    assert_eq!(rsp.len(), 2, "create response, then the advertisement");
+    assert!(matches!(
+        DvcPdu::decode(&rsp[0], Sender::Client).unwrap(),
+        DvcPdu::CreateResponse { status: 0, .. }
+    ));
+    let DvcPdu::Data { data, .. } = DvcPdu::decode(&rsp[1], Sender::Client).unwrap() else {
+        panic!("advertisement")
+    };
+    assert_eq!(
+        data,
+        Pdu::CapsAdvertise {
+            caps_sets: config().caps().to_vec()
+        }
+        .encode()
+        .unwrap()
+    );
+    assert_eq!(client.take_outgoing(), Vec::<Vec<u8>>::new());
+    // A confirmation that was not advertised ends the driver; the manager then closes the channel.
+    let bad = wrap(&[Pdu::CapsConfirm {
+        caps_set: CapSet::V102(CAPS_FLAG_AVC_DISABLED),
+    }]);
+    let mut replies = Vec::new();
+    for pdu in fragment(CHANNEL, &bad, 1600).unwrap() {
+        replies.extend(manager.handle(&pdu.encode().unwrap()).unwrap());
+    }
+    // The close resets the driver, so the evidence is the event, not `is_failed`.
+    assert!(
+        client
+            .take_events()
+            .contains(&Event::CapsMismatch("confirmed version was not advertised"))
+    );
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+        DvcPdu::decode(&replies[0], Sender::Client).unwrap(),
+        DvcPdu::Close {
+            channel_id: CHANNEL
+        }
+    );
+    assert!(!manager.is_open(CHANNEL));
 }
