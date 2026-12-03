@@ -55,7 +55,7 @@
 //! | Session driver | [`session`] |
 //! | Updates | [`fastpath`], [`update`], [`orders`], [`display`], [`input`], [`touch`] |
 //! | Codecs | [`nscodec`], [`rfx`], [`progressive`], [`clearcodec`], [`bulk`], [`egfx`] |
-//! | Channels | [`channel`], [`dvc`], [`clip`], [`clip_session`], [`disp`], [`webauthn`], [`usb`] |
+//! | Channels | [`channel`], [`dvc`], [`egfx_client`], [`clip`], [`clip_session`], [`disp`], [`webauthn`], [`usb`] |
 //! | Authentication | [`credssp`], [`spnego`], [`kerberos`] |
 //! | Support | [`provenance`], [`screen`], [`trace`] |
 //!
@@ -177,6 +177,7 @@ pub mod display;
 pub mod dvc;
 pub mod dvc_manager;
 pub mod egfx;
+pub mod egfx_client;
 pub mod fastpath;
 pub mod gcc;
 pub mod info;
