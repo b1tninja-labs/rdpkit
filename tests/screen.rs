@@ -3,7 +3,7 @@
 //! Vectors: the MS-RDPEGDI 4.2.2 Interleaved RLE dump and the MS-RDPNSC section 4 stream and
 //! bitmap (verbatim), the MS-RDPRFX 4.2.3 encode data messages (verbatim; pixels are checked
 //! against `rfx::decode_tileset`, which is itself only within one of the 4.2.4.4 dump), and the
-//! MS-RDPEGDI 4.1.10 Mem3Blt order. Everything else is DERIVED by hand from the layouts: bitmap
+//! MS-RDPEGDI 4.1.10 `Mem3Blt` order. Everything else is DERIVED by hand from the layouts: bitmap
 //! updates, palette updates, pointers, EGFX commands and the events around them. There is no
 //! recorded server session. A whole `Session` run is not repeated here (its fixture lives in
 //! `tests/session_flow.rs`); the events are built the way `Session` emits them.
