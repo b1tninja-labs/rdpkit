@@ -56,7 +56,7 @@
 //! | Codecs | [`nscodec`], [`rfx`], [`clearcodec`], [`bulk`], [`egfx`] |
 //! | Channels | [`channel`], [`dvc`], [`clip`], [`disp`], [`webauthn`], [`usb`] |
 //! | Authentication | [`credssp`], [`spnego`], [`kerberos`] |
-//! | Support | [`provenance`], [`screen`] |
+//! | Support | [`provenance`], [`screen`], [`trace`] |
 //!
 //! # Errors
 //!
@@ -191,6 +191,7 @@ pub mod session;
 pub mod share;
 pub mod spnego;
 pub mod touch;
+pub mod trace;
 pub mod update;
 pub mod usb;
 pub mod webauthn;
