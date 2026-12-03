@@ -64,6 +64,7 @@ CredSSP server side, 2026-12-03 (`docs/notes/credssp-server.md`): MS-CSSP 3.1.5 
   this project. Treat everything about reaching the guest without `mstsc` as open.
 
 D7 decisions, 2026-12-03 (read through `openspecs_read`): MS-RDPEGDI 2.2.2.5.1, 3.1.9.1.2 (the B/R swap MUST), 3.1.9.2, 3.1.9.2.1, 3.1.9.4; MS-RDPBCGR 2.2.9.1.1.3.1.2.2 (only uncompressed data is stated bottom-up) and 2.2.7.1.2 (DRAW_ALLOW_DYNAMIC_COLOR_FIDELITY); MS-RDPNSC 3.1.5.2, 3.1.8.4, 4; MS-RDPEGFX 2.2.4.1.1.3.1.1 and 2.2.4.1.1.3.1.1.2 (stop-index width). Effects recorded in `docs/notes/display.md`, `nscodec.md` and `clearcodec.md`. The planar row direction is not stated by any of them.
+RemoteFX Progressive, 2026-12-03: MS-RDPEGFX 2.2.4.2, 2.2.4.2.1, 2.2.4.2.1.1 to 2.2.4.2.1.5.5, 3.1.8.1 to 3.1.8.1.6, 3.2.8.1.2.1, 3.2.8.1.2.2, 3.2.8.1.3, 3.2.8.1.5 to 3.2.8.1.5.3, 3.3.8.2 to 3.3.8.2.3 and 4.1.2 with its ten subsections, read through `openspecs_read` (`src/progressive.rs`, `docs/notes/progressive.md`). Not read: 3.3.1.2 and 3.3.1.3 (the state models), 3.2.8.1.1, 3.2.8.1.4; Figures 3 and 5 were not seen. The printed SRL stream of 4.1.2.1.4 is inconsistent with its table (`docs/notes/progressive.md`).
 
 ## Unverified
 

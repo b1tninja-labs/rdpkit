@@ -54,7 +54,7 @@
 //! | Standard RDP Security | [`security`], [`x509`] |
 //! | Session driver | [`session`] |
 //! | Updates | [`fastpath`], [`update`], [`orders`], [`display`], [`input`], [`touch`] |
-//! | Codecs | [`nscodec`], [`rfx`], [`clearcodec`], [`bulk`], [`egfx`] |
+//! | Codecs | [`nscodec`], [`rfx`], [`progressive`], [`clearcodec`], [`bulk`], [`egfx`] |
 //! | Channels | [`channel`], [`dvc`], [`clip`], [`disp`], [`webauthn`], [`usb`] |
 //! | Authentication | [`credssp`], [`spnego`], [`kerberos`] |
 //! | Support | [`provenance`], [`screen`], [`trace`] |
@@ -185,6 +185,7 @@ pub mod mcs;
 pub mod nscodec;
 pub mod orders;
 pub mod preconnect;
+pub mod progressive;
 pub mod provenance;
 pub mod redirect;
 pub mod rfx;

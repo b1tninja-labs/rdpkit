@@ -21,7 +21,7 @@ The list grows with the matrix; the crate documentation in `src/lib.rs` is the m
 | Standard RDP Security | `security`, `x509` |
 | Session driver | `session` |
 | Updates | `fastpath`, `update`, `orders`, `display`, `input`, `touch` |
-| Codecs | `nscodec`, `rfx`, `clearcodec`, `bulk`, `egfx` |
+| Codecs | `nscodec`, `rfx`, `progressive`, `clearcodec`, `bulk`, `egfx` |
 | Channels | `channel`, `dvc`, `dvc_manager`, `clip`, `disp`, `webauthn`, `usb` |
 | Authentication | `credssp`, `credssp_server`, `spnego`, `kerberos` |
 | Support | `error` (private; `Error` is re-exported), `provenance`, `screen` |
@@ -68,6 +68,7 @@ notes file is added):
 - `nscodec.md`: the NSCodec decoder (`nscodec`).
 - `orders.md`: drawing orders, decoder and primary-order encoder (`orders`).
 - `preconnect.md`: the MS-RDPEPS pre-connection PDU (`preconnect`).
+- `progressive.md`: RemoteFX Progressive blocks, the first and upgrade passes and the 4.1.2 example (`progressive`).
 - `redirect.md`: redirection, auto-detect, multitransport and heartbeat PDUs (`redirect`).
 - `review-2026-12-02.md`: the independent review rounds, with each finding and what was done about it.
 - `rfx.md`: RemoteFX framing, RLGR, the inverse DWT and the colour step (`rfx`).
