@@ -4450,7 +4450,14 @@ fn drive_with(new: fn() -> Session, stream: &[u8], step: usize) -> Outcome {
             assert!(s.provide_client_random([0; 32]).is_err());
             assert!(s.security_upgrade_done().is_err());
             assert_eq!(s.state(), session::State::Failed);
-            let _ = flow::drain(&mut s);
+            // A failed session drops its transmit queue (second review round, F5), so which
+            // packets a caller still saw depends on when it polled, not on the stream: the packets
+            // of a failed run are not part of the outcome.
+            assert!(
+                s.poll_transmit().is_none(),
+                "a failed session kept a packet"
+            );
+            out.sent.clear();
             break;
         }
     }

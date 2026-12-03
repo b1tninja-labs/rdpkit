@@ -19,9 +19,9 @@ use rdpkit::info::{
     SecurityHeader,
 };
 use rdpkit::security::{
-    EncryptionMethod, ProprietaryCertificate, Role, RsaPrivateKey, RsaPublicKey, SecurityContext,
-    certificate_signing_block, derive_fips_keys, derive_session_keys, expand_fips_key,
-    fips_signature, hmac_sha1, mac_signature, sha1, terminal_services_signing_key,
+    EncryptionMethod, ProprietaryCertificate, Role, RsaPrivateKey, RsaPublicKey, SaltedCountMode,
+    SecurityContext, certificate_signing_block, derive_fips_keys, derive_session_keys,
+    expand_fips_key, fips_signature, hmac_sha1, mac_signature, sha1, terminal_services_signing_key,
 };
 
 fn hex(s: &str) -> Vec<u8> {
@@ -820,6 +820,147 @@ fn c6_strict_mac_form_follows_set_salted_mac() {
     server.set_strict_mac_form(true);
     let ok = client.protect(0, b"ok").unwrap();
     assert_eq!(server.unprotect(&ok).unwrap().1, b"ok");
+}
+
+/// F1. The Standard Security Redirection dump of 4.5 has the flags 0x0C00 (`SEC_REDIRECTION_PKT`
+/// and `SEC_SECURE_CHECKSUM`, no `SEC_ENCRYPT`) with a 12-octet non-FIPS header and an encrypted
+/// body; 2.2.8.1.1.2.1 says the flag means the PDU is encrypted. A protected packet whose
+/// `SEC_ENCRYPT` bit is cleared, as in that dump, is read in the encrypted form under both
+/// policies, and a packet that is not a redirection PDU is still refused when its bit is cleared.
+#[test]
+fn f1_sec_redirection_pkt_implies_the_encrypted_form_without_sec_encrypt() {
+    use rdpkit::redirect::SEC_REDIRECTION_PKT;
+    use rdpkit::security::EncryptionPolicy;
+    for salted in [false, true] {
+        for policy in [EncryptionPolicy::Required, EncryptionPolicy::Optional] {
+            let (mut client, mut server) = pair();
+            client.set_salted_mac(salted);
+            let mut wire = client
+                .protect(SEC_REDIRECTION_PKT, b"redirection body")
+                .unwrap();
+            // The dump's shape: SEC_ENCRYPT clear.
+            let flags = u16::from_le_bytes([wire[0], wire[1]]) & !SEC_ENCRYPT;
+            assert_eq!(
+                flags,
+                if salted { 0x0C00 } else { 0x0400 },
+                "the dump has 0x0C00"
+            );
+            wire[..2].copy_from_slice(&flags.to_le_bytes());
+            let (h, plain) = server.unprotect_expecting(&wire, policy).unwrap();
+            assert_eq!(plain, b"redirection body", "salted={salted} {policy:?}");
+            assert_eq!(h.flags, flags);
+            assert!(matches!(h.mac, Mac::NonFips(_)));
+            // The stream moved on: a second packet in the same form follows.
+            let mut again = client.protect(SEC_REDIRECTION_PKT, b"second").unwrap();
+            let f = u16::from_le_bytes([again[0], again[1]]) & !SEC_ENCRYPT;
+            again[..2].copy_from_slice(&f.to_le_bytes());
+            assert_eq!(server.unprotect(&again).unwrap().1, b"second");
+        }
+    }
+    // A tampered body of such a packet fails the MAC (the flag does not turn verification off).
+    let (mut client, mut server) = pair();
+    let mut wire = client
+        .protect(SEC_REDIRECTION_PKT, b"redirection body")
+        .unwrap();
+    wire[0] &= !SEC_ENCRYPT.to_le_bytes()[0];
+    let last = wire.len() - 1;
+    wire[last] ^= 1;
+    assert_eq!(
+        server.unprotect(&wire).unwrap_err(),
+        Error::Invalid("MAC signature")
+    );
+    // Other flags do not imply it: a Client Info packet with the bit cleared stays a clear one.
+    let (mut client, mut server) = pair();
+    let mut info = client.protect(SEC_INFO_PKT, b"client info").unwrap();
+    info[0] &= !SEC_ENCRYPT.to_le_bytes()[0];
+    assert_eq!(
+        server
+            .unprotect_expecting(&info, EncryptionPolicy::Required)
+            .unwrap_err(),
+        Error::Invalid("PDU must be encrypted")
+    );
+}
+
+/// F2. Which packets the salted MAC's `EncryptionCount` counts is open (5.3.6.1.1 calls it
+/// cumulative). The default counts every packet; `SaltedOnly` counts only salted ones. Each mode
+/// is pinned against `mac_signature` with the count it names, and a peer in the other mode fails.
+#[test]
+fn f2_salted_count_mode_cumulative_and_salted_only() {
+    let (cr, sr) = (arr32(CLIENT_RANDOM), arr32(SERVER_RANDOM));
+    let mac_key = derive_session_keys(EncryptionMethod::Bit128, &cr, &sr)
+        .unwrap()
+        .mac_key()
+        .to_vec();
+    let new = |role, mode: Option<SaltedCountMode>| {
+        let mut c = SecurityContext::new(role, EncryptionMethod::Bit128, &cr, &sr).unwrap();
+        if let Some(m) = mode {
+            c.set_salted_count_mode(m);
+        }
+        c
+    };
+    let payload = b"salted payload";
+    // Three plain packets, then a salted one, from a client in `mode`; returns the wire packets.
+    let send = |mode: Option<SaltedCountMode>| {
+        let mut client = new(Role::Client, mode);
+        let mut out = Vec::new();
+        for _ in 0..3 {
+            out.push(client.protect(0, b"plain").unwrap());
+        }
+        client.set_salted_mac(true);
+        out.push(client.protect(0, payload).unwrap());
+        out.push(client.protect(0, payload).unwrap());
+        out
+    };
+    let mac_of = |wire: &[u8]| -> [u8; 8] { wire[4..12].try_into().unwrap() };
+
+    // Default (and explicit Cumulative): the first salted packet carries count 3, the next 4.
+    for mode in [None, Some(SaltedCountMode::Cumulative)] {
+        let wire = send(mode);
+        assert_eq!(
+            mac_of(&wire[3]),
+            mac_signature(&mac_key, payload, Some(3)).unwrap()
+        );
+        assert_eq!(
+            mac_of(&wire[4]),
+            mac_signature(&mac_key, payload, Some(4)).unwrap()
+        );
+        let mut server = new(Role::Server, mode);
+        for w in &wire {
+            server.unprotect(w).unwrap();
+        }
+    }
+    // SaltedOnly: count 0 for the first salted packet, then 1.
+    let wire = send(Some(SaltedCountMode::SaltedOnly));
+    assert_eq!(
+        mac_of(&wire[3]),
+        mac_signature(&mac_key, payload, Some(0)).unwrap()
+    );
+    assert_eq!(
+        mac_of(&wire[4]),
+        mac_signature(&mac_key, payload, Some(1)).unwrap()
+    );
+    let mut server = new(Role::Server, Some(SaltedCountMode::SaltedOnly));
+    for w in &wire {
+        server.unprotect(w).unwrap();
+    }
+    // A receiver in the other mode refuses the first salted packet.
+    let mut server = new(Role::Server, None);
+    for w in &wire[..3] {
+        server.unprotect(w).unwrap();
+    }
+    assert_eq!(
+        server.unprotect(&wire[3]).unwrap_err(),
+        Error::Invalid("MAC signature")
+    );
+    // The two modes agree while no plain packet precedes the salted ones.
+    let mut a = new(Role::Client, None);
+    let mut b = new(Role::Client, Some(SaltedCountMode::SaltedOnly));
+    a.set_salted_mac(true);
+    b.set_salted_mac(true);
+    assert_eq!(
+        a.protect(0, payload).unwrap(),
+        b.protect(0, payload).unwrap()
+    );
 }
 
 #[test]

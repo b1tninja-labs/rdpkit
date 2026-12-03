@@ -25,6 +25,7 @@ use crate::Error;
 use crate::credssp::Wiped;
 use crate::credssp::crypto::{Rc4, md5};
 use crate::info::{HeaderForm, Mac, SEC_ENCRYPT, SEC_SECURE_CHECKSUM, SecurityHeader};
+use crate::redirect::SEC_REDIRECTION_PKT;
 
 fn wipe(buf: &mut [u8]) {
     for b in buf.iter_mut() {
@@ -934,8 +935,12 @@ struct Stream {
     rc4: Rc4,
     /// Packets since the last key update.
     used: u32,
-    /// Cumulative count, the `EncryptionCount` of the salted MAC.
+    /// Cumulative count of packets, the `EncryptionCount` of the salted MAC under
+    /// [`SaltedCountMode::Cumulative`].
     total: u32,
+    /// Count of the packets whose MAC was salted, the `EncryptionCount` under
+    /// [`SaltedCountMode::SaltedOnly`].
+    salted_total: u32,
 }
 
 impl Drop for Stream {
@@ -954,6 +959,7 @@ impl Stream {
             rc4,
             used: 0,
             total: 0,
+            salted_total: 0,
         }
     }
 
@@ -980,13 +986,31 @@ impl Stream {
         self.used = 0;
     }
 
-    fn advance(&mut self, method: EncryptionMethod) {
+    fn advance(&mut self, method: EncryptionMethod, salted: bool) {
         self.used += 1;
         self.total = self.total.wrapping_add(1);
+        if salted {
+            self.salted_total = self.salted_total.wrapping_add(1);
+        }
         if self.used >= KEY_UPDATE_INTERVAL {
             self.update(method);
         }
     }
+}
+
+/// What the `EncryptionCount` of the salted MAC (MS-RDPBCGR 5.3.6.1.1) counts. The text calls it
+/// cumulative but does not say whether packets with the plain MAC are counted, and a real server
+/// settles the question; see `docs/notes/security.md`. The mode applies to both directions and is
+/// set with [`SecurityContext::set_salted_count_mode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SaltedCountMode {
+    /// Every packet sent (or received) in the direction counts, whichever MAC form it carried.
+    /// The default, and this crate's reading since the first version.
+    #[default]
+    Cumulative,
+    /// Only packets whose MAC was salted (`SEC_SECURE_CHECKSUM`) count, so the first salted packet
+    /// carries zero however many plain ones came before it.
+    SaltedOnly,
 }
 
 /// An established Standard RDP Security session (non-FIPS). One value per connection and end;
@@ -1000,6 +1024,7 @@ pub struct SecurityContext {
     salted: bool,
     /// Received packets must carry `SEC_SECURE_CHECKSUM` exactly when `salted` is set.
     strict_mac_form: bool,
+    count_mode: SaltedCountMode,
 }
 
 /// Whether a received PDU must have been encrypted (`SEC_ENCRYPT`) for
@@ -1102,6 +1127,7 @@ impl SecurityContext {
             recv: Stream::new(&recv),
             salted: false,
             strict_mac_form: false,
+            count_mode: SaltedCountMode::Cumulative,
         };
         wipe(&mut send);
         wipe(&mut recv);
@@ -1126,6 +1152,26 @@ impl SecurityContext {
         self.strict_mac_form = strict;
     }
 
+    /// Choose what the `EncryptionCount` of the salted MAC counts, in both directions. The default
+    /// is [`SaltedCountMode::Cumulative`]. Set it before the first packet: the counters of both
+    /// kinds run from the start whatever the mode, so switching later is consistent with what a
+    /// peer using that mode would have done from the start.
+    pub fn set_salted_count_mode(&mut self, mode: SaltedCountMode) {
+        self.count_mode = mode;
+    }
+
+    fn count_of(&self, stream_is_send: bool) -> u32 {
+        let s = if stream_is_send {
+            &self.send
+        } else {
+            &self.recv
+        };
+        match self.count_mode {
+            SaltedCountMode::Cumulative => s.total,
+            SaltedCountMode::SaltedOnly => s.salted_total,
+        }
+    }
+
     /// The encryption method.
     #[must_use]
     pub fn method(&self) -> EncryptionMethod {
@@ -1143,10 +1189,11 @@ impl SecurityContext {
         if self.salted {
             flags |= SEC_SECURE_CHECKSUM;
         }
-        let count = (flags & SEC_SECURE_CHECKSUM != 0).then_some(self.send.total);
+        let salted = flags & SEC_SECURE_CHECKSUM != 0;
+        let count = salted.then(|| self.count_of(true));
         let sig = mac_signature(&self.mac_key, payload, count)?;
         let cipher = self.send.rc4.apply(payload);
-        self.send.advance(self.method);
+        self.send.advance(self.method, salted);
         let header = SecurityHeader {
             flags,
             flags_hi: 0,
@@ -1183,6 +1230,13 @@ impl SecurityContext {
     /// a protected PDU into an unauthenticated one. [`PduKind::encryption`] gives the policy the
     /// specification states for a kind of PDU.
     ///
+    /// A packet whose flags carry `SEC_REDIRECTION_PKT` is read in the encrypted non-FIPS form
+    /// whether or not `SEC_ENCRYPT` is set: 2.2.8.1.1.2.1 says that flag indicates the PDU is
+    /// encrypted, and the specification's own dump (4.5) has the flags 0x0C00 with a 12-octet
+    /// header and an encrypted body. `SEC_ENCRYPT` is the only other flag whose text says the
+    /// body is encrypted; `SEC_INFO_PKT` is a requirement on the sender and does not change how a
+    /// receiver reads the header.
+    ///
     /// # Errors
     /// As [`SecurityContext::unprotect`], and [`Error::Invalid`] for a clear packet when the
     /// policy is [`EncryptionPolicy::Required`].
@@ -1195,7 +1249,12 @@ impl SecurityContext {
             .get(..2)
             .map(|b| u16::from_le_bytes([b[0], b[1]]))
             .ok_or(Error::Truncated)?;
-        if flags & SEC_ENCRYPT == 0 {
+        // 2.2.8.1.1.2.1: SEC_REDIRECTION_PKT "indicates that the packet is a Standard Security Server
+        // Redirection PDU ... and that the PDU is encrypted"; 2.2.13.2.1 requires the non-FIPS
+        // header for the non-FIPS methods. The 4.5 dump has the flags 0x0C00, `SEC_ENCRYPT` clear,
+        // with the 12-octet header and an encrypted body, so the flag alone selects that form.
+        let implies_encrypted = flags & SEC_REDIRECTION_PKT != 0;
+        if flags & SEC_ENCRYPT == 0 && !implies_encrypted {
             if policy == EncryptionPolicy::Required {
                 return Err(Error::Invalid("PDU must be encrypted"));
             }
@@ -1210,9 +1269,10 @@ impl SecurityContext {
             return Err(Error::Invalid("MAC form differs from the negotiated one"));
         }
         let mut plain = self.recv.rc4.apply(rest);
-        let count = (header.flags & SEC_SECURE_CHECKSUM != 0).then_some(self.recv.total);
+        let salted = header.flags & SEC_SECURE_CHECKSUM != 0;
+        let count = salted.then(|| self.count_of(false));
         let expect = mac_signature(&self.mac_key, &plain, count)?;
-        self.recv.advance(self.method);
+        self.recv.advance(self.method, salted);
         let diff = expect
             .iter()
             .zip(sig.iter())

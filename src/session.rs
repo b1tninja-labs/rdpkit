@@ -68,9 +68,9 @@ use crate::gcc::{
 };
 use crate::info::{
     AF_INET, ExtendedInfo, HeaderForm, INFO_DISABLECTRLALTDEL, INFO_ENABLEWINDOWSKEY,
-    INFO_LOGONNOTIFY, INFO_MOUSE, INFO_UNICODE, InfoPacket, LicenseDataPdu, LicensePdu, Mac,
-    Password, SEC_ENCRYPT, SEC_INFO_PKT, SEC_LICENSE_PKT, SEC_SECURE_CHECKSUM, STATUS_VALID_CLIENT,
-    SecurityHeader,
+    INFO_FORCE_ENCRYPTED_CS_PDU, INFO_LOGONNOTIFY, INFO_MOUSE, INFO_UNICODE, InfoPacket,
+    LicenseDataPdu, LicensePdu, Mac, Password, SEC_ENCRYPT, SEC_INFO_PKT, SEC_LICENSE_PKT,
+    SEC_SECURE_CHECKSUM, STATUS_VALID_CLIENT, SecurityHeader,
 };
 use crate::input::{FastPathEvent, InputPduData};
 use crate::mcs::{ConnectInitial, ConnectResponse, McsResult};
@@ -82,7 +82,8 @@ use crate::redirect::{
     ServerRedirectionPacket,
 };
 use crate::security::{
-    EncryptionMethod, EncryptionPolicy, ProprietaryCertificate, Role, RsaPublicKey, SecurityContext,
+    EncryptionMethod, EncryptionPolicy, ProprietaryCertificate, Role, RsaPublicKey,
+    SaltedCountMode, SecurityContext,
 };
 use crate::share::{
     ConfirmActive, Control, ControlAction, DataBody, DataPdu, DemandActive, FontEntries,
@@ -120,6 +121,19 @@ const SECURITY_UPGRADE_OCTETS: &str = "octets before the security upgrade is don
 /// than this is not a server waiting for the client. More fails the session with
 /// [`Error::TooLong`].
 pub const MAX_HELD_AWAITING_CLIENT_RANDOM: usize = 2 * 65535;
+/// The most static channel identifiers the session keeps a reassembler for that the server did not
+/// grant in its `channelIdArray`. Traffic on such a channel is handed out as
+/// [`Event::ChannelData`], but each identifier otherwise costs a reassembler that may hold up to
+/// 4 MiB, and a server controls sixty-five thousand of them. A message on one more unknown channel
+/// fails the session with [`Error::TooLong`].
+pub const MAX_UNKNOWN_CHANNELS: usize = 16;
+/// The most octets of MCS user data one Send Data PDU carries (the PER length of T.125 is a
+/// 14-bit value), the security header included.
+const MAX_USER_DATA: usize = 16383;
+/// Octets of the non-FIPS security header: flags, `flagsHi` and the 8-octet MAC.
+const NON_FIPS_HEADER_LEN: usize = 12;
+/// Octets of the Basic security header: flags and `flagsHi`.
+const BASIC_HEADER_LEN: usize = 4;
 /// `UserId` is carried as the value minus 1001 (T.125 `UserId`, dump 4.1.7).
 const USER_ID_BASE: u16 = 1001;
 const CHOICE_ERECT_DOMAIN: u8 = 1;
@@ -515,11 +529,21 @@ pub struct Config {
 /// encryption" gets a connection in the clear (MS-RDPBCGR 5.3.2 lets a server pick level none), so
 /// whether that is acceptable is the caller's decision. Set with [`Session::set_security_policy`].
 ///
-/// The default accepts a server that selects no encryption and any non-FIPS key strength. That
-/// default keeps the behaviour of the session before Standard RDP Security was supported; it is
-/// not a recommendation. A caller that has no reason to talk to a server in the clear sets
-/// [`SecurityPolicy::require_encryption`], and one that wants 128-bit keys only clears
-/// [`SecurityPolicy::allow_weak_keys`].
+/// The default accepts a server that selects no encryption and any non-FIPS key strength, and a
+/// selected protocol that the client did not request. That default keeps the behaviour of the
+/// session before Standard RDP Security was supported; it is not a recommendation. A caller that
+/// has no reason to talk to a server in the clear sets [`SecurityPolicy::require_encryption`], one
+/// that wants 128-bit keys only clears [`SecurityPolicy::allow_weak_keys`], and one that wants the
+/// negotiation checked sets [`SecurityPolicy::require_requested_protocol`].
+///
+/// What the defaults leave open (review finding F4): the X.224 Connection Confirm is exchanged in
+/// the clear, and the Server Security Data of Standard RDP Security is authenticated only by the
+/// proprietary certificate, whose signature proves nothing against an attacker because the
+/// Terminal Services signing key is published (5.3.3.1.1). An attacker who can rewrite the stream
+/// can therefore select `PROTOCOL_RDP` (3.2.5.3.2 lets a client carry on with it) and then level
+/// none, and the session runs in the clear unless `require_encryption` is set. A caller that wants
+/// no fallback to Standard RDP Security when it requested TLS or `CredSSP` restarts the connection
+/// with only the protocols it accepts instead of relying on this policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SecurityPolicy {
     /// Refuse a server that selects encryption method and level none when it also selected
@@ -528,6 +552,13 @@ pub struct SecurityPolicy {
     pub require_encryption: bool,
     /// Accept the 40-bit and 56-bit methods. When `false` only 128-bit is accepted.
     pub allow_weak_keys: bool,
+    /// Refuse a Connection Confirm whose `selectedProtocol` is a protocol the Connection Request did
+    /// not ask for. `PROTOCOL_RDP` is always accepted by this check (3.2.5.3.2 lets the client
+    /// carry on with it), and a value that is not exactly one protocol flag is refused. The session
+    /// then fails with [`Error::Invalid`] at the Connection Confirm. MS-RDPBCGR 3.3.5.3.2 says the
+    /// server sends a Negotiation Response when it supports one of the client-requested protocols,
+    /// but states no MUST or SHOULD for the client to check it, so this is off by default.
+    pub require_requested_protocol: bool,
 }
 
 impl Default for SecurityPolicy {
@@ -535,6 +566,7 @@ impl Default for SecurityPolicy {
         Self {
             require_encryption: false,
             allow_weak_keys: true,
+            require_requested_protocol: false,
         }
     }
 }
@@ -866,7 +898,6 @@ pub enum Event {
 
 /// The client connection state machine.
 #[allow(clippy::struct_excessive_bools)]
-#[derive(Debug)]
 pub struct Session {
     config: Config,
     state: State,
@@ -915,6 +946,37 @@ pub struct Session {
     client_random: Option<ClientRandom>,
     /// Present from the Security Exchange on.
     sec: Option<SecurityContext>,
+    /// What the salted MAC's `EncryptionCount` counts; applied when the context is created.
+    count_mode: SaltedCountMode,
+    /// A licensing PDU with `STATUS_VALID_CLIENT` was seen: no licensing PDU may follow.
+    licensing_done: bool,
+}
+
+/// `Debug` shows the state and sizes, never a buffer: the queued packets can hold a Client Info
+/// PDU in the clear (no encryption in force), and the pending Client Info holds the password.
+impl core::fmt::Debug for Session {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Session")
+            .field("state", &self.state)
+            .field("rx_octets", &self.rx.len())
+            .field("tx_packets", &self.tx.len())
+            .field("events", &self.events.len())
+            .field("user_id", &self.user_id)
+            .field("io_channel_id", &self.io_channel_id)
+            .field("message_channel_id", &self.message_channel_id)
+            .field("requested_protocols", &self.requested_protocols)
+            .field("selected_protocol", &self.selected_protocol)
+            .field("level", &self.level)
+            .field("policy", &self.policy)
+            .field(
+                "client_info",
+                &self.client_info.as_ref().map(|_| "<redacted>"),
+            )
+            .field("info_sent", &self.info_sent)
+            .field("client_random", &self.client_random)
+            .field("sec", &self.sec)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Session {
@@ -1001,6 +1063,8 @@ impl Session {
             level: 0,
             client_random: None,
             sec: None,
+            count_mode: SaltedCountMode::Cumulative,
+            licensing_done: false,
         })
     }
 
@@ -1022,9 +1086,11 @@ impl Session {
     /// cryptographically secure source, a fresh value per connection. It may be called at any time
     /// before the Security Exchange is due; when the session is already waiting for it
     /// ([`State::AwaitClientRandom`]) the Security Exchange and the Client Info go out at once and
-    /// held input is processed. The value is overwritten once the keys are derived. It must be
-    /// smaller than the server's RSA modulus (a random 256-bit value always is for the 512-bit
-    /// and larger moduli accepted here), else the session fails.
+    /// held input is processed. The session's copy is overwritten once the keys are derived. The
+    /// array is passed by value, so the caller's own copy is not touched and is the caller's to wipe;
+    /// [`Self::provide_client_random_wiping`] zeroes it. The value must be smaller than the server's
+    /// RSA modulus (a random 256-bit value always is for the 512-bit and larger moduli accepted
+    /// here), else the session fails.
     ///
     /// # Errors
     /// [`Error::Invalid`] after a failure, when a random was already supplied or used, or when
@@ -1050,6 +1116,30 @@ impl Session {
             return self.pump();
         }
         Ok(())
+    }
+
+    /// [`Self::provide_client_random`] for a caller that holds the random in an array it wants
+    /// wiped: the array is copied into the session and then overwritten with zeroes, whether or not
+    /// the call succeeds.
+    ///
+    /// # Errors
+    /// As [`Self::provide_client_random`].
+    pub fn provide_client_random_wiping(&mut self, random: &mut [u8; 32]) -> Result<(), Error> {
+        let copy = *random;
+        random.fill(0);
+        core::hint::black_box(&*random);
+        self.provide_client_random(copy)
+    }
+
+    /// Choose what the `EncryptionCount` of the salted MAC counts (see [`SaltedCountMode`]); the
+    /// default is [`SaltedCountMode::Cumulative`]. It is applied to the security context when that
+    /// is created and at once when it already exists. Only a real server settles which mode is
+    /// right, which is why the default is unchanged (`docs/notes/security.md`).
+    pub fn set_salted_count_mode(&mut self, mode: SaltedCountMode) {
+        self.count_mode = mode;
+        if let Some(ctx) = self.sec.as_mut() {
+            ctx.set_salted_count_mode(mode);
+        }
     }
 
     /// Whether Standard RDP Security is in force: the Security Exchange was sent and client PDUs
@@ -1123,7 +1213,9 @@ impl Session {
     /// (`SEC_INFO_PKT`, with [`InfoPacket::encode`]) or any other PDU the session does not send.
     ///
     /// # Errors
-    /// [`Error::Invalid`] before the channels are joined or after a failure; errors of encryption.
+    /// [`Error::Invalid`] before the channels are joined or after a failure; [`Error::TooLong`] when
+    /// the payload and its security header exceed one Send Data PDU (16383 octets). The size is
+    /// checked before anything is encrypted, so a refused call leaves the session usable.
     pub fn send_protected(
         &mut self,
         channel_id: u16,
@@ -1249,6 +1341,18 @@ impl Session {
             return Err(Error::Invalid("server did not advertise fast-path input"));
         }
         let mut pdu = FastInputPdu::from_events(events)?;
+        if self.sec.is_some() {
+            // Count and size are checked before the RC4 stream moves: a PDU that cannot be
+            // encoded must not cost the connection its keystream. The ciphertext is as long as
+            // the plaintext, so a dry encode with a placeholder signature has the final length.
+            let mut dry = pdu.clone();
+            dry.security = FastSecurity {
+                secure_checksum: false,
+                fips: None,
+                signature: Some([0; 8]),
+            };
+            dry.encode()?;
+        }
         if let Some(ctx) = self.sec.as_mut() {
             // 2.2.8.1.2: `dataSignature` is the MAC of 5.3.6 and the events are encrypted. The
             // events are protected as a slow-path payload would be and the MAC lifted out of the
@@ -1256,7 +1360,7 @@ impl Session {
             let wire = ctx.protect(0, &pdu.events)?;
             let (header, cipher) = SecurityHeader::decode(&wire, HeaderForm::NonFips)?;
             let Mac::NonFips(signature) = header.mac else {
-                self.state = State::Failed;
+                self.abort();
                 return Err(Error::Invalid("security header form"));
             };
             pdu.security = FastSecurity {
@@ -1272,7 +1376,7 @@ impl Session {
                 }
                 Err(e) => {
                     // The RC4 stream already advanced: the connection cannot continue.
-                    self.state = State::Failed;
+                    self.abort();
                     Err(e)
                 }
             };
@@ -1346,9 +1450,25 @@ impl Session {
     }
 
     fn fail(&mut self, e: Error) -> Result<(), Error> {
+        self.abort();
+        Err(e)
+    }
+
+    /// Enter [`State::Failed`] and drop what a dead session must not keep or hand out: the
+    /// receive buffer, every queued packet (overwritten first: with no encryption in force a
+    /// queued Client Info is the password in the clear), the security context, the client random,
+    /// the server's key and the pending Client Info. Events already queued stay readable.
+    fn abort(&mut self) {
         self.state = State::Failed;
         self.rx.clear();
-        Err(e)
+        for mut packet in self.tx.drain(..) {
+            packet.fill(0);
+            core::hint::black_box(&packet);
+        }
+        self.sec = None;
+        self.client_random = None;
+        self.server_sec = None;
+        self.client_info = None;
     }
 
     fn on_frame(&mut self, frame: &[u8]) -> Result<(), Error> {
@@ -1376,6 +1496,15 @@ impl Session {
             }) => selected_protocol,
             None => PROTOCOL_RDP,
         };
+        if self.policy.require_requested_protocol
+            && selected_protocol != PROTOCOL_RDP
+            && (selected_protocol.count_ones() != 1
+                || selected_protocol & self.requested_protocols == 0)
+        {
+            return Err(Error::Invalid(
+                "server selected a protocol the client did not request",
+            ));
+        }
         self.selected_protocol = selected_protocol;
         self.events
             .push_back(Event::ConnectionConfirmed { selected_protocol });
@@ -1476,6 +1605,11 @@ impl Session {
     /// must be one the client offered, FIPS is [`Error::Unsupported`], and the proprietary
     /// certificate must parse and carry a valid Terminal Services signature (5.3.3.1.3). With TLS or
     /// `CredSSP` selected both must be zero (2.2.1.4.3).
+    ///
+    /// The pairing checks (level 3 needs 128-bit, level 4 or more needs FIPS) and the refusal of any
+    /// method under TLS or `CredSSP` are this crate's reading of 5.3.2, 5.3.6 and 2.2.1.4.3, not
+    /// something a server was seen to honour: if a real server answers with another pairing, these
+    /// are the checks to relax (review finding F8; `docs/notes/session.md`).
     fn setup_security(&mut self, block: Option<ServerSecurityData>) -> Result<(), Error> {
         let (method_raw, level) = block
             .as_ref()
@@ -1544,7 +1678,8 @@ impl Session {
         // `SEC_LICENSE_ENCRYPT_SC` (the dump of 4.1.9 sets it): this session can read an
         // encrypted licensing PDU, which `on_secured` decrypts.
         let exchange = ss.key.security_exchange(&cr.0, true)?.encode()?;
-        let ctx = SecurityContext::new(Role::Client, ss.method, &cr.0, &ss.random)?;
+        let mut ctx = SecurityContext::new(Role::Client, ss.method, &cr.0, &ss.random)?;
+        ctx.set_salted_count_mode(self.count_mode);
         let method = ss.method;
         self.queue_send_data(self.io_channel_id, exchange)?;
         self.sec = Some(ctx);
@@ -1672,13 +1807,24 @@ impl Session {
         if self.info_sent {
             return Ok(());
         }
-        let Some(info) = self.client_info.clone() else {
+        // The pending Client Info is taken, not copied: it is dropped (the password is overwritten)
+        // as soon as it is encoded.
+        let Some(mut info) = self.client_info.take() else {
             return Ok(());
         };
+        if self.sec.is_some() {
+            // 2.2.1.11.1.1: "all client-to-server traffic is encrypted when encryption is in
+            // force"; the flag keeps the server from processing unencrypted client packets.
+            info.flags |= INFO_FORCE_ENCRYPTED_CS_PDU;
+        }
         // 3.2.5.3.11: the header always carries `SEC_INFO_PKT`; with Standard RDP Security the rest
         // is encrypted and signed (2.2.8.1.1.2.1: the PDU "MUST also be encrypted").
-        let payload = info.encode()?;
-        self.queue_protected(self.io_channel_id, SEC_INFO_PKT, &payload)?;
+        let mut payload = info.encode()?;
+        drop(info);
+        let queued = self.queue_protected(self.io_channel_id, SEC_INFO_PKT, &payload);
+        payload.fill(0);
+        core::hint::black_box(&payload);
+        queued?;
         self.info_sent = true;
         self.events.push_back(Event::ClientInfoSent);
         Ok(())
@@ -1690,6 +1836,17 @@ impl Session {
         let at = if let Some(i) = self.chan_rx.iter().position(|(id, _)| *id == channel_id) {
             i
         } else {
+            let granted = self.static_channels.iter().any(|(id, _)| *id == channel_id);
+            if !granted {
+                let unknown = self
+                    .chan_rx
+                    .iter()
+                    .filter(|(id, _)| !self.static_channels.iter().any(|(s, _)| s == id))
+                    .count();
+                if unknown >= MAX_UNKNOWN_CHANNELS {
+                    return Err(Error::TooLong("channels the server did not grant"));
+                }
+            }
             self.chan_rx
                 .push((channel_id, ChannelReassembler::new(MAX_CHANNEL_MESSAGE)));
             self.chan_rx.len() - 1
@@ -1781,9 +1938,7 @@ impl Session {
         };
         if is_io {
             if header.flags & (SEC_LICENSE_PKT | SEC_REDIRECTION_PKT) != 0 {
-                let clear = rebuilt();
-                self.on_security_pdu(clear);
-                Ok(())
+                self.on_verified_security_pdu(header.flags, &payload)
             } else {
                 self.on_share(payload)
             }
@@ -1861,39 +2016,72 @@ impl Session {
         if Self::is_share_pdu(&data) {
             self.on_share(data)
         } else {
-            self.on_security_pdu(data);
-            Ok(())
+            self.on_security_pdu(data)
         }
     }
 
-    /// A PDU on the I/O channel that starts with a security header: licensing or the standard
-    /// redirection PDU. The heartbeat, auto-detect and multitransport flags are not accepted
-    /// here: 2.2.8.1.1.2.1 says they MUST NOT appear off the message channel.
-    fn on_security_pdu(&mut self, data: Vec<u8>) {
+    /// A licensing or Standard Security Redirection PDU whose header was authenticated (it came
+    /// through [`SecurityContext::unprotect_expecting`]). The flags are not covered by the MAC, so
+    /// an attacker can add one to a verified PDU of another kind; such a PDU must therefore decode
+    /// as what its flag says, or the session fails rather than hand the payload on as unknown
+    /// data. A licensing PDU after the licensing phase (a `STATUS_VALID_CLIENT` alert, or the
+    /// Demand Active) is a failure too, and so are both flags together.
+    fn on_verified_security_pdu(&mut self, flags: u16, rest: &[u8]) -> Result<(), Error> {
+        if flags & SEC_LICENSE_PKT != 0 && flags & SEC_REDIRECTION_PKT != 0 {
+            return Err(Error::Invalid("licensing and redirection flags on one PDU"));
+        }
+        if flags & SEC_LICENSE_PKT != 0 {
+            if self.licensing_done || matches!(self.state, State::Finalizing | State::Active) {
+                return Err(Error::Invalid("licensing PDU after the licensing phase"));
+            }
+            let (pdu, tail) = LicensePdu::decode(rest)?;
+            if !tail.is_empty() {
+                return Err(Error::Invalid("octets after the licensing PDU"));
+            }
+            let event = Self::license_event(pdu);
+            self.licensing_done |= matches!(event, Event::LicensingComplete);
+            self.events.push_back(event);
+        } else {
+            let packet = ServerRedirectionPacket::decode(rest)?;
+            self.events.push_back(Event::Redirect(packet));
+        }
+        Ok(())
+    }
+
+    /// A PDU on the I/O channel that starts with a Basic security header when no encryption is in
+    /// force: licensing, handed out as an event or, when it does not decode, as unknown data (nothing
+    /// here is authenticated). The Standard Security Redirection PDU is refused: 2.2.13.2.1 says it
+    /// MUST NOT be sent at encryption level none and that the Enhanced Security form is used instead
+    /// (the encrypted one is read in `on_secured`). The heartbeat, auto-detect and multitransport
+    /// flags are not accepted here: 2.2.8.1.1.2.1 says they MUST NOT appear off the message channel.
+    fn on_security_pdu(&mut self, data: Vec<u8>) -> Result<(), Error> {
         let Ok((header, rest)) = SecurityHeader::decode(&data, HeaderForm::Basic) else {
             self.events.push_back(Event::GlobalChannelData(data));
-            return;
+            return Ok(());
         };
         let flags = header.flags;
         let rest = rest.to_vec();
         if flags & SEC_ENCRYPT != 0 {
             self.events.push_back(Event::GlobalChannelData(data));
-            return;
+            return Ok(());
+        }
+        if flags & SEC_REDIRECTION_PKT != 0 && flags & SEC_LICENSE_PKT == 0 {
+            return Err(Error::Invalid(
+                "Standard Security Redirection PDU without encryption",
+            ));
         }
         let event = if flags & SEC_LICENSE_PKT != 0 {
             match LicensePdu::decode(&rest) {
                 Ok((pdu, [])) => Some(Self::license_event(pdu)),
                 _ => None,
             }
-        } else if flags & SEC_REDIRECTION_PKT != 0 {
-            ServerRedirectionPacket::decode(&rest)
-                .ok()
-                .map(Event::Redirect)
         } else {
             None
         };
+        self.licensing_done |= matches!(event, Some(Event::LicensingComplete));
         self.events
             .push_back(event.unwrap_or(Event::GlobalChannelData(data)));
+        Ok(())
     }
 
     /// A PDU on the MCS message channel (2.2.1.4.5): the Initiate Multitransport Request
@@ -2213,6 +2401,18 @@ impl Session {
         flags: u16,
         payload: &[u8],
     ) -> Result<(), Error> {
+        // Everything that can refuse the packet is checked before `protect` moves the RC4 stream
+        // and the MAC counter: a caller error must not cost the connection its keystream.
+        let overhead = if self.sec.is_some() {
+            NON_FIPS_HEADER_LEN
+        } else if flags != 0 {
+            BASIC_HEADER_LEN
+        } else {
+            0
+        };
+        if payload.len() + overhead > MAX_USER_DATA {
+            return Err(Error::TooLong("userData"));
+        }
         let data = if let Some(ctx) = self.sec.as_mut() {
             ctx.protect(flags, payload)?
         } else if flags == 0 {
@@ -2227,7 +2427,7 @@ impl Session {
         let result = self.queue_send_data(channel_id, data);
         if result.is_err() && encrypted {
             // The RC4 stream advanced for a packet that was never queued.
-            self.state = State::Failed;
+            self.abort();
         }
         result
     }

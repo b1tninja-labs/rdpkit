@@ -213,3 +213,13 @@ optimised away in release until it was routed through `black_box`.
   its own width) would go deeper; length-field forgery at every 2, 4 and 8 octet window approximates it.
 - Time is measured, not bounded: a case that never returns is caught by the 30 s watchdog, not by a
   per-operation guard.
+
+## Session hardening after the second review round (2026-12-02)
+
+One harness change. `fail()` now drops the session's transmit queue (and its keys), so which packets a caller still saw
+from a run that failed depends on when it polled, not on the stream: the same stream fed whole lost the Connect Initial
+that the one-octet run had already polled. `drive_with` therefore leaves the packets of a failed run out of the
+`Outcome` (and asserts that `poll_transmit` is empty after the failure); events, the error and the state are still
+compared across splits, and `sent` is still compared for every run that does not fail. The new bounds
+(`MAX_UNKNOWN_CHANNELS`, the 16,383-octet user-data limit checked before `protect`) and the caller-error cases are pinned
+in `tests/session_flow.rs` (`f5_*`, `f7_*`), not here.

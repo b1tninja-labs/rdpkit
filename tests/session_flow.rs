@@ -1015,11 +1015,20 @@ fn licensing_and_redirection_pdus_whose_flags_equal_their_length_are_not_share_p
     let packet = sized(1024 - base);
     let wire = security_pdu(SEC_REDIRECTION_PKT, &packet.encode().unwrap());
     assert_eq!(wire.len(), 1024);
-    s.feed(&indication(IO, &wire)).unwrap();
+    // 2.2.13.2.1: the Standard Security form MUST NOT be sent at encryption level none, so the
+    // PDU is recognised as a security PDU (not taken for a share PDU) and then refused. It used to
+    // be accepted as `Event::Redirect` here (review finding F7); the 1024-octet size is what this
+    // test is about, and the recognition shows in the error.
+    assert_eq!(
+        s.feed(&indication(IO, &wire)),
+        Err(Error::Invalid(
+            "Standard Security Redirection PDU without encryption"
+        ))
+    );
 
     let (events, _) = drain(&mut s);
-    assert_eq!(events, [Event::License(lic), Event::Redirect(packet)]);
-    assert_eq!(s.state(), State::AwaitDemandActive);
+    assert_eq!(events, [Event::License(lic)]);
+    assert_eq!(s.state(), State::Failed);
 }
 
 /// The other direction: a share PDU whose length is also a security flag value (a Data PDU of
@@ -1087,6 +1096,7 @@ fn default_capabilities_do_not_advertise_salted_checksums() {
 use rdpkit::Error;
 use rdpkit::info::{HeaderForm, Mac, SecurityExchange};
 use rdpkit::input::decode_fast_path_events;
+use rdpkit::security::SaltedCountMode;
 use rdpkit::security::{
     EncryptionMethod, EncryptionPolicy, RSA_MAGIC, Role, RsaPrivateKey, SecurityContext,
     certificate_signing_block, terminal_services_signing_key,
@@ -1206,6 +1216,7 @@ struct Srv {
     ctx: Option<SecurityContext>,
     encrypted_license: bool,
     salted: bool,
+    count_mode: SaltedCountMode,
     got: Vec<Got>,
     errors: Vec<Error>,
 }
@@ -1220,6 +1231,7 @@ impl Srv {
             ctx: None,
             encrypted_license: false,
             salted: false,
+            count_mode: SaltedCountMode::Cumulative,
             got: Vec::new(),
             errors: Vec::new(),
         }
@@ -1276,6 +1288,7 @@ impl Srv {
             let mut ctx =
                 SecurityContext::new(Role::Server, method, &cr, &server_random()).unwrap();
             ctx.set_salted_mac(self.salted);
+            ctx.set_salted_count_mode(self.count_mode);
             self.ctx = Some(ctx);
             self.got.push(Got::Exchange {
                 license_encrypt: ex.license_encrypt,
@@ -1922,10 +1935,15 @@ fn standard_security_rejects_forgery_replay_and_stripped_encryption() {
     );
 
     // A forged licensing flag does not turn a share PDU into a clear exempt one: the flag
-    // exempts only licensing PDUs, which then decode as licensing and nothing else.
+    // exempts only licensing PDUs, and one after the licensing phase fails the session (review
+    // finding F3; before it the payload became `GlobalChannelData`, silently, with no failure).
     let mut h = fresh();
     let forged = security_pdu(SEC_LICENSE_PKT, &data_pdu(PDUTYPE2_POINTER, vec![0; 4]));
-    h.deliver(&[indication(IO, &forged)]).unwrap();
+    assert_eq!(
+        h.deliver(&[indication(IO, &forged)]),
+        Err(Error::Invalid("licensing PDU after the licensing phase"))
+    );
+    assert_eq!(h.s.state(), State::Failed);
     let ev = h.take_events();
     assert!(!ev.iter().any(|e| matches!(e, Event::Pointer(_))), "{ev:?}");
 
@@ -2274,4 +2292,443 @@ fn multitransport_response_goes_out_on_the_message_channel() {
         .unwrap();
     assert_ne!(header.flags & SEC_TRANSPORT_RSP, 0);
     assert_eq!(payload, rsp.encode());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Second review round (findings F1 to F8)
+// ---------------------------------------------------------------------------------------------
+
+/// Standard Security, every channel joined, the random given and the Client Info sent. The server
+/// has seen the Security Exchange only (its keys exist, no packet of it was sent yet, so what it
+/// builds next is what the session expects); the clear licensing PDU it would send is returned.
+fn awaiting_demand_active() -> (Harness, Vec<u8>) {
+    let mut h = awaiting_client_random();
+    h.s.provide_client_random(client_random()).unwrap();
+    let exchange = h.s.poll_transmit().unwrap();
+    assert_eq!(h.srv.on_client(&exchange).len(), 0);
+    assert_eq!(h.s.state(), State::AwaitDemandActive);
+    let license = indication(
+        IO,
+        &security_pdu(
+            SEC_LICENSE_PKT | SEC_LICENSE_ENCRYPT,
+            &hex(LICENSE_DECRYPTED),
+        ),
+    );
+    (h, license)
+}
+
+fn redirect_packet() -> ServerRedirectionPacket {
+    ServerRedirectionPacket {
+        session_id: 7,
+        load_balance_info: Some(Secret::new(vec![0x42; 12])),
+        ..ServerRedirectionPacket::default()
+    }
+}
+
+/// F1. The 4.5 dump has the flags 0x0C00 (no `SEC_ENCRYPT`) with a 12-octet header and an
+/// encrypted body, and 2.2.8.1.1.2.1 says `SEC_REDIRECTION_PKT` means the PDU is encrypted: the
+/// session reads such a PDU as encrypted, with the plain and the salted MAC, at every level that
+/// encrypts. Before the fix the session refused it with "PDU must be encrypted".
+#[test]
+fn f1_standard_redirection_without_sec_encrypt_is_read_as_the_encrypted_form() {
+    for (salted, level) in [(false, 2), (true, 2), (true, 3), (false, 1)] {
+        let mut h = Harness::new(2, level, &[usize::MAX]);
+        h.srv.salted = salted;
+        h.pump().unwrap();
+        assert_eq!(h.s.state(), State::Active);
+        h.take_events();
+        // At level Low the server's own `wrap` sends clear; the redirection PDU is encrypted
+        // regardless (2.2.8.1.1.2.1), so protect it here with the server's context.
+        let packet = redirect_packet();
+        let mut wire = h
+            .srv
+            .ctx
+            .as_mut()
+            .unwrap()
+            .protect(SEC_REDIRECTION_PKT, &packet.encode().unwrap())
+            .unwrap();
+        let flags = u16::from_le_bytes([wire[0], wire[1]]) & !SEC_ENCRYPT;
+        if salted {
+            assert_eq!(flags, 0x0C00, "the flags of the 4.5 dump");
+        }
+        wire[..2].copy_from_slice(&flags.to_le_bytes());
+        h.deliver(&[indication(IO, &wire)]).unwrap();
+        assert_eq!(
+            h.take_events(),
+            [Event::Redirect(packet)],
+            "salted={salted} level={level}"
+        );
+        assert_eq!(h.s.state(), State::Active);
+    }
+}
+
+/// F3. The header flags are not covered by the MAC. ORing `SEC_LICENSE_PKT` or
+/// `SEC_REDIRECTION_PKT` into a verified pointer update used to turn it into `GlobalChannelData`
+/// (or, for a bare share PDU, nothing at all); now a PDU that does not decode as what its flag
+/// says fails the session, while the licensing phase is still open and after it.
+#[test]
+fn f3_a_flag_ored_into_a_verified_pdu_fails_the_session() {
+    let pointer = data_pdu(
+        PDUTYPE2_POINTER,
+        PointerUpdate::Position(Point { x: 1, y: 2 })
+            .encode()
+            .unwrap(),
+    );
+    for flag in [SEC_LICENSE_PKT, SEC_REDIRECTION_PKT] {
+        let (mut h, _) = awaiting_demand_active();
+        let forged = h.srv.wrap(flag, &pointer);
+        assert!(h.s.feed(&indication(IO, &forged)).is_err(), "{flag:#x}");
+        assert_eq!(h.s.state(), State::Failed);
+        let mut events = Vec::new();
+        while let Some(e) = h.s.poll_event() {
+            events.push(e);
+        }
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::GlobalChannelData(_) | Event::Pointer(_))),
+            "{events:?}"
+        );
+
+        let mut h = Harness::active(2, 3, &[usize::MAX]);
+        let forged = h.srv.wrap(flag, &pointer);
+        assert!(h.deliver(&[indication(IO, &forged)]).is_err(), "{flag:#x}");
+        assert_eq!(h.s.state(), State::Failed);
+    }
+    // Both flags on one PDU are ambiguous.
+    let (mut h, _) = awaiting_demand_active();
+    let both = h.srv.wrap(SEC_LICENSE_PKT | SEC_REDIRECTION_PKT, &pointer);
+    assert_eq!(
+        h.s.feed(&indication(IO, &both)),
+        Err(Error::Invalid("licensing and redirection flags on one PDU"))
+    );
+    // A genuine licensing PDU and a genuine redirection PDU still pass while the phase is open.
+    let (mut h, license) = awaiting_demand_active();
+    let redirect = h
+        .srv
+        .wrap(SEC_REDIRECTION_PKT, &redirect_packet().encode().unwrap());
+    h.s.feed(&indication(IO, &redirect)).unwrap();
+    h.s.feed(&license).unwrap();
+    let mut events = Vec::new();
+    while let Some(e) = h.s.poll_event() {
+        events.push(e);
+    }
+    assert!(events.contains(&Event::Redirect(redirect_packet())));
+    assert!(events.contains(&Event::LicensingComplete));
+    // After `STATUS_VALID_CLIENT` no licensing PDU may follow, not even a well-formed one.
+    let again = h.srv.wrap(SEC_LICENSE_PKT, &hex(LICENSE_DECRYPTED));
+    assert_eq!(
+        h.s.feed(&indication(IO, &again)),
+        Err(Error::Invalid("licensing PDU after the licensing phase"))
+    );
+}
+
+/// F5. A caller error must not cost an encrypted session its RC4 stream: the checks come before
+/// `protect`. Zero events, too many events and an over-long payload are refused and the session
+/// carries on, the server still verifying every later packet. The limit itself is accepted.
+#[test]
+fn f5_caller_errors_are_refused_before_the_stream_moves() {
+    let mut h = Harness::active(2, 3, &[usize::MAX]);
+    let input = [FastPathEvent::Mouse(PointerEvent {
+        flags: PTRFLAGS_MOVE,
+        x: 5,
+        y: 6,
+    })];
+    assert!(h.s.send_fast_path_input(&[]).is_err());
+    assert_eq!(h.s.state(), State::Active);
+    let many = vec![input[0]; 256];
+    assert!(h.s.send_fast_path_input(&many).is_err());
+    assert_eq!(h.s.state(), State::Active);
+    assert!(h.s.poll_transmit().is_none(), "nothing was queued");
+
+    // An over-long payload: 12 octets of security header plus the payload may be 16383.
+    let limit = 16383 - 12;
+    assert_eq!(
+        h.s.send_protected(PLAIN_CHANNEL, 0, &vec![1; limit + 1]),
+        Err(Error::TooLong("userData"))
+    );
+    assert_eq!(h.s.state(), State::Active);
+    assert!(h.s.poll_transmit().is_none());
+    h.s.send_protected(PLAIN_CHANNEL, 0, &vec![2; limit])
+        .unwrap();
+    h.s.send_fast_path_input(&input).unwrap();
+    h.pump().unwrap();
+    assert!(h.srv.errors.is_empty(), "{:?}", h.srv.errors);
+    assert_eq!(h.s.state(), State::Active);
+    let got: Vec<_> = h.srv.got.iter().rev().take(2).collect();
+    assert!(matches!(got[0], Got::FastInput { events, .. } if *events == input));
+    assert_eq!(
+        got[1].channel_message().map(|(c, d)| (c, d.len())),
+        Some((PLAIN_CHANNEL, limit))
+    );
+    // Without encryption the same limit applies (no header with flags 0).
+    let mut s = joined_session();
+    assert_eq!(
+        s.send_protected(PLAIN_CHANNEL, 0, &vec![0; 16384]),
+        Err(Error::TooLong("userData"))
+    );
+    s.send_protected(PLAIN_CHANNEL, 0, &vec![0; 16383]).unwrap();
+}
+
+/// F5. A failed session returns nothing more to send and drops its keys, whatever was queued.
+#[test]
+fn f5_a_failed_session_discards_what_it_queued_and_its_keys() {
+    let mut h = Harness::active(2, 3, &[usize::MAX]);
+    h.s.send_static_channel(PLAIN_CHANNEL, b"queued before the failure")
+        .unwrap();
+    let mut forged = h.srv.pointer_slow();
+    let last = forged.len() - 1;
+    forged[last] ^= 1;
+    assert!(h.s.feed(&forged).is_err());
+    assert_eq!(h.s.state(), State::Failed);
+    assert!(h.s.poll_transmit().is_none(), "queued packets are dropped");
+    assert!(!h.s.is_encrypted(), "the security context is dropped");
+    assert!(h.s.send_protected(PLAIN_CHANNEL, 0, b"x").is_err());
+
+    // No encryption: the Client Info (the password in the clear) is queued when the channels are
+    // joined and goes with the failure.
+    let mut s = new_session();
+    for p in &server_packets()[..9] {
+        s.feed(p).unwrap();
+    }
+    assert!(s.feed(&[0xFF, 0xFF, 0xFF, 0xFF]).is_err());
+    assert_eq!(s.state(), State::Failed);
+    assert!(s.poll_transmit().is_none());
+}
+
+/// F6. `Debug` never shows the password: not in the pending Client Info, not in the queued
+/// packets (the Client Info in the clear when no encryption is in force), at any state.
+#[test]
+fn f6_the_password_is_not_in_debug_output_at_any_state() {
+    let utf16: Vec<u8> = PASSWORD.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let list = |b: &[u8]| b.iter().map(u8::to_string).collect::<Vec<_>>().join(", ");
+    let check = |s: &Session, what: &str| {
+        for dbg in [format!("{s:?}"), format!("{s:#?}")] {
+            assert!(!dbg.contains(PASSWORD), "{what}");
+            assert!(!dbg.contains(&list(&utf16[..16])), "{what}: UTF-16 octets");
+            assert!(
+                !dbg.contains(&list(&PASSWORD.as_bytes()[..8])),
+                "{what}: ASCII octets"
+            );
+        }
+    };
+    let mut s = new_session();
+    check(&s, "new");
+    for p in &server_packets()[..9] {
+        s.feed(p).unwrap();
+    }
+    assert_eq!(s.state(), State::AwaitDemandActive);
+    check(&s, "joined, Client Info queued in the clear");
+    let (_, out) = drain(&mut s);
+    assert!(
+        out.iter()
+            .any(|p| p.windows(utf16.len()).any(|w| w == utf16.as_slice())),
+        "the clear-path Client Info really was in the queue"
+    );
+    let h = awaiting_client_random();
+    check(&h.s, "awaiting the client random");
+    let h = Harness::active(2, 3, &[usize::MAX]);
+    check(&h.s, "encrypted and active");
+    let mut s = new_session();
+    s.feed(&[0xFF, 0xFF, 0xFF, 0xFF]).unwrap_err();
+    check(&s, "failed");
+    // The session's own redaction marks are still there.
+    assert!(format!("{:?}", h.s).contains("redacted"));
+}
+
+/// F6. `provide_client_random_wiping` hands the random to the session and zeroes the caller's
+/// array, on success and on refusal.
+#[test]
+fn f6_the_wiping_variant_zeroes_the_callers_random() {
+    let mut h = Harness::new(2, 3, &[usize::MAX]);
+    let mut random = client_random();
+    h.s.provide_client_random_wiping(&mut random).unwrap();
+    assert_eq!(random, [0; 32]);
+    h.pump().unwrap();
+    assert_eq!(h.s.state(), State::Active, "the session got the real value");
+    assert_eq!(h.srv.errors.len(), 0);
+    let mut again = client_random();
+    assert!(h.s.provide_client_random_wiping(&mut again).is_err());
+    assert_eq!(again, [0; 32]);
+}
+
+/// F7. The reassemblers for channels the server did not grant are capped; granted channels are
+/// not counted, and a channel already known keeps working.
+#[test]
+fn f7_unknown_channel_reassemblers_are_bounded() {
+    use rdpkit::session::MAX_UNKNOWN_CHANNELS;
+    let chunk = channel::encode_chunks(b"x", 1600).unwrap()[0].clone();
+    let mut s = joined_session();
+    for i in 0..MAX_UNKNOWN_CHANNELS {
+        let id = 2000 + u16::try_from(i).unwrap();
+        s.feed(&indication(id, &chunk)).unwrap();
+    }
+    // The same unknown channel again, and a granted one, are fine.
+    s.feed(&indication(2000, &chunk)).unwrap();
+    s.feed(&indication(PLAIN_CHANNEL, &chunk)).unwrap();
+    assert_eq!(s.state(), State::AwaitDemandActive);
+    // One more unknown channel is refused.
+    assert_eq!(
+        s.feed(&indication(3000, &chunk)),
+        Err(Error::TooLong("channels the server did not grant"))
+    );
+    assert_eq!(s.state(), State::Failed);
+}
+
+/// F7. The Standard Security Redirection PDU MUST NOT be sent at encryption level none
+/// (2.2.13.2.1): refused, while the Enhanced form still reaches its event. A clear one under
+/// encryption is refused too (the forgery test above).
+#[test]
+fn f7_a_clear_standard_redirection_pdu_is_refused() {
+    let mut s = joined_session();
+    let wire = security_pdu(SEC_REDIRECTION_PKT, &redirect_packet().encode().unwrap());
+    assert_eq!(
+        s.feed(&indication(IO, &wire)),
+        Err(Error::Invalid(
+            "Standard Security Redirection PDU without encryption"
+        ))
+    );
+    let mut s = joined_session();
+    s.feed(&indication(IO, &redirection())).unwrap();
+    assert!(matches!(drain(&mut s).0.as_slice(), [Event::Redirect(_)]));
+}
+
+/// F4. With Standard RDP Security in force the Client Info carries `INFO_FORCE_ENCRYPTED_CS_PDU`
+/// (2.2.1.11.1.1); without encryption it does not.
+#[test]
+fn f4_client_info_forces_encryption_when_it_is_in_force() {
+    use rdpkit::info::INFO_FORCE_ENCRYPTED_CS_PDU;
+    let h = Harness::active(2, 3, &[usize::MAX]);
+    let Got::Info(info) = &h.srv.got[1] else {
+        panic!("{:?}", h.srv.got[1])
+    };
+    assert_ne!(info.flags & INFO_FORCE_ENCRYPTED_CS_PDU, 0);
+    // The caller's own flags stay.
+    assert_eq!(
+        info.flags & !INFO_FORCE_ENCRYPTED_CS_PDU,
+        credentials().flags
+    );
+
+    let mut s = new_session();
+    for p in &server_packets()[..9] {
+        s.feed(p).unwrap();
+    }
+    let (_, out) = drain(&mut s);
+    let info = out
+        .iter()
+        .find_map(|p| match McsPdu::decode(p.get(7..)?).ok()? {
+            McsPdu::SendData { user_data, .. } if user_data.len() > 4 => {
+                let flags = u16::from_le_bytes([user_data[0], user_data[1]]);
+                (flags & SEC_INFO_PKT != 0).then(|| InfoPacket::decode(&user_data[4..]).unwrap())
+            }
+            _ => None,
+        })
+        .expect("a Client Info PDU");
+    assert_eq!(info.flags & INFO_FORCE_ENCRYPTED_CS_PDU, 0);
+}
+
+/// F4. `require_requested_protocol`: off by default (3.3.5.3.2 states no MUST for the client),
+/// when on a selected protocol outside the requested set fails the session; `PROTOCOL_RDP` is
+/// always accepted by it (3.2.5.3.2), and a value of several flags is refused.
+#[test]
+fn f4_require_requested_protocol_checks_the_selection() {
+    let run = |requested: Option<u32>, selected: u32, strict: bool| {
+        let mut cfg = config();
+        cfg.connection_request.neg_req = requested.map(|r| NegReq {
+            flags: 0,
+            requested_protocols: r,
+        });
+        let mut s = Session::new(cfg).unwrap();
+        s.set_security_policy(SecurityPolicy {
+            require_requested_protocol: strict,
+            ..SecurityPolicy::default()
+        })
+        .unwrap();
+        let confirm = ConnectionConfirm::with_neg_data(
+            0,
+            0x1234,
+            NegData::Response {
+                flags: 0,
+                selected_protocol: selected,
+            },
+        )
+        .encode()
+        .unwrap();
+        let r = s.feed(&confirm);
+        (r, s.state())
+    };
+    let refused = Err(Error::Invalid(
+        "server selected a protocol the client did not request",
+    ));
+    // Requested TLS; the server answers CredSSP.
+    assert_eq!(
+        run(Some(1), 2, false),
+        (Ok(()), State::AwaitSecurityUpgrade)
+    );
+    assert_eq!(run(Some(1), 2, true), (refused, State::Failed));
+    // A requested one passes, so does Standard RDP Security, two flags at once do not.
+    assert_eq!(run(Some(3), 2, true), (Ok(()), State::AwaitSecurityUpgrade));
+    assert_eq!(run(Some(1), 1, true), (Ok(()), State::AwaitSecurityUpgrade));
+    assert_eq!(run(Some(1), 0, true), (Ok(()), State::AwaitConnectResponse));
+    assert_eq!(run(Some(3), 3, true), (refused, State::Failed));
+    // No negotiation requested (PROTOCOL_RDP only): any other selection is out of the set.
+    assert_eq!(run(None, 1, true), (refused, State::Failed));
+    assert_eq!(run(None, 1, false), (Ok(()), State::AwaitSecurityUpgrade));
+}
+
+/// F2. The salted `EncryptionCount` mode is wired through the session: with the client in
+/// `SaltedOnly` and a server in the same mode the sequence completes; against a server in the
+/// default mode the first salted packet (the Confirm Active, after the plain Client Info) fails
+/// there. The default reproduces the existing behaviour.
+#[test]
+fn f2_the_session_applies_the_salted_count_mode() {
+    use rdpkit::caps::CapabilitySet;
+    let salted_config = || {
+        let mut caps = default_capabilities(1024, 768);
+        for c in &mut caps {
+            if let CapabilitySet::General(g) = c {
+                g.extra_flags |= 0x0010;
+            }
+        }
+        let mut cfg = config();
+        cfg.capabilities = caps;
+        cfg
+    };
+    let run = |client: Option<SaltedCountMode>, server: SaltedCountMode| {
+        let mut h = Harness::with_config(salted_config(), 2, 3, &[usize::MAX]);
+        if let Some(mode) = client {
+            h.s.set_salted_count_mode(mode);
+        }
+        h.srv.count_mode = server;
+        h.pump().unwrap();
+        h
+    };
+    for (client, server) in [
+        (None, SaltedCountMode::Cumulative),
+        (
+            Some(SaltedCountMode::Cumulative),
+            SaltedCountMode::Cumulative,
+        ),
+        (
+            Some(SaltedCountMode::SaltedOnly),
+            SaltedCountMode::SaltedOnly,
+        ),
+    ] {
+        let h = run(client, server);
+        assert!(
+            h.srv.errors.is_empty(),
+            "{client:?} {server:?}: {:?}",
+            h.srv.errors
+        );
+        assert_eq!(h.s.state(), State::Active, "{client:?} {server:?}");
+    }
+    let h = run(
+        Some(SaltedCountMode::SaltedOnly),
+        SaltedCountMode::Cumulative,
+    );
+    assert!(
+        !h.srv.errors.is_empty(),
+        "modes differ: the server must refuse"
+    );
+    assert_eq!(h.s.state(), State::Finalizing);
 }
