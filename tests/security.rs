@@ -1861,7 +1861,3 @@ fn fips_key_material_is_redacted_in_debug_output() {
         assert!(!e.contains(secret.as_str()));
     }
 }
-
-#[test]
-#[ignore = "not implemented: X.509 certificate chains for Standard RDP Security (MS-RDPBCGR 5.3.3.2); the proprietary certificate is built"]
-fn x509_certificate_chain_for_standard_security() {}
