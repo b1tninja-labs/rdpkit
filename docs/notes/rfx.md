@@ -1,0 +1,49 @@
+# Notes: RemoteFX (MS-RDPRFX), framing and the first half of the tile decoder
+
+Read through `openspecs_read` on 2026-12-02. No specification text is held here; facts are listed by reference.
+
+| Section | Status | Facts taken |
+| --- | --- | --- |
+| 2.2.2.1.1 `TS_RFX_BLOCKT` | read | `blockType` (2), `blockLen` (4, includes the header). The page lists only six types; the others come from 2.2.2.1.2. |
+| 2.2.2.1.2 `TS_RFX_CODEC_CHANNELT` | read | Block header, then `codecId` (MUST be 1) and `channelId` (0xFF for context, 0 otherwise). Types 0xCCC3 to 0xCCC7. |
+| 2.2.2.1.3 to 2.2.2.1.6 | read | Channel (id 1, width 2, height 2, signed), codec version (id 1, version 2), quant (ten 4-bit fields, 6 to 15), rect (four u16). |
+| 2.2.2.2.1 to 2.2.2.2.4 | read | Sync (magic 0xCACCACCA, version 0x0100), codec versions, channels, context (tile size 0x40, `properties` bit field). |
+| 2.2.2.3.1 to 2.2.2.3.4.1 | read | Frame begin, frame end, region (rects, `regionType` 0xCAC1, `numTilesets` 1), tileset (subtype 0xCAC2, properties, quants, tiles), tile (three quant indices, `xIdx`, `yIdx`, three lengths, three data runs). |
+| 3.1.8.1.7.3.1 RLGR1/RLGR3 decode | read | The full pseudo-code, ported in `rlgr_decode`. |
+| 3.1.8.1.6, 3.1.8.2.1 to 3.1.8.2.3 | read | Band order HL1, LH1, HH1, HL2, LH2, HH2, HL3, LH3, HH3, LL3; LL3 differential coding; dequantisation. |
+| 4.2.2, 4.2.3 | read | Annotated captures; used verbatim as test vectors. |
+| 4.2.4.1, 4.2.4.2.1, 4.2.4.3.1.1, 4.2.4.3.1.2, 4.2.4.3.1.5, 4.2.4.3.1.7, 4.2.4.3.3.7, 4.2.4.4 | read | A tileset with one tile, then the entropy-decoded Y component, the LL3 and HL3 sub-bands, L2, LL2, the reconstructed Y plane and the final XRGB tile. |
+| 2.2.1 (capability messages), 2.2.3 (frame acknowledge), 3.1.8.3 (stream sequencing), 1.7 | not read | Capability blocks are `Error::Unsupported`. |
+| 3.1.8.1.3, 3.1.8.1.4, 3.1.8.1.5, 3.1.8.2.4, 3.1.8.2.5 | read, equations are figures | The lifting equations, the colour matrix and the quantisation scale are images (Figures 5, 6, 8, 14, 15); the tool returns only the surrounding prose. |
+| MS-RDPBCGR 2.2.7.2.10 (bitmap codec capability), the surface and frame-marker plumbing | not read | The caller delivers the encode messages. |
+
+## What is built
+
+- `parse_message`, `parse_messages`: every block of 2.2.2.2 and 2.2.2.3. The tileset must be exactly its tiles, `tilesDataSize` must equal the tile octets, each tile block must equal its header plus the three lengths, and the quantisation indices must exist. Allocation is bounded by the octets present.
+- `rlgr_decode`, `decode_subbands`, `decode_tile_subbands`: RLGR1 and RLGR3, the LL3 differential decode and dequantisation to 11.5 fixed point, one tile at a time.
+
+## What is not built
+
+- The inverse DWT, the YCbCr to RGB conversion and the function that turns a tileset into positioned pixels. `Vec<DecodedTile{x,y,pixels}>` is therefore absent; `decode_tile_subbands` stops at the dequantised sub-bands and carries `x`, `y` (`xIdx * 64`, `yIdx * 64`).
+- The 12.4 fixed-point format (RDP 8.1); the spec dumps it beside the 11.5 one, and nothing read says how a decoder is told which to use.
+- Region clipping (3.1.8.2.6), frame acknowledgement, the capability messages.
+
+## Why the DWT and colour stages stopped
+
+A prototype (scratch Python, not kept) reproduced the specification's own dumps in three steps: RLGR decoding of the Y component of 4.2.4.1 matches the 4.2.4.2.1 dump at every row checked; dequantised LL3 and HL3 match 4.2.4.3.1.1 and 4.2.4.3.1.2; one 5/3 inverse lifting level (even `L - ((Hprev + H) >> 1)`, odd `2 * H + ((x[2n] + x[2n+2]) >> 1)`, boundary by mirroring, horizontal then vertical) reproduced LL2 (4.2.4.3.1.7) on the rows compared and the first row of the reconstructed Y plane (4.2.4.3.3.7). After that the prototype was off by one in some positions of other rows (for example row 63 odd columns), and no single floor, truncate or ceiling convention for the halving fixed it (several hundred combinations of per-pass, per-level, multiplier and rounding choices were tried). The colour matrix could not be read, and a fit of constants to the final XRGB dump (4.2.4.4) was off by one in about a quarter of the pixels with the usual ICT constants. A transform that is "close" is not shipped as the codec: it would pass a loose test and be wrong by a unit in 11.5 fixed point somewhere on every tile. The next step is a source that carries the equations (the figures), or the dumps of the level-2 and level-1 intermediate bands (4.2.4.3.2.x, 4.2.4.3.3.x) compared band by band instead of on the final plane.
+
+## Spec inconsistencies
+
+- 4.2.3, `TS_RFX_REGION`: the annotation gives `regionFlags` as `0d`; the dump holds `cd`. Bit 0 (`lrf`) is set in both, nothing else is defined; the parser keeps the octet.
+- 4.2.3, `TS_RFX_TILESET`: the annotation gives `tilesDataSize` as `df 03 00 00` (991); the dump holds `be 03 00 00` (958), which equals the tile block length and `blockLen` minus the tileset header. The parser follows the dump.
+- 4.2.3, `TS_RFX_FRAME_END`: the annotation says `blockLen = 14`; the dump has `08 00 00 00` and the block is 8 octets.
+- 3.1.8.1.7.3.1 pseudo-code: it names `kpr`, `UpGR`, `DnGR`, `UqGR`, `DqGR` where it defines `krp`, `UP_GR`, `DN_GR`, `UQ_GR`, `DQ_GR`; the RLGR3 comments ("raise k ... if both terms nonzero") contradict the arithmetic, which lowers `kp` for two nonzero terms and raises it for two zeros (the code is followed, and the example decodes with it). `GetMinBits` is described as `ceil(log2(val))`; the example decodes only if it is the bit length (1 gives one bit, 2 gives two), and a test pins that.
+- 2.2.2.1.5 and 2.2.2.2.4: the bit packing is not stated. The examples fix it: the fields run from the least significant bit of the little-endian word (`properties`) and from the low nibble (`quantVals`). Tests pin both.
+- 4.2.4.2: the entropy dump lists the bands in the order HL, LH, HH per level, which is not the order of the fields of `TS_RFX_CODEC_QUANT` (LL3, LH3, HL3, HH3, LH2, HL2, HH2, LH1, HL1, HH1). `Band` follows the dump; `Quant::factor` maps it.
+- 4.2.4.3.1.1: dequantisation is a left shift by the factor minus one (11.5 fixed point); the text says "multiplied by a scale value and rounded" and shows the scale only as a figure. The shift reproduces the LL3 and HL3 dumps.
+
+## Decisions
+
+- A quantisation factor outside 6 to 15 is `Invalid` (the page says MUST). `codecId` other than 1, the wrong `channelId`, a tile size other than 64 and a region that does not announce one tileset are `Invalid`; fields the page says the decoder SHOULD ignore (`ctxId`, `idx`, `tileSize` of the tileset, `cct`, `xft`, `qt`, `lt`) are kept or skipped, not checked. The tileset's `et` selects the entropy coder (the context's is ignored, as the page says).
+- RLGR: a zero run or value pair that reaches past the output is cut; octets left after the last coefficient are ignored; a magnitude over 0x1FFFF or a coefficient outside 16 bits is `Invalid`; running out of octets is `Truncated`.
+- Test vectors: the three captures are verbatim. The two `..._derived` RLGR tests are worked from the pseudo-code by hand and say so; no specification vector exists for them.

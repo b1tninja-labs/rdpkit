@@ -1,1 +1,839 @@
-//! rfx: placeholder, filled in by a parallel work item.
+//! `RemoteFX` (MS-RDPRFX): the encode-message framing and the first half of the tile decoder.
+//!
+//! Built and verified against the specification's own examples (`docs/notes/rfx.md`):
+//!
+//! * the block framing: `TS_RFX_BLOCKT` (2.2.2.1.1), `TS_RFX_CODEC_CHANNELT` (2.2.2.1.2),
+//!   `TS_RFX_CHANNELT` (2.2.2.1.3), `TS_RFX_CODEC_VERSIONT` (2.2.2.1.4), `TS_RFX_CODEC_QUANT`
+//!   (2.2.2.1.5), `TS_RFX_RECT` (2.2.2.1.6), and the messages `TS_RFX_SYNC`,
+//!   `TS_RFX_CODEC_VERSIONS`, `TS_RFX_CHANNELS`, `TS_RFX_CONTEXT`, `TS_RFX_FRAME_BEGIN`,
+//!   `TS_RFX_FRAME_END`, `TS_RFX_REGION`, `TS_RFX_TILESET` and `TS_RFX_TILE` (2.2.2.2, 2.2.2.3);
+//! * the RLGR1 and RLGR3 entropy decoder (3.1.8.1.7.3.1), a bounds-checked port of the
+//!   pseudo-code;
+//! * sub-band reconstruction (3.1.8.2.2) and dequantisation (3.1.8.2.3), giving the ten sub-bands
+//!   of a tile component in 11.5 fixed point.
+//!
+//! Not built: the inverse DWT, the YCbCr to RGB conversion and the tileset-to-pixels function,
+//! because the specification gives their equations only as figures this crate could not read and
+//! its worked example could not be reproduced to the last bit. `docs/notes/rfx.md` says what was
+//! tried. The capability messages (2.2.1) are not parsed ([`Error::Unsupported`]).
+
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::Error;
+
+/// `CBT_TILE`, the block type of `TS_RFX_TILE` (2.2.2.1.1).
+pub const CBT_TILE: u16 = 0xCAC3;
+/// `WBT_SYNC` (2.2.2.1.1).
+pub const WBT_SYNC: u16 = 0xCCC0;
+/// `WBT_CODEC_VERSIONS` (2.2.2.1.1).
+pub const WBT_CODEC_VERSIONS: u16 = 0xCCC1;
+/// `WBT_CHANNELS` (2.2.2.1.1).
+pub const WBT_CHANNELS: u16 = 0xCCC2;
+/// `WBT_CONTEXT` (2.2.2.1.2).
+pub const WBT_CONTEXT: u16 = 0xCCC3;
+/// `WBT_FRAME_BEGIN` (2.2.2.1.2).
+pub const WBT_FRAME_BEGIN: u16 = 0xCCC4;
+/// `WBT_FRAME_END` (2.2.2.1.2).
+pub const WBT_FRAME_END: u16 = 0xCCC5;
+/// `WBT_REGION` (2.2.2.1.2).
+pub const WBT_REGION: u16 = 0xCCC6;
+/// `WBT_EXTENSION`, the block type of `TS_RFX_TILESET` (2.2.2.1.2).
+pub const WBT_EXTENSION: u16 = 0xCCC7;
+/// `WF_MAGIC` (2.2.2.2.1).
+pub const WF_MAGIC: u32 = 0xCACC_ACCA;
+/// `WF_VERSION_1_0` (2.2.2.2.1).
+pub const WF_VERSION_1_0: u16 = 0x0100;
+/// `CBT_REGION` (2.2.2.3.3).
+pub const CBT_REGION: u16 = 0xCAC1;
+/// `CBT_TILESET` (2.2.2.3.4).
+pub const CBT_TILESET: u16 = 0xCAC2;
+/// `CT_TILE_64x64` (2.2.2.2.4).
+pub const CT_TILE_64X64: u16 = 0x0040;
+/// Width and height of a tile in pixels.
+pub const TILE_SIZE: usize = 64;
+/// Coefficients per tile component (64 x 64).
+pub const TILE_COEFFS: usize = TILE_SIZE * TILE_SIZE;
+
+const BLOCK_HEADER_LEN: usize = 6;
+const CODEC_CHANNEL_LEN: usize = 8;
+const TILE_HEADER_LEN: usize = 19;
+
+/// The entropy algorithm (`et`, 2.2.2.3.4): RLGR1 is 0x01, RLGR3 is 0x04.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rlgr {
+    /// `CLW_ENTROPY_RLGR1`.
+    Rlgr1,
+    /// `CLW_ENTROPY_RLGR3`.
+    Rlgr3,
+}
+
+impl Rlgr {
+    fn from_et(et: u8) -> Result<Self, Error> {
+        match et {
+            1 => Ok(Self::Rlgr1),
+            4 => Ok(Self::Rlgr3),
+            _ => Err(Error::Invalid("RemoteFX entropy algorithm")),
+        }
+    }
+}
+
+/// One `TS_RFX_CHANNELT` (2.2.2.1.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Channel {
+    /// `channelId`, which MUST be 0.
+    pub channel_id: u8,
+    /// `width`, signed on the wire.
+    pub width: i16,
+    /// `height`, signed on the wire.
+    pub height: i16,
+}
+
+/// `TS_RFX_RECT` (2.2.2.1.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rect {
+    /// `x`.
+    pub x: u16,
+    /// `y`.
+    pub y: u16,
+    /// `width`.
+    pub width: u16,
+    /// `height`.
+    pub height: u16,
+}
+
+/// `TS_RFX_CONTEXT` (2.2.2.2.4), `properties` split into its bit fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Context {
+    /// `ctxId` (the decoder SHOULD ignore it).
+    pub ctx_id: u8,
+    /// `tileSize`, which MUST be [`CT_TILE_64X64`].
+    pub tile_size: u16,
+    /// `flags` (3 bits); 0x02 is `CODEC_MODE` (image mode).
+    pub flags: u8,
+    /// `cct` (2 bits), 1 is `COL_CONV_ICT`.
+    pub cct: u8,
+    /// `xft` (4 bits), 1 is `CLW_XFORM_DWT_53_A`.
+    pub xft: u8,
+    /// `et` (4 bits), the raw entropy code.
+    pub et: u8,
+    /// `qt` (2 bits), 1 is `SCALAR_QUANTIZATION`.
+    pub qt: u8,
+}
+
+/// `TS_RFX_CODEC_QUANT` (2.2.2.1.5): one factor per sub-band, each 6 to 15.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(missing_docs)] // the ten names are the specification's field names
+pub struct Quant {
+    pub ll3: u8,
+    pub lh3: u8,
+    pub hl3: u8,
+    pub hh3: u8,
+    pub lh2: u8,
+    pub hl2: u8,
+    pub hh2: u8,
+    pub lh1: u8,
+    pub hl1: u8,
+    pub hh1: u8,
+}
+
+impl Quant {
+    /// Decode the five octets. The first field of each octet is its low nibble: the example in
+    /// 4.2.3 packs `66 66 77 88 98` as LL3=6, LH3=6, HL3=6, HH3=6, LH2=7, HL2=7, HH2=8, LH1=8,
+    /// HL1=8, HH1=9.
+    fn parse(b: [u8; 5]) -> Result<Self, Error> {
+        let n = [
+            b[0] & 15,
+            b[0] >> 4,
+            b[1] & 15,
+            b[1] >> 4,
+            b[2] & 15,
+            b[2] >> 4,
+            b[3] & 15,
+            b[3] >> 4,
+            b[4] & 15,
+            b[4] >> 4,
+        ];
+        if n.iter().any(|v| !(6..=15).contains(v)) {
+            return Err(Error::Invalid(
+                "RemoteFX quantization factor outside 6..=15",
+            ));
+        }
+        Ok(Self {
+            ll3: n[0],
+            lh3: n[1],
+            hl3: n[2],
+            hh3: n[3],
+            lh2: n[4],
+            hl2: n[5],
+            hh2: n[6],
+            lh1: n[7],
+            hl1: n[8],
+            hh1: n[9],
+        })
+    }
+
+    /// The factor of one sub-band.
+    #[must_use]
+    pub fn factor(&self, band: Band) -> u8 {
+        match band {
+            Band::Hl1 => self.hl1,
+            Band::Lh1 => self.lh1,
+            Band::Hh1 => self.hh1,
+            Band::Hl2 => self.hl2,
+            Band::Lh2 => self.lh2,
+            Band::Hh2 => self.hh2,
+            Band::Hl3 => self.hl3,
+            Band::Lh3 => self.lh3,
+            Band::Hh3 => self.hh3,
+            Band::Ll3 => self.ll3,
+        }
+    }
+}
+
+/// The ten sub-bands, in the order the entropy decoder writes them (4.2.4.2, 3.1.8.1.6).
+///
+/// This is not the order of the fields of [`Quant`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(missing_docs)] // the names are the specification's
+pub enum Band {
+    Hl1,
+    Lh1,
+    Hh1,
+    Hl2,
+    Lh2,
+    Hh2,
+    Hl3,
+    Lh3,
+    Hh3,
+    Ll3,
+}
+
+impl Band {
+    /// The bands in coefficient order.
+    pub const ALL: [Band; 10] = [
+        Band::Hl1,
+        Band::Lh1,
+        Band::Hh1,
+        Band::Hl2,
+        Band::Lh2,
+        Band::Hh2,
+        Band::Hl3,
+        Band::Lh3,
+        Band::Hh3,
+        Band::Ll3,
+    ];
+
+    /// Offset of the band's first coefficient within the 4096 (4.2.4.2).
+    #[must_use]
+    pub fn offset(self) -> usize {
+        match self {
+            Band::Hl1 => 0,
+            Band::Lh1 => 0x400,
+            Band::Hh1 => 0x800,
+            Band::Hl2 => 0xC00,
+            Band::Lh2 => 0xD00,
+            Band::Hh2 => 0xE00,
+            Band::Hl3 => 0xF00,
+            Band::Lh3 => 0xF40,
+            Band::Hh3 => 0xF80,
+            Band::Ll3 => 0xFC0,
+        }
+    }
+
+    /// Side length of the (square) band: 32, 16 or 8.
+    #[must_use]
+    pub fn side(self) -> usize {
+        match self {
+            Band::Hl1 | Band::Lh1 | Band::Hh1 => 32,
+            Band::Hl2 | Band::Lh2 | Band::Hh2 => 16,
+            _ => 8,
+        }
+    }
+}
+
+/// One encode message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Message<'a> {
+    /// `TS_RFX_SYNC`; the magic and version were checked.
+    Sync,
+    /// `TS_RFX_CODEC_VERSIONS`: `(codecId, version)` pairs.
+    CodecVersions(Vec<(u8, u16)>),
+    /// `TS_RFX_CHANNELS`.
+    Channels(Vec<Channel>),
+    /// `TS_RFX_CONTEXT`.
+    Context(Context),
+    /// `TS_RFX_FRAME_BEGIN`.
+    FrameBegin {
+        /// `frameIdx`.
+        frame_idx: u32,
+        /// `numRegions`, signed on the wire.
+        num_regions: i16,
+    },
+    /// `TS_RFX_FRAME_END`.
+    FrameEnd,
+    /// `TS_RFX_REGION`.
+    Region(Region),
+    /// `TS_RFX_TILESET`.
+    TileSet(TileSet<'a>),
+}
+
+/// `TS_RFX_REGION` (2.2.2.3.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Region {
+    /// `regionFlags`, raw (bit 0 is `lrf`).
+    pub region_flags: u8,
+    /// The change rectangles. An empty list means the whole channel frame (the caller knows it).
+    pub rects: Vec<Rect>,
+    /// `numTilesets`, which MUST be 1.
+    pub num_tilesets: u16,
+}
+
+/// `TS_RFX_TILESET` (2.2.2.3.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TileSet<'a> {
+    /// `properties` bit 0, `lt`.
+    pub last: bool,
+    /// The entropy algorithm of the tiles (the decoder uses this one, not the context's).
+    pub entropy: Rlgr,
+    /// `numQuant` tables.
+    pub quants: Vec<Quant>,
+    /// `tilesDataSize`: the octets of the tile blocks, checked against the message length.
+    pub tiles_data_size: u32,
+    /// The tiles; their blocks fill the rest of the message exactly.
+    pub tiles: Vec<Tile<'a>>,
+}
+
+/// `TS_RFX_TILE` (2.2.2.3.4.1).
+#[derive(Clone, PartialEq, Eq)]
+pub struct Tile<'a> {
+    /// `quantIdxY`.
+    pub quant_idx_y: u8,
+    /// `quantIdxCb`.
+    pub quant_idx_cb: u8,
+    /// `quantIdxCr`.
+    pub quant_idx_cr: u8,
+    /// `xIdx`: the tile column; the pixel x is `x_idx * 64`.
+    pub x_idx: u16,
+    /// `yIdx`: the tile row.
+    pub y_idx: u16,
+    /// `YData`.
+    pub y_data: &'a [u8],
+    /// `CbData`.
+    pub cb_data: &'a [u8],
+    /// `CrData`.
+    pub cr_data: &'a [u8],
+}
+
+impl core::fmt::Debug for Tile<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Tile")
+            .field("x_idx", &self.x_idx)
+            .field("y_idx", &self.y_idx)
+            .field("y_len", &self.y_data.len())
+            .field("cb_len", &self.cb_data.len())
+            .field("cr_len", &self.cr_data.len())
+            .finish_non_exhaustive()
+    }
+}
+
+fn u16_at(b: &[u8], at: usize) -> Result<u16, Error> {
+    let s = b.get(at..at + 2).ok_or(Error::Truncated)?;
+    Ok(u16::from_le_bytes([s[0], s[1]]))
+}
+
+fn u32_at(b: &[u8], at: usize) -> Result<u32, Error> {
+    let s = b.get(at..at + 4).ok_or(Error::Truncated)?;
+    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn u8_at(b: &[u8], at: usize) -> Result<u8, Error> {
+    b.get(at).copied().ok_or(Error::Truncated)
+}
+
+/// Parse a whole buffer of encode messages (a sequence of blocks, nothing after the last).
+///
+/// # Errors
+///
+/// [`Error::Truncated`] when a block runs past the buffer, [`Error::Invalid`] for a field the
+/// specification fixes and the octets contradict, [`Error::Unsupported`] for a block type this
+/// crate does not decode (the capability blocks of 2.2.1).
+pub fn parse_messages(buf: &[u8]) -> Result<Vec<Message<'_>>, Error> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < buf.len() {
+        let (m, used) = parse_message(&buf[at..])?;
+        out.push(m);
+        at += used;
+    }
+    Ok(out)
+}
+
+/// Parse the first block of `buf`; returns it and the octets it used (`blockLen`).
+///
+/// # Errors
+///
+/// As [`parse_messages`].
+pub fn parse_message(buf: &[u8]) -> Result<(Message<'_>, usize), Error> {
+    let block_type = u16_at(buf, 0)?;
+    let block_len = usize::try_from(u32_at(buf, 2)?).map_err(|_| Error::Invalid("block length"))?;
+    if block_len < BLOCK_HEADER_LEN {
+        return Err(Error::Invalid("block shorter than its header"));
+    }
+    let block = buf.get(..block_len).ok_or(Error::Truncated)?;
+    let msg = match block_type {
+        WBT_SYNC => {
+            if block_len != 12 {
+                return Err(Error::Invalid("sync block length"));
+            }
+            if u32_at(block, 6)? != WF_MAGIC {
+                return Err(Error::Invalid("sync magic"));
+            }
+            if u16_at(block, 10)? != WF_VERSION_1_0 {
+                return Err(Error::Invalid("sync version"));
+            }
+            Message::Sync
+        }
+        WBT_CODEC_VERSIONS => parse_codec_versions(block)?,
+        WBT_CHANNELS => parse_channels(block)?,
+        WBT_CONTEXT => parse_context(block)?,
+        WBT_FRAME_BEGIN => {
+            check_codec_channel(block, 0x00)?;
+            if block_len != 14 {
+                return Err(Error::Invalid("frame begin block length"));
+            }
+            Message::FrameBegin {
+                frame_idx: u32_at(block, 8)?,
+                num_regions: i16::from_le_bytes(u16_at(block, 12)?.to_le_bytes()),
+            }
+        }
+        WBT_FRAME_END => {
+            check_codec_channel(block, 0x00)?;
+            if block_len != CODEC_CHANNEL_LEN {
+                return Err(Error::Invalid("frame end block length"));
+            }
+            Message::FrameEnd
+        }
+        WBT_REGION => parse_region(block)?,
+        WBT_EXTENSION => parse_tileset(block)?,
+        _ => return Err(Error::Unsupported("RemoteFX block type")),
+    };
+    Ok((msg, block_len))
+}
+
+/// Check `TS_RFX_CODEC_CHANNELT`: `codecId` 1 and the channel the block type requires.
+fn check_codec_channel(block: &[u8], channel: u8) -> Result<(), Error> {
+    if u8_at(block, 6)? != 0x01 {
+        return Err(Error::Invalid("RemoteFX codec id"));
+    }
+    if u8_at(block, 7)? != channel {
+        return Err(Error::Invalid("RemoteFX channel id"));
+    }
+    Ok(())
+}
+
+fn parse_codec_versions(block: &[u8]) -> Result<Message<'_>, Error> {
+    let n = usize::from(u8_at(block, 6)?);
+    if block.len() != 7 + 3 * n {
+        return Err(Error::Invalid("codec versions block length"));
+    }
+    let mut v = Vec::with_capacity(n);
+    for i in 0..n {
+        v.push((u8_at(block, 7 + 3 * i)?, u16_at(block, 8 + 3 * i)?));
+    }
+    Ok(Message::CodecVersions(v))
+}
+
+fn parse_channels(block: &[u8]) -> Result<Message<'_>, Error> {
+    let n = usize::from(u8_at(block, 6)?);
+    if block.len() != 7 + 5 * n {
+        return Err(Error::Invalid("channels block length"));
+    }
+    let mut v = Vec::with_capacity(n);
+    for i in 0..n {
+        let at = 7 + 5 * i;
+        v.push(Channel {
+            channel_id: u8_at(block, at)?,
+            width: i16::from_le_bytes(u16_at(block, at + 1)?.to_le_bytes()),
+            height: i16::from_le_bytes(u16_at(block, at + 3)?.to_le_bytes()),
+        });
+    }
+    Ok(Message::Channels(v))
+}
+
+fn parse_context(block: &[u8]) -> Result<Message<'_>, Error> {
+    check_codec_channel(block, 0xFF)?;
+    if block.len() != 13 {
+        return Err(Error::Invalid("context block length"));
+    }
+    let tile_size = u16_at(block, 9)?;
+    if tile_size != CT_TILE_64X64 {
+        return Err(Error::Invalid("context tile size"));
+    }
+    // The bit fields are packed from the least significant bit of the little-endian word; the
+    // example in 4.2.2 (`28 a8`) decodes this way and not from the most significant bit.
+    let p = u16_at(block, 11)?;
+    Ok(Message::Context(Context {
+        ctx_id: u8_at(block, 8)?,
+        tile_size,
+        flags: (p & 7) as u8,
+        cct: ((p >> 3) & 3) as u8,
+        xft: ((p >> 5) & 15) as u8,
+        et: ((p >> 9) & 15) as u8,
+        qt: ((p >> 13) & 3) as u8,
+    }))
+}
+
+fn parse_region(block: &[u8]) -> Result<Message<'_>, Error> {
+    check_codec_channel(block, 0x00)?;
+    let region_flags = u8_at(block, 8)?;
+    let n = usize::from(u16_at(block, 9)?);
+    if block.len() != 11 + 8 * n + 4 {
+        return Err(Error::Invalid("region block length"));
+    }
+    let mut rects = Vec::with_capacity(n);
+    for i in 0..n {
+        let at = 11 + 8 * i;
+        rects.push(Rect {
+            x: u16_at(block, at)?,
+            y: u16_at(block, at + 2)?,
+            width: u16_at(block, at + 4)?,
+            height: u16_at(block, at + 6)?,
+        });
+    }
+    let tail = 11 + 8 * n;
+    if u16_at(block, tail)? != CBT_REGION {
+        return Err(Error::Invalid("region type"));
+    }
+    let num_tilesets = u16_at(block, tail + 2)?;
+    if num_tilesets != 1 {
+        return Err(Error::Invalid("region tileset count"));
+    }
+    Ok(Message::Region(Region {
+        region_flags,
+        rects,
+        num_tilesets,
+    }))
+}
+
+fn parse_tileset(block: &[u8]) -> Result<Message<'_>, Error> {
+    check_codec_channel(block, 0x00)?;
+    if u16_at(block, 8)? != CBT_TILESET {
+        return Err(Error::Invalid("tileset subtype"));
+    }
+    // idx (10..12) is ignored by the decoder.
+    let p = u16_at(block, 12)?;
+    let last = p & 1 == 1;
+    let entropy = Rlgr::from_et(((p >> 10) & 15) as u8)?;
+    let num_quant = usize::from(u8_at(block, 14)?);
+    // tileSize (15) SHOULD be ignored.
+    let num_tiles = usize::from(u16_at(block, 16)?);
+    let tiles_data_size = u32_at(block, 18)?;
+    let mut at = 22;
+    let mut quants = Vec::with_capacity(num_quant);
+    for _ in 0..num_quant {
+        let q: [u8; 5] = block
+            .get(at..at + 5)
+            .ok_or(Error::Truncated)?
+            .try_into()
+            .map_err(|_| Error::Truncated)?;
+        quants.push(Quant::parse(q)?);
+        at += 5;
+    }
+    if usize::try_from(tiles_data_size).ok() != Some(block.len() - at) {
+        return Err(Error::Invalid("tilesDataSize does not match the tiles"));
+    }
+    // Every tile is at least a header, so the count is bounded by the octets present.
+    let mut tiles = Vec::with_capacity(num_tiles.min((block.len() - at) / TILE_HEADER_LEN));
+    for _ in 0..num_tiles {
+        let (tile, used) = parse_tile(&block[at..], num_quant)?;
+        tiles.push(tile);
+        at += used;
+    }
+    if at != block.len() {
+        return Err(Error::Invalid("octets after the last tile"));
+    }
+    Ok(Message::TileSet(TileSet {
+        last,
+        entropy,
+        quants,
+        tiles_data_size,
+        tiles,
+    }))
+}
+
+fn parse_tile(buf: &[u8], num_quant: usize) -> Result<(Tile<'_>, usize), Error> {
+    if u16_at(buf, 0)? != CBT_TILE {
+        return Err(Error::Invalid("tile block type"));
+    }
+    let block_len = usize::try_from(u32_at(buf, 2)?).map_err(|_| Error::Invalid("tile length"))?;
+    let block = buf.get(..block_len).ok_or(Error::Truncated)?;
+    let (qy, qcb, qcr) = (u8_at(block, 6)?, u8_at(block, 7)?, u8_at(block, 8)?);
+    if [qy, qcb, qcr].iter().any(|&q| usize::from(q) >= num_quant) {
+        return Err(Error::Invalid("tile quantization index"));
+    }
+    let lens = [
+        usize::from(u16_at(block, 13)?),
+        usize::from(u16_at(block, 15)?),
+        usize::from(u16_at(block, 17)?),
+    ];
+    if block_len != TILE_HEADER_LEN + lens[0] + lens[1] + lens[2] {
+        return Err(Error::Invalid("tile length does not match its components"));
+    }
+    let y_end = TILE_HEADER_LEN + lens[0];
+    let cb_end = y_end + lens[1];
+    Ok((
+        Tile {
+            quant_idx_y: qy,
+            quant_idx_cb: qcb,
+            quant_idx_cr: qcr,
+            x_idx: u16_at(block, 9)?,
+            y_idx: u16_at(block, 11)?,
+            y_data: &block[TILE_HEADER_LEN..y_end],
+            cb_data: &block[y_end..cb_end],
+            cr_data: &block[cb_end..],
+        },
+        block_len,
+    ))
+}
+
+// ---------------------------------------------------------------------------------------------
+// RLGR (3.1.8.1.7.3.1)
+
+const KPMAX: i32 = 80;
+const LSGR: i32 = 3;
+const UP_GR: i32 = 4;
+const DN_GR: i32 = 6;
+const UQ_GR: i32 = 3;
+const DQ_GR: i32 = 3;
+/// Largest Golomb-Rice magnitude accepted: a coefficient must fit 16 bits, so `2 * magnitude`
+/// stays well inside this.
+const MAX_GR: u64 = 0x1_FFFF;
+
+/// Bits are taken most significant first within each octet (3.1.8.1.7.3.1, `GetBits`).
+struct BitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl BitReader<'_> {
+    fn bit(&mut self) -> Result<u32, Error> {
+        let byte = *self.data.get(self.pos >> 3).ok_or(Error::Truncated)?;
+        let b = (byte >> (7 - (self.pos & 7))) & 1;
+        self.pos += 1;
+        Ok(u32::from(b))
+    }
+
+    fn bits(&mut self, n: u32) -> Result<u32, Error> {
+        if n > 32 {
+            return Err(Error::Invalid("RLGR bit count"));
+        }
+        let mut v = 0u32;
+        for _ in 0..n {
+            v = (v << 1) | self.bit()?;
+        }
+        Ok(v)
+    }
+}
+
+/// `UpdateParam`: add, clamp to `0..=KPMAX`, return the parameter shifted right by `LSGR`.
+fn update_param(param: &mut i32, delta: i32) -> i32 {
+    *param = (*param + delta).clamp(0, KPMAX);
+    *param >> LSGR
+}
+
+/// `GetIntFrom2MagSign`: the coded value is `2 * magnitude - sign`.
+fn int_from_2mag_sign(v: u32) -> i32 {
+    let m = i32::try_from((v + 1) >> 1).unwrap_or(i32::MAX);
+    if v & 1 == 1 { -m } else { m }
+}
+
+/// `GetGRCode`. The pseudo-code's `kpr` is `krp`.
+fn gr_code(bits: &mut BitReader<'_>, krp: &mut i32, kr: &mut i32) -> Result<u32, Error> {
+    let mut vk: u32 = 0;
+    while bits.bit()? == 1 {
+        vk += 1;
+        if vk > 32 {
+            return Err(Error::Invalid("RLGR code too long"));
+        }
+    }
+    let width = u32::try_from(*kr).map_err(|_| Error::Invalid("RLGR parameter"))?;
+    let mag = (u64::from(vk) << width) | u64::from(bits.bits(width)?);
+    if vk == 0 {
+        *kr = update_param(krp, -2);
+    } else if vk != 1 {
+        *kr = update_param(krp, i32::try_from(vk).unwrap_or(i32::MAX));
+    }
+    if mag > MAX_GR {
+        return Err(Error::Invalid("RLGR magnitude out of range"));
+    }
+    u32::try_from(mag).map_err(|_| Error::Invalid("RLGR magnitude out of range"))
+}
+
+/// The output cursor: `WriteValue` and `WriteZeroes`, which stop at the end rather than overrun.
+struct Sink<'a> {
+    out: &'a mut [i16],
+    pos: usize,
+}
+
+impl Sink<'_> {
+    fn full(&self) -> bool {
+        self.pos >= self.out.len()
+    }
+
+    fn zeros(&mut self, n: usize) {
+        let end = self.pos.saturating_add(n).min(self.out.len());
+        self.out[self.pos..end].fill(0);
+        self.pos = end;
+    }
+
+    fn value(&mut self, v: i32) -> Result<(), Error> {
+        if self.full() {
+            return Ok(());
+        }
+        self.out[self.pos] = i16::try_from(v).map_err(|_| Error::Invalid("RLGR coefficient"))?;
+        self.pos += 1;
+        Ok(())
+    }
+}
+
+/// Decode `out.len()` coefficients from an RLGR1 or RLGR3 stream.
+///
+/// A zero run or a value pair that reaches past `out.len()` is cut at the end (the pseudo-code
+/// checks `termsToDecode` the same way). Octets left in `data` after the last coefficient are
+/// ignored.
+///
+/// # Errors
+///
+/// [`Error::Truncated`] when `data` ends before `out` is full; [`Error::Invalid`] for a code that
+/// would give a coefficient outside 16 bits.
+pub fn rlgr_decode(mode: Rlgr, data: &[u8], out: &mut [i16]) -> Result<(), Error> {
+    let mut bits = BitReader { data, pos: 0 };
+    let mut sink = Sink { out, pos: 0 };
+    let mut k: i32 = 1;
+    let mut kp: i32 = k << LSGR;
+    let mut kr: i32 = 1;
+    let mut krp: i32 = kr << LSGR;
+    while !sink.full() {
+        if k != 0 {
+            // Run-length mode.
+            while bits.bit()? == 0 {
+                sink.zeros(1usize << k);
+                k = update_param(&mut kp, UP_GR);
+                if sink.full() {
+                    return Ok(());
+                }
+            }
+            let run = bits.bits(u32::try_from(k).map_err(|_| Error::Invalid("RLGR parameter"))?)?;
+            sink.zeros(run as usize);
+            if sink.full() {
+                return Ok(());
+            }
+            let sign = bits.bit()?;
+            let mag = i32::try_from(gr_code(&mut bits, &mut krp, &mut kr)? + 1)
+                .map_err(|_| Error::Invalid("RLGR magnitude out of range"))?;
+            sink.value(if sign == 1 { -mag } else { mag })?;
+            k = update_param(&mut kp, -DN_GR);
+        } else {
+            // Golomb-Rice mode.
+            let mag = gr_code(&mut bits, &mut krp, &mut kr)?;
+            match mode {
+                Rlgr::Rlgr1 => {
+                    if mag == 0 {
+                        sink.value(0)?;
+                        k = update_param(&mut kp, UQ_GR);
+                    } else {
+                        sink.value(int_from_2mag_sign(mag))?;
+                        k = update_param(&mut kp, -DQ_GR);
+                    }
+                }
+                Rlgr::Rlgr3 => {
+                    // `GetMinBits` is the bit length of `mag` (the number of bits needed to
+                    // represent it): the comment in the pseudo-code says ceil(log2), which would
+                    // read no bit for 1 and one bit for 2; the example data decodes only with the
+                    // bit length.
+                    let n_idx = u32::BITS - mag.leading_zeros();
+                    let val1 = bits.bits(n_idx)?;
+                    let val2 = mag
+                        .checked_sub(val1)
+                        .ok_or(Error::Invalid("RLGR3 pair larger than its sum"))?;
+                    if val1 != 0 && val2 != 0 {
+                        k = update_param(&mut kp, -2 * DQ_GR);
+                    } else if val1 == 0 && val2 == 0 {
+                        k = update_param(&mut kp, 2 * UQ_GR);
+                    }
+                    sink.value(int_from_2mag_sign(val1))?;
+                    sink.value(int_from_2mag_sign(val2))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sub-band reconstruction and dequantisation (3.1.8.2.2, 3.1.8.2.3)
+
+/// Entropy-decode one tile component and bring it to the dequantised sub-bands.
+///
+/// The 4096 coefficients are RLGR-decoded; the last 64 (LL3) are differentially decoded (each is
+/// added to the one before it); then every coefficient of a band is shifted left by the band's
+/// quantisation factor minus one. The result is in 11.5 fixed point (the format of the 4.2.4.3
+/// dumps for RDP 7.1/8.0; the 12.4 format of RDP 8.1 is not produced) and keeps the band layout of
+/// [`Band::offset`].
+///
+/// # Errors
+///
+/// As [`rlgr_decode`].
+pub fn decode_subbands(mode: Rlgr, data: &[u8], quant: &Quant) -> Result<Vec<i32>, Error> {
+    let mut c = vec![0i16; TILE_COEFFS];
+    rlgr_decode(mode, data, &mut c)?;
+    let mut out: Vec<i32> = c.iter().map(|&v| i32::from(v)).collect();
+    let ll3 = Band::Ll3.offset();
+    for i in ll3 + 1..TILE_COEFFS {
+        out[i] += out[i - 1];
+    }
+    for band in Band::ALL {
+        let shift = u32::from(quant.factor(band)) - 1;
+        let start = band.offset();
+        for v in &mut out[start..start + band.side() * band.side()] {
+            *v <<= shift;
+        }
+    }
+    Ok(out)
+}
+
+/// The three dequantised planes of one tile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TileSubbands {
+    /// Pixel x of the tile's left edge (`xIdx * 64`).
+    pub x: u32,
+    /// Pixel y of the tile's top edge (`yIdx * 64`).
+    pub y: u32,
+    /// Y, Cb and Cr, each 4096 values in the band layout of [`Band::offset`].
+    pub planes: [Vec<i32>; 3],
+}
+
+/// Decode the three components of `tile` to dequantised sub-bands.
+///
+/// # Errors
+///
+/// [`Error::Invalid`] when a quantisation index is not in `tileset.quants`, otherwise as
+/// [`rlgr_decode`].
+pub fn decode_tile_subbands(tileset: &TileSet<'_>, tile: &Tile<'_>) -> Result<TileSubbands, Error> {
+    let q = |i: u8| {
+        tileset
+            .quants
+            .get(usize::from(i))
+            .ok_or(Error::Invalid("tile quantization index"))
+    };
+    Ok(TileSubbands {
+        x: u32::from(tile.x_idx) * 64,
+        y: u32::from(tile.y_idx) * 64,
+        planes: [
+            decode_subbands(tileset.entropy, tile.y_data, q(tile.quant_idx_y)?)?,
+            decode_subbands(tileset.entropy, tile.cb_data, q(tile.quant_idx_cb)?)?,
+            decode_subbands(tileset.entropy, tile.cr_data, q(tile.quant_idx_cr)?)?,
+        ],
+    })
+}
