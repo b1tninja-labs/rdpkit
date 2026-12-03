@@ -1059,7 +1059,7 @@ const PRIV_VECTORS: &[(&str, &str, &str, &str)] = &[
 fn rsa_private_op_matches_independent_python_pow() {
     // Odd lengths (65, 100 octets), a zero top octet (68), n - 1, 1, 0 and 2 as inputs, exponents
     // as long as the modulus and a 13-bit one. The expected values come from Python's `pow`
-    // (the generating script is not kept in the repository).
+    // (`tools/provenance/rsa_private_op_python_pow.py` re-verifies them).
     for (i, (n, d, m, want)) in PRIV_VECTORS.iter().enumerate() {
         let key = RsaPrivateKey::new(&hex(n), &hex(d)).unwrap();
         let got = key.private_op(&hex(m)).unwrap();

@@ -71,8 +71,8 @@ readings of RFC 4757 7.3, each of which is where the RFC text alone fails:
    1675), encrypted with RC4 under `HMAC(HMAC(Kss, le32(0)), SGN_CKSUM)`.
 5. Padding is one octet `01` appended to the data before checksumming and encrypting (the data length 15 became 16).
 
-`GssContext::new` refuses RC4 keys today (`Error::Unsupported("GSS tokens for RC4-HMAC")`), so this vector is for the
-change in section 4, item 12. The sequence number `60 cb ac d3` is also the only specification value showing that a
+`GssContext::new` refused RC4 keys when this note was written; RC4 GSS tokens are built now (the vector is the test
+`kerberos_rc4_gss_wrap_matches_ms_kile_4_5`, reproduced by `tools/provenance/rc4_gss_wrap_ms_kile_4_5.py`). The sequence number `60 cb ac d3` is also the only specification value showing that a
 Windows-style initial per-message sequence number is not small (section 2.1).
 
 ### V3. Derived DER (not specification vectors; built by hand, to pin an encoder)
@@ -276,8 +276,8 @@ data or sets EXTENDED_ERROR is unknowable here.
   RC4-encrypted while its session key is AES; the AP-REP, `mechListMIC` and Wrap tokens depend on the **session or sub-key**
   type, not the ticket type. Which etype list makes a Windows KDC choose an AES session key for a service that has only an RC4
   key is unknowable here; listing **only AES types** in the service TGS-REQ (`TgsParams.etypes`) is the way to ask for it, and
-  the crate's RC4 GSS refusal then never triggers unless the KDC ignores the request. The RC4 GSS tokens themselves (RFC 4757 7.2, 7.3
-  with errata 1372, 1646, 1647, 1651, 1674, 1675) are specified well enough to build, and V2 is a vector for them; MS-KILE
+  the crate no longer refuses RC4 GSS tokens (they are built). The RC4 GSS tokens themselves (RFC 4757 7.2, 7.3
+  with errata 1372, 1646, 1647, 1651, 1674, 1675) were specified well enough to build, and V2 was a vector for them; MS-KILE
   4.5 uses the standard OID header and Windows RC4 MIC data uses `T=15`.
 
 ### 2.6 The SPNEGO exchange Windows CredSSP servers use for Kerberos

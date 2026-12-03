@@ -1025,8 +1025,8 @@ pub fn derive_fips_keys(client_random: &[u8; 32], server_random: &[u8; 32]) -> F
 // archived publication under `D:\reference\nist\corpus`), checked for shape by the script (IP, IP-1,
 // P and PC-1 are permutations, every row of every S-box holds 0..15, IP-1 is the inverse of IP) and
 // then by the SP 800-20 known-answer tests in `tests/security.rs`. Bit 1 of a block is the most
-// significant bit of its first octet (FIPS 46-3 footnote 1). The extraction script is not part of
-// the repository.
+// significant bit of its first octet (FIPS 46-3 footnote 1). The extraction script is
+// `tools/provenance/fips46_3_des_tables.py` (its `--check` mode compares these tables).
 
 const IP: [u8; 64] = [
     58, 50, 42, 34, 26, 18, 10, 2, 60, 52, 44, 36, 28, 20, 12, 4, 62, 54, 46, 38, 30, 22, 14, 6,
