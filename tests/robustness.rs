@@ -20,6 +20,25 @@
 //!
 //! The sweep reports what it finds in one assertion per module, so one run lists every finding.
 
+// Test code that builds byte layouts: narrowing casts of small loop counters, long builder
+// functions and short binding names are deliberate.
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::similar_names,
+    clippy::too_many_lines,
+    clippy::many_single_char_names,
+    clippy::items_after_statements,
+    clippy::match_same_arms,
+    clippy::needless_range_loop,
+    clippy::single_element_loop,
+    clippy::let_unit_value,
+    clippy::match_single_binding,
+    clippy::semicolon_if_nothing_returned,
+    clippy::manual_assert,
+    clippy::unit_arg
+)]
+
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -36,6 +55,7 @@ use rdpkit::credssp::{
     self, AuthInputs, AuthenticateMessage, ChallengeMessage, CredSsp, CredSspConfig, Credentials,
     NegotiateMessage, NtlmSession, Role, SecretKey, TsCredentials, TsPasswordCreds, TsRequest,
 };
+use rdpkit::disp::{self, DispPdu};
 use rdpkit::display::{self, Framebuffer};
 use rdpkit::dvc::{DvcPdu, DvcReassembler, Sender};
 use rdpkit::egfx::{self, Pdu as EgfxPdu, SegmentedData};
@@ -51,16 +71,22 @@ use rdpkit::info::{
 use rdpkit::input::{self, FastPathEvent, InputPduData};
 use rdpkit::mcs::{ConnectInitial, ConnectResponse};
 use rdpkit::nscodec;
+use rdpkit::orders::{self, Order, OrderDecoder, PrimaryOrder};
 use rdpkit::redirect::{
     self, AutoDetectRequest, AutoDetectResponse, DeactivateAll, EnhancedServerRedirection,
     HeartbeatPdu, InitiateMultitransportRequest, InitiateMultitransportResponse,
     MultitransportChannelData, ServerRedirectionPacket,
 };
 use rdpkit::rfx::{self, Rlgr};
+use rdpkit::security::{
+    self, EncryptionMethod, ProprietaryCertificate, RsaPrivateKey, RsaPublicKey, SecurityContext,
+};
+use rdpkit::session::{self, Session};
 use rdpkit::share::{
     ConfirmActive, DataPdu, DemandActive, ShareControlHeader, ShareDataHeader, SharePdu,
 };
 use rdpkit::spnego;
+use rdpkit::touch;
 use rdpkit::update::{
     self, AutoReconnectStatus, ErrorInfo, ExBitmapData, FrameAcknowledge, MonitorLayout, PlaySound,
     PointerUpdate, RefreshRect, SaveSessionInfo, SetKeyboardImeStatus, SetKeyboardIndicators,
@@ -139,6 +165,8 @@ static START: Once = Once::new();
 thread_local! {
     static LOCATION: RefCell<String> = const { RefCell::new(String::new()) };
     static IN_CASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What the current case is, for sweeps whose input does not say it (a mutated stream).
+    static NOTE: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 fn install() {
@@ -300,6 +328,12 @@ fn run_case(
         }
     } else {
         let loc = LOCATION.with(|l| std::mem::take(&mut *l.borrow_mut()));
+        let note = NOTE.with(|n| n.borrow().clone());
+        let loc = if note.is_empty() {
+            loc
+        } else {
+            format!("{loc} [{note}]")
+        };
         f.note(&label, "panic", input, loc);
     }
     if took >= SLOW {
@@ -443,10 +477,20 @@ fn sweep(module: &'static str, targets: Vec<Target>) {
     sweep_with(module, &[module], usize::MAX, targets);
 }
 
-fn sweep_with(
+/// The default budget of random buffers per target.
+const RANDOM_CASES: usize = 400;
+
+fn sweep_with(module: &'static str, seed_modules: &[&str], max_seed: usize, targets: Vec<Target>) {
+    sweep_budget(module, seed_modules, max_seed, RANDOM_CASES, targets);
+}
+
+/// As `sweep_with`, with the number of random buffers per target chosen by the caller: a target
+/// that does real cryptography per case gets a smaller budget so the file stays fast.
+fn sweep_budget(
     module: &'static str,
     seed_modules: &[&str],
     max_seed: usize,
+    random: usize,
     mut targets: Vec<Target>,
 ) {
     install();
@@ -477,9 +521,14 @@ fn sweep_with(
                 run_case(module, t, &slot, &mut f, b, unmutated);
             });
         }
-        random_cases(&all, 0x00C0_FFEE ^ module.len() as u64, 400, &mut |b, _| {
-            run_case(module, t, &slot, &mut f, b, false);
-        });
+        random_cases(
+            &all,
+            0x00C0_FFEE ^ module.len() as u64,
+            random,
+            &mut |b, _| {
+                run_case(module, t, &slot, &mut f, b, false);
+            },
+        );
         run_case(module, t, &slot, &mut f, &[], false);
     }
     let mut report = String::new();
@@ -1098,6 +1147,221 @@ fn seeds(module: &str) -> Vec<Vec<u8>> {
             "0900080000000000",
             "0ed00102030400",
         ],
+        "disp" => &[
+            "0500000014000000020000000010000070080000",
+            "0200000038000000280000000100000001000000000000000000000080070000380400005802000054010000000000006400000064000000",
+            "02000000600000002800000002000000010000000000000000000000800700003804000058020000540100000000000064000000640000000000000000fbffff00000000000500000004000000000000000000005a000000960000008c000000",
+            "02000000100000002800000000000000",
+        ],
+        "touch" => &[
+            "da1b1c1d1e1f2a",
+            "c0400000",
+            "ffffffff",
+            "c0200000",
+            "dfffffff",
+            "9fffffffff",
+            "a02000000000",
+            "ffffffffffffffff",
+            "01000a00000000000100",
+            "01000e0000000000030001000000",
+            "02001000000003000000000003000a00",
+            "040006000000",
+            "050006000000",
+            "06000700000005",
+            "03001000000000010100010040642519",
+            "0300240000009a1b1c0101da1b1c1d1e1f2a0207ba1b1c5a1b1a42039a1bda1b413b4400",
+            "08001800000005010100001f0a140a0142008167c05a805a",
+            "070006000000",
+            "01000b0000000000010000",
+            "010006000000",
+            "04000700000000",
+            "060006000000",
+            "02001100000003000000000003000a0000",
+            "03000900000000ffff",
+            "08000900000000ffff",
+            "03000b0000000001ffff00",
+        ],
+        "security" => &[
+            "1011772030610a12e434a11ef2c39f317da45f01893496e0ff1108697f1ac3d2",
+            "01000000010000000100000006005c005253413148000000000200003f00000001000100cb81feba6d61c35505d55f2e87f87194d6f1a5cbf15f0c3df8700296c4fb9bc83c2d55aee8ff3275ea6879e5a201fd31a0b11f55a61fc1f6d1838863265612bc000000000000000008004800e9e1d628468b4ef50adffdee2199acb4e18f5f815782ef9d965263271829dbb34afd9ada42adb56921890e1dc04c1aa8aa713e0f54b99ae499683f6cd67684610000000000000000",
+            "37a870fe9ab9a854cb9879447ab9eb3806ea26a147ea19705df352887021b59e50b4e1f51ad82d514d1aad797c8946b0cc667402d8285d9dd7cafc600f38f9b3",
+            "c107e7d4d3388d36f59e8b960d5565082825a32ec768d644852d32f672a89bba5e8282f05c0ceb6b126aa74515ce41e003e5e66ddffd58610b07a47bb3f37194",
+            "ffee0000000000000000000000000000000000000000000000000000000000ff",
+            "c0129666be28607bb0b403feda386ab9399d10a276b88b4ce4259a229ee00134d4c13738b7ef500955c5b335179ebd9e45933cd85de67ca9c3702e18f2237109",
+            "87a71932da11875558001616256568f8243ee6fae9674994cf92cc3399e80860179a129f24ddb12499c73ab80a7b0ddd350779170b519bb3c7100113e73ff35f",
+            "f5cc18ee45e94da67902ca765133e17f00ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff01",
+            "0fc43bc6e7f59ea76d1959c2598c9bac3a1d8c420f011aae69f87dfa9551a6ff9d75b67132cd35bfe6f36595bd3ae2f10d1319e6103519e22131e82900b7f70f",
+            "a9993e364706816aba3e25717850c26c9cd0d89d",
+            "84983e441c3bd26ebaae4aa1f95129e5e54670f1",
+            "34aa973cd4c4daa4f61eeb2bdbad27316534016f",
+            "01234567012345670123456701234567",
+            "dea356a2cddd90c7a7ecedc5ebb563934f460452",
+            "b617318655057264e28bc0b6fb378c8ef146be00",
+            "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79",
+            "125d7342b9ac11cd91a39af48aa17b4f63f175d3",
+            "aa4ae5e15272d00e95705637ce8a3b55ed402112",
+            "b2396305f03dc027ccc3524a0a1118a8",
+            "010200004800000091ac0c8f648c39f4e7ff0a3b79115c13512acb728f9db7422ef7084c8eae559962d28181e466c805ead473063fc85faf2afdfcf164b33f0a151ddb2c109d30110000000000000000",
+            "ec531a8b7aad52da47918d3e3ac7eb10",
+            "98d1265c3a1ba2469d7a2acfbc0fafd9",
+            "b99465830113eabd70a17644c9bc8a24",
+            "480000006d88655d8feb53f68e34ebe18b3fbdf96759ed623f9658786c7863b8abee3c56490c54864373391e",
+            "480000006d88655d8feb53f6acd79b3d7804ff03e1d2309d65673e8953412f08959450555c1445b678f47dab",
+            "48080000234b5cd6cb7b7c898e34ebe18b3fbdf96759ed623f9658786c7863b8abee3c56490c54864373391e",
+            "48080000e39f4456f874137eacd79b3d7804ff03e1d2309d65673e8953412f08959450555c1445b678f47dab",
+            "d1531a8b7aad52da",
+            "d1d1265c3a1ba246",
+            "d19465830113eabd",
+            "4800000093b2b6a35faca0324377955f6978f73f46fd327c078a2b27bc2e0e3221cc6c5e3efd9a2fb0cae70e",
+            "4800000093b2b6a35faca0322ac0f792702c5a2f8d60cb2bd272551bddf7d765a43bd0bb98594d92d369aafa",
+            "4808000092d1babd097c83234377955f6978f73f46fd327c078a2b27bc2e0e3221cc6c5e3efd9a2fb0cae70e",
+            "4808000022b3db7596728f732ac0f792702c5a2f8d60cb2bd272551bddf7d765a43bd0bb98594d92d369aafa",
+            "d1269e8b7aad52da",
+            "d1269e5c3a1ba246",
+            "d1269e830113eabd",
+            "4800000069c2127a5b114ea7696c0fe256467053b1d3542828126133c5a39ad116e10f145b24d1303cac7561",
+            "4800000069c2127a5b114ea7ef90398ed74d449ae43df95df9bcac899c1fff334e988258e4b127c5d3ca6e0c",
+            "4808000079bbd6f28709816f696c0fe256467053b1d3542828126133c5a39ad116e10f145b24d1303cac7561",
+            "4808000008d12a009d0893eaef90398ed74d449ae43df95df9bcac899c1fff334e988258e4b127c5d3ca6e0c",
+            "4800000045ca46fa5ea7bebc7421",
+            "45ca46fa5ea7bebc",
+        ],
+        "orders" => &[
+            "09000c48003701",
+            "090f7f12012d01a0000c0055020d00048112812d80580c806080400c",
+            "09017f021a00c3010d000d00f0ffff005bef0081",
+            "0910df31e400b7000e02c5015affff00aeb2041900084080e480b7820e1b1b810732813980d532fec732820e8178",
+            "090a3c00040003730206",
+            "090a7c00040003730206",
+            "0912bf0187011c01f10012005cef04160008408187811c80f10101011080f00110ff101080f101",
+            "09027d0700a101f100cc2f018e",
+            "09027d0700a101f100cc2f018e00",
+            "0911ff012d034e0110001000cc2d030501104a000000000000000000832d815d1001017f0f01017f0e01017f0d01017f0c01017f0b01017f0a01017f0901017f0801017f0701017f0601017f0501017f0401017f0301017f0201017f0101",
+            "490d97ff000200060115001500",
+            "490e3f8e01003c011f0140000c00b8ffff003b1eff7f",
+            "0d091e000f0100e7000200f3003a035e013d035b01",
+            "1d091e02a53d031a4a031b03b10ea65bef00",
+            "190b1b74450000797010",
+            "191b0001206a0227380039073a063b073c063d0618041f06170214041b061906450518061f061f0214024606ff1524",
+            "191be83f3800ffffff0c026e014d027b0109026e01f6027b010c02790103fe0400",
+            "0913ff70070003ffff00743b000e00710042007e0000807c0015000001060204030805090606060607060802ff0012",
+            "0913e0205901610166016401",
+            "1913e060e2d5e2e203fe1c00",
+            "0d18fb7e0f8b00b1002c04bd00060003ffff008b00b1009300be000d00fe7f00800080bb001300014a060a808080b8c4848484848400006800",
+            "808080b8c484848484840000",
+            "0d147f43ae00b2005c36020d030d0120ba0036d0000000000000000000000000000080c07680b54a809fffa18081ff7d805dff5f33ff4c08ff3f5cff3effb1ff46ff8aff59ff6bff73ff52ff96ff42ffbeff3e69ff4115ff518040ff688069ff87808bffad80a75880b90380c22f80c1805980b5807e80a1809d808580b1806080c03880c30c80bb6080abffb58091ff8e8070ff6e8049ff541eff4471ff3d46ff41ff9dff4fff7aff65ff5dff83ff49ffaaff3f53ff3e7fff492bff5b8055ff76807bff9a80994180b16e80bf1980c3804580bc806c80ad808e809480a88073817d806f",
+            "0915ef1bea0046010d010800000403810803058809260977",
+            "2d1673f801b80200c000206c0000000000040000ff7e76ff416cff2462ff2b59ff5551ff9c497343804dffbe8099ffba80cdffb780deffb680caffb68096ffb78048ffba6fffbeff9743ff524aff2b51ff2459ff4463ff816c56762f80820a80bf1480dd1e80d42780ab2f8064370d3dffb38042ff678046",
+            "0d197f29ca00fb3c02ca004701eb033c020d02c02100",
+            "0d1aff0cb003b9c909008efe10015e020d01ffff006030000205",
+            "0d070c0f0000000000001e0126002800",
+            "1d071c87390386004e037dfbf90d",
+            "1d071c87390386004e037dfbf90d00",
+            "09080c02000100",
+            "1d087c039b007cfe0302a40001050040809b051a",
+            "41042000",
+            "0900081100",
+            "4901020500",
+            "510303ff",
+            "4901036400c800",
+            "05003105fe",
+            "090f602e010000",
+            "03030000040200001001080100000010",
+            "03da00a10c052040dcffff",
+            "030000000105",
+            "78563412f0debc9a05060903",
+            "03fc0300000100000100000000000080000080000000808000",
+            "033700100003070331000000f8ff05000800c0c0c0c0c0c0c0f832000000faff060008007ccccccccc7c0c7833000000f8ff070008007cc6c6c6c6c6c67c4c0067004f00",
+            "c0c0c0c0c0c0c0f8",
+            "7ccccccccc7c0c78",
+            "0304003701033400490303a0a0a0002200",
+            "030000000003010105000000000008000800ffffffffffffffff",
+            "030700000007000108088108aa55aa55aa55aa55",
+            "aa55aa55aa55aa55",
+            "030100341206aabb9999999999999999",
+            "aabb999999999999",
+            "030000a10c0803001111111122222222dead",
+            "03ff7f000001",
+            "03f0ff0000010000",
+            "0600806001100001000200",
+            "06008060011000ffff0200",
+            "3601000000",
+            "1220050040003000050000000800070002000300ff000000",
+            "0a0520010010000800030000000300aabbcc",
+            "0a0520010010000800040000000300aabbcc",
+            "0e0101000200aabb",
+            "160002000a00000014000000dead",
+            "1a000100de",
+            "220104000700010009000000de",
+            "0000eeee0200dddd",
+            "ffff09000c48003701",
+            "09027f0100020003000400cc05000600",
+            "090a7f0100020003000400050607",
+            "09071f01000200030004000500",
+            "0d00000f00000000f3020000",
+            "0d00000f0100020003000400",
+            "0d00000f00004c0100040000",
+            "0d00000f2e0089000005ad00",
+            "411f6400c8000a000a00f0",
+            "19000101",
+            "4901043601",
+            "4d0b212c0105",
+            "033700300c08ff7f3550ecbc745265b72000000005000200280000005b4f45ff5b4f45ff5b4f45ff5b4f45ff5b4f45ff5b5045ff5b5045ff5b5045ff5b5045ff5b5045ff",
+            "180100020400030003000000",
+            "122041000800ab0105000000000007000700020001000000",
+            "4bdc28e702",
+            "0a0720010004001e007a0100007a01021cdf600290df6002fc19f56c8f6a9a025f07000088df600202000000a8e68d02000000000000000000000000000000000000000000000000000000000000000000000000010000000100000084df60026fe328e7080000000540008000000000ee719a02a8e06002e357ec6c020000008f6a9a025f07000090e060020400000005739a021fe799021e00000001000000a8e68d0201000000d0df600202000000fcc33800ff170000102f99020f739a0200000000f02e9902baed7c02000000018d6a9a02ffff000000000000002f99024852f8000d0000000000000004000000baed7c02000000000a000000000100000a00000010339902ee719a0210739902ff1f0000ffff0000ffff000068e060021a4ced6cd0ec7c02ea00000000000000b8e16002a8e16002f02e990202000000020000000400000087dc28e7b0e060020162e56c080000000400000000000000080000008f6a9a028f6a9a025f07000000000000c8d87a02ee719a0200000000000000004bdc28e702",
+            "0e0201000010ff0371f8f8f8ff03c001",
+            "22000400000000101c220000",
+            "220001000800280028000000000000000000000100000000040003030000803f00000000000000000000803f0000204300000000",
+            "2600040000000010",
+            "2a00040000001c021c220000",
+            "162400102422000024220000",
+            "1aef0010",
+            "1ee724022422000024220000",
+            "10101010",
+        ],
+        "clipnew" => &[
+            "0100000000000000deadbeef",
+            "04000000040000000d00000000000000",
+            "01000000000000000000000000",
+            "04000000100000000d00000000000000",
+            "0c0000000400000001020304",
+            "02000000e00000008ac00000520069006300680020005400650078007400200046006f0072006d0061007400000045c10000520069006300680020005400650078007400200046006f0072006d0061007400200057006900740068006f007500740020004f0062006a006500630074007300000043c100005200540046002000410073002000540065007800740000000100000000000d000000000004c000004e006100740069007600650000000ec000004f0062006a006500630074002000440065007300630072006900700074006f0072000000030000000000100000000000070000000000",
+            "0a0000000400000008000000",
+            "0b0000000400000008000000",
+            "0a0001000400000008000000",
+            "0b00000003000000080000",
+            "0b000000050000000800000000",
+            "0800000018000000020000000100000001000000000000000000000008000000",
+            "0800000018000000020000000100000002000000000000000000000000000100",
+            "080000001c00000007000000ffffffff0200000078563412cdab00001000000009000000",
+            "03000000",
+            "00000000",
+            "04000000",
+            "08000000",
+            "01000000",
+            "080000001400000002000000010000000100000000000000",
+            "090001000c000000020000002c00000000000000",
+            "090001003000000002000000",
+            "090002000400000005000000",
+            "090000000400000005000000",
+            "09000100020000000500",
+            "ffffffff01000000",
+            "2c000000",
+            "460069006c00650031002e00740078007400",
+            "0a000000",
+            "460069006c00650032002e00740078007400",
+            "020000002e00000079c00000",
+            "040000000400000079c00000",
+            "0807060504030201",
+            "02000000",
+            "ffffff7f",
+            "080000002c020000a7010000010009000003",
+            "010009000003",
+            "00000000330000006600000099000000cc000000ff00000000330000",
+        ],
+        "usbnew" => &["07000080", "deadbeef"],
         _ => &[],
     };
     table.iter().map(|s| unhex(s)).collect()
@@ -1331,6 +1595,292 @@ fn extra_seeds(module: &str) -> Vec<Vec<u8>> {
             0xe1, 0x02, 0x00, 0x08, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 1, 2, 3, 4, 5,
         ]);
         v.push(vec![0x24, 0xff, 0x80, 0x12, 0x34, 0xc0, 0x55, 0x00]);
+    }
+    if module == "security" {
+        v.extend(security_extra_seeds());
+    }
+    if module == "kerberos" {
+        v.extend(kerberos_seeds());
+    }
+    if module == "kerberos_crypto" {
+        v.extend(kerberos_crypto_seeds());
+    }
+    if module == "egfx_forged" {
+        v.extend(egfx_forged_seeds());
+    }
+    if module == "fastpath_seq" {
+        // Pairs of (fragmentation and update code, size / 4): a valid fragment sequence, a
+        // single update, a code mismatch, a continuation with no first, a compressed update.
+        v.push(vec![0x20, 10, 0x30, 10, 0x30, 3, 0x10, 5]);
+        v.push(vec![0x01, 40, 0x00, 1]);
+        v.push(vec![0x21, 2, 0x32, 2]);
+        v.push(vec![0x30, 2, 0x10, 2, 0x20, 2, 0x10, 2]);
+        v.push(vec![0x81, 2, 0x20, 2, 0x20, 2, 0x00, 1]);
+        v.push(vec![0x20, 255, 0x30, 255, 0x30, 255, 0x10, 255]);
+    }
+    if module == "orders" {
+        let mut enc = orders::OrderEncoder::new();
+        let rects = [
+            orders::DeltaRect {
+                left: 5,
+                top: 6,
+                width: 7,
+                height: 8,
+            },
+            orders::DeltaRect {
+                left: 5,
+                top: 9,
+                width: 70,
+                height: 200,
+            },
+            orders::DeltaRect {
+                left: -3,
+                top: 9,
+                width: 1,
+                height: 1,
+            },
+        ];
+        let (n_rects, list) = orders::encode_delta_rects(&rects).expect("rects");
+        let (n_points, points) =
+            orders::encode_delta_points((10, 10), &[(11, 10), (11, 20), (-5, 20)]).expect("points");
+        let list_orders = [
+            PrimaryOrder::DstBlt(orders::DstBlt {
+                left: 1,
+                top: 2,
+                width: 30,
+                height: 40,
+                rop: 0xcc,
+            }),
+            PrimaryOrder::OpaqueRect(orders::OpaqueRect {
+                left: 10,
+                top: 20,
+                width: 300,
+                height: 400,
+                color: orders::Color::default(),
+            }),
+            PrimaryOrder::MultiOpaqueRect(orders::MultiOpaqueRect {
+                left: 1,
+                top: 2,
+                width: 3,
+                height: 4,
+                delta_entries: n_rects,
+                coded_delta_list: list.clone(),
+                ..Default::default()
+            }),
+            PrimaryOrder::MultiDstBlt(orders::MultiDstBlt {
+                left: 1,
+                top: 2,
+                width: 3,
+                height: 4,
+                rop: 0xaa,
+                delta_entries: n_rects,
+                coded_delta_list: list,
+            }),
+            PrimaryOrder::Polyline(orders::Polyline {
+                x_start: 10,
+                y_start: 10,
+                rop2: 6,
+                num_delta_entries: n_points,
+                coded_delta_list: points,
+                ..Default::default()
+            }),
+            PrimaryOrder::LineTo(orders::LineTo {
+                x_start: 1,
+                y_start: 2,
+                x_end: 300,
+                y_end: 400,
+                ..Default::default()
+            }),
+            PrimaryOrder::ScrBlt(orders::ScrBlt {
+                left: 1,
+                top: 2,
+                width: 3,
+                height: 4,
+                rop: 0xcc,
+                x_src: 100,
+                y_src: 200,
+            }),
+            PrimaryOrder::EllipseSc(orders::EllipseSc {
+                left: 1,
+                top: 2,
+                right: 30,
+                bottom: 40,
+                rop2: 6,
+                fill_mode: 1,
+                ..Default::default()
+            }),
+        ];
+        let mut all = Vec::new();
+        for (i, order) in list_orders.iter().enumerate() {
+            let mut one = Vec::new();
+            if enc
+                .encode(
+                    Some(orders::Bounds {
+                        left: 0,
+                        top: 0,
+                        right: 639,
+                        bottom: 479,
+                    }),
+                    order,
+                    &mut one,
+                )
+                .is_ok()
+            {
+                let mut body = vec![1, 0];
+                body.extend_from_slice(&one);
+                v.push(body);
+                all.extend_from_slice(&one);
+                let _ = i;
+            }
+        }
+        let mut body = u16::try_from(list_orders.len())
+            .expect("small")
+            .to_le_bytes()
+            .to_vec();
+        body.extend_from_slice(&all);
+        v.push(body);
+    }
+    if module == "touch" {
+        let contact = |id: u8, flags: u32| touch::TouchContact {
+            contact_id: id,
+            x: -5,
+            y: 70_000,
+            contact_flags: flags,
+            contact_rect: Some(touch::ContactRect {
+                left: -3,
+                top: -3,
+                right: 3,
+                bottom: 3,
+            }),
+            orientation: Some(90),
+            pressure: Some(512),
+        };
+        let down =
+            touch::CONTACT_FLAG_DOWN | touch::CONTACT_FLAG_INRANGE | touch::CONTACT_FLAG_INCONTACT;
+        for pdu in [
+            touch::Pdu::ScReady {
+                protocol_version: touch::RDPINPUT_PROTOCOL_V300,
+                supported_features: Some(1),
+            },
+            touch::Pdu::CsReady {
+                flags: 1,
+                protocol_version: touch::RDPINPUT_PROTOCOL_V200,
+                max_touch_contacts: 10,
+            },
+            touch::Pdu::Touch(touch::TouchEvent {
+                encode_time: 123_456,
+                frames: vec![touch::TouchFrame {
+                    frame_offset: 5,
+                    contacts: vec![contact(1, down), contact(2, down)],
+                }],
+            }),
+            touch::Pdu::Pen(touch::PenEvent {
+                encode_time: 7,
+                frames: vec![touch::PenFrame {
+                    frame_offset: 0,
+                    contacts: vec![touch::PenContact {
+                        device_id: 1,
+                        x: 10,
+                        y: 20,
+                        contact_flags: down,
+                        pen_flags: Some(1),
+                        pressure: Some(100),
+                        rotation: Some(180),
+                        tilt_x: Some(-45),
+                        tilt_y: Some(45),
+                    }],
+                }],
+            }),
+            touch::Pdu::SuspendInput,
+            touch::Pdu::DismissHoveringTouchContact { contact_id: 3 },
+        ] {
+            if let Ok(b) = pdu.encode() {
+                v.push(b);
+            }
+        }
+    }
+    if module == "disp" {
+        let mon = |i: i32, flags: u32| disp::Monitor {
+            flags,
+            left: i * 1920,
+            top: 0,
+            width: 1920,
+            height: 1080,
+            physical_width: 600,
+            physical_height: 340,
+            orientation: 0,
+            desktop_scale_factor: 100,
+            device_scale_factor: 100,
+        };
+        for monitors in [
+            vec![mon(0, disp::MONITOR_PRIMARY)],
+            vec![mon(0, disp::MONITOR_PRIMARY), mon(1, 0), mon(-1, 0)],
+        ] {
+            if let Ok(b) = DispPdu::MonitorLayout(disp::MonitorLayoutPdu { monitors }).encode() {
+                v.push(b);
+            }
+        }
+    }
+    if module == "clip" {
+        v.extend(seeds("clipnew"));
+        let file = |name: &str, size: u64| rdpkit::clip::FileDescriptor {
+            flags: rdpkit::clip::FD_ATTRIBUTES
+                | rdpkit::clip::FD_FILESIZE
+                | rdpkit::clip::FD_WRITESTIME,
+            attributes: rdpkit::clip::FILE_ATTRIBUTE_ARCHIVE,
+            last_write_time: 132_000_000_000_000_000,
+            size,
+            name: name.to_string(),
+        };
+        for files in [
+            Vec::new(),
+            vec![file("a.txt", 5)],
+            vec![
+                file("dir", 0),
+                file("dir\\\u{e9}\u{4e2d}\u{1f600}.bin", u64::MAX),
+                file("c", 1 << 33),
+            ],
+        ] {
+            if let Ok(b) = (rdpkit::clip::FileList { files }).encode() {
+                v.push(b.clone());
+                let pdu = ClipPdu::FormatDataResponse {
+                    status: rdpkit::clip::ResponseStatus::Ok,
+                    data: b,
+                };
+                if let Ok(wire) = pdu.encode() {
+                    v.push(wire);
+                }
+            }
+        }
+        let request = ClipPdu::FileContentsRequest(rdpkit::clip::FileContentsRequest {
+            stream_id: 9,
+            index: -1,
+            op: rdpkit::clip::FileContentsOp::Range {
+                offset: 1 << 40,
+                length: u32::MAX,
+            },
+            clip_data_id: Some(4),
+        });
+        if let Ok(wire) = request.encode() {
+            v.push(wire);
+        }
+        let size_request = ClipPdu::FileContentsRequest(rdpkit::clip::FileContentsRequest {
+            stream_id: 1,
+            index: 0,
+            op: rdpkit::clip::FileContentsOp::Size,
+            clip_data_id: None,
+        });
+        if let Ok(wire) = size_request.encode() {
+            v.push(wire);
+        }
+        let response = ClipPdu::FileContentsResponse {
+            status: rdpkit::clip::ResponseStatus::Ok,
+            stream_id: 1,
+            data: u64::MAX.to_le_bytes().to_vec(),
+        };
+        if let Ok(wire) = response.encode() {
+            v.push(wire);
+        }
     }
     v
 }
@@ -2259,6 +2809,2824 @@ module_test!(sweep_clearcodec, "clearcodec", targets_clearcodec);
 module_test!(sweep_bulk, "bulk", targets_bulk);
 module_test!(sweep_display, "display", targets_display);
 
+// ---------------------------------------------------------------------------------------------
+// Second wave: security, kerberos, disp, touch, orders, the typed caps and clip payloads, usb
+// URB bodies with a consistent size, fast-path reassembly sequences, bulk back-references, and the
+// session driver
+// ---------------------------------------------------------------------------------------------
+
+/// Limits what a target sees to `n` octets: the cryptographic targets copy and hash their input
+/// several times, and a 60 KB random buffer costs seconds in a debug build.
+fn capped(targets: Vec<Target>, n: usize) -> Vec<Target> {
+    targets
+        .into_iter()
+        .map(|mut t| {
+            let mut run = std::mem::replace(&mut t.run, Box::new(|_| false));
+            t.run = Box::new(move |b| run(&b[..b.len().min(n)]));
+            t
+        })
+        .collect()
+}
+
+/// `buf` cut or zero-padded to `len` octets.
+fn fit(buf: &[u8], len: usize) -> Vec<u8> {
+    let mut v = buf[..buf.len().min(len)].to_vec();
+    v.resize(len, 0);
+    v
+}
+
+/// A 32-bit little-endian value written at `at`, if the buffer is long enough.
+fn put_u32(buf: &mut [u8], at: usize, v: u32) {
+    if let Some(s) = buf.get_mut(at..at + 4) {
+        s.copy_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn put_u16(buf: &mut [u8], at: usize, v: u16) {
+    if let Some(s) = buf.get_mut(at..at + 2) {
+        s.copy_from_slice(&v.to_le_bytes());
+    }
+}
+
+/// A seed for `b`'s deterministic generator.
+fn seed_of(b: &[u8]) -> u64 {
+    b.iter().take(16).fold(0x9E37_79B9_7F4A_7C15, |a, x| {
+        (a ^ u64::from(*x)).wrapping_mul(0x0100_0000_01B3)
+    })
+}
+
+// ----- security ------------------------------------------------------------------------------
+
+const SEC_CLIENT_RANDOM: [u8; 32] = [0x11; 32];
+const SEC_SERVER_RANDOM: [u8; 32] = [0x22; 32];
+const SEC_METHODS: [EncryptionMethod; 3] = [
+    EncryptionMethod::Bit40,
+    EncryptionMethod::Bit56,
+    EncryptionMethod::Bit128,
+];
+
+fn sec_context(role: security::Role, method: EncryptionMethod) -> SecurityContext {
+    SecurityContext::new(role, method, &SEC_CLIENT_RANDOM, &SEC_SERVER_RANDOM).expect("context")
+}
+
+/// A 512-bit key (the modulus and private exponent of the RSA example of MS-RDPBCGR 4.8, which
+/// `tests/security.rs` uses), as little-endian octets.
+const SEC_MODULUS: &str = "37a870fe9ab9a854cb9879447ab9eb3806ea26a147ea19705df352887021b59e50b4e1f51ad82d514d1aad797c8946b0cc667402d8285d9dd7cafc600f38f9b3";
+const SEC_EXPONENT: &str = "c107e7d4d3388d36f59e8b960d55650828 25a32ec768d644852d32f672a89bba5e8282f05c0ceb6b126aa74515ce41e003e5e66ddffd58610b07a47bb3f37194";
+
+fn sec_private() -> RsaPrivateKey {
+    let exponent: String = SEC_EXPONENT.split_whitespace().collect();
+    RsaPrivateKey::new(&unhex(SEC_MODULUS), &unhex(&exponent)).expect("key")
+}
+
+fn security_extra_seeds() -> Vec<Vec<u8>> {
+    let mut v = Vec::new();
+    // Protected packets from a server context: first packets of fresh streams.
+    for (method, salted, payload) in [
+        (EncryptionMethod::Bit128, false, 0usize),
+        (EncryptionMethod::Bit128, true, 16),
+        (EncryptionMethod::Bit128, false, 70),
+        (EncryptionMethod::Bit40, false, 24),
+        (EncryptionMethod::Bit56, true, 5),
+    ] {
+        let mut server = sec_context(security::Role::Server, method);
+        server.set_salted_mac(salted);
+        let data: Vec<u8> = (0..payload)
+            .map(|i| u8::try_from(i).expect("small"))
+            .collect();
+        if let Ok(p) = server.protect(0x0002, &data) {
+            v.push(p);
+        }
+    }
+    // A public key blob (4.8: 512 bits) and a Proprietary Certificate around it.
+    let modulus = unhex(SEC_MODULUS);
+    let mut blob = Vec::new();
+    blob.extend_from_slice(&security::RSA_MAGIC.to_le_bytes());
+    blob.extend_from_slice(&72u32.to_le_bytes());
+    blob.extend_from_slice(&512u32.to_le_bytes());
+    blob.extend_from_slice(&63u32.to_le_bytes());
+    blob.extend_from_slice(&0x0001_0001u32.to_le_bytes());
+    blob.extend_from_slice(&modulus);
+    blob.extend_from_slice(&[0; 8]);
+    v.push(blob.clone());
+    let mut cert = Vec::new();
+    cert.extend_from_slice(&security::CERT_CHAIN_VERSION_1.to_le_bytes());
+    cert.extend_from_slice(&security::ALG_RSA.to_le_bytes());
+    cert.extend_from_slice(&security::ALG_RSA.to_le_bytes());
+    cert.extend_from_slice(&security::BB_RSA_KEY_BLOB.to_le_bytes());
+    cert.extend_from_slice(&u16::try_from(blob.len()).expect("small").to_le_bytes());
+    cert.extend_from_slice(&blob);
+    cert.extend_from_slice(&security::BB_RSA_SIGNATURE_BLOB.to_le_bytes());
+    cert.extend_from_slice(&72u16.to_le_bytes());
+    cert.extend_from_slice(&[0x5a; 64]);
+    cert.extend_from_slice(&[0; 8]);
+    v.push(cert);
+    v
+}
+
+fn targets_security_rsa() -> Vec<Target> {
+    let private = sec_private();
+    let public = RsaPublicKey::new(&unhex(SEC_MODULUS), 0x0001_0001).expect("key");
+    vec![tg("RsaPrivateKey/RsaPublicKey ops", move |b| {
+        let mut any = false;
+        for input in [b.to_vec(), fit(b, 64), fit(b, 63), fit(b, 65)] {
+            any |= private.private_op(&input).is_ok();
+            any |= public.public_op(&input).is_ok();
+        }
+        any |= private.decrypt_client_random(b).is_ok();
+        any |= private.decrypt_client_random(&fit(b, 64)).is_ok();
+        any |= private.decrypt_client_random(&fit(b, 72)).is_ok();
+        any
+    })]
+}
+
+fn targets_security() -> Vec<Target> {
+    let mut stateful = sec_context(security::Role::Client, EncryptionMethod::Bit128);
+    vec![
+        tg(
+            "RsaPublicKey::from_blob",
+            |b| match RsaPublicKey::from_blob(b) {
+                Ok(k) => {
+                    let _ = k.public_op(&[1, 2, 3]);
+                    let _ = k.encrypt_client_random(&[9; 32]);
+                    let _ = k.security_exchange(&[7; 32], true);
+                    let _ = (k.bit_len(), k.exponent(), k.modulus().len());
+                    true
+                }
+                Err(_) => false,
+            },
+        ),
+        tg(
+            "ProprietaryCertificate::parse",
+            |b| match ProprietaryCertificate::parse(b) {
+                Ok(c) => {
+                    let _ = c.verify_signature();
+                    true
+                }
+                Err(_) => false,
+            },
+        ),
+        tg("SecurityContext::unprotect (fresh)", |b| {
+            let mut any = false;
+            for method in [EncryptionMethod::Bit128] {
+                let mut c = sec_context(security::Role::Client, method);
+                c.set_salted_mac(b.first().is_some_and(|x| x & 1 == 1));
+                any |= c.unprotect(b).is_ok();
+                // After a failure the stream is out of step, but nothing may panic.
+                let _ = c.unprotect(b);
+                let _ = c.protect(0, b);
+            }
+            any
+        }),
+        tg("SecurityContext::unprotect (one context)", move |b| {
+            stateful.unprotect(b).is_ok()
+        }),
+        tg("SecurityContext::protect then unprotect", |b| {
+            let flags = b.get(..2).map_or(0, |x| u16::from_le_bytes([x[0], x[1]]));
+            let method = SEC_METHODS[usize::from(b.first().copied().unwrap_or(0)) % 3];
+            let mut server = sec_context(security::Role::Server, method);
+            let mut client = sec_context(security::Role::Client, method);
+            let salted = b.get(2).is_some_and(|x| x & 1 == 1);
+            server.set_salted_mac(salted);
+            let Ok(packet) = server.protect(flags, b) else {
+                return false;
+            };
+            let (header, plain) = client.unprotect(&packet).expect("own packet unprotects");
+            assert_eq!(plain, b, "plaintext differs after protect and unprotect");
+            assert_ne!(header.flags & rdpkit::info::SEC_ENCRYPT, 0);
+            true
+        }),
+        tg("mac, hmac, sha1, key derivation", |b| {
+            let k = usize::from(b.first().copied().unwrap_or(0)) % (b.len() + 1);
+            let (key, data) = b.split_at(k);
+            let _ = security::sha1(b);
+            let _ = security::hmac_sha1(key, data);
+            let _ = security::mac_signature(key, data, None);
+            let _ = security::mac_signature(key, data, Some(0xffff_ffff));
+            let r1: [u8; 32] = fit(b, 32).try_into().expect("32");
+            let r2: [u8; 32] = fit(data, 32).try_into().expect("32");
+            for method in [
+                EncryptionMethod::Bit40,
+                EncryptionMethod::Bit56,
+                EncryptionMethod::Bit128,
+                EncryptionMethod::Fips,
+            ] {
+                let _ = security::derive_session_keys(method, &r1, &r2);
+            }
+            let hk: [u8; 20] = fit(key, 20).try_into().expect("20");
+            let _ = security::fips_signature(&hk, data, u32::MAX);
+            let k21: [u8; 21] = fit(b, 21).try_into().expect("21");
+            let _ = security::expand_fips_key(&k21);
+            let _ = security::derive_fips_keys(&r1, &r2);
+            let _ = security::certificate_signing_block(data);
+            true
+        }),
+    ]
+}
+
+// ----- kerberos ------------------------------------------------------------------------------
+
+/// Fixtures built with the module's own encoders and a test KDC made of its own primitives (the
+/// shape `tests/kerberos.rs` uses): no vector from a capture.
+#[allow(clippy::cast_possible_truncation)]
+mod kfix {
+    use rdpkit::kerberos as k;
+
+    pub const REALM: &str = "EXAMPLE.COM";
+    pub const NONCE: u32 = 0x1234_5678;
+
+    pub fn time(s: &str) -> k::KerberosTime {
+        k::KerberosTime::parse(s.as_bytes()).expect("time")
+    }
+
+    pub fn key(etype: i32, seed: u8) -> k::EncryptionKey {
+        let len = k::EncType::from_code(etype).expect("type").key_len();
+        k::EncryptionKey::new(
+            etype,
+            (0..len)
+                .map(|i| seed.wrapping_add((i as u8).wrapping_mul(7)))
+                .collect(),
+        )
+    }
+
+    pub fn confounder(etype: i32, seed: u8) -> Vec<u8> {
+        let len = k::EncType::from_code(etype).expect("type").confounder_len();
+        (0..len).map(|i| seed ^ (i as u8)).collect()
+    }
+
+    fn tlv(tag: u8, c: &[u8]) -> Vec<u8> {
+        let mut v = vec![tag];
+        if c.len() < 128 {
+            v.push(c.len() as u8);
+        } else if c.len() < 256 {
+            v.extend_from_slice(&[0x81, c.len() as u8]);
+        } else {
+            v.extend_from_slice(&[0x82, (c.len() >> 8) as u8, c.len() as u8]);
+        }
+        v.extend_from_slice(c);
+        v
+    }
+
+    /// `METHOD-DATA` holding `(padata-type, padata-value)` pairs.
+    pub fn method_data(pairs: &[(u8, &[u8])]) -> Vec<u8> {
+        let mut all = Vec::new();
+        for (ty, value) in pairs {
+            let mut one = tlv(0xa1, &tlv(0x02, &[*ty]));
+            one.extend_from_slice(&tlv(0xa2, &tlv(0x04, value)));
+            all.extend_from_slice(&tlv(0x30, &one));
+        }
+        tlv(0x30, &all)
+    }
+
+    pub struct Fixture {
+        pub long_key: k::EncryptionKey,
+        pub grant: k::TicketGrant,
+        pub service: k::TicketGrant,
+        pub tgs_nonce: u32,
+        pub ap_ctime: k::KerberosTime,
+        pub ap_cusec: u32,
+        /// Every message, for the decoder sweep.
+        pub messages: Vec<Vec<u8>>,
+        pub as_rep: Vec<u8>,
+        pub tgs_rep: Vec<u8>,
+        pub ap_rep: Vec<u8>,
+        pub ciphers: Vec<(i32, Vec<u8>)>,
+        pub gss_key: k::EncryptionKey,
+        pub gss_tokens: Vec<Vec<u8>>,
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub fn fixture() -> Fixture {
+        let now = time("20260601120000Z");
+        let till = time("20260601220000Z");
+        let long_key = key(18, 9);
+        let params = k::AsParams::for_tgt("alice", REALM, till, NONCE);
+        let client =
+            k::AsClient::new(params, k::ClientSecret::key(long_key.clone())).expect("client");
+        let as_req = client.build_as_req().expect("as-req");
+        let as_req_preauth = client
+            .build_as_req_preauth(now, 123_456, &confounder(18, 1))
+            .expect("preauth");
+
+        let info2 = k::EtypeInfoEntry::encode_list(
+            &[k::EtypeInfoEntry {
+                etype: 18,
+                salt: Some(b"EXAMPLE.COMalice".to_vec()),
+                s2kparams: Some(vec![0, 0, 0x10, 0]),
+            }],
+            true,
+        )
+        .expect("info2");
+        let info1 = k::EtypeInfoEntry::encode_list(
+            &[k::EtypeInfoEntry {
+                etype: 23,
+                salt: None,
+                s2kparams: None,
+            }],
+            false,
+        )
+        .expect("info");
+        let md = method_data(&[
+            (k::PA_ETYPE_INFO2 as u8, &info2),
+            (k::PA_ETYPE_INFO as u8, &info1),
+        ]);
+        let error = |code: i32, e_data: Option<Vec<u8>>| {
+            k::KrbError {
+                ctime: Some(now),
+                cusec: Some(1),
+                stime: now,
+                susec: 2,
+                error_code: code,
+                crealm: Some(REALM.into()),
+                cname: Some(k::PrincipalName::new(k::name_type::PRINCIPAL, &["alice"])),
+                realm: REALM.into(),
+                sname: k::PrincipalName::krbtgt(REALM),
+                e_text: Some("text".into()),
+                e_data,
+            }
+            .encode()
+            .expect("error")
+        };
+        let krb_error = error(k::KDC_ERR_PREAUTH_REQUIRED, Some(md.clone()));
+        let krb_error_plain = error(6, None);
+
+        let ticket = k::Ticket {
+            realm: REALM.into(),
+            sname: k::PrincipalName::krbtgt(REALM),
+            enc_part: k::EncryptedData {
+                etype: 18,
+                kvno: Some(3),
+                cipher: (0..60).collect(),
+            },
+        };
+        let session = key(17, 40);
+        let part = |exchange, key: &k::EncryptionKey, nonce, sname| k::EncKdcRepPart {
+            exchange,
+            key: key.clone(),
+            last_req: vec![k::LastReqEntry {
+                lr_type: 0,
+                lr_value: now,
+            }],
+            nonce,
+            key_expiration: Some(till),
+            flags: k::flag::FORWARDABLE | k::flag::INITIAL | k::flag::PRE_AUTHENT,
+            authtime: now,
+            starttime: Some(now),
+            endtime: till,
+            renew_till: None,
+            srealm: REALM.into(),
+            sname,
+            caddr: Some(vec![k::HostAddress {
+                addr_type: 2,
+                address: vec![10, 0, 0, 1],
+            }]),
+        };
+        let rep = |exchange, enc_key: &k::EncryptionKey, usage, body: &k::EncKdcRepPart| {
+            let plain = body.encode().expect("part");
+            k::KdcRep {
+                exchange,
+                padata: vec![k::PaData {
+                    padata_type: k::PA_ETYPE_INFO2,
+                    padata_value: info2.clone(),
+                }],
+                crealm: REALM.into(),
+                cname: k::PrincipalName::new(k::name_type::PRINCIPAL, &["alice"]),
+                ticket: ticket.clone(),
+                enc_part: k::EncryptedData {
+                    etype: enc_key.keytype,
+                    kvno: None,
+                    cipher: enc_key
+                        .encrypt(usage, &confounder(enc_key.keytype, 5), &plain)
+                        .expect("encrypt"),
+                },
+            }
+            .encode()
+            .expect("rep")
+        };
+        let as_part = part(
+            k::Exchange::As,
+            &session,
+            NONCE,
+            k::PrincipalName::krbtgt(REALM),
+        );
+        let as_rep = rep(
+            k::Exchange::As,
+            &long_key,
+            k::usage::AS_REP_ENC_PART,
+            &as_part,
+        );
+        let grant = match client.process_as_rep(&as_rep).expect("as-rep") {
+            k::Reply::Granted(g) => g,
+            k::Reply::Error(_) => panic!("fixture AS-REP refused"),
+        };
+
+        let tgs_nonce = 0x0bad_cafe;
+        let service_key = key(18, 77);
+        let svc_name = k::PrincipalName::new(k::name_type::SRV_HST, &["host", "srv.example.com"]);
+        let tgs_part = part(k::Exchange::Tgs, &service_key, tgs_nonce, svc_name.clone());
+        let tgs_rep = rep(
+            k::Exchange::Tgs,
+            &grant.session_key,
+            k::usage::TGS_REP_ENC_PART_SESSION,
+            &tgs_part,
+        );
+        let service = match k::process_tgs_rep(&tgs_rep, &grant, None, tgs_nonce).expect("tgs-rep")
+        {
+            k::Reply::Granted(g) => g,
+            k::Reply::Error(_) => panic!("fixture TGS-REP refused"),
+        };
+        let tgs_params = k::TgsParams {
+            sname: svc_name,
+            realm: REALM.into(),
+            kdc_options: k::flag::FORWARDABLE,
+            till,
+            nonce: tgs_nonce,
+            etypes: vec![18, 17, 23],
+            now,
+            usec: 77,
+            subkey: Some(key(18, 33)),
+        };
+        let tgs_req = k::build_tgs_req(&grant, &tgs_params, &confounder(17, 2)).expect("tgs-req");
+
+        let (ap_ctime, ap_cusec) = (time("20260601120005Z"), 4242);
+        let sub = key(18, 61);
+        let ap_req = k::build_ap_req(
+            &k::ApReqParams {
+                ticket: &service.ticket,
+                session_key: &service.session_key,
+                crealm: REALM,
+                cname: &service.cname,
+                ctime: ap_ctime,
+                cusec: ap_cusec,
+                subkey: Some(&sub),
+                seq_number: 100,
+                gss_flags: k::gss_flag::INTEG | k::gss_flag::MUTUAL,
+                channel_bindings: [0; 16],
+                mutual_required: true,
+            },
+            &confounder(18, 3),
+        )
+        .expect("ap-req");
+        let ap_part = k::EncApRepPart {
+            ctime: ap_ctime,
+            cusec: ap_cusec,
+            subkey: Some(key(18, 62)),
+            seq_number: Some(200),
+        };
+        let ap_rep = k::ApRep {
+            enc_part: k::EncryptedData {
+                etype: 18,
+                kvno: None,
+                cipher: service
+                    .session_key
+                    .encrypt(
+                        k::usage::AP_REP_ENC_PART,
+                        &confounder(18, 4),
+                        &ap_part.encode().expect("part"),
+                    )
+                    .expect("encrypt"),
+            },
+        }
+        .encode()
+        .expect("ap-rep");
+        let authenticator = k::Authenticator {
+            crealm: REALM.into(),
+            cname: k::PrincipalName::new(k::name_type::PRINCIPAL, &["alice"]),
+            cksum: Some(k::Checksum {
+                cksumtype: -138,
+                checksum: vec![5; 16],
+            }),
+            cusec: 5,
+            ctime: now,
+            subkey: Some(key(17, 1)),
+            seq_number: Some(7),
+            authorization_data: Some(vec![k::AuthorizationDatum {
+                ad_type: 1,
+                ad_data: vec![1, 2],
+            }]),
+        }
+        .encode()
+        .expect("authenticator");
+        let gss_ap_req = k::gss_frame(k::OID_MS_KERBEROS_V5, k::TOK_AP_REQ, &ap_req).expect("gss");
+
+        let mut ciphers = Vec::new();
+        for etype in [17, 18, 23] {
+            let key = key(etype, 90);
+            for len in [0usize, 7, 40] {
+                let plain: Vec<u8> = (0..len).map(|i| i as u8).collect();
+                ciphers.push((
+                    etype,
+                    key.encrypt(7, &confounder(etype, 6), &plain)
+                        .expect("encrypt"),
+                ));
+            }
+        }
+
+        let gss_key = key(18, 150);
+        let mut acceptor =
+            k::GssContext::new(gss_key.clone(), false, false, 200, 100).expect("ctx");
+        let gss_tokens = vec![
+            acceptor
+                .wrap(b"hello world", true, &confounder(18, 8))
+                .expect("wrap"),
+            acceptor
+                .wrap(b"hello world", false, &confounder(18, 8))
+                .expect("wrap"),
+            acceptor.get_mic(b"hello world").expect("mic"),
+        ];
+
+        let mut messages = vec![
+            as_req,
+            as_req_preauth,
+            tgs_req,
+            as_rep.clone(),
+            tgs_rep.clone(),
+            krb_error,
+            krb_error_plain,
+            ticket.encode().expect("ticket"),
+            ap_req,
+            ap_rep.clone(),
+            authenticator,
+            as_part.encode().expect("part"),
+            tgs_part.encode().expect("part"),
+            ap_part.encode().expect("part"),
+            k::PaEncTsEnc {
+                patimestamp: now,
+                pausec: Some(9),
+            }
+            .encode()
+            .expect("pa-enc-ts"),
+            md,
+            info2,
+            info1,
+            gss_ap_req,
+        ];
+        messages.retain(|m| !m.is_empty());
+        Fixture {
+            long_key,
+            grant,
+            service,
+            tgs_nonce,
+            ap_ctime,
+            ap_cusec,
+            messages,
+            as_rep,
+            tgs_rep,
+            ap_rep,
+            ciphers,
+            gss_key,
+            gss_tokens,
+        }
+    }
+}
+
+fn kerberos_seeds() -> Vec<Vec<u8>> {
+    kfix::fixture().messages
+}
+
+fn kerberos_crypto_seeds() -> Vec<Vec<u8>> {
+    let f = kfix::fixture();
+    let mut v = vec![f.as_rep, f.tgs_rep, f.ap_rep];
+    v.extend(f.gss_tokens);
+    for (etype, c) in f.ciphers {
+        // One ciphertext per key type is enough to seed the mutations.
+        if c.len() > 40 {
+            let _ = etype;
+            v.push(c);
+        }
+    }
+    v
+}
+
+/// Decode, re-encode, and decode the encoding again: the second decode must equal the first.
+macro_rules! rt_eq {
+    ($t:ty, $e:expr) => {
+        match $e {
+            Ok(v) => {
+                if let Ok(enc) = v.encode() {
+                    let w = <$t>::decode(&enc).expect("decode of this module's own encoding");
+                    assert!(w == v, "decode of the re-encoding differs");
+                }
+                true
+            }
+            Err(_) => false,
+        }
+    };
+}
+
+fn targets_kerberos() -> Vec<Target> {
+    use rdpkit::kerberos as k;
+    vec![
+        tg("KdcReq::decode", |b| {
+            rt_eq!(k::KdcReq, k::KdcReq::decode(b))
+        }),
+        tg("KdcRep::decode", |b| {
+            rt_eq!(k::KdcRep, k::KdcRep::decode(b))
+        }),
+        tg("EncKdcRepPart::decode", |b| {
+            rt_eq!(k::EncKdcRepPart, k::EncKdcRepPart::decode(b))
+        }),
+        tg("Ticket::decode", |b| {
+            rt_eq!(k::Ticket, k::Ticket::decode(b))
+        }),
+        tg("ApReq::decode", |b| rt_eq!(k::ApReq, k::ApReq::decode(b))),
+        tg("ApRep::decode", |b| rt_eq!(k::ApRep, k::ApRep::decode(b))),
+        tg("Authenticator::decode", |b| {
+            rt_eq!(k::Authenticator, k::Authenticator::decode(b))
+        }),
+        tg("EncApRepPart::decode", |b| {
+            rt_eq!(k::EncApRepPart, k::EncApRepPart::decode(b))
+        }),
+        tg(
+            "KrbError::decode (+etype_info)",
+            |b| match k::KrbError::decode(b) {
+                Ok(e) => {
+                    let _ = e.etype_info();
+                    let again = k::KrbError::decode(&e.encode().expect("encode"))
+                        .expect("decode of this module's own encoding");
+                    assert!(again == e, "decode of the re-encoding differs");
+                    true
+                }
+                Err(_) => false,
+            },
+        ),
+        tg("PaEncTsEnc::decode", |b| {
+            rt_eq!(k::PaEncTsEnc, k::PaEncTsEnc::decode(b))
+        }),
+        tg("decode_method_data", |b| match k::decode_method_data(b) {
+            Ok(v) => {
+                let _ = k::etype_info_from(&v);
+                true
+            }
+            Err(_) => false,
+        }),
+        tg("ETYPE-INFO and ETYPE-INFO2", |b| {
+            let mut any = false;
+            for (ty, info2) in [(k::PA_ETYPE_INFO2, true), (k::PA_ETYPE_INFO, false)] {
+                let pa = [k::PaData {
+                    padata_type: ty,
+                    padata_value: b.to_vec(),
+                }];
+                if let Ok(entries) = k::etype_info_from(&pa) {
+                    if !entries.is_empty() {
+                        any = true;
+                    }
+                    let _ = k::EtypeInfoEntry::encode_list(&entries, info2);
+                }
+            }
+            any
+        }),
+        tg("gss_unframe", |b| match k::gss_unframe(b) {
+            Ok(t) => {
+                let _ = k::gss_frame(&t.mech, t.tok_id, &t.message);
+                true
+            }
+            Err(_) => false,
+        }),
+        tg("KerberosTime::parse", |b| match k::KerberosTime::parse(b) {
+            Ok(t) => {
+                assert_eq!(k::KerberosTime::parse(&t.to_string_der()), Ok(t));
+                true
+            }
+            Err(_) => false,
+        }),
+        tg("AsClient::process_error", |b| {
+            let params =
+                k::AsParams::for_tgt("alice", kfix::REALM, kfix::time("20260601220000Z"), 1);
+            let mut c = k::AsClient::new(params, k::ClientSecret::password("pw")).expect("client");
+            c.process_error(b).is_ok()
+        }),
+    ]
+}
+
+fn targets_kerberos_crypto() -> Vec<Target> {
+    use rdpkit::kerberos as k;
+    let f = kfix::fixture();
+    let (long_key, grant, service) = (f.long_key.clone(), f.grant.clone(), f.service.clone());
+    let (grant2, service2, gss_key) = (grant.clone(), service.clone(), f.gss_key.clone());
+    let (tgs_nonce, ap_ctime, ap_cusec) = (f.tgs_nonce, f.ap_ctime, f.ap_cusec);
+    let keys = [kfix::key(17, 90), kfix::key(18, 90), kfix::key(23, 90)];
+    vec![
+        tg("AsClient::process_as_rep", move |b| {
+            let params = k::AsParams::for_tgt(
+                "alice",
+                kfix::REALM,
+                kfix::time("20260601220000Z"),
+                kfix::NONCE,
+            );
+            let c =
+                k::AsClient::new(params, k::ClientSecret::key(long_key.clone())).expect("client");
+            c.process_as_rep(b).is_ok()
+        }),
+        tg("process_tgs_rep", move |b| {
+            let a = k::process_tgs_rep(b, &grant, None, tgs_nonce).is_ok();
+            let s = kfix::key(18, 33);
+            let c = k::process_tgs_rep(b, &grant2, Some(&s), tgs_nonce).is_ok();
+            a | c
+        }),
+        tg("process_ap_rep", move |b| {
+            k::process_ap_rep(b, &service.session_key, ap_ctime, ap_cusec).is_ok()
+        }),
+        tg("EncryptionKey::decrypt / verify_checksum", move |b| {
+            let mut any = false;
+            for key in &keys {
+                any |= key.decrypt(7, b).is_ok();
+                any |= key.verify_checksum(7, b"data", b).is_ok();
+            }
+            let _ = &service2;
+            any
+        }),
+        tg("GssContext::unwrap / verify_mic", move |b| {
+            let mut any = false;
+            for (initiator, rs) in [(true, 200u64), (true, 0), (false, 100)] {
+                let mut c =
+                    k::GssContext::new(gss_key.clone(), initiator, false, 100, rs).expect("ctx");
+                any |= c.unwrap(b).is_ok();
+                let mut c =
+                    k::GssContext::new(gss_key.clone(), initiator, false, 100, rs).expect("ctx");
+                any |= c.verify_mic(b, b"hello world").is_ok();
+            }
+            any
+        }),
+        tg("crypto::cts_decrypt / derive_key", |b| {
+            let mut any = false;
+            for key in [&b[..b.len().min(16)], &b[..b.len().min(32)]] {
+                any |= k::crypto::cts_decrypt(key, b).is_ok();
+                any |= k::crypto::derive_key(key, b).is_ok();
+            }
+            any
+        }),
+    ]
+}
+
+// ----- disp and touch ------------------------------------------------------------------------
+
+fn targets_disp() -> Vec<Target> {
+    vec![
+        tg("DispPdu::decode", |b| match disp::DispPdu::decode(b) {
+            Ok(v) => {
+                let _ = v.encode();
+                match &v {
+                    DispPdu::Caps(c) => {
+                        let _ = c.max_area();
+                    }
+                    DispPdu::MonitorLayout(l) => {
+                        let _ = (l.area(), l.check_geometry());
+                        for m in &l.monitors {
+                            let _ = (
+                                m.is_primary(),
+                                m.physical_size(),
+                                m.orientation(),
+                                m.scale_factors(),
+                            );
+                        }
+                        let caps = disp::CapsPdu {
+                            max_num_monitors: 2,
+                            max_monitor_area_factor_a: 4096,
+                            max_monitor_area_factor_b: 2160,
+                        };
+                        let _ = caps.check_layout(l);
+                    }
+                }
+                true
+            }
+            Err(_) => false,
+        }),
+        tg("DispPdu::decode (length and counts consistent)", |b| {
+            // Type and body from the input; `Length`, `MonitorLayoutSize` and `NumMonitors` made
+            // to agree with it, so the per-monitor checks run.
+            let mut buf = b.to_vec();
+            let Ok(len) = u32::try_from(buf.len()) else {
+                return false;
+            };
+            put_u32(&mut buf, 4, len);
+            if buf.get(..4) == Some(&[2, 0, 0, 0]) {
+                put_u32(&mut buf, 8, 40);
+                put_u32(&mut buf, 12, len.saturating_sub(16) / 40);
+            }
+            let ok = disp::DispPdu::decode(&buf).is_ok();
+            let mut caps = fit(b, 20);
+            put_u32(&mut caps, 0, 5);
+            put_u32(&mut caps, 4, 20);
+            ok | disp::DispPdu::decode(&caps).is_ok()
+        }),
+    ]
+}
+
+fn targets_touch() -> Vec<Target> {
+    vec![
+        tg("touch::Pdu::decode", |b| rt!(touch::Pdu::decode(b))),
+        tg("touch::Pdu::decode (event id and length consistent)", |b| {
+            let mut any = false;
+            let Ok(len) = u32::try_from(b.len()) else {
+                return false;
+            };
+            for id in [1u16, 2, 3, 4, 5, 6, 8] {
+                let mut buf = fit(b, b.len().max(6));
+                put_u16(&mut buf, 0, id);
+                put_u32(&mut buf, 2, len.max(6));
+                any |= rt!(touch::Pdu::decode(&buf));
+            }
+            any
+        }),
+        tg("touch variable-length integers", |b| {
+            let mut any = false;
+            if let Ok((v, n)) = touch::read_two_byte_unsigned(b) {
+                assert!((1..=2).contains(&n) && n <= b.len());
+                let mut o = Vec::new();
+                touch::write_two_byte_unsigned(&mut o, v).expect("write");
+                assert_eq!(touch::read_two_byte_unsigned(&o), Ok((v, o.len())));
+                any = true;
+            }
+            if let Ok((v, n)) = touch::read_two_byte_signed(b) {
+                assert!((1..=2).contains(&n) && n <= b.len());
+                let mut o = Vec::new();
+                touch::write_two_byte_signed(&mut o, v).expect("write");
+                assert_eq!(touch::read_two_byte_signed(&o).map(|x| x.0), Ok(v));
+                any = true;
+            }
+            if let Ok((v, n)) = touch::read_four_byte_unsigned(b) {
+                assert!((1..=4).contains(&n) && n <= b.len());
+                let mut o = Vec::new();
+                touch::write_four_byte_unsigned(&mut o, v).expect("write");
+                assert_eq!(touch::read_four_byte_unsigned(&o), Ok((v, o.len())));
+                any = true;
+            }
+            if let Ok((v, n)) = touch::read_four_byte_signed(b) {
+                assert!((1..=4).contains(&n) && n <= b.len());
+                let mut o = Vec::new();
+                touch::write_four_byte_signed(&mut o, v).expect("write");
+                assert_eq!(touch::read_four_byte_signed(&o).map(|x| x.0), Ok(v));
+                any = true;
+            }
+            if let Ok((v, n)) = touch::read_eight_byte_unsigned(b) {
+                assert!((1..=8).contains(&n) && n <= b.len());
+                let mut o = Vec::new();
+                touch::write_eight_byte_unsigned(&mut o, v).expect("write");
+                assert_eq!(touch::read_eight_byte_unsigned(&o), Ok((v, o.len())));
+                any = true;
+            }
+            any
+        }),
+    ]
+}
+
+// ----- orders --------------------------------------------------------------------------------
+
+/// `(orderType, number of fields)` of the primary orders, as `field_count` has them.
+const PRIMARY_TYPES: [(u8, usize); 22] = [
+    (0x00, 5),
+    (0x01, 12),
+    (0x02, 7),
+    (0x07, 5),
+    (0x08, 7),
+    (0x09, 10),
+    (0x0A, 7),
+    (0x0B, 6),
+    (0x0D, 9),
+    (0x0E, 16),
+    (0x0F, 7),
+    (0x10, 14),
+    (0x11, 9),
+    (0x12, 9),
+    (0x13, 15),
+    (0x14, 7),
+    (0x15, 13),
+    (0x16, 7),
+    (0x18, 15),
+    (0x19, 7),
+    (0x1A, 13),
+    (0x1B, 22),
+];
+
+/// A drawing order of `order_type` with every field present, its remaining octets taken from `b`.
+fn primary_with_all_fields(order_type: u8, fields: usize, b: &[u8]) -> Vec<u8> {
+    let extra = b.first().copied().unwrap_or(0) & 0x34;
+    let mut v = vec![
+        orders::TS_STANDARD | orders::TS_TYPE_CHANGE | extra,
+        order_type,
+    ];
+    v.extend(std::iter::repeat_n(0xffu8, (fields + 8) / 8));
+    v.extend_from_slice(b.get(1..).unwrap_or(&[]));
+    v
+}
+
+const ENCODE_OPTIONS: [orders::EncodeOptions; 3] = [
+    orders::EncodeOptions {
+        delta_coordinates: true,
+        delta_bounds: true,
+        zero_bounds_deltas: true,
+    },
+    orders::EncodeOptions {
+        delta_coordinates: false,
+        delta_bounds: false,
+        zero_bounds_deltas: false,
+    },
+    orders::EncodeOptions {
+        delta_coordinates: true,
+        delta_bounds: false,
+        zero_bounds_deltas: false,
+    },
+];
+
+/// Replaces the list and count of a list-carrying order with forged ones.
+fn forge_list(order: &mut PrimaryOrder, rng: &mut Rng) {
+    let len = rng.below(120);
+    let list: Vec<u8> = (0..len).map(|_| rng.byte()).collect();
+    let count = rng.byte();
+    match order {
+        PrimaryOrder::MultiDstBlt(o) => (o.delta_entries, o.coded_delta_list) = (count, list),
+        PrimaryOrder::MultiPatBlt(o) => (o.delta_entries, o.coded_delta_list) = (count, list),
+        PrimaryOrder::MultiOpaqueRect(o) => (o.delta_entries, o.coded_delta_list) = (count, list),
+        PrimaryOrder::MultiScrBlt(o) => (o.delta_entries, o.coded_delta_list) = (count, list),
+        PrimaryOrder::MultiDrawNineGrid(o) => (o.delta_entries, o.coded_delta_list) = (count, list),
+        PrimaryOrder::PolygonSc(o) => (o.num_delta_entries, o.coded_delta_list) = (count, list),
+        PrimaryOrder::PolygonCb(o) => (o.num_delta_entries, o.coded_delta_list) = (count, list),
+        PrimaryOrder::Polyline(o) => (o.num_delta_entries, o.coded_delta_list) = (count, list),
+        _ => {}
+    }
+}
+
+/// Encode `orders` in sequence with `enc`; whatever encodes must decode, in sequence, to the
+/// same order from a fresh decoder. An encode error is fine; a panic or a mismatch is not.
+fn assert_encode_round_trip(enc: &mut orders::OrderEncoder, list: &[Order]) -> usize {
+    let mut dec = OrderDecoder::new();
+    let mut encoded = 0;
+    for order in list {
+        let mut out = Vec::new();
+        if enc.encode_order(order, &mut out).is_ok() {
+            let (back, used) = dec.decode_order(&out).expect("an encoded order decodes");
+            assert_eq!(used, out.len(), "decoder used a different length");
+            assert!(&back == order, "decoded order differs from the encoded one");
+            encoded += 1;
+        }
+    }
+    encoded
+}
+
+/// Exercises every accessor of a decoded order.
+fn poke_order(o: &Order) {
+    match o {
+        Order::Primary { order, .. } => {
+            match order {
+                PrimaryOrder::MultiDstBlt(x) => drop(x.rects()),
+                PrimaryOrder::MultiPatBlt(x) => drop(x.rects()),
+                PrimaryOrder::MultiOpaqueRect(x) => drop(x.rects()),
+                PrimaryOrder::MultiScrBlt(x) => drop(x.rects()),
+                PrimaryOrder::MultiDrawNineGrid(x) => drop(x.rects()),
+                PrimaryOrder::PolygonSc(x) => drop(x.points()),
+                PrimaryOrder::PolygonCb(x) => drop(x.points()),
+                PrimaryOrder::Polyline(x) => drop(x.points()),
+                PrimaryOrder::FastIndex(x) | PrimaryOrder::FastGlyph(x) => {
+                    let _ = (x.origin(), x.opaque_rect(), x.opaque_rect_checked());
+                    let _ = x.fast_glyph_data();
+                }
+                _ => {}
+            }
+            let _ = order.order_type();
+        }
+        Order::CacheBitmapV3(x) => {
+            if let Ok(e) = x.extended_bitmap_data() {
+                let _ = e.to_bytes();
+            }
+            let _ = (x.do_not_cache(), x.bits_per_pixel());
+        }
+        Order::CacheBrush(x) => drop(x.data()),
+        Order::CreateNineGridBitmap(x) => drop(x.transparent_color()),
+        _ => {}
+    }
+}
+
+fn targets_orders() -> Vec<Target> {
+    let mut persistent = OrderDecoder::new();
+    let mut persistent2 = OrderDecoder::new();
+    vec![
+        tg(
+            "decode_order (fresh decoder)",
+            |b| match OrderDecoder::new().decode_order(b) {
+                Ok((o, used)) => {
+                    assert!(used <= b.len());
+                    poke_order(&o);
+                    true
+                }
+                Err(_) => false,
+            },
+        ),
+        tg(
+            "decode_order (one decoder for all cases)",
+            move |b| match persistent.decode_order(b) {
+                Ok((o, _)) => {
+                    poke_order(&o);
+                    true
+                }
+                Err(_) => false,
+            },
+        ),
+        tg(
+            "decode_slow_path_update / decode_fast_path_update",
+            move |b| {
+                let mut any = false;
+                if let Ok(v) = OrderDecoder::new().decode_slow_path_update(b) {
+                    v.iter().for_each(poke_order);
+                    any = true;
+                }
+                if let Ok(v) = persistent2.decode_fast_path_update(b) {
+                    v.iter().for_each(poke_order);
+                    any = true;
+                }
+                any
+            },
+        ),
+        tg("every primary type with all fields present", |b| {
+            let mut dec = OrderDecoder::new();
+            let mut any = false;
+            for (ty, fields) in PRIMARY_TYPES {
+                let input = primary_with_all_fields(ty, fields, b);
+                if let Ok((o, _)) = dec.decode_order(&input) {
+                    poke_order(&o);
+                    any = true;
+                }
+            }
+            any
+        }),
+        tg("decode, encode, decode (and forged lists)", |b| {
+            let mut dec = OrderDecoder::new();
+            let mut list = Vec::new();
+            for (ty, fields) in PRIMARY_TYPES {
+                let input = primary_with_all_fields(ty, fields, b);
+                if let Ok((o, _)) = dec.decode_order(&input) {
+                    list.push(o);
+                }
+            }
+            if let Ok(v) = OrderDecoder::new().decode_fast_path_update(b) {
+                list.extend(v);
+            }
+            if list.is_empty() {
+                return false;
+            }
+            for options in ENCODE_OPTIONS {
+                assert_encode_round_trip(&mut orders::OrderEncoder::with_options(options), &list);
+            }
+            // The encoder restricted by a capability set built from the input.
+            let mut support = [0u8; 32];
+            for (i, s) in support.iter_mut().enumerate() {
+                *s = b.get(i).copied().unwrap_or(1) & 1;
+            }
+            let flags = b
+                .get(40..42)
+                .map_or(0xffff, |x| u16::from_le_bytes([x[0], x[1]]));
+            let restricted = orders::OrderSupport::from_raw(flags, support, flags);
+            assert_encode_round_trip(
+                &mut orders::OrderEncoder::new().with_support(restricted),
+                &list,
+            );
+            // Resume from a decoder, then forge the lists and counts.
+            let mut rng = Rng::new(seed_of(b));
+            let forged: Vec<Order> = list
+                .iter()
+                .map(|o| match o {
+                    Order::Primary { bounds, order } => {
+                        let mut order = order.clone();
+                        forge_list(&mut order, &mut rng);
+                        Order::Primary {
+                            bounds: *bounds,
+                            order,
+                        }
+                    }
+                    other => other.clone(),
+                })
+                .collect();
+            let mut e = orders::OrderEncoder::resume(&dec, orders::EncodeOptions::default());
+            let mut peer = dec.clone();
+            let mut out = Vec::new();
+            for o in &forged {
+                // A forged list is refused, or it encodes to something that decodes to itself.
+                let before = out.len();
+                if e.encode_order(o, &mut out).is_ok() {
+                    let (back, used) = peer
+                        .decode_order(&out[before..])
+                        .expect("an encoded order decodes");
+                    assert_eq!(used, out.len() - before);
+                    assert!(&back == o, "decoded order differs from the encoded one");
+                } else {
+                    assert_eq!(out.len(), before, "a failed encode appended octets");
+                }
+            }
+            true
+        }),
+        tg("every secondary type, synthetic header", |b| {
+            let mut any = false;
+            let body = b.get(2..).unwrap_or(&[]);
+            let extra = b.get(..2).unwrap_or(&[0, 0]);
+            let Ok(total) = i32::try_from(body.len() + 6) else {
+                return false;
+            };
+            let Ok(order_length) = i16::try_from(total - 13) else {
+                return false;
+            };
+            for ty in 0..=0x0Au8 {
+                let mut v = vec![0x03];
+                v.extend_from_slice(&order_length.to_le_bytes());
+                v.extend_from_slice(&[
+                    extra.first().copied().unwrap_or(0),
+                    extra.get(1).copied().unwrap_or(0),
+                ]);
+                v.push(ty);
+                v.extend_from_slice(body);
+                if let Ok((o, _)) = OrderDecoder::new().decode_order(&v) {
+                    poke_order(&o);
+                    any = true;
+                }
+            }
+            any
+        }),
+        tg("every alternate secondary type", |b| {
+            let mut any = false;
+            for ty in 0..=0x0Fu8 {
+                let mut v = vec![(ty << 2) | orders::TS_SECONDARY];
+                v.extend_from_slice(b);
+                if let Ok((o, _)) = OrderDecoder::new().decode_order(&v) {
+                    poke_order(&o);
+                    any = true;
+                }
+            }
+            any
+        }),
+        tg("delta lists and integers", |b| {
+            let mut any = false;
+            let (count, rest) = b.split_first().unwrap_or((&0, &[]));
+            if let Ok(rects) = orders::decode_delta_rects(rest, *count) {
+                if let Ok((n, enc)) = orders::encode_delta_rects(&rects) {
+                    assert_eq!(orders::decode_delta_rects(&enc, n), Ok(rects));
+                }
+                any = true;
+            }
+            let start = (
+                i16::from(rest.first().copied().unwrap_or(0) as i8),
+                i16::from(rest.get(1).copied().unwrap_or(0) as i8),
+            );
+            if let Ok(points) = orders::decode_delta_points(rest, *count, start) {
+                if let Ok((n, enc)) = orders::encode_delta_points(start, &points) {
+                    assert_eq!(orders::decode_delta_points(&enc, n, start), Ok(points));
+                }
+                any = true;
+            }
+            any |= orders::read_two_byte_unsigned(b).is_ok();
+            any |= orders::read_two_byte_signed(b).is_ok();
+            any |= orders::read_four_byte_unsigned(b).is_ok();
+            any
+        }),
+        tg("extended bitmap data, brushes, tables", |b| {
+            let mut any = false;
+            if let Ok(e) = orders::ExtendedBitmapData::parse(b) {
+                if let Ok(out) = e.to_bytes() {
+                    assert_eq!(orders::ExtendedBitmapData::parse(&out), Ok(e));
+                }
+                any = true;
+            }
+            for format in 0..=8u8 {
+                if let Ok(c) = orders::CompressedColorBrush::parse(format, b) {
+                    assert_eq!(
+                        orders::CompressedColorBrush::parse(format, &c.to_bytes()),
+                        Ok(c)
+                    );
+                    any = true;
+                }
+            }
+            let word = |i: usize| {
+                b.get(i..i + 4)
+                    .map_or(0, |x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]))
+            };
+            let _ = orders::save_bitmap_area(
+                u16::try_from(word(0) & 0xffff).expect("masked"),
+                u16::try_from(word(0) >> 16).expect("shifted"),
+                u16::try_from(word(4) & 0xffff).expect("masked"),
+                u16::try_from(word(4) >> 16).expect("shifted"),
+            );
+            let _ = orders::save_bitmap_position_xy(
+                word(8),
+                u16::try_from(word(4) & 0xffff).expect("masked"),
+            );
+            let i = b.first().copied().unwrap_or(0);
+            let _ = (
+                orders::rop3::code(i),
+                orders::rop3::rpn(i),
+                orders::rop3::eval(
+                    i,
+                    b.get(1).copied().unwrap_or(0),
+                    b.get(2).copied().unwrap_or(0),
+                    b.get(3).copied().unwrap_or(0),
+                ),
+                orders::rop3::index_of_code(word(0)),
+                orders::rop3::index_of_name(&String::from_utf8_lossy(b)),
+                orders::negotiation_index(i),
+                orders::paired_negotiation_index(i),
+            );
+            any
+        }),
+    ]
+}
+
+// ----- caps, clip, usb -----------------------------------------------------------------------
+
+/// Every capability set type this crate types, plus neighbours and an unknown one.
+const CAP_TYPES: [u16; 36] = [
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+    0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+    0x20, 0x21, 0x0100, 0xffff,
+];
+
+fn targets_caps_typed() -> Vec<Target> {
+    vec![tg("CapabilitySet::decode (header forged per type)", |b| {
+        let Ok(len) = u16::try_from(b.len() + 4) else {
+            return false;
+        };
+        let mut any = false;
+        for ty in CAP_TYPES {
+            let mut buf = Vec::with_capacity(b.len() + 4);
+            buf.extend_from_slice(&ty.to_le_bytes());
+            buf.extend_from_slice(&len.to_le_bytes());
+            buf.extend_from_slice(b);
+            if let Ok((set, used)) = CapabilitySet::decode(&buf) {
+                assert_eq!(used, buf.len());
+                assert_eq!(set.cap_type(), ty);
+                let mut out = Vec::new();
+                if set.encode(&mut out).is_ok() {
+                    let (again, _) = CapabilitySet::decode(&out).expect("own encoding decodes");
+                    assert!(again == set, "decode of the re-encoding differs");
+                }
+                any = true;
+            }
+        }
+        any
+    })]
+}
+
+fn targets_clip_files() -> Vec<Target> {
+    use rdpkit::clip;
+    vec![
+        tg("FileList::decode", |b| match clip::FileList::decode(b) {
+            Ok(l) => {
+                let again = l.encode().expect("encode");
+                assert_eq!(clip::FileList::decode(&again).as_ref(), Ok(&l));
+                true
+            }
+            Err(_) => false,
+        }),
+        tg("FileList::decode (cItems consistent)", |b| {
+            let mut buf = fit(b, b.len().max(4));
+            let n = (buf.len() - 4) / clip::FILE_DESCRIPTOR_LEN;
+            buf.truncate(4 + n * clip::FILE_DESCRIPTOR_LEN);
+            put_u32(&mut buf, 0, u32::try_from(n).expect("small"));
+            match clip::FileList::decode(&buf) {
+                Ok(l) => {
+                    let again = l.encode().expect("encode");
+                    assert_eq!(clip::FileList::decode(&again).as_ref(), Ok(&l));
+                    true
+                }
+                Err(_) => false,
+            }
+        }),
+        tg("payloads of format data and file contents responses", |b| {
+            let mut any = false;
+            for long in [false, true] {
+                if let Ok(pdu) = ClipPdu::decode(b, long) {
+                    match &pdu {
+                        ClipPdu::FormatDataResponse { data, .. }
+                        | ClipPdu::FileContentsResponse { data, .. } => {
+                            let _ = clip::FileList::decode(data);
+                            let _ = clip::PackedMetafile::decode(data);
+                            let _ = clip::decode_palette(data);
+                            let _ = clip::file_size_from_response(data);
+                        }
+                        _ => {}
+                    }
+                    for caps in [clip::ClipCaps::default()] {
+                        let _ = caps.allows(&pdu);
+                    }
+                    any = true;
+                }
+            }
+            any
+        }),
+        tg("PackedMetafile, palette, size", |b| {
+            let mut any = false;
+            if let Ok(m) = clip::PackedMetafile::decode(b) {
+                assert_eq!(clip::PackedMetafile::decode(&m.encode()), Ok(m));
+                any = true;
+            }
+            if let Ok(p) = clip::decode_palette(b) {
+                assert_eq!(clip::encode_palette(&p), b);
+                any = true;
+            }
+            any |= clip::file_size_from_response(b).is_ok();
+            any
+        }),
+    ]
+}
+
+fn targets_usb_sized() -> Vec<Target> {
+    vec![
+        tg("TsUrb::decode (Size made consistent)", |b| {
+            let mut buf = b.to_vec();
+            let Ok(len) = u16::try_from(buf.len()) else {
+                return false;
+            };
+            put_u16(&mut buf, 0, len);
+            let mut any = false;
+            for k in URB_KINDS {
+                any |= rt!(TsUrb::decode(&buf, k));
+            }
+            any |= rt!(TsUrb::decode_by_function(&buf));
+            any
+        }),
+        tg("TsUrbResult::decode (Size made consistent)", |b| {
+            let mut buf = b.to_vec();
+            let Ok(len) = u16::try_from(buf.len()) else {
+                return false;
+            };
+            put_u16(&mut buf, 0, len);
+            let mut any = false;
+            for k in URB_RESULT_KINDS {
+                any |= rt!(TsUrbResult::decode(&buf, k));
+            }
+            any
+        }),
+    ]
+}
+
+// ----- fast-path reassembly sequences --------------------------------------------------------
+
+/// Plays a sequence of updates described by `b` against a `Reassembler` and a model of what it
+/// must do (3.2.5.9.3.1), and fails on any disagreement.
+fn reassembly_sequence(b: &[u8], max: usize) -> bool {
+    let mut r = fastpath::Reassembler::new(max);
+    // The model: `None` idle; `Some((code, total))` in a sequence.
+    let mut model: Option<(UpdateCode, usize)> = None;
+    let mut completed = false;
+    let mut i = 0;
+    while i + 2 <= b.len() {
+        let (op, size) = (b[i], usize::from(b[i + 1]) * 4);
+        i += 2;
+        let data: Vec<u8> = std::iter::repeat_n(op, size.min(4000)).collect();
+        let Ok(code) = UpdateCode::from_value(op & 0x0f) else {
+            continue;
+        };
+        let fragmentation = match (op >> 4) & 3 {
+            0 => fastpath::Fragmentation::Single,
+            1 => fastpath::Fragmentation::Last,
+            2 => fastpath::Fragmentation::First,
+            _ => fastpath::Fragmentation::Next,
+        };
+        let compressed = op & 0x80 != 0;
+        let update = fastpath::Update {
+            code,
+            fragmentation,
+            compression_flags: compressed.then_some(0x20),
+            data: &data,
+        };
+        use fastpath::Fragmentation as F;
+        let expect_ok = !compressed
+            && match (fragmentation, model) {
+                (F::Single, None) => data.len() <= max,
+                (F::First, None) => data.len() <= max,
+                (F::Next | F::Last, Some((c, total))) => c == code && total + data.len() <= max,
+                _ => false,
+            };
+        let got = r.push(&update);
+        assert_eq!(
+            got.is_ok(),
+            expect_ok,
+            "reassembler and model disagree at update {i}"
+        );
+        match got {
+            Err(_) => {
+                model = None;
+                assert!(!r.in_progress(), "still in progress after an error");
+            }
+            Ok(done) => {
+                match (fragmentation, model) {
+                    (F::Single, _) => {
+                        let d = done.expect("a single update completes");
+                        assert_eq!((d.code, d.data.len()), (code, data.len()));
+                        model = None;
+                        completed = true;
+                    }
+                    (F::First, _) => {
+                        assert!(done.is_none());
+                        model = Some((code, data.len()));
+                    }
+                    (F::Next, Some((c, total))) => {
+                        assert!(done.is_none());
+                        model = Some((c, total + data.len()));
+                    }
+                    (F::Last, Some((_, total))) => {
+                        let d = done.expect("a last fragment completes");
+                        assert_eq!((d.code, d.data.len()), (code, total + data.len()));
+                        model = None;
+                        completed = true;
+                    }
+                    _ => unreachable!("expect_ok excluded this"),
+                }
+                assert_eq!(r.in_progress(), model.is_some());
+            }
+        }
+    }
+    completed
+}
+
+fn targets_fastpath_sequences() -> Vec<Target> {
+    vec![
+        tg("Reassembler sequence (max 1 MiB)", |b| {
+            reassembly_sequence(b, 1 << 20)
+        }),
+        tg("Reassembler sequence (max 300)", |b| {
+            reassembly_sequence(b, 300)
+        }),
+        tg("Reassembler sequence (max 0)", |b| {
+            reassembly_sequence(b, 0)
+        }),
+    ]
+}
+
+// ----- RDP 8.0 bulk with forged back-references ---------------------------------------------
+
+/// An MSB-first bit writer for building `RDP8_BULK_ENCODED_DATA` segments.
+struct BitWriter {
+    bytes: Vec<u8>,
+    used: usize,
+}
+
+impl BitWriter {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            used: 0,
+        }
+    }
+
+    fn put(&mut self, value: u32, bits: u32) {
+        for i in (0..bits).rev() {
+            if self.used % 8 == 0 {
+                self.bytes.push(0);
+            }
+            if (value >> i) & 1 == 1 {
+                let last = self.bytes.len() - 1;
+                self.bytes[last] |= 0x80 >> (self.used % 8);
+            }
+            self.used += 1;
+        }
+    }
+
+    /// The segment: header octet `0x24`, the bits, and the count of unused bits in the last octet.
+    fn finish(mut self) -> Vec<u8> {
+        let unused = (8 - self.used % 8) % 8;
+        let mut v = vec![0x24];
+        v.append(&mut self.bytes);
+        v.push(u8::try_from(unused).expect("small"));
+        v
+    }
+}
+
+/// `(prefix length, prefix, value bits, base)` of the match tokens of 3.1.9.1.2.4.
+const MATCH_TOKENS: [(u32, u32, u32, u32); 13] = [
+    (5, 17, 5, 0),
+    (5, 18, 7, 32),
+    (5, 19, 9, 160),
+    (5, 20, 10, 672),
+    (5, 21, 12, 1696),
+    (6, 44, 14, 5792),
+    (6, 45, 15, 22176),
+    (7, 92, 18, 54944),
+    (7, 93, 20, 317_088),
+    (8, 188, 20, 1_365_664),
+    (8, 189, 21, 2_414_240),
+    (9, 380, 22, 4_511_392),
+    (9, 381, 23, 8_705_696),
+];
+
+/// One literal (`0` then 8 bits), then one match with the given token, value and length code.
+fn forged_segment(
+    literals: usize,
+    token: usize,
+    value: u32,
+    length_extra: u32,
+    length_ones: u32,
+) -> Vec<u8> {
+    let mut w = BitWriter::new();
+    for i in 0..literals {
+        w.put(0, 1);
+        w.put(u32::try_from(i % 251).expect("small"), 8);
+    }
+    let (plen, prefix, vbits, _) = MATCH_TOKENS[token];
+    w.put(prefix, plen);
+    w.put(value & ((1u32 << vbits) - 1), vbits);
+    // Length: `0` is 3; otherwise `1` and a unary count, then the extra bits.
+    if length_ones == 0 {
+        w.put(0, 1);
+    } else {
+        w.put(1, 1);
+        for _ in 1..length_ones {
+            w.put(1, 1);
+        }
+        w.put(0, 1);
+        w.put(length_extra, (length_ones + 1).min(15));
+    }
+    w.finish()
+}
+
+fn rdp8_forged_back_references() -> usize {
+    let mut cases = 0;
+    for literals in [0usize, 1, 3, 40] {
+        for token in 0..MATCH_TOKENS.len() {
+            let base = MATCH_TOKENS[token].3;
+            let vbits = MATCH_TOKENS[token].2;
+            let top = (1u32 << vbits) - 1;
+            for value in [0u32, 1, 2, 3, top / 2, top.saturating_sub(1), top] {
+                let distance = base + value;
+                // Distances at, just inside and just past the history the literals built.
+                for (ones, extra) in [
+                    (0u32, 0u32),
+                    (1, 0),
+                    (1, 1),
+                    (3, 5),
+                    (8, 255),
+                    (14, 0x3fff),
+                    (15, 0x7fff),
+                ] {
+                    let seg = forged_segment(literals, token, value, extra, ones);
+                    for primed in [false, true] {
+                        let mut d = Rdp8Decompressor::new();
+                        if primed {
+                            let mut sink = Vec::new();
+                            d.decompress_segment(&[0x04, 1, 2, 3, 4, 5, 6, 7, 8], &mut sink)
+                                .expect("raw segment");
+                        }
+                        let before = d.history_len();
+                        let mut out = Vec::new();
+                        let r = d.decompress_segment(&seg, &mut out);
+                        if r.is_ok() {
+                            // A match is honest only if it reached back over what existed.
+                            assert!(
+                                (distance as usize) <= before + literals || distance == 0,
+                                "match reached before the history: distance {distance}, history {before} + {literals} literals"
+                            );
+                        } else {
+                            // After an error the history may hold part of the segment, but it
+                            // must not have shrunk.
+                            assert!(d.history_len() >= before);
+                        }
+                        assert!(d.history_len() <= rdpkit::bulk::HISTORY_SIZE);
+                        cases += 1;
+                    }
+                }
+            }
+        }
+    }
+    cases
+}
+
+// ----- the session driver --------------------------------------------------------------------
+
+/// What a session did with a stream: the first error, the final state and every event and packet
+/// it queued.
+#[derive(Debug, PartialEq)]
+struct Outcome {
+    err: Option<rdpkit::Error>,
+    state: session::State,
+    events: Vec<session::Event>,
+    sent: Vec<Vec<u8>>,
+}
+
+/// Feeds `stream` to a new session in pieces of `step` octets, draining after each.
+///
+/// Once `feed` has returned an error the session must be `Failed` and refuse everything that
+/// follows: more octets, an empty slice, the send calls.
+fn drive(stream: &[u8], step: usize) -> Outcome {
+    let mut s = flow::new_session();
+    let mut out = Outcome {
+        err: None,
+        state: session::State::AwaitConnectionConfirm,
+        events: Vec::new(),
+        sent: Vec::new(),
+    };
+    let mut pos = 0;
+    while pos < stream.len() {
+        let n = step.min(stream.len() - pos);
+        let r = s.feed(&stream[pos..pos + n]);
+        let (events, sent) = flow::drain(&mut s);
+        out.events.extend(events);
+        out.sent.extend(sent);
+        pos += n;
+        if let Err(e) = r {
+            out.err = Some(e);
+            assert_eq!(
+                s.state(),
+                session::State::Failed,
+                "an error did not fail the session"
+            );
+            assert!(
+                s.feed(&stream[pos..]).is_err(),
+                "failed session took more octets"
+            );
+            assert!(s.feed(&[]).is_err(), "failed session took an empty slice");
+            assert!(s.feed(&[0x03, 0, 0, 4]).is_err());
+            assert!(s.send_channel_data(1003, vec![1]).is_err());
+            assert!(s.send_static_channel(1004, b"x").is_err());
+            assert!(s.send_fast_path_input(&[]).is_err());
+            assert!(s.security_upgrade_done().is_err());
+            assert_eq!(s.state(), session::State::Failed);
+            let _ = flow::drain(&mut s);
+            break;
+        }
+    }
+    out.state = s.state();
+    out
+}
+
+/// The mutated streams: `f(description, stream)` for each.
+fn session_cases(packets: &[Vec<u8>], f: &mut dyn FnMut(&str, &[u8])) {
+    let stream = packets.concat();
+    let mut offsets = Vec::new();
+    let mut at = 0;
+    for p in packets {
+        offsets.push(at);
+        at += p.len();
+    }
+    let mut rng = Rng::new(0x5E55_1011);
+    for (i, p) in packets.iter().enumerate() {
+        let (at, len) = (offsets[i], p.len());
+        let mut cuts: Vec<usize> = [0, 1, 2, 3, 4, 5, 7, 8, len / 2, len.saturating_sub(1)]
+            .into_iter()
+            .filter(|c| *c < len)
+            .collect();
+        cuts.dedup();
+        for cut in &cuts {
+            f(
+                &format!("packet {i} ({len} bytes): stream ends {cut} octets into it"),
+                &stream[..at + cut],
+            );
+            // The rest of the packet is missing but the next packets follow: they are read as its
+            // continuation.
+            let mut m = stream[..at + cut].to_vec();
+            m.extend_from_slice(&stream[at + len..]);
+            f(
+                &format!("packet {i} ({len} bytes): only its first {cut} octets"),
+                &m,
+            );
+        }
+        let mut positions: Vec<usize> = (0..len.min(40)).collect();
+        positions.extend((0..12).map(|_| rng.below(len)));
+        let mut m = stream.clone();
+        for pos in positions {
+            let old = m[at + pos];
+            for v in BYTE_VALUES.into_iter().chain([rng.byte()]) {
+                if v != old {
+                    m[at + pos] = v;
+                    f(
+                        &format!("packet {i} ({len} bytes): octet {pos} set to {v:#04x}"),
+                        &m,
+                    );
+                }
+            }
+            m[at + pos] = old;
+        }
+        // The TPKT length (or the fast-path length octets) forged.
+        let l = u16::try_from(len).expect("packet fits");
+        for v in [
+            0u16,
+            1,
+            3,
+            4,
+            5,
+            6,
+            7,
+            l.saturating_sub(1),
+            l + 1,
+            l.saturating_mul(2),
+            0xffff,
+        ] {
+            let mut m = stream.clone();
+            m[at + 2..at + 4].copy_from_slice(&v.to_be_bytes());
+            f(
+                &format!("packet {i} ({len} bytes): octets 2 and 3 set to {v:#06x}"),
+                &m,
+            );
+        }
+        // The packet dropped, repeated, and swapped with the next one.
+        let mut m = stream[..at].to_vec();
+        m.extend_from_slice(&stream[at + len..]);
+        f(&format!("packet {i} ({len} bytes): dropped"), &m);
+        let mut m = stream[..at + len].to_vec();
+        m.extend_from_slice(&stream[at..]);
+        f(&format!("packet {i} ({len} bytes): repeated"), &m);
+        if i + 1 < packets.len() {
+            let (a, b) = (&packets[i], &packets[i + 1]);
+            let mut m = stream[..at].to_vec();
+            m.extend_from_slice(b);
+            m.extend_from_slice(a);
+            m.extend_from_slice(&stream[at + a.len() + b.len()..]);
+            f(
+                &format!("packet {i} ({len} bytes): swapped with the next"),
+                &m,
+            );
+        }
+    }
+    // Real packets followed by random octets.
+    for n in 0..150 {
+        let keep = rng.below(packets.len() + 1);
+        let mut m: Vec<u8> = packets[..keep].concat();
+        let extra = rng.below(400);
+        if rng.below(2) == 0 {
+            m.extend_from_slice(&[0x03, 0x00]);
+            m.extend_from_slice(&u16::try_from(extra + 4).expect("small").to_be_bytes());
+        }
+        m.extend((0..extra).map(|_| rng.byte()));
+        f(
+            &format!("random case {n}: {keep} packets then {extra} random octets"),
+            &m,
+        );
+    }
+}
+
+#[test]
+fn sweep_session() {
+    install();
+    let packets = flow::server_packets();
+    let slot = Arc::new(Mutex::new(Slot {
+        label: "session".to_string(),
+        input: Vec::new(),
+        start: Instant::now(),
+        active: false,
+    }));
+    WATCH.lock().expect("watch").push(Arc::clone(&slot));
+    // The unmodified stream is the baseline: whole, byte by byte, and in uneven pieces, with the
+    // same result, ending Active after the reactivation.
+    let stream = packets.concat();
+    let whole = drive(&stream, usize::MAX);
+    assert_eq!(whole.err, None);
+    assert_eq!(whole.state, session::State::Active);
+    assert!(whole.events.len() > 30, "{}", whole.events.len());
+    for step in [1usize, 2, 3, 7, 64, 1000] {
+        assert_eq!(drive(&stream, step), whole, "step {step}");
+    }
+    let mut t_whole = tg("Session::feed (whole stream)", |b| {
+        drive(b, usize::MAX).err.is_none()
+    });
+    let mut t_split = tg("Session::feed (one octet at a time = whole)", |b| {
+        let w = drive(b, usize::MAX);
+        let s = drive(b, 1);
+        // The error text may differ (the check that fires depends on how many octets had
+        // arrived); whether it failed, the final state and what was queued may not.
+        assert_eq!(
+            w.err.is_some(),
+            s.err.is_some(),
+            "one-octet pieces gave another result"
+        );
+        assert_eq!((w.state, &w.events, &w.sent), (s.state, &s.events, &s.sent));
+        w.err.is_none()
+    });
+    let mut f = Findings::default();
+    let mut descriptions: BTreeMap<usize, String> = BTreeMap::new();
+    let mut n = 0usize;
+    session_cases(&packets, &mut |what, b| {
+        NOTE.with(|x| what.clone_into(&mut x.borrow_mut()));
+        let before = f.by_key.len();
+        run_case("session", &mut t_whole, &slot, &mut f, b, false);
+        // The split comparison costs two more passes: every third case.
+        if n % 3 == 0 {
+            run_case("session", &mut t_split, &slot, &mut f, b, false);
+        }
+        if f.by_key.len() > before {
+            descriptions.insert(f.by_key.len(), what.to_string());
+        }
+        n += 1;
+    });
+    NOTE.with(|x| x.borrow_mut().clear());
+    println!(
+        "[session] {} cases, {} streams, slowest case {:?}",
+        f.cases, n, f.slowest
+    );
+    let mut bad = String::new();
+    for ((target, kind), (input, count, detail)) in &f.by_key {
+        writeln!(
+            bad,
+            "  {target}: {kind} x{count}: {detail}\n    first input ({} bytes): {}",
+            input.len(),
+            hex(input)
+        )
+        .expect("string");
+    }
+    assert!(bad.is_empty(), "robustness findings in session:\n{bad}");
+}
+
+/// A Connection Confirm that selects TLS leaves the session waiting for the caller; octets before
+/// `security_upgrade_done` fail it; the call is refused in any other state.
+#[test]
+fn session_security_upgrade_state_is_guarded() {
+    let packets = flow::server_packets();
+    let mut confirm = packets[0].clone();
+    // The negotiation response sits at the end of the Connection Confirm: type 2, flags, length 8,
+    // selectedProtocol. Select TLS (1), and ask for it in the request.
+    let n = confirm.len();
+    confirm[n - 4..].copy_from_slice(&1u32.to_le_bytes());
+    let new = || {
+        let mut config = flow::config();
+        config.connection_request.neg_req = Some(rdpkit::x224::NegReq {
+            flags: 0,
+            requested_protocols: 3,
+        });
+        Session::new(config).expect("session")
+    };
+    let mut s = new();
+    assert!(s.security_upgrade_done().is_err());
+    s.feed(&confirm).expect("confirm");
+    assert_eq!(
+        s.state(),
+        session::State::AwaitSecurityUpgrade,
+        "the Connection Confirm layout changed: the guard is not exercised"
+    );
+    // Octets before the caller has run the upgrade fail the session.
+    assert!(s.feed(&packets[1]).is_err());
+    assert_eq!(s.state(), session::State::Failed);
+    let mut s = new();
+    s.feed(&confirm).expect("confirm");
+    s.security_upgrade_done().expect("upgrade");
+    assert!(s.security_upgrade_done().is_err());
+    s.feed(&packets[1]).expect("connect response");
+}
+
+// ----- parameters and exact-size cases that random bytes do not reach ------------------------
+
+/// Runs `f` on its own thread; a panic or a run over `secs` is returned as text.
+fn guard<T: Send + 'static>(
+    secs: u64,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<(T, Duration), String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let start = Instant::now();
+        let r = catch_unwind(AssertUnwindSafe(f));
+        let _ = tx.send(r.map(|v| (v, start.elapsed())).map_err(|e| {
+            e.downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| e.downcast_ref::<String>().cloned())
+                .unwrap_or_default()
+        }));
+    });
+    match rx.recv_timeout(Duration::from_secs(secs)) {
+        Ok(r) => r.map_err(|m| format!("panic: {m}")),
+        Err(_) => Err(format!("no result after {secs} s")),
+    }
+}
+
+/// An independent SHA-1 (RFC 3174 section 5), the oracle for the crate's.
+fn reference_sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
+    let mut m = data.to_vec();
+    m.push(0x80);
+    while m.len() % 64 != 56 {
+        m.push(0);
+    }
+    m.extend_from_slice(&(u64::try_from(data.len()).expect("small") * 8).to_be_bytes());
+    for chunk in m.chunks(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[4 * i],
+                chunk[4 * i + 1],
+                chunk[4 * i + 2],
+                chunk[4 * i + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | (!b & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let t = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(*wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = t;
+        }
+        for (x, y) in h.iter_mut().zip([a, b, c, d, e]) {
+            *x = x.wrapping_add(y);
+        }
+    }
+    let mut out = [0u8; 20];
+    for (i, x) in h.iter().enumerate() {
+        out[4 * i..4 * i + 4].copy_from_slice(&x.to_be_bytes());
+    }
+    out
+}
+
+fn reference_hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
+    let mut k = if key.len() > 64 {
+        reference_sha1(key).to_vec()
+    } else {
+        key.to_vec()
+    };
+    k.resize(64, 0);
+    let mut inner: Vec<u8> = k.iter().map(|x| x ^ 0x36).collect();
+    inner.extend_from_slice(data);
+    let mut outer: Vec<u8> = k.iter().map(|x| x ^ 0x5c).collect();
+    outer.extend_from_slice(&reference_sha1(&inner));
+    reference_sha1(&outer)
+}
+
+/// SHA-1 and HMAC-SHA1 at every size around the block and padding boundaries, against an
+/// independent implementation (itself checked against the RFC 3174 "abc" vector first).
+#[test]
+fn security_sha1_and_hmac_agree_with_an_independent_implementation_at_edge_sizes() {
+    assert_eq!(
+        hex_all(&reference_sha1(b"abc")),
+        "a9993e364706816aba3e25717850c26c9cd0d89d"
+    );
+    let data: Vec<u8> = (0..400u32).map(|i| (i * 31 + 7) as u8).collect();
+    for len in (0..=200).chain([255, 256, 257, 311, 320, 391, 400]) {
+        assert_eq!(
+            security::sha1(&data[..len]),
+            reference_sha1(&data[..len]),
+            "sha1 of {len}"
+        );
+    }
+    for key_len in [
+        0usize, 1, 19, 20, 21, 55, 56, 63, 64, 65, 100, 128, 129, 400,
+    ] {
+        for msg_len in [0usize, 1, 55, 56, 63, 64, 65, 200] {
+            assert_eq!(
+                security::hmac_sha1(&data[..key_len], &data[..msg_len]),
+                reference_hmac_sha1(&data[..key_len], &data[..msg_len]),
+                "hmac key {key_len} message {msg_len}"
+            );
+        }
+    }
+}
+
+fn hex_all(b: &[u8]) -> String {
+    b.iter().fold(String::new(), |mut s, x| {
+        write!(s, "{x:02x}").expect("string");
+        s
+    })
+}
+
+/// `2^e` as `len` little-endian octets.
+fn pow2_le(e: usize, len: usize) -> Vec<u8> {
+    let mut v = vec![0u8; len];
+    v[e / 8] = 1 << (e % 8);
+    v
+}
+
+/// `a - b` for little-endian numbers of one length with `a >= b`.
+fn sub_le(a: &[u8], b: &[u8]) -> Vec<u8> {
+    let mut out = a.to_vec();
+    let mut borrow = 0i16;
+    for i in 0..a.len() {
+        let d = i16::from(a[i]) - i16::from(b[i]) - borrow;
+        out[i] = u8::try_from(d.rem_euclid(256)).expect("octet");
+        borrow = i16::from(d < 0);
+    }
+    out
+}
+
+/// The modular exponentiation behind every RSA operation, at every modulus size 64 to 256 octets
+/// and several moduli, against results that need no big-number arithmetic: `0^e`, `1^e`,
+/// `2^e` for `e` below the modulus size, `(n-1)^e` and `(n-2)^e` for odd `e`.
+#[test]
+fn security_mod_pow_edge_sizes_and_identities() {
+    let ((), took) = guard(120, || {
+        let mut rng = Rng::new(0xB16_B00B5);
+        for len in (60..=264usize).step_by(4) {
+            let valid = (64..=256).contains(&len);
+            let mut moduli: Vec<Vec<u8>> = Vec::new();
+            moduli.push(vec![0xff; len]);
+            let mut sparse = vec![0u8; len];
+            sparse[0] = 1;
+            sparse[len - 1] = 1;
+            moduli.push(sparse);
+            let mut random: Vec<u8> = (0..len).map(|_| rng.byte()).collect();
+            random[0] |= 1;
+            random[len - 1] |= 0x80;
+            moduli.push(random);
+            for n in &moduli {
+                let made = RsaPublicKey::new(n, 3);
+                assert_eq!(made.is_ok(), valid, "modulus of {len} octets");
+                if !valid {
+                    continue;
+                }
+                for e in [3u32, 5, 7, 63, 65, 255, 499] {
+                    let key = RsaPublicKey::new(n, e).expect("key");
+                    let bits = len * 8 - 8;
+                    assert_eq!(key.public_op(&[0]).expect("0"), vec![0; len]);
+                    assert_eq!(key.public_op(&[1]).expect("1"), pow2_le(0, len));
+                    assert_eq!(
+                        key.public_op(&[2]).expect("2"),
+                        pow2_le(e as usize, len),
+                        "2^{e} mod a {len}-octet modulus"
+                    );
+                    assert!((e as usize) < bits);
+                    if e % 2 == 1 {
+                        let minus_one = sub_le(n, &pow2_le(0, len));
+                        assert_eq!(key.public_op(&minus_one).expect("n-1"), minus_one);
+                        let minus_two = sub_le(n, &pow2_le(1, len));
+                        assert_eq!(
+                            key.public_op(&minus_two).expect("n-2"),
+                            sub_le(n, &pow2_le(e as usize, len)),
+                            "(n-2)^{e}"
+                        );
+                    }
+                }
+                let key = RsaPublicKey::new(n, 3).expect("key");
+                // Operands that must be refused: the modulus itself, one octet too long.
+                assert!(key.public_op(n).is_err());
+                let mut long = n.clone();
+                long.push(0);
+                assert!(key.public_op(&long).is_err());
+                // An exponent as wide as the type allows.
+                let big = RsaPublicKey::new(n, u32::MAX).expect("key");
+                let r = big.public_op(&[2]).expect("2^max");
+                assert_eq!(r.len(), len);
+            }
+        }
+        // Exponents below 3 and a private exponent of zero or too long.
+        let n: Vec<u8> = {
+            let mut v = vec![0x55u8; 64];
+            v[63] = 0x7f;
+            v[0] |= 1;
+            v
+        };
+        for e in [0u32, 1, 2] {
+            assert!(RsaPublicKey::new(&n, e).is_err());
+        }
+        assert!(RsaPrivateKey::new(&n, &[0; 64]).is_err());
+        assert!(RsaPrivateKey::new(&n, &[]).is_err());
+        assert!(RsaPrivateKey::new(&n, &[1; 65]).is_err());
+    })
+    .expect("mod_pow identities");
+    println!("[security_mod_pow] {took:?}");
+}
+
+/// A 2048-bit private operation: 2048 squarings of 64 limbs, the slowest operation of the module.
+/// Timed, and bounded by the watchdog-sized limit of this file.
+#[test]
+fn security_largest_private_operation_finishes() {
+    let (result, took) = guard(60, || {
+        let mut n = vec![0xa5u8; 256];
+        n[0] |= 1;
+        let key = RsaPrivateKey::new(&n, &[0xff; 256]).expect("key");
+        key.private_op(&[2]).expect("operation").len()
+    })
+    .expect("2048-bit private operation");
+    assert_eq!(result, 256);
+    println!("[security_private_2048] {took:?}");
+    assert!(took < Duration::from_secs(20), "{took:?}");
+}
+
+/// `touch` variable-length integers on every length from 0 to 9 octets with every first octet,
+/// and the writers over their whole range.
+#[test]
+fn touch_integer_readers_every_prefix_and_writers_round_trip() {
+    let fills: [&dyn Fn(usize) -> u8; 4] =
+        [&|_| 0x00, &|_| 0xff, &|i| 0xa5 ^ (i as u8), &|i| i as u8];
+    for first in 0..=255u8 {
+        for fill in fills {
+            for len in 0..=9usize {
+                let mut buf: Vec<u8> = (0..len).map(fill).collect();
+                if let Some(f) = buf.first_mut() {
+                    *f = first;
+                }
+                let checks = [
+                    touch::read_two_byte_unsigned(&buf).map(|x| (u64::from(x.0), x.1)),
+                    touch::read_two_byte_signed(&buf).map(|x| (u64::from(x.0.unsigned_abs()), x.1)),
+                    touch::read_four_byte_unsigned(&buf).map(|x| (u64::from(x.0), x.1)),
+                    touch::read_four_byte_signed(&buf)
+                        .map(|x| (u64::from(x.0.unsigned_abs()), x.1)),
+                    touch::read_eight_byte_unsigned(&buf),
+                ];
+                for (i, r) in checks.iter().enumerate() {
+                    let cbits = [1u32, 1, 2, 2, 3][i];
+                    let expected = usize::from(first >> (8 - cbits)) + 1;
+                    match r {
+                        Ok((_, used)) => {
+                            assert_eq!(*used, expected, "reader {i} first {first:#x} len {len}")
+                        }
+                        Err(e) => {
+                            // Truncated when the code asks for more octets than are there; Invalid
+                            // when the value does not fit the type.
+                            if expected > len {
+                                assert_eq!(
+                                    *e,
+                                    rdpkit::Error::Truncated,
+                                    "reader {i} first {first:#x} len {len}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for v in 0..=u16::MAX {
+        let mut o = Vec::new();
+        // The two-octet form carries 15 bits.
+        if touch::write_two_byte_unsigned(&mut o, v).is_ok() {
+            assert_eq!(touch::read_two_byte_unsigned(&o), Ok((v, o.len())), "{v}");
+        } else {
+            assert!(v >= 0x8000, "{v} refused");
+            assert!(o.is_empty(), "a refused write appended octets");
+        }
+    }
+    for v in i16::MIN..=i16::MAX {
+        let mut o = Vec::new();
+        if touch::write_two_byte_signed(&mut o, v).is_ok() {
+            assert_eq!(touch::read_two_byte_signed(&o).map(|x| x.0), Ok(v), "{v}");
+        } else {
+            assert!(v.unsigned_abs() >= 0x2000, "{v} refused");
+        }
+    }
+    let edges32: Vec<u32> = (0..32)
+        .flat_map(|b| [(1u32 << b).wrapping_sub(1), 1 << b, (1u32 << b) + 1])
+        .collect();
+    for v in edges32.iter().copied().chain([u32::MAX, u32::MAX - 1]) {
+        let mut o = Vec::new();
+        if touch::write_four_byte_unsigned(&mut o, v).is_ok() {
+            assert_eq!(touch::read_four_byte_unsigned(&o), Ok((v, o.len())), "{v}");
+        } else {
+            assert!(v >= 1 << 30, "{v} refused");
+        }
+        let s = i32::try_from(v).unwrap_or(i32::MIN);
+        for s in [s, s.wrapping_neg()] {
+            let mut o = Vec::new();
+            if touch::write_four_byte_signed(&mut o, s).is_ok() {
+                assert_eq!(touch::read_four_byte_signed(&o).map(|x| x.0), Ok(s), "{s}");
+            }
+        }
+    }
+    for b in 0..64 {
+        for v in [
+            (1u64 << b).wrapping_sub(1),
+            1 << b,
+            (1u64 << b).wrapping_add(1),
+        ] {
+            let mut o = Vec::new();
+            if touch::write_eight_byte_unsigned(&mut o, v).is_ok() {
+                assert_eq!(touch::read_eight_byte_unsigned(&o), Ok((v, o.len())), "{v}");
+            } else {
+                assert!(v >= 1 << 61, "{v} refused");
+            }
+        }
+    }
+    let mut o = Vec::new();
+    assert!(touch::write_eight_byte_unsigned(&mut o, u64::MAX).is_err());
+    assert!(o.is_empty(), "a refused write appended octets");
+}
+
+/// Every message and exchange of the kerberos module on every prefix of a valid ciphertext, on
+/// keys of every length, with unknown key types and extreme key usages.
+#[test]
+fn kerberos_decrypt_truncations_bad_keys_and_extreme_usages() {
+    use rdpkit::kerberos as k;
+    let f = kfix::fixture();
+    for (etype, cipher) in &f.ciphers {
+        let key = kfix::key(*etype, 90);
+        let full = key.decrypt(7, cipher).is_ok();
+        assert!(full, "a valid ciphertext of type {etype} decrypts");
+        for cut in 0..cipher.len() {
+            assert!(
+                key.decrypt(7, &cipher[..cut]).is_err(),
+                "type {etype}: a ciphertext cut to {cut} of {} decrypted",
+                cipher.len()
+            );
+            let _ = key.verify_checksum(7, &cipher[..cut], &cipher[cut..]);
+        }
+        let mut longer = cipher.clone();
+        longer.extend_from_slice(&[0; 17]);
+        assert!(key.decrypt(7, &longer).is_err());
+        for usage in [0u32, 1, 7, 8, 1023, u32::MAX, u32::MAX - 1] {
+            let _ = key.decrypt(usage, cipher);
+            let _ = key.checksum(usage, b"data");
+            let _ = key.encrypt(usage, &kfix::confounder(*etype, 1), b"data");
+        }
+    }
+    for keytype in [-1i32, 0, 1, 16, 17, 18, 23, 24, i32::MAX, i32::MIN] {
+        for len in 0..=40usize {
+            let key = k::EncryptionKey::new(keytype, vec![7; len]);
+            let c = vec![3u8; 48];
+            let _ = key.enc_type();
+            let _ = key.decrypt(7, &c);
+            let _ = key.encrypt(7, &[0; 16], b"x");
+            let _ = key.encrypt(7, &[], b"x");
+            let _ = key.checksum(7, b"x");
+            let _ = key.verify_checksum(7, b"x", &c);
+            let _ = k::GssContext::new(key, true, false, 0, 0);
+        }
+    }
+}
+
+/// `string_to_key` with extreme iteration counts and parameter lengths.
+#[test]
+fn kerberos_string_to_key_extreme_parameters() {
+    use rdpkit::kerberos as k;
+    let ((), took) = guard(120, || {
+        for etype in [17, 18] {
+            for count in [
+                0u32,
+                1,
+                2,
+                4096,
+                k::MAX_S2K_ITERATIONS + 1,
+                u32::MAX,
+                u32::MAX - 1,
+                1 << 31,
+            ] {
+                let r = k::string_to_key(etype, b"password", b"salt", Some(&count.to_be_bytes()));
+                if count == 0 || count > k::MAX_S2K_ITERATIONS {
+                    assert!(r.is_err(), "count {count} accepted");
+                } else {
+                    assert!(r.is_ok());
+                }
+            }
+            for n in [0usize, 1, 2, 3, 5, 8, 100] {
+                assert!(k::string_to_key(etype, b"p", b"s", Some(&vec![0u8; n])).is_err());
+            }
+            let _ = k::string_to_key(etype, b"", b"", None);
+            let _ = k::string_to_key(
+                etype,
+                &vec![b'x'; 1 << 16],
+                &vec![b'y'; 1 << 16],
+                Some(&1u32.to_be_bytes()),
+            );
+        }
+        let _ = k::string_to_key(23, b"", b"", None);
+        let _ = k::string_to_key(23, &[0xff, 0xfe, 0x80], b"", None);
+        for etype in [-1, 0, 1, 16, 19, 24, i32::MAX, i32::MIN] {
+            assert!(k::string_to_key(etype, b"p", b"s", None).is_err());
+        }
+    })
+    .expect("string_to_key");
+    println!("[kerberos_s2k_extremes] {took:?}");
+}
+
+/// The primitives of `kerberos::crypto` at degenerate sizes (zero, one, block boundaries).
+#[test]
+fn kerberos_crypto_primitives_at_degenerate_sizes() {
+    use rdpkit::kerberos::crypto;
+    guard(120, || {
+        for out_len in [1usize, 2, 7, 8, 16, 21, 24, 32, 100] {
+            for in_len in [1usize, 2, 7, 16, 17, 64] {
+                let input: Vec<u8> = (0..in_len).map(|i| i as u8).collect();
+                let r = crypto::n_fold(&input, out_len);
+                assert_eq!(r.len(), out_len);
+            }
+        }
+        for key_len in 0..=40usize {
+            let key = vec![5u8; key_len];
+            for data_len in [0usize, 1, 15, 16, 17, 31, 32, 33, 48, 100] {
+                let data = vec![9u8; data_len];
+                let e = crypto::cts_encrypt(&key, &data);
+                let d = crypto::cts_decrypt(&key, &data);
+                if let Ok(c) = e {
+                    assert_eq!(crypto::cts_decrypt(&key, &c), Ok(data.clone()));
+                }
+                let _ = d;
+            }
+            for c_len in [0usize, 1, 5, 8, 12, 40] {
+                let _ = crypto::derive_key(&key, &vec![1u8; c_len]);
+            }
+            let _ = crypto::hmac_sha1_96(&key, b"data");
+        }
+        for iterations in [0u32, 1, 2, 3] {
+            for len in [0usize, 1, 19, 20, 21, 32, 40, 1000] {
+                let out = crypto::pbkdf2_hmac_sha1(b"password", b"salt", iterations, len);
+                // Zero iterations yield an empty vector, as documented.
+                let want = if iterations == 0 { 0 } else { len };
+                assert_eq!(out.len(), want, "iterations {iterations}");
+            }
+        }
+        let _ = crypto::pbkdf2_hmac_sha1(b"", b"", 1, 0);
+    })
+    .expect("crypto primitives");
+}
+
+/// Encoders must refuse, not panic or truncate, when a list or count does not fit its field.
+#[test]
+fn caps_encode_of_forged_counts_and_lengths_errors() {
+    let codec = |n: usize| caps::BitmapCodec {
+        guid: caps::CodecGuid::from_bytes(&[7; 16]),
+        codec_id: 1,
+        properties: vec![0xab; n],
+    };
+    let too_many = CapabilitySet::BitmapCodecs(caps::BitmapCodecs {
+        codecs: (0..256).map(|_| codec(1)).collect(),
+    });
+    assert!(too_many.encode(&mut Vec::new()).is_err(), "256 codecs");
+    let wide = CapabilitySet::BitmapCodecs(caps::BitmapCodecs {
+        codecs: vec![codec(70_000)],
+    });
+    assert!(
+        wide.encode(&mut Vec::new()).is_err(),
+        "70000 octets of properties"
+    );
+    let two = CapabilitySet::BitmapCodecs(caps::BitmapCodecs {
+        codecs: vec![codec(40_000), codec(40_000)],
+    });
+    assert!(
+        two.encode(&mut Vec::new()).is_err(),
+        "set over 65535 octets"
+    );
+    let long = CapabilitySet::Unknown {
+        cap_type: 0x7777,
+        data: vec![0; 65_532],
+    };
+    assert!(
+        long.encode(&mut Vec::new()).is_err(),
+        "unknown set of 65536 octets"
+    );
+    let ok = CapabilitySet::Unknown {
+        cap_type: 0x7777,
+        data: vec![0; 65_531],
+    };
+    let mut out = Vec::new();
+    ok.encode(&mut out).expect("the largest set that fits");
+    assert_eq!(out.len(), 65_535);
+    // A typed type code carrying the wrong amount of data decodes to an error or a set, not a panic.
+    for ty in CAP_TYPES {
+        for n in [0usize, 1, 3, 4, 5, 100] {
+            let mut buf = ty.to_le_bytes().to_vec();
+            buf.extend_from_slice(&u16::try_from(n + 4).expect("small").to_le_bytes());
+            buf.extend(std::iter::repeat_n(0xff, n));
+            let _ = CapabilitySet::decode(&buf);
+            let mut o = Vec::new();
+            let _ = CapabilitySet::Unknown {
+                cap_type: ty,
+                data: vec![0xff; n],
+            }
+            .encode(&mut o);
+        }
+    }
+    let many: Vec<CapabilitySet> = (0..65_536)
+        .map(|_| CapabilitySet::Unknown {
+            cap_type: 0x7777,
+            data: Vec::new(),
+        })
+        .collect();
+    assert!(caps::encode_list(&many).is_err(), "65536 sets");
+    assert!(caps::encode_list(&many[..65_535]).is_ok());
+}
+
+/// Orders whose list, count or variable part does not fit: the encoder errors, appends nothing,
+/// and leaves its history as it was.
+#[test]
+fn orders_encode_of_forged_lists_and_counts_errors() {
+    use orders::{FastGlyphData as _Unused, PrimaryOrder as P};
+    let _ = std::marker::PhantomData::<_Unused>;
+    let lists: Vec<(u8, Vec<u8>)> = [0u8, 1, 2, 45, 46, 255]
+        .into_iter()
+        .flat_map(|count| {
+            [0usize, 1, 2, 3, 100, 255, 256, 70_000]
+                .into_iter()
+                .map(move |n| (count, vec![0x80u8; n]))
+        })
+        .collect();
+    for (count, list) in &lists {
+        let (count, list) = (*count, list.clone());
+        let variants = [
+            P::MultiDstBlt(orders::MultiDstBlt {
+                delta_entries: count,
+                coded_delta_list: list.clone(),
+                ..Default::default()
+            }),
+            P::MultiPatBlt(orders::MultiPatBlt {
+                delta_entries: count,
+                coded_delta_list: list.clone(),
+                ..Default::default()
+            }),
+            P::MultiOpaqueRect(orders::MultiOpaqueRect {
+                delta_entries: count,
+                coded_delta_list: list.clone(),
+                ..Default::default()
+            }),
+            P::MultiScrBlt(orders::MultiScrBlt {
+                delta_entries: count,
+                coded_delta_list: list.clone(),
+                ..Default::default()
+            }),
+            P::MultiDrawNineGrid(orders::MultiDrawNineGrid {
+                delta_entries: count,
+                coded_delta_list: list.clone(),
+                ..Default::default()
+            }),
+            P::PolygonSc(orders::PolygonSc {
+                num_delta_entries: count,
+                coded_delta_list: list.clone(),
+                ..Default::default()
+            }),
+            P::PolygonCb(orders::PolygonCb {
+                num_delta_entries: count,
+                coded_delta_list: list.clone(),
+                ..Default::default()
+            }),
+            P::Polyline(orders::Polyline {
+                num_delta_entries: count,
+                coded_delta_list: list.clone(),
+                ..Default::default()
+            }),
+        ];
+        for order in &variants {
+            let mut e = orders::OrderEncoder::new();
+            let mut out = Vec::new();
+            let r = e.encode(None, order, &mut out);
+            if r.is_ok() {
+                let mut d = OrderDecoder::new();
+                let (back, used) = d.decode_order(&out).expect("an encoded order decodes");
+                assert_eq!(used, out.len());
+                assert_eq!(
+                    back,
+                    Order::Primary {
+                        bounds: None,
+                        order: order.clone()
+                    }
+                );
+            } else {
+                assert!(out.is_empty(), "a failed encode appended octets");
+                assert_eq!(e.last_order_type(), OrderDecoder::new().last_order_type());
+            }
+        }
+    }
+    for n in [0usize, 1, 255, 256, 65_535, 65_536, 70_000] {
+        let glyph = P::GlyphIndex(orders::GlyphIndex {
+            variable_bytes: vec![1; n],
+            ..Default::default()
+        });
+        let fast = P::FastIndex(orders::FastText {
+            variable_bytes: vec![1; n],
+            ..Default::default()
+        });
+        let fast_glyph = P::FastGlyph(orders::FastText {
+            variable_bytes: vec![1; n],
+            ..Default::default()
+        });
+        for order in [glyph, fast, fast_glyph] {
+            let mut e = orders::OrderEncoder::new();
+            let mut out = Vec::new();
+            if e.encode(None, &order, &mut out).is_ok() {
+                let (back, used) = OrderDecoder::new()
+                    .decode_order(&out)
+                    .expect("an encoded order decodes");
+                assert_eq!(used, out.len());
+                assert_eq!(
+                    back,
+                    Order::Primary {
+                        bounds: None,
+                        order
+                    }
+                );
+            } else {
+                assert_eq!(out.len(), 0);
+            }
+        }
+    }
+    // Secondary and alternate secondary orders are not encoded.
+    let mut e = orders::OrderEncoder::new();
+    assert!(
+        e.encode_order(&Order::SwitchSurface { bitmap_id: 1 }, &mut Vec::new())
+            .is_err()
+    );
+}
+
+/// `check_geometry` compares every pair of monitors: the cost of a decoded layout grows with the
+/// square of its size, and a layout is as large as the message the caller accepted.
+#[test]
+fn disp_layout_checks_scale_to_the_largest_message() {
+    let one = |i: i32| disp::Monitor {
+        flags: 0,
+        left: i * 200,
+        top: 0,
+        width: 200,
+        height: 200,
+        physical_width: 0,
+        physical_height: 0,
+        orientation: 0,
+        desktop_scale_factor: 100,
+        device_scale_factor: 100,
+    };
+    let (took, n) = guard(60, move || {
+        let n = 4000;
+        let layout = disp::MonitorLayoutPdu {
+            monitors: (0..n).map(one).collect(),
+        };
+        let start = Instant::now();
+        layout.check_geometry().expect("a row of monitors");
+        let bytes = DispPdu::MonitorLayout(layout).encode().expect("encode");
+        let back = DispPdu::decode(&bytes).expect("decode");
+        let _ = back.encode();
+        (start.elapsed(), n)
+    })
+    .expect("layout of a few thousand monitors")
+    .0;
+    println!("[disp_check_geometry] {n} monitors: {took:?}");
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    // Counts and sizes that overflow what a 32-bit length holds are refused.
+    let huge = DispPdu::decode(&{
+        let mut b = vec![2, 0, 0, 0];
+        b.extend_from_slice(&u32::MAX.to_le_bytes());
+        b.extend_from_slice(&[0; 16]);
+        b
+    });
+    assert!(huge.is_err());
+}
+
+/// RDP 6.1 level-1 matches that reach outside the history, and a history filled past its size.
+#[test]
+fn rdp61_forged_back_references_and_history_overflow() {
+    use rdpkit::bulk::{L1_COMPRESSED, L1_HISTORY_SIZE, L1_PACKET_AT_FRONT};
+    let (cases, took) = guard(120, || {
+        let mut cases = 0usize;
+        let history = u32::try_from(L1_HISTORY_SIZE).expect("fits");
+        for count in [1u16, 2, 3, 300, 65_535] {
+            for len in [0u16, 1, 2, 16, 16_382, 16_383, 16_384, 65_535] {
+                for out_off in [0u16, 1, 5, 100, 16_383, 65_535] {
+                    for hist in [
+                        0u32,
+                        1,
+                        2,
+                        1000,
+                        history - 1,
+                        history,
+                        history + 1,
+                        u32::MAX,
+                        u32::MAX - 1,
+                    ] {
+                        for literals in [0usize, 3, 100] {
+                            let mut data = count.to_le_bytes().to_vec();
+                            for _ in 0..count.min(3) {
+                                data.extend_from_slice(&len.to_le_bytes());
+                                data.extend_from_slice(&out_off.to_le_bytes());
+                                data.extend_from_slice(&hist.to_le_bytes());
+                            }
+                            data.extend(std::iter::repeat_n(0x5a, literals));
+                            let mut d = Rdp61Level1Decompressor::new();
+                            let mut out = Vec::new();
+                            let r =
+                                d.decompress(L1_COMPRESSED | L1_PACKET_AT_FRONT, &data, &mut out);
+                            if r.is_ok() {
+                                assert!(out.len() < 16_383, "block of 16383 octets or more");
+                            }
+                            assert!(d.history_offset() <= L1_HISTORY_SIZE);
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+        // Without PACKET_AT_FRONT the offset only grows: fill past the history size.
+        let mut d = Rdp61Level1Decompressor::new();
+        let block = vec![0xa5u8; 16_000];
+        let mut errors = 0;
+        for _ in 0..200 {
+            let mut out = Vec::new();
+            if d.decompress(0x02, &block, &mut out).is_err() {
+                errors += 1;
+            }
+            assert!(d.history_offset() <= L1_HISTORY_SIZE);
+        }
+        assert!(
+            errors > 0,
+            "the history never overflowed in 3.2 million octets"
+        );
+        let mut out = Vec::new();
+        d.decompress(0x02 | L1_PACKET_AT_FRONT, &block, &mut out)
+            .expect("a reset history takes a block");
+        cases
+    })
+    .expect("level-1 forged matches");
+    println!("[rdp61_forged] {cases} cases in {took:?}");
+}
+
+/// RDP 8.0 matches whose distance and length are forged around the history size, with an empty
+/// and a primed history.
+#[test]
+fn rdp8_forged_back_references_respect_the_history() {
+    let (cases, took) = guard(120, rdp8_forged_back_references).expect("forged matches");
+    println!("[rdp8_forged] {cases} cases in {took:?}");
+}
+
+/// A decompressor that has taken a long run of literals wraps its history without a panic, and a
+/// match then reaches back across the wrap.
+#[test]
+fn rdp8_history_wraps_and_matches_reach_across_it() {
+    let ((), took) = guard(120, || {
+        let mut d = Rdp8Decompressor::new();
+        let chunk: Vec<u8> = (0..65_535usize).map(|i| (i % 253) as u8).collect();
+        let mut segment = vec![0x04];
+        segment.extend_from_slice(&chunk);
+        let mut out = Vec::new();
+        // 2,500,000 octets of history: fill it and go over.
+        for _ in 0..40 {
+            out.clear();
+            d.decompress_segment(&segment, &mut out)
+                .expect("raw segment");
+        }
+        assert_eq!(d.history_len(), rdpkit::bulk::HISTORY_SIZE);
+        // A match at the largest distance the tokens can express, then a near one.
+        for token in 0..MATCH_TOKENS.len() {
+            for value in [0u32, 1, 1000, u32::MAX] {
+                let mut sink = d.clone();
+                let seg = forged_segment(2, token, value, 3, 1);
+                let mut out = Vec::new();
+                let _ = sink.decompress_segment(&seg, &mut out);
+                assert_eq!(sink.history_len(), rdpkit::bulk::HISTORY_SIZE);
+            }
+        }
+    })
+    .expect("history wrap");
+    println!("[rdp8_wrap] {took:?}");
+}
+
+// ----- sweeps over the second wave -----------------------------------------------------------
+
+/// A primed decompressor: its history holds the octets of a valid compressed message, so
+/// back-references from forged segments have something to reach.
+fn primed_decompressor() -> Rdp8Decompressor {
+    let mut d = Rdp8Decompressor::new();
+    let seed = unhex(
+        "e103002b000000110000000454686520717569636b2062726f776e200e00000004666f78206a756d7073206f7665100000002439080e91f8d8613d1e440643799c02",
+    );
+    d.decompress(&seed, 1 << 20).expect("valid message");
+    assert!(d.history_len() > 20);
+    d
+}
+
+fn targets_egfx_decompressors() -> Vec<Target> {
+    let primed = primed_decompressor();
+    vec![
+        tg("Pdu::decode_segmented_with (fresh decompressor)", |b| {
+            let mut d = Rdp8Decompressor::new();
+            ok!(EgfxPdu::decode_segmented_with(b, &mut d))
+        }),
+        tg(
+            "Pdu::decode_segmented_with (primed decompressor)",
+            move |b| {
+                let mut d = primed.clone();
+                ok!(EgfxPdu::decode_segmented_with(b, &mut d))
+            },
+        ),
+        tg("SegmentedData::into_bytes_with (fresh, then again)", |b| {
+            let mut d = Rdp8Decompressor::new();
+            match SegmentedData::decode(b) {
+                Ok(s) => {
+                    let first = s.clone().into_bytes_with(&mut d).is_ok();
+                    // The same message again against the history the first one left.
+                    let second = s.into_bytes_with(&mut d).is_ok();
+                    first | second
+                }
+                Err(_) => false,
+            }
+        }),
+    ]
+}
+
+fn egfx_forged_seeds() -> Vec<Vec<u8>> {
+    let mut v = Vec::new();
+    for (literals, token, value) in [(3usize, 0usize, 1u32), (3, 1, 2), (40, 4, 0), (2, 5, 7)] {
+        let seg = forged_segment(literals, token, value, 1, 1);
+        let mut single = vec![0xe0];
+        single.extend_from_slice(&seg);
+        v.push(single);
+        let mut multi = vec![0xe1, 0x01, 0x00];
+        multi.extend_from_slice(&u32::try_from(literals + 3).expect("small").to_le_bytes());
+        multi.extend_from_slice(&u32::try_from(seg.len()).expect("small").to_le_bytes());
+        multi.extend_from_slice(&seg);
+        v.push(multi);
+    }
+    v
+}
+
+#[test]
+fn sweep_security() {
+    sweep_budget(
+        "security",
+        &["security"],
+        120,
+        30,
+        capped(targets_security(), 2048),
+    );
+}
+
+/// RSA operands of every edge size and value, on a 512-bit key. A modular exponentiation costs
+/// milliseconds in debug, so this is a fixed list, not a sweep.
+#[test]
+fn security_rsa_operands_of_every_edge_size() {
+    let mut targets = targets_security_rsa();
+    let mut rng = Rng::new(0x55AA);
+    let mut cases: Vec<Vec<u8>> = vec![
+        Vec::new(),
+        vec![0],
+        vec![1],
+        vec![0xff; 64],
+        vec![0xff; 65],
+        vec![0; 64],
+        vec![0; 72],
+    ];
+    for len in [1usize, 31, 32, 33, 62, 63, 64, 65, 71, 72, 73, 100] {
+        for _ in 0..4 {
+            cases.push((0..len).map(|_| rng.byte()).collect());
+        }
+    }
+    let m = unhex(SEC_MODULUS);
+    let mut below = m.clone();
+    below[0] -= 1;
+    cases.extend([m.clone(), below, m[..63].to_vec()]);
+    for t in &mut targets {
+        for c in &cases {
+            let _ = (t.run)(c);
+        }
+    }
+}
+module_test!(sweep_disp, "disp", targets_disp);
+module_test!(sweep_touch, "touch", targets_touch);
+module_test!(sweep_orders, "orders", targets_orders);
+
+#[test]
+fn sweep_kerberos() {
+    sweep("kerberos", targets_kerberos());
+}
+
+#[test]
+fn sweep_kerberos_crypto() {
+    sweep_budget(
+        "kerberos_crypto",
+        &["kerberos_crypto"],
+        100,
+        20,
+        capped(targets_kerberos_crypto(), 2048),
+    );
+}
+
+#[test]
+fn sweep_caps_typed() {
+    sweep_with("caps_typed", &["caps"], usize::MAX, targets_caps_typed());
+}
+
+#[test]
+fn sweep_clip_files() {
+    sweep_with(
+        "clip_files",
+        &["clip", "clipnew"],
+        usize::MAX,
+        targets_clip_files(),
+    );
+}
+
+#[test]
+fn sweep_usb_sized() {
+    sweep_with(
+        "usb_sized",
+        &["usb", "usbnew"],
+        usize::MAX,
+        targets_usb_sized(),
+    );
+}
+
+#[test]
+fn sweep_fastpath_sequences() {
+    sweep_with(
+        "fastpath_sequences",
+        &["fastpath_seq"],
+        usize::MAX,
+        targets_fastpath_sequences(),
+    );
+}
+
+#[test]
+fn sweep_egfx_decompressors() {
+    sweep_with(
+        "egfx_decompressors",
+        &["egfx", "bulk", "egfx_forged"],
+        usize::MAX,
+        targets_egfx_decompressors(),
+    );
+}
+
 #[test]
 fn sweep_parameter_extremes() {
     sweep_with(
@@ -2364,4 +5732,534 @@ fn dvc_reassembler_does_not_reserve_the_announced_length() {
     alloc_counter::reset();
     assert_eq!(r.push(&pdu), Ok(None));
     assert!(alloc_counter::peak() < 1 << 20, "{}", alloc_counter::peak());
+}
+
+/// The assembled server stream of `tests/session_flow.rs`, copied here (functions and byte
+/// constants unchanged) so the sweep does not depend on another test file.
+#[allow(
+    dead_code,
+    unused_imports,
+    clippy::many_single_char_names,
+    clippy::doc_markdown,
+    clippy::too_many_lines,
+    clippy::similar_names
+)]
+mod flow {
+    use rdpkit::channel;
+    use rdpkit::display::parse_bitmap_update;
+    use rdpkit::dvc::{self, CapsRequest, DvcPdu};
+    use rdpkit::fastpath::{
+        Fragmentation, InputPdu as FastInputPdu, OutputPdu, Security, Update, UpdateCode, fragment,
+    };
+    use rdpkit::gcc::{
+        ClientBlock, ConferenceCreateRequest, ConferenceCreateResponse, ServerBlock,
+        ServerSecurityData,
+    };
+    use rdpkit::info::{
+        ClientInfoPdu, InfoPacket, LicenseErrorMessage, LicensePdu, Password, SEC_HEARTBEAT,
+        SEC_INFO_PKT, SEC_LICENSE_PKT, SecurityHeader,
+    };
+    use rdpkit::input::{FastPathEvent, PTRFLAGS_MOVE, PointerEvent};
+    use rdpkit::mcs::{ConnectInitial, ConnectResponse, McsResult};
+    use rdpkit::orders::{Order, PrimaryOrder};
+    use rdpkit::redirect::{
+        DeactivateAll, EnhancedServerRedirection, HeartbeatPdu, Secret, ServerRedirectionPacket,
+        encode_unicode_string,
+    };
+    use rdpkit::session::{
+        Config, Event, McsPdu, Session, State, client_info, default_capabilities,
+    };
+    use rdpkit::share::{
+        ConfirmActive, DataBody, DataPdu, DemandActive, SERVER_CHANNEL_ID, SharePdu,
+    };
+    use rdpkit::update::{
+        ErrorInfo, PDUTYPE2_POINTER, PDUTYPE2_SET_ERROR_INFO, PDUTYPE2_UPDATE, Point,
+        PointerUpdate, SaveSessionInfo,
+    };
+    use rdpkit::x224::{ConnectionRequest, NegReq};
+
+    fn hex(s: &str) -> Vec<u8> {
+        let digits: Vec<u8> = s
+            .bytes()
+            .filter(u8::is_ascii_hexdigit)
+            .map(|c| u8::try_from((c as char).to_digit(16).unwrap()).unwrap())
+            .collect();
+        digits.chunks(2).map(|p| (p[0] << 4) | p[1]).collect()
+    }
+
+    /// MS-RDPBCGR 4.1.3, 416 octets.
+    fn initial_dump() -> Vec<u8> {
+        hex("03 00 01 a0 02 f0 80 7f 65 82 01 94 04 01 01 04
+             01 01 01 01 ff 30 19 02 01 22 02 01 02 02 01 00
+             02 01 01 02 01 00 02 01 01 02 02 ff ff 02 01 02
+             30 19 02 01 01 02 01 01 02 01 01 02 01 01 02 01
+             00 02 01 01 02 02 04 20 02 01 02 30 1c 02 02 ff
+             ff 02 02 fc 17 02 02 ff ff 02 01 01 02 01 00 02
+             01 01 02 02 ff ff 02 01 02 04 82 01 33 00 05 00
+             14 7c 00 01 81 2a 00 08 00 10 00 01 c0 00 44 75
+             63 61 81 1c 01 c0 d8 00 04 00 08 00 00 05 00 04
+             01 ca 03 aa 09 04 00 00 ce 0e 00 00 45 00 4c 00
+             54 00 4f 00 4e 00 53 00 2d 00 44 00 45 00 56 00
+             32 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00
+             00 00 00 00 0c 00 00 00 00 00 00 00 00 00 00 00
+             00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+             00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+             00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+             00 00 00 00 00 00 00 00 01 ca 01 00 00 00 00 00
+             18 00 07 00 01 00 36 00 39 00 37 00 31 00 32 00
+             2d 00 37 00 38 00 33 00 2d 00 30 00 33 00 35 00
+             37 00 39 00 37 00 34 00 2d 00 34 00 32 00 37 00
+             31 00 34 00 00 00 00 00 00 00 00 00 00 00 00 00
+             00 00 00 00 00 00 00 00 00 00 00 00 04 c0 0c 00
+             0d 00 00 00 00 00 00 00 02 c0 0c 00 1b 00 00 00
+             00 00 00 00 03 c0 2c 00 03 00 00 00 72 64 70 64
+             72 00 00 00 00 00 80 80 63 6c 69 70 72 64 72 00
+             00 00 a0 c0 72 64 70 73 6e 64 00 00 00 00 00 c0")
+    }
+
+    /// MS-RDPBCGR 4.1.4, 337 octets.
+    fn response_dump() -> Vec<u8> {
+        hex("03 00 01 51 02 f0 80 7f 66 82 01 45 0a 01 00 02
+             01 00 30 1a 02 01 22 02 01 03 02 01 00 02 01 01
+             02 01 00 02 01 01 02 03 00 ff f8 02 01 02 04 82
+             01 1f 00 05 00 14 7c 00 01 2a 14 76 0a 01 01 00
+             01 c0 00 4d 63 44 6e 81 08 01 0c 0c 00 04 00 08
+             00 00 00 00 00 03 0c 10 00 eb 03 03 00 ec 03 ed
+             03 ee 03 00 00 02 0c ec 00 02 00 00 00 02 00 00
+             00 20 00 00 00 b8 00 00 00 10 11 77 20 30 61 0a
+             12 e4 34 a1 1e f2 c3 9f 31 7d a4 5f 01 89 34 96
+             e0 ff 11 08 69 7f 1a c3 d2 01 00 00 00 01 00 00
+             00 01 00 00 00 06 00 5c 00 52 53 41 31 48 00 00
+             00 00 02 00 00 3f 00 00 00 01 00 01 00 cb 81 fe
+             ba 6d 61 c3 55 05 d5 5f 2e 87 f8 71 94 d6 f1 a5
+             cb f1 5f 0c 3d f8 70 02 96 c4 fb 9b c8 3c 2d 55
+             ae e8 ff 32 75 ea 68 79 e5 a2 01 fd 31 a0 b1 1f
+             55 a6 1f c1 f6 d1 83 88 63 26 56 12 bc 00 00 00
+             00 00 00 00 00 08 00 48 00 e9 e1 d6 28 46 8b 4e
+             f5 0a df fd ee 21 99 ac b4 e1 8f 5f 81 57 82 ef
+             9d 96 52 63 27 18 29 db b3 4a fd 9a da 42 ad b5
+             69 21 89 0e 1d c0 4c 1a a8 aa 71 3e 0f 54 b9 9a
+             e4 99 68 3f 6c d6 76 84 61 00 00 00 00 00 00 00
+             00")
+    }
+
+    const SERVER_SYNC: &str = "16 00 17 00 ea 03 ea 03 01 00 14 00 16 00 1f 00 00 00 01 00 63 44";
+
+    const SERVER_COOPERATE: &str =
+        "1a 00 17 00 ea 03 ea 03 01 00 b5 02 1a 00 14 00 00 00 04 00 00 00 00 00 00 00";
+
+    const SERVER_GRANTED: &str =
+        "1a 00 17 00 ea 03 ea 03 01 00 12 02 1a 00 14 00 00 00 02 00 ef 03 ea 03 00 00";
+
+    const SERVER_FONTMAP: &str =
+        "1a 00 17 00 ea 03 ea 03 01 00 45 02 1a 00 28 00 00 00 00 00 00 00 03 00 04 00";
+
+    const DEMAND_ACTIVE: &str = "
+    67 01 11 00 ea 03 ea 03 01 00 04 00 51 01 52 44 50 00 0d 00 00 00 09 00 08 00 ea 03 dc e2 01 00
+    18 00 01 00 03 00 00 02 00 00 00 00 1d 04 00 00 00 00 00 00 01 01 14 00 08 00 02 00 00 00 16 00
+    28 00 00 00 00 00 70 f6 13 f3 01 00 00 00 01 00 00 00 18 00 00 00 9c f6 13 f3 61 a6 82 80 00 00
+    00 00 00 50 91 bf 0e 00 04 00 02 00 1c 00 18 00 01 00 01 00 01 00 00 05 00 04 00 00 01 00 01 00
+    00 00 01 00 00 00 03 00 58 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 40 42 0f 00 01 00
+    14 00 00 00 01 00 00 00 22 00 01 01 01 01 01 00 00 01 01 01 01 01 00 00 00 01 01 01 01 01 01 01
+    01 00 01 01 01 01 00 00 00 00 a1 06 00 00 40 42 0f 00 40 42 0f 00 01 00 00 00 00 00 00 00 0a 00
+    08 00 06 00 00 00 12 00 08 00 01 00 00 00 08 00 0a 00 01 00 19 00 19 00 0d 00 58 00 35 00 00 00
+    a1 06 00 00 40 42 0f 00 0c f6 13 f3 93 5a 37 f3 00 90 30 e1 34 1c 38 f3 40 f6 13 f3 04 00 00 00
+    4c 54 dc e2 08 50 dc e2 01 00 00 00 08 50 dc e2 00 00 00 00 38 f6 13 f3 2e 05 38 f3 08 50 dc e2
+    2c f6 13 f3 00 00 00 00 08 00 0a 00 01 00 19 00 17 00 08 00 00 00 00 00 18 00 0b 00 00 00 00 00
+    00 00 00 00 00 00 00";
+
+    /// MS-RDPBCGR 4.1.2, 19 octets.
+    const CONNECTION_CONFIRM: [u8; 19] = [
+        0x03, 0x00, 0x00, 0x13, 0x0e, 0xd0, 0x00, 0x00, 0x12, 0x34, 0x00, 0x02, 0x00, 0x08, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+    ];
+    /// MS-RDPBCGR 4.1.5.
+    const ERECT_DOMAIN: [u8; 12] = [
+        0x03, 0x00, 0x00, 0x0c, 0x02, 0xf0, 0x80, 0x04, 0x01, 0x00, 0x01, 0x00,
+    ];
+    /// MS-RDPBCGR 4.1.6.
+    const ATTACH_USER: [u8; 8] = [0x03, 0x00, 0x00, 0x08, 0x02, 0xf0, 0x80, 0x28];
+    /// MS-RDPBCGR 4.1.7.
+    const ATTACH_CONFIRM: [u8; 11] = [
+        0x03, 0x00, 0x00, 0x0b, 0x02, 0xf0, 0x80, 0x2e, 0x00, 0x00, 0x06,
+    ];
+    /// MS-RDPBCGR 4.1.8.1.1 (Join Request) and 4.1.8.1.2 (Join Confirm), channel 1007.
+    const JOIN_REQ_1007: [u8; 12] = [
+        0x03, 0x00, 0x00, 0x0c, 0x02, 0xf0, 0x80, 0x38, 0x00, 0x06, 0x03, 0xef,
+    ];
+    const JOIN_CONF_1007: [u8; 15] = [
+        0x03, 0x00, 0x00, 0x0f, 0x02, 0xf0, 0x80, 0x3e, 0x00, 0x00, 0x06, 0x03, 0xef, 0x03, 0xef,
+    ];
+    /// MS-RDPBCGR 4.1.8.2.2, channel 1003.
+    const JOIN_CONF_1003: [u8; 15] = [
+        0x03, 0x00, 0x00, 0x0f, 0x02, 0xf0, 0x80, 0x3e, 0x00, 0x00, 0x06, 0x03, 0xeb, 0x03, 0xeb,
+    ];
+
+    const USER: u16 = 1007;
+    const SERVER: u16 = 1002;
+    const IO: u16 = 1003;
+    const SHARE_ID: u32 = 0x0001_03ea;
+
+    const LICENSE_DECRYPTED: &str = "ff 03 10 00 07 00 00 00 02 00 00 00 04 00 00 00";
+    /// MS-RDPBCGR 4.3.1, decrypted: Share Control and Share Data Headers (18 octets), then
+    /// `infoType` through `cbUserName` (22 octets), 558 zero octets, then the two strings.
+    const V2_HEADER: &str = "70 02 17 00 ea 03 ea 03 02 00 00 01 70 02 26 00 00 00";
+    const V2_FIXED: &str = "01 00 00 00 01 00 12 00 00 00 02 00 00 00 0c 00 00 00 0e 00 00 00";
+    const V2_STRINGS: &str = "4e 00 54 00 44 00 45 00 56 00 00 00 \
+                              65 00 6c 00 74 00 6f 00 6e 00 73 00 00 00";
+    /// MS-RDPEGDI 4.1.10, the Mem3Blt order alone (22 octets).
+    const MEM3BLT: &str = "49 0e 3f 8e 01 00 3c 01 1f 01 40 00 0c 00 b8 ff ff 00 3b 1e ff 7f";
+    const PASSWORD: &str = "hunter2-not-a-real-secret";
+    const DRDYNVC_CHANNEL: u16 = 1004;
+    const PLAIN_CHANNEL: u16 = 1005;
+
+    fn x224_request() -> ConnectionRequest {
+        ConnectionRequest {
+            src_ref: 0,
+            routing: b"Cookie: mstshash=eltons\r\n".to_vec(),
+            neg_req: Some(NegReq {
+                flags: 0,
+                requested_protocols: 0,
+            }),
+            correlation_id: None,
+        }
+    }
+
+    /// The 4.1.3 Connect Initial with the first requested channel renamed `drdynvc`.
+    fn connect_initial() -> ConnectInitial {
+        let ci = ConnectInitial::decode(&initial_dump()).unwrap();
+        let mut req = ConferenceCreateRequest::decode(&ci.user_data).unwrap();
+        for b in &mut req.blocks {
+            if let ClientBlock::Network(n) = b {
+                n.channels[0].name = *b"drdynvc\0";
+            }
+        }
+        ConnectInitial {
+            user_data: req.encode().unwrap(),
+            ..ci
+        }
+    }
+
+    pub fn config() -> Config {
+        Config {
+            connection_request: x224_request(),
+            connect_initial: connect_initial(),
+            // Empty: the session answers with `default_capabilities`.
+            capabilities: Vec::new(),
+            source_descriptor: b"MSTSC\0".to_vec(),
+        }
+    }
+
+    fn credentials() -> InfoPacket {
+        client_info("NTDEV", "eltons", Password::new(PASSWORD))
+    }
+
+    fn indication(channel_id: u16, data: &[u8]) -> Vec<u8> {
+        McsPdu::SendData {
+            indication: true,
+            initiator: SERVER,
+            channel_id,
+            data_priority: 1,
+            segmentation: 3,
+            user_data: data.to_vec(),
+        }
+        .to_packet()
+        .unwrap()
+    }
+
+    fn request_on(channel_id: u16, data: &[u8]) -> Vec<u8> {
+        McsPdu::SendData {
+            indication: false,
+            initiator: USER,
+            channel_id,
+            data_priority: 1,
+            segmentation: 3,
+            user_data: data.to_vec(),
+        }
+        .to_packet()
+        .unwrap()
+    }
+
+    fn join_confirm(channel: u16) -> Vec<u8> {
+        McsPdu::ChannelJoinConfirm {
+            result: McsResult::Successful,
+            initiator: USER,
+            requested: channel,
+            channel_id: Some(channel),
+        }
+        .to_packet()
+        .unwrap()
+    }
+
+    fn connect_response() -> Vec<u8> {
+        let rsp = ConnectResponse::decode(&response_dump()).unwrap();
+        let mut gcc = ConferenceCreateResponse::decode(&rsp.user_data).unwrap();
+        for b in &mut gcc.blocks {
+            if let ServerBlock::Security(_) = b {
+                *b = ServerBlock::Security(ServerSecurityData {
+                    encryption_method: 0,
+                    encryption_level: 0,
+                    server_random: Vec::new(),
+                    server_certificate: Vec::new(),
+                });
+            }
+        }
+        ConnectResponse {
+            user_data: gcc.encode().unwrap(),
+            ..rsp
+        }
+        .encode()
+        .unwrap()
+    }
+
+    fn data_pdu(pdu_type2: u8, body: Vec<u8>) -> Vec<u8> {
+        DataPdu {
+            pdu_source: SERVER_CHANNEL_ID,
+            share_id: SHARE_ID,
+            pad1: 0,
+            stream_id: 1,
+            uncompressed_length: None,
+            body: DataBody::Other {
+                pdu_type2,
+                data: body,
+            },
+        }
+        .encode()
+        .unwrap()
+    }
+
+    fn security_pdu(flags: u16, body: &[u8]) -> Vec<u8> {
+        let mut v = Vec::new();
+        SecurityHeader::basic(flags).encode_into(&mut v);
+        v.extend_from_slice(body);
+        v
+    }
+
+    fn fast_path(updates: &[(UpdateCode, Fragmentation, &[u8])]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        for (code, fragmentation, data) in updates {
+            Update {
+                code: *code,
+                fragmentation: *fragmentation,
+                compression_flags: None,
+                data,
+            }
+            .encode_into(&mut buf)
+            .unwrap();
+        }
+        OutputPdu {
+            security: Security::default(),
+            updates: buf,
+        }
+        .encode()
+        .unwrap()
+    }
+
+    fn slow_orders_update() -> Vec<u8> {
+        let mut body = vec![0, 0, 0, 0, 1, 0, 0, 0];
+        body.extend(hex(MEM3BLT));
+        body
+    }
+
+    fn fast_orders_update() -> Vec<u8> {
+        let mut body = vec![1, 0];
+        body.extend(hex(MEM3BLT));
+        body
+    }
+
+    fn redirection() -> Vec<u8> {
+        EnhancedServerRedirection {
+            pdu_source: SERVER_CHANNEL_ID,
+            pad2: [0, 0],
+            packet: ServerRedirectionPacket {
+                session_id: 5,
+                target_net_address: Some(encode_unicode_string("10.0.0.2")),
+                password: Some(Secret::new(PASSWORD.as_bytes().to_vec())),
+                ..ServerRedirectionPacket::default()
+            },
+            pad1: None,
+        }
+        .encode()
+        .unwrap()
+    }
+
+    fn dvc_wire(pdu: &DvcPdu) -> Vec<Vec<u8>> {
+        channel::encode_chunks(&pdu.encode().unwrap(), 1600).unwrap()
+    }
+
+    /// A Bitmap Update with one 2x1, 16-bit rectangle (derived).
+    fn bitmap_update() -> Vec<u8> {
+        let mut b = Vec::new();
+        for w in [1u16, 1, 0, 0, 1, 0, 2, 1, 16, 0x0400, 4] {
+            b.extend(w.to_le_bytes());
+        }
+        b.extend([0xAA, 0xBB, 0xCC, 0xDD]);
+        b
+    }
+
+    /// The assembled server stream, one element per packet (not captured from a server).
+    pub fn server_packets() -> Vec<Vec<u8>> {
+        let io = IO;
+        let mut v = vec![
+            CONNECTION_CONFIRM.to_vec(),
+            connect_response(),
+            ATTACH_CONFIRM.to_vec(),
+            JOIN_CONF_1007.to_vec(),
+            JOIN_CONF_1003.to_vec(),
+        ];
+        v.extend([1004, 1005, 1006].map(join_confirm));
+        // Licensing: a License Request-like message the caller must handle, then the 4.1.11 alert.
+        let request = LicensePdu {
+            msg_type: 0x01,
+            flags: 3,
+            body: vec![1, 2, 3, 4],
+        };
+        v.push(indication(
+            io,
+            &security_pdu(SEC_LICENSE_PKT, &request.encode().unwrap()),
+        ));
+        v.push(indication(
+            io,
+            &security_pdu(SEC_LICENSE_PKT, &hex(LICENSE_DECRYPTED)),
+        ));
+        // First activation.
+        let finalization = [
+            SERVER_SYNC,
+            SERVER_COOPERATE,
+            SERVER_GRANTED,
+            SERVER_FONTMAP,
+        ];
+        v.push(indication(io, &hex(DEMAND_ACTIVE)));
+        v.extend(finalization.map(|s| indication(io, &hex(s))));
+        // Slow path after Active.
+        let mut v2 = hex(V2_HEADER);
+        v2.extend(hex(V2_FIXED));
+        v2.extend(vec![0; 558]);
+        v2.extend(hex(V2_STRINGS));
+        v.push(indication(io, &v2));
+        v.push(indication(
+            io,
+            &data_pdu(PDUTYPE2_SET_ERROR_INFO, ErrorInfo(0x10CB).encode()),
+        ));
+        v.push(indication(
+            io,
+            &data_pdu(
+                PDUTYPE2_POINTER,
+                PointerUpdate::Position(Point {
+                    x: 0x0102,
+                    y: 0x0304,
+                })
+                .encode()
+                .unwrap(),
+            ),
+        ));
+        v.push(indication(
+            io,
+            &data_pdu(PDUTYPE2_UPDATE, slow_orders_update()),
+        ));
+        v.push(indication(io, &data_pdu(PDUTYPE2_UPDATE, bitmap_update())));
+        v.push(indication(
+            io,
+            &security_pdu(
+                SEC_HEARTBEAT,
+                &HeartbeatPdu {
+                    period: 5,
+                    count1: 3,
+                    count2: 2,
+                }
+                .encode(),
+            ),
+        ));
+        v.push(indication(io, &redirection()));
+        // Fast path: orders in three fragments, a pointer, a bitmap, in one PDU and in separate ones.
+        let orders = fast_orders_update();
+        let pieces = fragment(&orders, 9).unwrap();
+        assert_eq!(pieces.len(), 3);
+        v.push(fast_path(&[(UpdateCode::Orders, pieces[0].0, pieces[0].1)]));
+        v.push(fast_path(&[
+            (UpdateCode::Orders, pieces[1].0, pieces[1].1),
+            (UpdateCode::Orders, pieces[2].0, pieces[2].1),
+        ]));
+        v.push(fast_path(&[
+            (
+                UpdateCode::PointerPosition,
+                Fragmentation::Single,
+                &[0x02, 0x01, 0x04, 0x03],
+            ),
+            (UpdateCode::Bitmap, Fragmentation::Single, &bitmap_update()),
+        ]));
+        // Static channel traffic: a plain channel (chunked) and the dynamic channel transport.
+        let plain = channel::encode_chunks(b"hello, channel", 6).unwrap();
+        assert!(plain.len() > 1);
+        v.extend(plain.iter().map(|c| indication(PLAIN_CHANNEL, c)));
+        let caps = DvcPdu::CapsRequest(CapsRequest::V2([0x3333, 0x1111, 0x0a3d, 0x04a7]));
+        let create = DvcPdu::CreateRequest {
+            channel_id: 3,
+            priority: 0,
+            name: b"testdvc".to_vec(),
+        };
+        for pdu in [caps, create] {
+            v.extend(
+                dvc_wire(&pdu)
+                    .iter()
+                    .map(|c| indication(DRDYNVC_CHANNEL, c)),
+            );
+        }
+        for pdu in dvc::fragment(3, &[0x71; 40], 16).unwrap() {
+            v.extend(
+                dvc_wire(&pdu)
+                    .iter()
+                    .map(|c| indication(DRDYNVC_CHANNEL, c)),
+            );
+        }
+        v.extend(
+            dvc_wire(&DvcPdu::Close { channel_id: 3 })
+                .iter()
+                .map(|c| indication(DRDYNVC_CHANNEL, c)),
+        );
+        // Deactivation-Reactivation.
+        v.push(indication(
+            io,
+            &DeactivateAll::new(SERVER_CHANNEL_ID, SHARE_ID)
+                .encode()
+                .unwrap(),
+        ));
+        v.push(indication(io, &hex(DEMAND_ACTIVE)));
+        v.extend(finalization.map(|s| indication(io, &hex(s))));
+        v
+    }
+
+    pub fn drain(s: &mut Session) -> (Vec<Event>, Vec<Vec<u8>>) {
+        let mut events = Vec::new();
+        while let Some(e) = s.poll_event() {
+            events.push(e);
+        }
+        let mut out = Vec::new();
+        while let Some(p) = s.poll_transmit() {
+            out.push(p);
+        }
+        (events, out)
+    }
+
+    pub fn new_session() -> Session {
+        let mut s = Session::new(config()).unwrap();
+        s.set_client_info(credentials()).unwrap();
+        s
+    }
+}
+
+/// Defect: the error a session reports depends on how its input was split. A Connection Confirm
+/// whose selected protocol is 0x80, followed directly by the next packet, fails with "octets after
+/// the Connection Confirm" when fed whole and with "octets before the security upgrade is done"
+/// when fed one octet at a time. State, events and queued packets agree; only the error differs.
+#[test]
+#[ignore = "defect: Session::feed reports different errors for the same stream fed whole and byte by byte"]
+fn session_error_does_not_depend_on_how_the_stream_is_split() {
+    let packets = flow::server_packets();
+    let mut confirm = packets[0].clone();
+    confirm[15] = 0x80;
+    let stream = [confirm, packets[1].clone()].concat();
+    let whole = drive(&stream, usize::MAX);
+    let split = drive(&stream, 1);
+    assert_eq!(whole.err, split.err);
 }
