@@ -24,13 +24,23 @@ Read through `openspecs_read` on 2026-12-02. No specification text is held here;
 
 ## What is not built
 
-- The inverse DWT, the YCbCr to RGB conversion and the function that turns a tileset into positioned pixels. `Vec<DecodedTile{x,y,pixels}>` is therefore absent; `decode_tile_subbands` stops at the dequantised sub-bands and carries `x`, `y` (`xIdx * 64`, `yIdx * 64`).
+- Levels 2 and 1 of the inverse DWT (level 3 is built, see below), the YCbCr to RGB conversion and the function that turns a tileset into positioned pixels. `Vec<DecodedTile{x,y,pixels}>` is therefore absent; `decode_tile_subbands` stops at the dequantised sub-bands and carries `x`, `y` (`xIdx * 64`, `yIdx * 64`).
 - The 12.4 fixed-point format (RDP 8.1); the spec dumps it beside the 11.5 one, and nothing read says how a decoder is told which to use.
 - Region clipping (3.1.8.2.6), frame acknowledgement, the capability messages.
 
 ## Why the DWT and colour stages stopped
 
 A prototype (scratch Python, not kept) reproduced the specification's own dumps in three steps: RLGR decoding of the Y component of 4.2.4.1 matches the 4.2.4.2.1 dump at every row checked; dequantised LL3 and HL3 match 4.2.4.3.1.1 and 4.2.4.3.1.2; one 5/3 inverse lifting level (even `L - ((Hprev + H) >> 1)`, odd `2 * H + ((x[2n] + x[2n+2]) >> 1)`, boundary by mirroring, horizontal then vertical) reproduced LL2 (4.2.4.3.1.7) on the rows compared and the first row of the reconstructed Y plane (4.2.4.3.3.7). After that the prototype was off by one in some positions of other rows (for example row 63 odd columns), and no single floor, truncate or ceiling convention for the halving fixed it (several hundred combinations of per-pass, per-level, multiplier and rounding choices were tried). The colour matrix could not be read, and a fit of constants to the final XRGB dump (4.2.4.4) was off by one in about a quarter of the pixels with the usual ICT constants. A transform that is "close" is not shipped as the codec: it would pass a loose test and be wrong by a unit in 11.5 fixed point somewhere on every tile. The next step is a source that carries the equations (the figures), or the dumps of the level-2 and level-1 intermediate bands (4.2.4.3.2.x, 4.2.4.3.3.x) compared band by band instead of on the final plane.
+
+## Second attempt (2026-12-02): level-3 inverse DWT verified, the rest not
+
+Sources tried again: 3.1.8.2.4, 3.1.8.2.5, 3.1.8.1.3, 3.1.8.1.4 (the equations are still only Figures 5, 6, 14 and 15; no alt text or prose carries them), and the dumps 4.2.4.3.1.7 (LL2), 4.2.4.3.2.2 (HL2), 4.2.4.3.2.7 (LL1), 4.2.4.3.3.7 (LL0, the Y plane), 4.2.4.3.5 and 4.2.4.3.6 (Cb, Cr planes) and 4.2.4.4 (XRGB). No third-party implementation was consulted.
+
+Built and proven: `inverse_dwt_ll2`, one 5/3 level (horizontal on `LL3|HL3` and `LH3|HH3`, then vertical; even `L - ((Hprev + H + 1) >> 1)`, odd `2 * H + ((x[2n] + x[2n+2]) >> 1)`, mirrored ends) reproduces all 256 values of the LL2 dump (test `level3_inverse_dwt_matches_every_value_of_the_spec_ll2_dump`; changing the odd shift makes it fail). The `+ 1` in the even step is NOT pinned: the LL2 values are multiples of 4, so with or without it passes, and so does truncating instead of flooring the odd halving. Do not read that test as proof of those two roundings.
+
+Not built: levels 2 and 1, the colour conversion, the tileset-to-pixels function. Applying the same lifting to level 2 gives LL1 (4.2.4.3.2.7) that differs from the dump by one at a few odd-row, odd-column positions (checked on the first three rows: floor halving is off at row 1, columns 15, 17 and 19; truncating the odd halving fixes those and breaks column 13). The full Y plane then has 581 mismatches of 4096 (392 with truncation), all of one unit; Cb and Cr likewise. Eighteen variants (horizontal or vertical first, three even and three odd roundings) were tried against the Y plane; none is exact. Because the outcome at equal-parity positions differs, the rule is not a function of the halved sum alone; the next thing to read is the level-2 band dumps (HL2 above matches the layout, LH2 and HH2 not compared) and a per-position diff of L1/H1 against the intermediate buffers, which the spec does not dump. The colour matrix was not attempted.
+
+Read: LL2, HL2, LL1 (first three rows compared), Y, Cb, Cr (all 4096 parsed and compared to the DWT output). Unread/uncompared: LH2, HH2, LH3.., the 12.4 dumps, XRGB beyond viewing.
 
 ## Spec inconsistencies
 
@@ -41,6 +51,8 @@ A prototype (scratch Python, not kept) reproduced the specification's own dumps 
 - 2.2.2.1.5 and 2.2.2.2.4: the bit packing is not stated. The examples fix it: the fields run from the least significant bit of the little-endian word (`properties`) and from the low nibble (`quantVals`). Tests pin both.
 - 4.2.4.2: the entropy dump lists the bands in the order HL, LH, HH per level, which is not the order of the fields of `TS_RFX_CODEC_QUANT` (LL3, LH3, HL3, HH3, LH2, HL2, HH2, LH1, HL1, HH1). `Band` follows the dump; `Quant::factor` maps it.
 - 4.2.4.3.1.1: dequantisation is a left shift by the factor minus one (11.5 fixed point); the text says "multiplied by a scale value and rounded" and shows the scale only as a figure. The shift reproduces the LL3 and HL3 dumps.
+
+- 4.2.4.3.2.7: the LL1 dump ends with a stray 33rd row (`00000400 +0 +128 +0 ...`) beyond the 32 x 32 band.
 
 ## Decisions
 

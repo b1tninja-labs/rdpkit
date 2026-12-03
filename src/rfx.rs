@@ -12,7 +12,7 @@
 //! * sub-band reconstruction (3.1.8.2.2) and dequantisation (3.1.8.2.3), giving the ten sub-bands
 //!   of a tile component in 11.5 fixed point.
 //!
-//! Not built: the inverse DWT, the YCbCr to RGB conversion and the tileset-to-pixels function,
+//! The level-3 inverse DWT (`inverse_dwt_ll2`) is verified against the LL2 dump. Not built: levels 2 and 1, the YCbCr to RGB conversion and the tileset-to-pixels function,
 //! because the specification gives their equations only as figures this crate could not read and
 //! its worked example could not be reproduced to the last bit. `docs/notes/rfx.md` says what was
 //! tried. The capability messages (2.2.1) are not parsed ([`Error::Unsupported`]).
@@ -836,4 +836,83 @@ pub fn decode_tile_subbands(tileset: &TileSet<'_>, tile: &Tile<'_>) -> Result<Ti
             decode_subbands(tileset.entropy, tile.cr_data, q(tile.quant_idx_cr)?)?,
         ],
     })
+}
+
+// ---------------------------------------------------------------------------
+// Inverse DWT (3.1.8.2.4)
+
+/// One inverse 5/3 lifting pass over `n` low and `n` high samples, giving `2 * n` samples.
+fn idwt_1d(low: &[i32], high: &[i32], out: &mut [i32]) {
+    let n = low.len();
+    for k in 0..n {
+        let prev = if k == 0 { high[0] } else { high[k - 1] };
+        out[2 * k] = low[k] - ((prev + high[k] + 1) >> 1);
+    }
+    for k in 0..n {
+        let next = if k + 1 < n {
+            out[2 * k + 2]
+        } else {
+            out[2 * k]
+        };
+        out[2 * k + 1] = 2 * high[k] + ((out[2 * k] + next) >> 1);
+    }
+}
+
+/// One level of the inverse DWT: four `n * n` bands to one `2n * 2n` plane.
+///
+/// `LL` and `HL` are combined horizontally into `L`, `LH` and `HH` into `H`, then `L` and `H`
+/// vertically (the order of 4.2.4.3.1.5 to 4.2.4.3.1.7).
+fn idwt_level(ll: &[i32], hl: &[i32], lh: &[i32], hh: &[i32], n: usize) -> Vec<i32> {
+    let w = 2 * n;
+    let mut l = vec![0i32; w * n];
+    let mut h = vec![0i32; w * n];
+    for r in 0..n {
+        idwt_1d(
+            &ll[r * n..(r + 1) * n],
+            &hl[r * n..(r + 1) * n],
+            &mut l[r * w..(r + 1) * w],
+        );
+        idwt_1d(
+            &lh[r * n..(r + 1) * n],
+            &hh[r * n..(r + 1) * n],
+            &mut h[r * w..(r + 1) * w],
+        );
+    }
+    let mut out = vec![0i32; w * w];
+    let mut lc = vec![0i32; n];
+    let mut hc = vec![0i32; n];
+    let mut oc = vec![0i32; w];
+    for c in 0..w {
+        for r in 0..n {
+            lc[r] = l[r * w + c];
+            hc[r] = h[r * w + c];
+        }
+        idwt_1d(&lc, &hc, &mut oc);
+        for r in 0..w {
+            out[r * w + c] = oc[r];
+        }
+    }
+    out
+}
+
+/// The level-3 inverse DWT: `LL3`, `HL3`, `LH3` and `HH3` (8 x 8 each, dequantised, in the layout of
+/// [`Band::offset`]) to the 16 x 16 `LL2` of 4.2.4.3.1.7, row-major.
+///
+/// Verified against all 256 values of that dump. The levels above it are NOT built: the same
+/// lifting steps are off by one in some odd-row positions of `LL1` (`docs/notes/rfx.md`).
+///
+/// # Panics
+///
+/// When `bands` is not 4096 long.
+#[must_use]
+pub fn inverse_dwt_ll2(bands: &[i32]) -> Vec<i32> {
+    assert_eq!(bands.len(), TILE_COEFFS);
+    let slice = |b: Band| &bands[b.offset()..b.offset() + b.side() * b.side()];
+    idwt_level(
+        slice(Band::Ll3),
+        slice(Band::Hl3),
+        slice(Band::Lh3),
+        slice(Band::Hh3),
+        8,
+    )
 }
