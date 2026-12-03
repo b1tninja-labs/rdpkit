@@ -86,7 +86,7 @@ Sealing and `CredSsp`:
 - MS-NLMP 3.4.5.3: the datagram branch also requires `NTLMRevisionCurrent >= NTLMSSP_REVISION_W2K3`; the revision is not an input of `seal_key`, so the flag alone selects the branch (datagram sessions are refused anyway).
 - MS-CSSP 3.1.5 step 3 prose says the hash covers the SubjectPublicKey "concatenated with" the magic and the nonce; the pseudo-code lists magic, nonce, SubjectPublicKey. The code follows the pseudo-code (unverified against a real peer).
 - MS-CSSP 2.2.1 says `errorCode` is used when the negotiated version is 3, 4 or 6; 3.1.5 says "3 or greater". The client honours `errorCode` at any version.
-- MS-CSSP 3.1.5 step 4 for version 2 to 4: "adds 1 to the first byte"; overflow of 0xff is not addressed (wrapping add is used).
+- MS-CSSP 3.1.5 step 4 for version 2 to 4: "adds 1 to the first byte representing the public key"; overflow of 0xff is not addressed. Decided 2026-12-03: the first octet (the ASN.1 identifier octet, 0x30 for RSA), no carry into the second; a key whose first octet is 0xff (or an empty key) is refused by `CredSsp::new` and `try_public_key_plus_one` instead of wrapped to 0x00. `public_key_plus_one` still wraps and is kept for callers that built tests on it. Tests: `plus_one_is_the_first_octet_without_carry_and_refuses_ff`.
 - MS-CSSP 3.1.5 step numbering restarts at 1 after the version-dependent blocks in the rendering read; the sequence was taken from the content, not the numbers.
 
 ## Unverified
@@ -97,7 +97,7 @@ Sealing and `CredSsp`:
 - Header length of an AUTHENTICATE with a MIC (88 octets) is derived from the 2.2.1.3 layout.
 - The Windows behaviour behind `<N>` product notes (for example footnote 25 on `NTLMSSP_NEGOTIATE_VERSION`) was not read.
 
-- What "SubjectPublicKey" covers. MS-CSSP 3.1.5 says "the ASN.1-encoded SubjectPublicKey sub-field of SubjectPublicKeyInfo". `subject_public_key` returns the BIT STRING contents without tag, length and unused-bits octet (the DER of `RSAPublicKey` for RSA); the whole BIT STRING element is the other reading. Not settled by anything read. The caller supplies the bytes, so either is possible.
+- What "SubjectPublicKey" covers. MS-CSSP 3.1.5 (steps 3 and 4, read 2026-12-03) says "the ASN.1-encoded SubjectPublicKey sub-field of SubjectPublicKeyInfo" and, for version 2 to 4, that the first byte of "the ASN.1 structure corresponding to the SubjectPublicKey field" gets the 1. Decided: the BIT STRING value without its tag, length and unused-bits octet (the DER of `RSAPublicKey` for RSA, first octet 0x30); that reading is the one under which "ASN.1 structure" and "first byte" are consistent. The whole BIT STRING element is the other reading and is not excluded by the text. Test: `the_binding_covers_the_bit_string_contents_not_the_element`. Residual: a live Windows peer (or a capture) is the only thing that settles it; the hash input and the magic order are likewise unconfirmed live.
 - That the version sent after the server's first reply is the minimum of the two (2.2.1 says only to treat a higher peer as the version understood), and that the first message carries the client's own version.
 - The NTLM keys and signature when the server's CHALLENGE flags differ from the AUTHENTICATE flags: the session uses the flags the client sent.
 - Sequence numbers: `pubKeyAuth` is the client's sequence 0 and `authInfo` sequence 1, the server's reply its sequence 0. That holds for bare NTLM tokens; under SPNEGO the mechListMIC is sequence 0 and `pubKeyAuth` is 1, with the RC4 handle restored in between (MS-SPNG 3.3.5.1; the sequence-number half is this crate's reading).
@@ -229,3 +229,8 @@ of step); restored.
 ## Constant provenance (review follow-up, 2026-12-02)
 
 `credssp::crypto::MD5_K` (RFC 1321 section 3.4) and `SHA256_K` (RFC 6234 section 5.1; FIPS 180-4 section 4.2.2) now carry source comments. Both tables were compared by a script with the RFC text in the local mirror (`rfc1321.txt` appendix A.3 reference code, `rfc6234.txt` `K[64]`): all 64 entries of each match. The RFC 1321 listing prints entry 22 as `0x2441453`, a dropped leading zero for `0x02441453`; the script read it as the number. Unit tests in `src/credssp.rs` recompute both from their definitions with integer arithmetic and no file access: `md5_k_is_floor_of_sine` (`floor(2^32 * abs(sin(i)))` in 2^-62 fixed point, `sin(1)` and `cos(1)` by Taylor series and angle addition) and `sha256_k_is_cube_root_fractions` (integer cube root of `p << 96`, low 32 bits, for the first 64 primes). The tables are `pub(crate)` for that test; no public item changed.
+
+## Version and field rules (decided 2026-12-03, MS-CSSP 2.2.1 and 3.1.5)
+
+- `clientNonce` is sent only when the negotiated version (the minimum of the two) is 5 or higher; 2.2.1 says it is "only used in version 5 or higher". The binding is the hash for 5 and 6, the key itself (client) and key plus one (server) for 2 to 4. Test: `error_code_aborts_at_every_version_and_nonce_follows_the_negotiated_version`.
+- `errorCode`: 2.2.1 names versions 3, 4 and 6 and a SHOULD for the server; 3.1.5 says a client that receives it MUST fail at once. The client aborts at any version. A peer's errorCode integer may be signed or unsigned 32-bit (see above); both decode.

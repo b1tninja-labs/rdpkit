@@ -14,7 +14,7 @@ use rdpkit::credssp::{
     TsRequest, Version, av, channel_bindings_hash, client_binding_hash, compute_mic,
     compute_ntlmv2_response, crypto, encode_av_pairs, flag, gss_channel_bindings, ntowf_v2,
     parse_av_pairs, public_key_plus_one, seal_key, server_binding_hash, sign_key,
-    subject_public_key,
+    subject_public_key, try_public_key_plus_one,
 };
 use rdpkit::spnego::{
     NegState, NegTokenResp, NegotiationToken, OID_KERBEROS_V5, OID_NTLM,
@@ -1054,6 +1054,84 @@ fn binding_hashes_include_the_nul_and_order_magic_nonce_key() {
     assert_eq!(p[0], 0x31);
     assert_eq!(p[1..], key[1..]);
     assert_eq!(public_key_plus_one(&[]), Vec::<u8>::new());
+}
+
+#[test]
+fn plus_one_is_the_first_octet_without_carry_and_refuses_ff() {
+    // MS-CSSP 3.1.5 step 4: "adds 1 to the first byte". Not a big-endian integer: a carry would
+    // change the second octet when the first is 0x30 and the second 0xff.
+    let k = [0x30, 0xff, 0xff, 0x01];
+    assert_eq!(
+        try_public_key_plus_one(&k).unwrap(),
+        [0x31, 0xff, 0xff, 0x01]
+    );
+    // 0xff has no defined sum: refused, not wrapped to 0x00 and not carried.
+    assert!(try_public_key_plus_one(&[0xff, 0x01]).is_err());
+    assert!(try_public_key_plus_one(&[]).is_err());
+    assert_eq!(try_public_key_plus_one(&[0xfe]).unwrap(), [0xff]);
+    // The state machine refuses such a key up front, at every version.
+    for v in [2, 4, 6] {
+        assert!(matches!(
+            CredSsp::new(cs_config(v, &[0xff, 1, 2])),
+            Err(Error::Invalid(_))
+        ));
+    }
+}
+
+#[test]
+fn the_binding_covers_the_bit_string_contents_not_the_element() {
+    let key = fake_public_key();
+    let mut spki = vec![0x30, 0x82, 0x01, 0x18, 0x30, 0x03, 0x06, 0x01, 0x00];
+    spki.extend_from_slice(&[0x03, 0x82, 0x01, 0x0f, 0x00]);
+    spki.extend_from_slice(&key);
+    let spk = subject_public_key(&spki).unwrap();
+    // The hash input starts at the SEQUENCE of the key, not at the BIT STRING tag (0x03), its
+    // length or the unused-bits octet (0x00).
+    assert_eq!(spk[0], 0x30);
+    assert_eq!(spk.len(), 270);
+    let element = &spki[9..];
+    assert_ne!(
+        client_binding_hash(&[1; 32], spk),
+        client_binding_hash(&[1; 32], element)
+    );
+    // And the exchange sends the hash of the contents, with the nonce in the same request.
+    let mut c = CredSsp::new(cs_config(6, spk)).unwrap();
+    c.start().unwrap();
+    let mut ch = TsRequest::new(6);
+    ch.nego_tokens = Some(vec![spec_challenge()]);
+    let t = TsRequest::decode(&c.receive(&ch.encode().unwrap()).unwrap()).unwrap();
+    assert_eq!(t.client_nonce, Some([0x42; 32]));
+    let mut server =
+        NtlmSession::new(&SecretKey::new([0x55; 16]), 0xe288_8235, Role::Server).unwrap();
+    let got = server
+        .unseal_message(t.pub_key_auth.as_ref().unwrap())
+        .unwrap();
+    assert_eq!(got, client_binding_hash(&[0x42; 32], spk));
+    assert_ne!(got, client_binding_hash(&[0x42; 32], element));
+}
+
+#[test]
+fn error_code_aborts_at_every_version_and_nonce_follows_the_negotiated_version() {
+    // MS-CSSP 2.2.1 lists versions 3, 4 and 6 for errorCode, 3.1.5 says "3 or greater"; the client
+    // aborts on a present errorCode whatever the version.
+    let key = fake_public_key();
+    for v in [2, 3, 4, 5, 6] {
+        let mut c = CredSsp::new(cs_config(v, &key)).unwrap();
+        c.start().unwrap();
+        let mut e = TsRequest::new(v);
+        e.error_code = Some(0xC000_0001);
+        assert!(c.receive(&e.encode().unwrap()).is_err());
+        assert_eq!(c.server_error(), Some(0xC000_0001));
+    }
+    // clientNonce only when the negotiated (minimum) version is 5 or higher.
+    for (cv, sv, nonce) in [(6, 4, false), (6, 5, true), (4, 6, false), (5, 6, true)] {
+        let mut c = CredSsp::new(cs_config(cv, &key)).unwrap();
+        c.start().unwrap();
+        let mut ch = TsRequest::new(sv);
+        ch.nego_tokens = Some(vec![spec_challenge()]);
+        let t = TsRequest::decode(&c.receive(&ch.encode().unwrap()).unwrap()).unwrap();
+        assert_eq!(t.client_nonce.is_some(), nonce, "client {cv}, server {sv}");
+    }
 }
 
 #[test]

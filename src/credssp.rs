@@ -2515,7 +2515,26 @@ pub fn channel_bindings_hash(packed: &[u8]) -> [u8; 16] {
     crypto::md5(packed)
 }
 
+/// The version 2 to 4 server reply, checked: the public key with 1 added to its first octet and
+/// no carry (3.1.5, step 4: "adds 1 to the first byte representing the public key"). The first
+/// octet of the ASN.1 structure is its identifier octet (`0x30` for an RSA key), which is why the
+/// text speaks of a byte and not of an integer. An empty key and a key whose first octet is `0xFF`
+/// (no valid DER identifier octet; the sum would need a carry the text does not define) are
+/// refused rather than wrapped to `0x00`.
+///
+/// # Errors
+///
+/// [`Error::Invalid`] for an empty key or a first octet of `0xFF`.
+pub fn try_public_key_plus_one(subject_public_key: &[u8]) -> Result<Vec<u8>, Error> {
+    match subject_public_key.first() {
+        None | Some(0xff) => Err(Error::Invalid("public key first octet")),
+        Some(_) => Ok(public_key_plus_one(subject_public_key)),
+    }
+}
+
 /// The version 2 to 4 server reply: the public key with 1 added to its first octet (3.1.5, step 4).
+/// Wraps `0xFF` to `0x00` and passes an empty key through; prefer [`try_public_key_plus_one`],
+/// which refuses both.
 #[must_use]
 pub fn public_key_plus_one(subject_public_key: &[u8]) -> Vec<u8> {
     let mut v = subject_public_key.to_vec();
@@ -2529,8 +2548,10 @@ const TAG_BIT_STRING: u8 = 0x03;
 
 /// The `subjectPublicKey` octets of a DER `SubjectPublicKeyInfo`: the contents of its BIT STRING
 /// without the unused-bits octet (for RSA, the DER of `RSAPublicKey`). MS-CSSP 3.1.5 says only
-/// "the ASN.1-encoded `SubjectPublicKey` sub-field"; whether a peer hashes the contents or the whole
-/// BIT STRING element is unverified (see `docs/notes/credssp.md`).
+/// "the ASN.1-encoded `SubjectPublicKey` sub-field". Decision (2026-12-03): the value of the BIT
+/// STRING is the ASN.1 structure (for RSA a `SEQUENCE`, so its first octet is `0x30`, which is the
+/// octet step 4 adds 1 to); the BIT STRING element's own tag, length and unused-bits octet are not
+/// part of it. Against a live peer this is unverified (see `docs/notes/credssp.md`).
 ///
 /// # Errors
 ///
@@ -2778,12 +2799,14 @@ impl CredSsp {
     ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] for a version outside 2 to 6 or an empty public key.
+    /// [`Error::Invalid`] for a version outside 2 to 6, an empty public key or one whose first
+    /// octet is `0xFF`.
     pub fn new(config: CredSspConfig) -> Result<Self, Error> {
         if !(2..=6).contains(&config.version) {
             return Err(Error::Invalid("CredSSP version"));
         }
-        if config.server_public_key.is_empty() {
+        if config.server_public_key.first().is_none_or(|&b| b == 0xff) {
+            // Empty, or a first octet the version 2 to 4 reply cannot be formed from.
             return Err(Error::Invalid("server public key"));
         }
         Ok(Self {
@@ -3229,7 +3252,7 @@ impl CredSsp {
         let expected = if self.negotiated >= 5 {
             server_binding_hash(&self.nonce, &self.public_key).to_vec()
         } else {
-            public_key_plus_one(&self.public_key)
+            try_public_key_plus_one(&self.public_key)?
         };
         let ok = ct_eq(&got, &expected);
         wipe(&mut got);
@@ -3263,7 +3286,7 @@ impl CredSsp {
         let expected = if self.negotiated >= 5 {
             server_binding_hash(&self.nonce, &self.public_key).to_vec()
         } else {
-            public_key_plus_one(&self.public_key)
+            try_public_key_plus_one(&self.public_key)?
         };
         let diff = got.len() != expected.len()
             || got.iter().zip(&expected).fold(0u8, |a, (x, y)| a | (x ^ y)) != 0;
