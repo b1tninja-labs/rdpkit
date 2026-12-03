@@ -46,6 +46,8 @@ Review round, 2026-12-02: `docs/notes/review-2026-12-02.md` lists what four inde
 
 Figures, 2026-12-02: the `openspecs` tools and `sections.sqlite` still return only `[image: caption]` placeholders for figures; the figures are the embedded images of the pinned PDFs in `D:\reference\msos\zips\windows.zip` (extracted with pypdf and read with `pdftotext -layout`). Read that way: MS-RDPEI 3.1.1.1 Figure 2 (the contact state machine, `src/touch.rs`), MS-RDPEGDI Figures 14 to 17 (planar chroma origin and the colour path), MS-RDPNSC Figures 3 to 6, MS-RDPRFX Figures 8, 14 and 15 (the inverse DWT lifting steps, the colour matrix and the quantisation scale), MS-RDPEGFX 3.3.8.1.2 Figure 4. The "Figures read" sections of `docs/notes/{touch,display,nscodec,egfx,clearcodec,webauthn,dvc,usb,disp}.md` record what each showed.
 
+Connection layer with figures, 2026-12-02: T.124 Parts 2 and 3, T.125 clause 7 and 9 and X.691 (clauses 11.5.7, 11.9, 12, 14, 19, 20, 22, 23, 24, 30.5) from the pinned PDFs (the `itu_*` tool server still knows only X.68x/X.690); MS-RDPELE 2 and the examples 4.1 to 4.7 from the page JSON; MS-RDPBCGR 5.3.8 Figures 11 and 12 and 2.2.1.13.1 for the fast-path encrypted layout and the Demand Active header form (`docs/notes/{gcc,mcs,info,fastpath,caps,share}.md`).
+
 ## Not found
 
 - **No official document of the Enhanced Session transport.** The catalogue's Hyper-V entries were listed by the
