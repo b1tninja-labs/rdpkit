@@ -15,7 +15,7 @@ Sections of MS-RDPEI read through `openspecs_read` (Learn pages; the revision ta
 | 2.2.3.7, 2.2.3.7.1, 2.2.3.7.1.1 | read | Pen event, frame and contact; five optional fields, `penFlags`, pressure, rotation 0..359, tilt -90..90. Present in this revision. |
 | 3.1.5.1 | read | `pduLength` must be consistent with the data read, otherwise the message SHOULD be ignored (the codec refuses it). |
 | 3.2.5.1, 3.2.5.3, 3.2.5.7, 3.3.5.1, 3.3.5.2 | read | Sequencing hints: SC_READY then CS_READY; V200 or later enables pen; a contact that breaks the state machine cancels the transaction. Not implemented (stateless codec). |
-| 3.1.1.1 | read in part | Text only; the state diagram is an image and was not seen. Not implemented. |
+| 3.1.1.1 | read | Text, and Figure 2 read from the pinned PDF image (see the section below). Implemented as `ContactTracker`. |
 | 1.7 | read | "None": no capability negotiation beyond the ready PDUs. |
 | 4.1 to 4.1.4 | read | Contact geometry illustrations with symbolic values (Tx, Ty, R1..R4); there are no byte dumps, so no PDU in the specification has a vector. |
 | 3.1.x timers and events, 3.2.5.2, 3.2.5.4 to 3.2.5.6, 3.3.1 to 3.3.5.x (other), 5, 6 | not read | |
@@ -27,7 +27,30 @@ Sections of MS-RDPEI read through `openspecs_read` (Learn pages; the revision ta
 - Integers decode leniently about width (a value in a longer form than needed, negative zero) because the specification does not forbid them; encoding always writes the shortest form.
 - Unknown `protocolVersion` values, unknown `CS_READY` flag bits and unknown `penFlags` bits are kept, not refused.
 - The first frame's `frameOffset` "MUST be zero" is not enforced (see inconsistency 3).
-- No state machine, no timestamp semantics, no suspend tracking.
+- The codec stays stateless. The contact lifetime is an opt-in validator, `touch::ContactTracker` (below). No timestamp semantics, no suspend tracking.
+
+## 3.1.1.1 Figure 2, read from the figure (2026-12-02)
+
+Where it was found: the Learn page and `openspecs_read` (and `sections.sqlite`, `pages/MS-RDPEI/3.1.1.1.json`) still return only the placeholder `[image: Lifetime of a touch or pen contact]`; the running MCP server was not re-synced. The figure is a raster image inside the pinned PDF `[MS-RDPEI].pdf` (member of `D:\reference\msos\zips\windows.zip`, page 25, extracted with `pypdf` into the scratchpad and looked at). Its edge labels are the flag names; text of 3.1.1.1 adds only the two prose rules (active contacts, no position change on the way down from engaged).
+
+Edges as labelled (state, flags, next state):
+
+| From | Flags | To |
+| --- | --- | --- |
+| out of range | UPDATE, INRANGE | hovering |
+| out of range | DOWN, INRANGE, INCONTACT | engaged |
+| hovering | UPDATE, INRANGE | hovering |
+| hovering | DOWN, INRANGE, INCONTACT | engaged |
+| hovering | UPDATE | out of range |
+| hovering | UPDATE, CANCELED | out of range |
+| engaged | UPDATE, INRANGE, INCONTACT | engaged |
+| engaged | UP, INRANGE | hovering |
+| engaged | UP | out of range |
+| engaged | UP, CANCELED | out of range |
+
+Implemented as `touch::contact_transition` (pure) and `touch::ContactTracker` (per-id state, all-or-nothing frames for touch and pen, the position rule). Tests: `contact_state_machine` (all 64 flag values in all three states against the table above), `contact_tracker_refusals_and_position_rule`, `contact_tracker_frames_are_all_or_nothing_and_pen_shares_the_diagram`.
+
+Reading choices the figure leaves open (kept visible): a contact id never seen is out of range; there is no edge from out of range on UP or a plain UPDATE, so those are refused; the figure has no self-loop for engaged on anything but `UPDATE | INRANGE | INCONTACT`; the pen shares the diagram because 3.1.1.1 speaks of "a touch or pen transaction"; the tracker does not model the receiver's reaction to a violation (cancelling the transaction, 3.2.5.x and 3.3.5.x) or `DISMISS_HOVERING_TOUCH_CONTACT` (not read closely enough to say what it does to the state).
 
 ## Inconsistencies and oddities in the specification
 
@@ -41,7 +64,7 @@ Sections of MS-RDPEI read through `openspecs_read` (Learn pages; the revision ta
 
 ## Unverified
 
-- The state diagram of 3.1.1.1 (image) and the exact rules for which flag transitions are legal across frames.
+- Nothing of the contact state diagram: resolved by reading the figure. Still open: what a receiver does after a violation, and the effect of `DISMISS_HOVERING_TOUCH_CONTACT` on the tracked state.
 - Whether a receiver should tolerate the forbidden `contactFlags` combinations; the codec refuses them, following "MUST NOT contain any other combination".
 - That `maxTouchContacts` of zero or `deviceId` above 3 are acceptable (no range stated in what was read).
 
@@ -55,7 +78,7 @@ Sections of MS-RDPEI read through `openspecs_read` (Learn pages; the revision ta
 | [ok] | Suspend, resume and dismiss hovering contact (MS-RDPEI 2.2.3.4 to 2.2.3.6) | MS-RDPEI 2.2.3.4 | tests/touch.rs::derived_pdu_vectors_encode_and_decode_byte_exact |
 | [ok] | Pen event, frame and contact (MS-RDPEI 2.2.3.7) | MS-RDPEI 2.2.3.7.1.1 | tests/touch.rs::derived_pdu_vectors_encode_and_decode_byte_exact |
 | [ok] | Malformed input is refused without panic or unbounded allocation (MS-RDPEI 3.1.5.1) | MS-RDPEI 3.1.5.1 | tests/touch.rs::counts_larger_than_the_data_are_refused |
-| [open] | Contact state machine across frames (MS-RDPEI 3.1.1.1) | MS-RDPEI 3.1.1.1 | |
+| [ok] | Contact state machine across frames (MS-RDPEI 3.1.1.1, Figure 2) | MS-RDPEI 3.1.1.1 | tests/touch.rs::contact_state_machine |
 ```
 
 `docs/sources.md`: add MS-RDPEI sections 2.1, 2.2, 2.2.2.1 to 2.2.2.6, 2.2.3.1 to 2.2.3.7.1.1, 3.1.5.1, 3.2.5.1, 3.2.5.3, 3.2.5.7, 3.3.5.1, 3.3.5.2, 4.1 as read through `openspecs`. `docs/layout.md` and `src/lib.rs`: module `touch` belongs with the channels.

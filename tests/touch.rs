@@ -8,13 +8,13 @@ use rdpkit::Error;
 use rdpkit::touch::{
     CHANNEL_NAME, CONTACT_FLAG_CANCELED, CONTACT_FLAG_DOWN, CONTACT_FLAG_INCONTACT,
     CONTACT_FLAG_INRANGE, CONTACT_FLAG_UP, CONTACT_FLAG_UPDATE,
-    CS_READY_FLAGS_DISABLE_TIMESTAMP_INJECTION, CS_READY_FLAGS_SHOW_TOUCH_VISUALS, ContactRect,
-    Pdu, PenContact, PenEvent, PenFrame, RDPINPUT_PROTOCOL_V100, RDPINPUT_PROTOCOL_V300,
-    SC_READY_MULTIPEN_INJECTION_SUPPORTED, TouchContact, TouchEvent, TouchFrame,
-    is_valid_contact_flags, read_eight_byte_unsigned, read_four_byte_signed,
-    read_four_byte_unsigned, read_two_byte_signed, read_two_byte_unsigned,
-    write_eight_byte_unsigned, write_four_byte_signed, write_four_byte_unsigned,
-    write_two_byte_signed, write_two_byte_unsigned,
+    CS_READY_FLAGS_DISABLE_TIMESTAMP_INJECTION, CS_READY_FLAGS_SHOW_TOUCH_VISUALS, ContactError,
+    ContactRect, ContactState, ContactTracker, Pdu, PenContact, PenEvent, PenFrame,
+    RDPINPUT_PROTOCOL_V100, RDPINPUT_PROTOCOL_V300, SC_READY_MULTIPEN_INJECTION_SUPPORTED,
+    TouchContact, TouchEvent, TouchFrame, contact_transition, is_valid_contact_flags,
+    read_eight_byte_unsigned, read_four_byte_signed, read_four_byte_unsigned, read_two_byte_signed,
+    read_two_byte_unsigned, write_eight_byte_unsigned, write_four_byte_signed,
+    write_four_byte_unsigned, write_two_byte_signed, write_two_byte_unsigned,
 };
 
 fn hex(s: &str) -> Vec<u8> {
@@ -512,6 +512,201 @@ fn extremes_and_empty_frames_round_trip() {
     assert_eq!(Pdu::decode(&pdu.encode().unwrap()).unwrap(), pdu);
 }
 
+// MS-RDPEI 3.1.1.1, Figure 2 (read from the figure in the pinned PDF, not the Learn page, which shows an
+// image placeholder): the edges, as labelled, and nothing else.
+const DOWN3: u32 = CONTACT_FLAG_DOWN | CONTACT_FLAG_INRANGE | CONTACT_FLAG_INCONTACT;
+const HOVER: u32 = CONTACT_FLAG_UPDATE | CONTACT_FLAG_INRANGE;
+const DRAG: u32 = CONTACT_FLAG_UPDATE | CONTACT_FLAG_INRANGE | CONTACT_FLAG_INCONTACT;
+const LIFT: u32 = CONTACT_FLAG_UP | CONTACT_FLAG_INRANGE;
+const EDGES: [(ContactState, u32, ContactState); 10] = [
+    (ContactState::OutOfRange, HOVER, ContactState::Hovering),
+    (ContactState::OutOfRange, DOWN3, ContactState::Engaged),
+    (ContactState::Hovering, HOVER, ContactState::Hovering),
+    (ContactState::Hovering, DOWN3, ContactState::Engaged),
+    (
+        ContactState::Hovering,
+        CONTACT_FLAG_UPDATE,
+        ContactState::OutOfRange,
+    ),
+    (
+        ContactState::Hovering,
+        CONTACT_FLAG_UPDATE | CONTACT_FLAG_CANCELED,
+        ContactState::OutOfRange,
+    ),
+    (ContactState::Engaged, DRAG, ContactState::Engaged),
+    (ContactState::Engaged, LIFT, ContactState::Hovering),
+    (
+        ContactState::Engaged,
+        CONTACT_FLAG_UP,
+        ContactState::OutOfRange,
+    ),
+    (
+        ContactState::Engaged,
+        CONTACT_FLAG_UP | CONTACT_FLAG_CANCELED,
+        ContactState::OutOfRange,
+    ),
+];
+
 #[test]
-#[ignore = "not implemented: the contact state machine (MS-RDPEI 3.1.1.1; the diagram is an image)"]
-fn contact_state_machine() {}
+fn contact_state_machine() {
+    // Every (state, flags) pair over all 64 flag values: exactly the figure's edges are legal.
+    for from in [
+        ContactState::OutOfRange,
+        ContactState::Hovering,
+        ContactState::Engaged,
+    ] {
+        for flags in 0..64u32 {
+            let want = EDGES
+                .iter()
+                .find(|e| e.0 == from && e.1 == flags)
+                .map(|e| e.2);
+            assert_eq!(contact_transition(from, flags), want, "{from:?} {flags:#x}");
+        }
+    }
+    // A tracker walks each edge from the right starting state and agrees with the table.
+    for &(from, flags, to) in &EDGES {
+        let mut t = ContactTracker::new();
+        match from {
+            ContactState::OutOfRange => {}
+            ContactState::Hovering => {
+                t.apply(1, HOVER, 10, 20).unwrap();
+            }
+            ContactState::Engaged => {
+                t.apply(1, DOWN3, 10, 20).unwrap();
+            }
+        }
+        assert_eq!(t.state(1), from);
+        assert_eq!(t.apply(1, flags, 10, 20), Ok(to), "{from:?} {flags:#x}");
+        assert_eq!(t.state(1), to);
+        assert_eq!(
+            t.active_count(),
+            usize::from(to != ContactState::OutOfRange)
+        );
+    }
+    // A whole life: hover, press, drag, lift to hover, leave range. Contact 2 is independent.
+    let mut t = ContactTracker::new();
+    assert_eq!(t.apply(1, HOVER, 5, 5), Ok(ContactState::Hovering));
+    assert_eq!(t.apply(1, DOWN3, 6, 6), Ok(ContactState::Engaged));
+    assert_eq!(t.apply(2, DOWN3, 100, 100), Ok(ContactState::Engaged));
+    assert_eq!(t.apply(1, DRAG, 9, 9), Ok(ContactState::Engaged));
+    assert_eq!(t.apply(1, LIFT, 9, 9), Ok(ContactState::Hovering));
+    assert_eq!(t.apply(1, HOVER, 12, 12), Ok(ContactState::Hovering));
+    assert_eq!(
+        t.apply(1, CONTACT_FLAG_UPDATE, 12, 12),
+        Ok(ContactState::OutOfRange)
+    );
+    assert_eq!(t.state(2), ContactState::Engaged);
+    assert_eq!(t.active_count(), 1);
+}
+
+#[test]
+fn contact_tracker_refusals_and_position_rule() {
+    // A new contact cannot start with UP, a plain UPDATE, or a drag.
+    for flags in [CONTACT_FLAG_UP, CONTACT_FLAG_UPDATE, DRAG, LIFT] {
+        let mut t = ContactTracker::new();
+        assert_eq!(
+            t.apply(7, flags, 0, 0),
+            Err(ContactError::IllegalTransition {
+                contact_id: 7,
+                from: ContactState::OutOfRange,
+                flags
+            })
+        );
+        assert_eq!(t.active_count(), 0);
+    }
+    // DOWN on an engaged contact is not an edge.
+    let mut t = ContactTracker::new();
+    t.apply(1, DOWN3, 1, 1).unwrap();
+    assert_eq!(
+        t.apply(1, DOWN3, 1, 1),
+        Err(ContactError::IllegalTransition {
+            contact_id: 1,
+            from: ContactState::Engaged,
+            flags: DOWN3
+        })
+    );
+    // Flags outside the eight combinations are refused before the diagram is consulted.
+    assert_eq!(
+        t.apply(1, CONTACT_FLAG_DOWN, 1, 1),
+        Err(ContactError::InvalidFlags {
+            contact_id: 1,
+            flags: CONTACT_FLAG_DOWN
+        })
+    );
+    // 3.1.1.1: the position cannot change on engaged -> hovering or engaged -> out of range, only after.
+    assert_eq!(
+        t.apply(1, LIFT, 2, 1),
+        Err(ContactError::PositionChanged { contact_id: 1 })
+    );
+    assert_eq!(
+        t.apply(1, CONTACT_FLAG_UP, 1, 2),
+        Err(ContactError::PositionChanged { contact_id: 1 })
+    );
+    assert_eq!(t.state(1), ContactState::Engaged);
+    assert_eq!(t.apply(1, LIFT, 1, 1), Ok(ContactState::Hovering));
+    // After the transition the position may change.
+    assert_eq!(t.apply(1, HOVER, 50, 60), Ok(ContactState::Hovering));
+    // Moving while engaged is allowed.
+    t.apply(3, DOWN3, 0, 0).unwrap();
+    assert_eq!(t.apply(3, DRAG, 500, -500), Ok(ContactState::Engaged));
+    // The error text names the contact and carries no coordinates.
+    let msg = ContactError::PositionChanged { contact_id: 9 }.to_string();
+    assert!(msg.contains('9'));
+}
+
+fn touch_contact(id: u8, flags: u32, x: i32, y: i32) -> TouchContact {
+    TouchContact {
+        contact_id: id,
+        x,
+        y,
+        contact_flags: flags,
+        contact_rect: None,
+        orientation: None,
+        pressure: None,
+    }
+}
+
+#[test]
+fn contact_tracker_frames_are_all_or_nothing_and_pen_shares_the_diagram() {
+    let mut t = ContactTracker::new();
+    let ok = TouchFrame {
+        frame_offset: 0,
+        contacts: vec![touch_contact(1, DOWN3, 1, 1), touch_contact(2, HOVER, 2, 2)],
+    };
+    t.apply_touch_frame(&ok).unwrap();
+    assert_eq!(t.active_count(), 2);
+    // The second contact is illegal (UP from hovering): the first must not have been applied either.
+    let bad = TouchFrame {
+        frame_offset: 1,
+        contacts: vec![
+            touch_contact(1, LIFT, 1, 1),
+            touch_contact(2, CONTACT_FLAG_UP, 2, 2),
+        ],
+    };
+    assert!(t.apply_touch_frame(&bad).is_err());
+    assert_eq!(t.state(1), ContactState::Engaged);
+    assert_eq!(t.state(2), ContactState::Hovering);
+    // Pen frames use deviceId as the key and the same edges.
+    let mut p = ContactTracker::new();
+    let pen = |flags, x, y| PenFrame {
+        frame_offset: 0,
+        contacts: vec![PenContact {
+            device_id: 0,
+            x,
+            y,
+            contact_flags: flags,
+            pen_flags: None,
+            pressure: None,
+            rotation: None,
+            tilt_x: None,
+            tilt_y: None,
+        }],
+    };
+    p.apply_pen_frame(&pen(DOWN3, 4, 4)).unwrap();
+    assert_eq!(p.state(0), ContactState::Engaged);
+    assert!(p.apply_pen_frame(&pen(LIFT, 5, 4)).is_err());
+    p.apply_pen_frame(&pen(LIFT, 4, 4)).unwrap();
+    assert_eq!(p.state(0), ContactState::Hovering);
+    p.reset();
+    assert_eq!(p.active_count(), 0);
+}

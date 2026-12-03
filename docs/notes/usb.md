@@ -99,3 +99,12 @@ section pages show "last updated" 2019 to 2024).
   select-interface result. Editorial.
 - 2.2.10.5 describes `NumberOfPackets` as the number of `URB_ISOCH_TRANSFER` following the field; read as the number of
   iso packet descriptors.
+
+## Figures pass (2026-12-02): nothing changed
+
+Where looked: `openspecs_read` still serves the old pages, so the pinned PDF `[MS-RDPEUSB].pdf` (v20240423, member of `D:\reference\msos\zips\windows.zip`) was read with `pdftotext -layout` and its five images were viewed. The images are layer diagrams, an add-virtual-channel and add-device sequence chart, and the 3.2/3.3 state chart (channel connected, capability exchange, ready, add virtual channel, new device, add device, device I/O, device disconnect back to ready, disconnect). That state chart is informative and not implemented (no session layer here). The bit diagrams are text tables.
+
+- Capability response header form: 2.2.3.2 shows `Header (variable)`, `CapabilityValue`, `Result`; the header text says InterfaceId and MessageId SHOULD match the request and Mask MUST be STREAM_ID_NONE; 2.2.1 says FunctionId "MUST be present in all packets except response packets" and defines STREAM_ID_STUB as the response mask. Nothing says whether a NONE-masked response is a "response packet". No dump. Unchanged (8-octet header kept), still unverified.
+- `ADD_DEVICE` strings: the diagram and text are as read before ("number of Unicode characters in the field", null-terminated, multi-sz for hardware and compatibility ids); nothing says the count includes the terminator, and there is no dump. Unchanged, still open.
+- `TS_USBD_INTERFACE_INFORMATION`: `Length` is "the size in bytes of the TS_USBD_INTERFACE_INFORMATION structure" and the diagram puts the pipe array inside the structure after `NumberOfPipes`, which suggests `Length` includes the pipes, but the text does not say so and `NumberOfPipesExpected` (u16) next to `NumberOfPipes` (u32) is undefined beyond "from the field in USBD_INTERFACE_INFORMATION". Still carried as sent. The diagram does fix the field order and widths already implemented.
+- `USBD_ISO_PACKET_DESCRIPTOR`, URB function numbers and the 2.2.12 IOCTL values: 2.2.9.8 refers to the structure and 2.2.9.1.1 to the URB function "as specified in [MSFT-W2KDDK]"; 2.2.12.1 to 2.2.12.7 give no numbers; the only numeric value anywhere is `IOCTL_TSUSBGD_IOCTL_USBDI_QUERY_BUS_TIME` 0x00224000 (2.2.13.1). No figure shows any of them. `usb::driver_kit_defined_values` stays an ignored stub and the ROADMAP row stays open.

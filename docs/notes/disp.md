@@ -52,3 +52,7 @@ Grammar `Status | Obligation | Anchor | Test`; the anchors name the sections abo
 ```
 
 Check the exact row-identity rule in `ROADMAP.md` before adding; the ids above follow `rdp.<module>.<topic>`.
+
+## Figures pass (2026-12-02): nothing changed
+
+Where looked: `openspecs_read` still serves the old pages, so the pinned PDF `[MS-RDPEDISP].pdf` (v20240423, member of `D:\reference\msos\zips\windows.zip`) was read with `pdftotext -layout`; its one image (page 6) is a sequence chart, server caps PDU then client layout PDUs, nothing about validity. The bit diagrams are text tables identical to what was read. Re-read 2.2.2.2 and 2.2.2.2.1: "the primary display monitor" and "the upper-left corner of the primary monitor is always (0, 0)", `NumMonitors` bounded above only by `MaxNumMonitors`, "area" of the layout compared with the product of the three caps fields with no definition of how the area is computed. Primary-monitor count rules, `NumMonitors` of zero and the meaning of area are therefore all still undecided by the sources; behaviour unchanged and every Unverified item above stays open.

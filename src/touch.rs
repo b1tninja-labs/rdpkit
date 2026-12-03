@@ -9,13 +9,15 @@
 //!
 //! Decoding is strict: `pduLength` must equal the buffer length, no byte may be left over, flag
 //! combinations and value ranges the specification marks MUST are enforced, and a count that cannot fit in
-//! the remaining bytes is refused before anything is allocated. Not implemented: the contact state machine
-//! (3.1.1.1) and any transport.
+//! the remaining bytes is refused before anything is allocated. The contact lifetime of 3.1.1.1 (Figure 2) is
+//! a separate, opt-in validator, [`ContactTracker`]; decoding itself stays stateless. Not implemented: any
+//! transport.
 //!
 //! The specification has no hex dumps for these PDUs; the vectors are the integer examples of 2.2.2.1 to
 //! 2.2.2.5, and the PDU vectors in `tests/touch.rs` are derived from the field tables. See
 //! `docs/notes/touch.md`.
 
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use crate::Error;
@@ -283,6 +285,216 @@ pub fn is_valid_contact_flags(flags: u32) -> bool {
         CONTACT_FLAG_UPDATE | CONTACT_FLAG_INRANGE,
     ];
     ALLOWED.contains(&flags)
+}
+
+/// The three states of a contact in the lifetime diagram of MS-RDPEI 3.1.1.1 (Figure 2). A contact that is
+/// hovering or engaged is "active"; the protocol remotes only active contacts and those leaving range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContactState {
+    /// Not in range of the digitizer. The state of every contact id nothing has been seen for.
+    OutOfRange,
+    /// In range of the digitizer, not touching its surface.
+    Hovering,
+    /// In range and in contact with the surface.
+    Engaged,
+}
+
+/// Why [`ContactTracker`] refused a contact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContactError {
+    /// `contactFlags` is not one of the eight combinations of 2.2.3.3.1.1 ([`is_valid_contact_flags`]).
+    InvalidFlags {
+        /// The contact (touch `contactId` or pen `deviceId`).
+        contact_id: u8,
+        /// The flags as received.
+        flags: u32,
+    },
+    /// The flags are valid but the diagram has no such edge out of the contact's current state.
+    IllegalTransition {
+        /// The contact (touch `contactId` or pen `deviceId`).
+        contact_id: u8,
+        /// The state the contact was in.
+        from: ContactState,
+        /// The flags as received.
+        flags: u32,
+    },
+    /// The position changed on the frame that took an engaged contact to hovering or out of range; 3.1.1.1
+    /// allows a change only after the transition.
+    PositionChanged {
+        /// The contact (touch `contactId` or pen `deviceId`).
+        contact_id: u8,
+    },
+}
+
+impl core::fmt::Display for ContactError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::InvalidFlags { contact_id, flags } => {
+                write!(f, "contact {contact_id}: invalid contactFlags {flags:#06x}")
+            }
+            Self::IllegalTransition {
+                contact_id,
+                from,
+                flags,
+            } => write!(
+                f,
+                "contact {contact_id}: flags {flags:#06x} are not a legal transition from {from:?}"
+            ),
+            Self::PositionChanged { contact_id } => write!(
+                f,
+                "contact {contact_id}: position changed while leaving the engaged state"
+            ),
+        }
+    }
+}
+
+impl core::error::Error for ContactError {}
+
+/// The state a contact reaches when `flags` arrive in `from`, per Figure 2 of MS-RDPEI 3.1.1.1, or `None`
+/// when the diagram has no such edge. `flags` is not checked against [`is_valid_contact_flags`] here.
+///
+/// The edges, as labelled in the figure: out of range to hovering `UPDATE | INRANGE`; out of range to
+/// engaged `DOWN | INRANGE | INCONTACT`; hovering to hovering `UPDATE | INRANGE`; hovering to engaged
+/// `DOWN | INRANGE | INCONTACT`; hovering to out of range `UPDATE` or `UPDATE | CANCELED`; engaged to
+/// engaged `UPDATE | INRANGE | INCONTACT`; engaged to hovering `UP | INRANGE`; engaged to out of range
+/// `UP` or `UP | CANCELED`.
+#[must_use]
+pub fn contact_transition(from: ContactState, flags: u32) -> Option<ContactState> {
+    use ContactState::{Engaged, Hovering, OutOfRange};
+    const DOWN: u32 = CONTACT_FLAG_DOWN | CONTACT_FLAG_INRANGE | CONTACT_FLAG_INCONTACT;
+    const HOVER: u32 = CONTACT_FLAG_UPDATE | CONTACT_FLAG_INRANGE;
+    const DRAG: u32 = CONTACT_FLAG_UPDATE | CONTACT_FLAG_INRANGE | CONTACT_FLAG_INCONTACT;
+    const LIFT: u32 = CONTACT_FLAG_UP | CONTACT_FLAG_INRANGE;
+    const GONE_UPDATE: [u32; 2] = [
+        CONTACT_FLAG_UPDATE,
+        CONTACT_FLAG_UPDATE | CONTACT_FLAG_CANCELED,
+    ];
+    const GONE_UP: [u32; 2] = [CONTACT_FLAG_UP, CONTACT_FLAG_UP | CONTACT_FLAG_CANCELED];
+    match from {
+        OutOfRange => match flags {
+            HOVER => Some(Hovering),
+            DOWN => Some(Engaged),
+            _ => None,
+        },
+        Hovering => match flags {
+            HOVER => Some(Hovering),
+            DOWN => Some(Engaged),
+            f if GONE_UPDATE.contains(&f) => Some(OutOfRange),
+            _ => None,
+        },
+        Engaged => match flags {
+            DRAG => Some(Engaged),
+            LIFT => Some(Hovering),
+            f if GONE_UP.contains(&f) => Some(OutOfRange),
+            _ => None,
+        },
+    }
+}
+
+/// Validates the contacts of a touch or pen transaction against the lifetime diagram of MS-RDPEI 3.1.1.1.
+///
+/// Feed it every contact in the order the frames are sent. A contact id nothing has been seen for is out of
+/// range; it becomes active on its first legal flags and is forgotten again when it leaves range, so the
+/// tracker holds only the active contacts (at most 256). Touch `contactId` and pen `deviceId` are separate
+/// id spaces: use one tracker for touch and another for pen. A refused contact leaves the tracker
+/// unchanged. The codec does not call this: decoding stays stateless, and the receiver decides what to do
+/// with an error (3.2.5.x and 3.3.5.x say a contact that breaks the state machine cancels the transaction;
+/// that reaction is not modelled).
+///
+/// Positions are compared only for the rule of 3.1.1.1 that an engaged contact's position cannot change on
+/// the transition to hovering or out of range.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContactTracker {
+    active: BTreeMap<u8, (ContactState, i32, i32)>,
+}
+
+impl ContactTracker {
+    /// A tracker with every contact out of range.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The state of `contact_id`.
+    #[must_use]
+    pub fn state(&self, contact_id: u8) -> ContactState {
+        self.active
+            .get(&contact_id)
+            .map_or(ContactState::OutOfRange, |&(s, _, _)| s)
+    }
+
+    /// How many contacts are hovering or engaged.
+    #[must_use]
+    pub fn active_count(&self) -> usize {
+        self.active.len()
+    }
+
+    /// Forget every contact (all out of range), for instance after a cancelled transaction.
+    pub fn reset(&mut self) {
+        self.active.clear();
+    }
+
+    /// Apply one contact and return its new state.
+    ///
+    /// # Errors
+    /// [`ContactError`] if the flags are not an allowed combination, have no edge out of the current state,
+    /// or move an engaged contact while it leaves the engaged state. The tracker is unchanged on error.
+    pub fn apply(
+        &mut self,
+        contact_id: u8,
+        flags: u32,
+        x: i32,
+        y: i32,
+    ) -> Result<ContactState, ContactError> {
+        if !is_valid_contact_flags(flags) {
+            return Err(ContactError::InvalidFlags { contact_id, flags });
+        }
+        let (from, px, py) =
+            self.active
+                .get(&contact_id)
+                .copied()
+                .unwrap_or((ContactState::OutOfRange, x, y));
+        let to = contact_transition(from, flags).ok_or(ContactError::IllegalTransition {
+            contact_id,
+            from,
+            flags,
+        })?;
+        if from == ContactState::Engaged && to != ContactState::Engaged && (x, y) != (px, py) {
+            return Err(ContactError::PositionChanged { contact_id });
+        }
+        if to == ContactState::OutOfRange {
+            self.active.remove(&contact_id);
+        } else {
+            self.active.insert(contact_id, (to, x, y));
+        }
+        Ok(to)
+    }
+
+    /// Apply every contact of a touch frame in order. All or nothing: on error nothing is applied.
+    ///
+    /// # Errors
+    /// The first [`ContactError`] of [`apply`](Self::apply).
+    pub fn apply_touch_frame(&mut self, frame: &TouchFrame) -> Result<(), ContactError> {
+        let mut next = self.clone();
+        for c in &frame.contacts {
+            next.apply(c.contact_id, c.contact_flags, c.x, c.y)?;
+        }
+        *self = next;
+        Ok(())
+    }
+
+    /// Apply every contact of a pen frame in order, keyed by `deviceId`. All or nothing.
+    ///
+    /// # Errors
+    /// The first [`ContactError`] of [`apply`](Self::apply).
+    pub fn apply_pen_frame(&mut self, frame: &PenFrame) -> Result<(), ContactError> {
+        let mut next = self.clone();
+        for c in &frame.contacts {
+            next.apply(c.device_id, c.contact_flags, c.x, c.y)?;
+        }
+        *self = next;
+        Ok(())
+    }
 }
 
 /// The optional contact rectangle of a touch contact, relative to the contact point (2.2.3.3.1.1).
