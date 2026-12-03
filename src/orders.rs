@@ -6,19 +6,28 @@
 //! delta-rectangle types), 2.2.2.2.1.1.2.1 to .22 (the primary orders), 2.2.2.2.1.2.x
 //! (secondary) and 2.2.2.2.1.3.x (alternate secondary). Everything is little-endian. The
 //! per-order state a primary order needs (the last value of every field, the last order type and
-//! the last bounding rectangle) is held by [`OrderDecoder`]. This module only decodes; there is
-//! no encoder. Bitmap data, glyph bitmaps, EMF+ records and brush data are opaque octets. See
-//! `docs/notes/orders.md` for what was read, what was not, and the inconsistencies found.
+//! the last bounding rectangle) is held by [`OrderDecoder`]. [`OrderEncoder`] is its inverse for
+//! the primary orders and keeps the same history. Bitmap data, glyph bitmaps and EMF+ records are
+//! opaque octets; the Rev3 extended bitmap data and the cache-brush data have typed views. ROP2,
+//! ROP3 and fill-mode values are typed, and [`OrderSupport`] maps the Order Capability Set's
+//! `orderSupport` array to the typed orders. See `docs/notes/orders.md` for what was read, what
+//! was not, and the inconsistencies found.
 //!
 //! After a decode error the [`OrderDecoder`] state may be half updated: the order stream is
-//! desynchronised and the decoder must be dropped.
+//! desynchronised and the decoder must be dropped. [`OrderEncoder::encode`] updates its history
+//! only when the whole order was encoded.
 
 #![allow(missing_docs)] // field names are the specification's own
 #![allow(
     clippy::missing_errors_doc,
     clippy::too_many_lines,
     clippy::cast_possible_wrap,
-    clippy::match_same_arms
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::match_same_arms,
+    clippy::doc_markdown,
+    clippy::many_single_char_names,
+    clippy::struct_field_names
 )]
 
 use alloc::vec::Vec;
@@ -2096,4 +2105,1722 @@ fn decode_secondary(input: &[u8]) -> Result<(Order, usize), Error> {
         },
     };
     Ok((order, total))
+}
+
+// ---------------------------------------------------------------------------------------------
+// ROP2, ROP3 and fill mode (MS-RDPEGDI 2.2.2.2.1.1.1.6, .7 and .9)
+// ---------------------------------------------------------------------------------------------
+
+/// `ROP2_OPERATION` (2.2.2.2.1.1.1.6): a binary raster operation on the destination (D) and the
+/// selected brush or pen (P). The discriminants are the wire values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Rop2 {
+    Black = 0x01,
+    NotMergePen = 0x02,
+    MaskNotPen = 0x03,
+    NotCopyPen = 0x04,
+    MaskPenNot = 0x05,
+    Not = 0x06,
+    XorPen = 0x07,
+    NotMaskPen = 0x08,
+    MaskPen = 0x09,
+    NotXorPen = 0x0A,
+    Nop = 0x0B,
+    MergeNotPen = 0x0C,
+    CopyPen = 0x0D,
+    MergePenNot = 0x0E,
+    MergePen = 0x0F,
+    White = 0x10,
+}
+
+impl Rop2 {
+    /// Every defined value, in wire order.
+    pub const ALL: [Rop2; 16] = [
+        Rop2::Black,
+        Rop2::NotMergePen,
+        Rop2::MaskNotPen,
+        Rop2::NotCopyPen,
+        Rop2::MaskPenNot,
+        Rop2::Not,
+        Rop2::XorPen,
+        Rop2::NotMaskPen,
+        Rop2::MaskPen,
+        Rop2::NotXorPen,
+        Rop2::Nop,
+        Rop2::MergeNotPen,
+        Rop2::CopyPen,
+        Rop2::MergePenNot,
+        Rop2::MergePen,
+        Rop2::White,
+    ];
+
+    /// The typed value of a `rop2Operation` octet; `None` outside 0x01 to 0x10.
+    #[must_use]
+    pub fn from_u8(v: u8) -> Option<Self> {
+        let i = usize::from(v).checked_sub(1)?;
+        Self::ALL.get(i).copied()
+    }
+
+    /// The wire value.
+    #[must_use]
+    pub fn value(self) -> u8 {
+        self as u8
+    }
+
+    /// The specification's constant name, for example `R2_COPYPEN`.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Rop2::Black => "R2_BLACK",
+            Rop2::NotMergePen => "R2_NOTMERGEPEN",
+            Rop2::MaskNotPen => "R2_MASKNOTPEN",
+            Rop2::NotCopyPen => "R2_NOTCOPYPEN",
+            Rop2::MaskPenNot => "R2_MASKPENNOT",
+            Rop2::Not => "R2_NOT",
+            Rop2::XorPen => "R2_XORPEN",
+            Rop2::NotMaskPen => "R2_NOTMASKPEN",
+            Rop2::MaskPen => "R2_MASKPEN",
+            Rop2::NotXorPen => "R2_NOTXORPEN",
+            Rop2::Nop => "R2_NOP",
+            Rop2::MergeNotPen => "R2_MERGENOTPEN",
+            Rop2::CopyPen => "R2_COPYPEN",
+            Rop2::MergePenNot => "R2_MERGEPENNOT",
+            Rop2::MergePen => "R2_MERGEPEN",
+            Rop2::White => "R2_WHITE",
+        }
+    }
+
+    /// The Boolean function in Reverse Polish Notation as the page prints it (`DPx`, `0`, `1`).
+    #[must_use]
+    pub fn rpn(self) -> &'static str {
+        match self {
+            Rop2::Black => "0",
+            Rop2::NotMergePen => "DPon",
+            Rop2::MaskNotPen => "DPna",
+            Rop2::NotCopyPen => "Pn",
+            Rop2::MaskPenNot => "PDna",
+            Rop2::Not => "Dn",
+            Rop2::XorPen => "DPx",
+            Rop2::NotMaskPen => "DPan",
+            Rop2::MaskPen => "DPa",
+            Rop2::NotXorPen => "DPxn",
+            Rop2::Nop => "D",
+            Rop2::MergeNotPen => "DPno",
+            Rop2::CopyPen => "P",
+            Rop2::MergePenNot => "PDno",
+            Rop2::MergePen => "PDo",
+            Rop2::White => "1",
+        }
+    }
+}
+
+impl TryFrom<u8> for Rop2 {
+    type Error = Error;
+    fn try_from(v: u8) -> Result<Self, Error> {
+        Self::from_u8(v).ok_or(Error::Invalid("ROP2 operation"))
+    }
+}
+
+/// `FILL_MODE` (2.2.2.2.1.1.1.9): the polygon containment rule. The discriminants are the wire
+/// values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum FillMode {
+    Alternate = 0x01,
+    Winding = 0x02,
+}
+
+impl FillMode {
+    /// The typed value of a `FillMode` octet; `None` for anything but 0x01 and 0x02.
+    #[must_use]
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0x01 => Some(FillMode::Alternate),
+            0x02 => Some(FillMode::Winding),
+            _ => None,
+        }
+    }
+
+    /// The wire value.
+    #[must_use]
+    pub fn value(self) -> u8 {
+        self as u8
+    }
+
+    /// The specification's constant name.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            FillMode::Alternate => "ALTERNATE",
+            FillMode::Winding => "WINDING",
+        }
+    }
+}
+
+impl TryFrom<u8> for FillMode {
+    type Error = Error;
+    fn try_from(v: u8) -> Result<Self, Error> {
+        Self::from_u8(v).ok_or(Error::Invalid("fill mode"))
+    }
+}
+
+/// The low 16 bits of the ROP3 code and the RPN of each `rop3Index` (2.2.2.2.1.1.1.7). The high
+/// 16 bits of the code are the index itself in the low octet of the high word (the page lists
+/// `0x00F00021` for index 0xF0), so the table stores only the low word.
+#[rustfmt::skip]
+const ROP3_TABLE: [(u16, &str); 256] = [
+    (0x0042, "0"), (0x0289, "DPSoon"),
+    (0x0C89, "DPSona"), (0x00AA, "PSon"),
+    (0x0C88, "SDPona"), (0x00A9, "DPon"),
+    (0x0865, "PDSxnon"), (0x02C5, "PDSaon"),
+    (0x0F08, "SDPnaa"), (0x0245, "PDSxon"),
+    (0x0329, "DPna"), (0x0B2A, "PSDnaon"),
+    (0x0324, "SPna"), (0x0B25, "PDSnaon"),
+    (0x08A5, "PDSonon"), (0x0001, "Pn"),
+    (0x0C85, "PDSona"), (0x00A6, "DSon"),
+    (0x0868, "SDPxnon"), (0x02C8, "SDPaon"),
+    (0x0869, "DPSxnon"), (0x02C9, "DPSaon"),
+    (0x5CCA, "PSDPSanaxx"), (0x1D54, "SSPxDSxaxn"),
+    (0x0D59, "SPxPDxa"), (0x1CC8, "SDPSanaxn"),
+    (0x06C5, "PDSPaox"), (0x0768, "SDPSxaxn"),
+    (0x06CA, "PSDPaox"), (0x0766, "DSPDxaxn"),
+    (0x01A5, "PDSox"), (0x0385, "PDSoan"),
+    (0x0F09, "DPSnaa"), (0x0248, "SDPxon"),
+    (0x0326, "DSna"), (0x0B24, "SPDnaon"),
+    (0x0D55, "SPxDSxa"), (0x1CC5, "PDSPanaxn"),
+    (0x06C8, "SDPSaox"), (0x1868, "SDPSxnox"),
+    (0x0369, "DPSxa"), (0x16CA, "PSDPSaoxxn"),
+    (0x0CC9, "DPSana"), (0x1D58, "SSPxPDxaxn"),
+    (0x0784, "SPDSoax"), (0x060A, "PSDnox"),
+    (0x064A, "PSDPxox"), (0x0E2A, "PSDnoan"),
+    (0x032A, "PSna"), (0x0B28, "SDPnaon"),
+    (0x0688, "SDPSoox"), (0x0008, "Sn"),
+    (0x06C4, "SPDSaox"), (0x1864, "SPDSxnox"),
+    (0x01A8, "SDPox"), (0x0388, "SDPoan"),
+    (0x078A, "PSDPoax"), (0x0604, "SPDnox"),
+    (0x0644, "SPDSxox"), (0x0E24, "SPDnoan"),
+    (0x004A, "PSx"), (0x18A4, "SPDSonox"),
+    (0x1B24, "SPDSnaox"), (0x00EA, "PSan"),
+    (0x0F0A, "PSDnaa"), (0x0249, "DPSxon"),
+    (0x0D5D, "SDxPDxa"), (0x1CC4, "SPDSanaxn"),
+    (0x0328, "SDna"), (0x0B29, "DPSnaon"),
+    (0x06C6, "DSPDaox"), (0x076A, "PSDPxaxn"),
+    (0x0368, "SDPxa"), (0x16C5, "PDSPDaoxxn"),
+    (0x0789, "DPSDoax"), (0x0605, "PDSnox"),
+    (0x0CC8, "SDPana"), (0x1954, "SSPxDSxoxn"),
+    (0x0645, "PDSPxox"), (0x0E25, "PDSnoan"),
+    (0x0325, "PDna"), (0x0B26, "DSPnaon"),
+    (0x06C9, "DPSDaox"), (0x0764, "SPDSxaxn"),
+    (0x08A9, "DPSonon"), (0x0009, "Dn"),
+    (0x01A9, "DPSox"), (0x0389, "DPSoan"),
+    (0x0785, "PDSPoax"), (0x0609, "DPSnox"),
+    (0x0049, "DPx"), (0x18A9, "DPSDonox"),
+    (0x0649, "DPSDxox"), (0x0E29, "DPSnoan"),
+    (0x1B29, "DPSDnaox"), (0x00E9, "DPan"),
+    (0x0365, "PDSxa"), (0x16C6, "DSPDSaoxxn"),
+    (0x0786, "DSPDoax"), (0x0608, "SDPnox"),
+    (0x0788, "SDPSoax"), (0x0606, "DSPnox"),
+    (0x0046, "DSx"), (0x18A8, "SDPSonox"),
+    (0x58A6, "DSPDSonoxxn"), (0x0145, "PDSxxn"),
+    (0x01E9, "DPSax"), (0x178A, "PSDPSoaxxn"),
+    (0x01E8, "SDPax"), (0x1785, "PDSPDoaxxn"),
+    (0x1E28, "SDPSnoax"), (0x0C65, "PDSxnan"),
+    (0x0CC5, "PDSana"), (0x1D5C, "SSDxPDxaxn"),
+    (0x0648, "SDPSxox"), (0x0E28, "SDPnoan"),
+    (0x0646, "DSPDxox"), (0x0E26, "DSPnoan"),
+    (0x1B28, "SDPSnaox"), (0x00E6, "DSan"),
+    (0x01E5, "PDSax"), (0x1786, "DSPDSoaxxn"),
+    (0x1E29, "DPSDnoax"), (0x0C68, "SDPxnan"),
+    (0x1E24, "SPDSnoax"), (0x0C69, "DPSxnan"),
+    (0x0955, "SPxDSxo"), (0x03C9, "DPSaan"),
+    (0x03E9, "DPSaa"), (0x0975, "SPxDSxon"),
+    (0x0C49, "DPSxna"), (0x1E04, "SPDSnoaxn"),
+    (0x0C48, "SDPxna"), (0x1E05, "PDSPnoaxn"),
+    (0x17A6, "DSPDSoaxx"), (0x01C5, "PDSaxn"),
+    (0x00C6, "DSa"), (0x1B08, "SDPSnaoxn"),
+    (0x0E06, "DSPnoa"), (0x0666, "DSPDxoxn"),
+    (0x0E08, "SDPnoa"), (0x0668, "SDPSxoxn"),
+    (0x1D7C, "SSDxPDxax"), (0x0CE5, "PDSanan"),
+    (0x0C45, "PDSxna"), (0x1E08, "SDPSnoaxn"),
+    (0x17A9, "DPSDPoaxx"), (0x01C4, "SPDaxn"),
+    (0x17AA, "PSDPSoaxx"), (0x01C9, "DPSaxn"),
+    (0x0169, "DPSxx"), (0x588A, "PSDPSonoxx"),
+    (0x1888, "SDPSonoxn"), (0x0066, "DSxn"),
+    (0x0709, "DPSnax"), (0x07A8, "SDPSoaxn"),
+    (0x0704, "SPDnax"), (0x07A6, "DSPDoaxn"),
+    (0x16E6, "DSPDSaoxx"), (0x0345, "PDSxan"),
+    (0x00C9, "DPa"), (0x1B05, "PDSPnaoxn"),
+    (0x0E09, "DPSnoa"), (0x0669, "DPSDxoxn"),
+    (0x1885, "PDSPonoxn"), (0x0065, "PDxn"),
+    (0x0706, "DSPnax"), (0x07A5, "PDSPoaxn"),
+    (0x03A9, "DPSoa"), (0x0189, "DPSoxn"),
+    (0x0029, "D"), (0x0889, "DPSono"),
+    (0x0744, "SPDSxax"), (0x06E9, "DPSDaoxn"),
+    (0x0B06, "DSPnao"), (0x0229, "DPno"),
+    (0x0E05, "PDSnoa"), (0x0665, "PDSPxoxn"),
+    (0x1974, "SSPxDSxox"), (0x0CE8, "SDPanan"),
+    (0x070A, "PSDnax"), (0x07A9, "DPSDoaxn"),
+    (0x16E9, "DPSDPaoxx"), (0x0348, "SDPxan"),
+    (0x074A, "PSDPxax"), (0x06E6, "DSPDaoxn"),
+    (0x0B09, "DPSnao"), (0x0226, "DSno"),
+    (0x1CE4, "SPDSanax"), (0x0D7D, "SDxPDxan"),
+    (0x0269, "DPSxo"), (0x08C9, "DPSano"),
+    (0x00CA, "PSa"), (0x1B04, "SPDSnaoxn"),
+    (0x1884, "SPDSonoxn"), (0x006A, "PSxn"),
+    (0x0E04, "SPDnoa"), (0x0664, "SPDSxoxn"),
+    (0x0708, "SDPnax"), (0x07AA, "PSDPoaxn"),
+    (0x03A8, "SDPoa"), (0x0184, "SPDoxn"),
+    (0x0749, "DPSDxax"), (0x06E4, "SPDSaoxn"),
+    (0x0020, "S"), (0x0888, "SDPono"),
+    (0x0B08, "SDPnao"), (0x0224, "SPno"),
+    (0x0E0A, "PSDnoa"), (0x066A, "PSDPxoxn"),
+    (0x0705, "PDSnax"), (0x07A4, "SPDSoaxn"),
+    (0x1D78, "SSPxPDxax"), (0x0CE9, "DPSanan"),
+    (0x16EA, "PSDPSaoxx"), (0x0349, "DPSxan"),
+    (0x0745, "PDSPxax"), (0x06E8, "SDPSaoxn"),
+    (0x1CE9, "DPSDanax"), (0x0D75, "SPxDSxan"),
+    (0x0B04, "SPDnao"), (0x0228, "SDno"),
+    (0x0268, "SDPxo"), (0x08C8, "SDPano"),
+    (0x03A5, "PDSoa"), (0x0185, "PDSoxn"),
+    (0x0746, "DSPDxax"), (0x06EA, "PSDPaoxn"),
+    (0x0748, "SDPSxax"), (0x06E5, "PDSPaoxn"),
+    (0x1CE8, "SDPSanax"), (0x0D79, "SPxPDxan"),
+    (0x1D74, "SSPxDSxax"), (0x5CE6, "DSPDSanaxxn"),
+    (0x02E9, "DPSao"), (0x0849, "DPSxno"),
+    (0x02E8, "SDPao"), (0x0848, "SDPxno"),
+    (0x0086, "DSo"), (0x0A08, "SDPnoo"),
+    (0x0021, "P"), (0x0885, "PDSono"),
+    (0x0B05, "PDSnao"), (0x022A, "PSno"),
+    (0x0B0A, "PSDnao"), (0x0225, "PDno"),
+    (0x0265, "PDSxo"), (0x08C5, "PDSano"),
+    (0x02E5, "PDSao"), (0x0845, "PDSxno"),
+    (0x0089, "DPo"), (0x0A09, "DPSnoo"),
+    (0x008A, "PSo"), (0x0A0A, "PSDnoo"),
+    (0x02A9, "DPSoo"), (0x0062, "1"),
+];
+
+/// The `ROP3_OPERATION_INDEX` table of MS-RDPEGDI 2.2.2.2.1.1.1.7: every octet is a valid index.
+pub mod rop3 {
+    use super::ROP3_TABLE;
+
+    /// The 32-bit raster-operation code the page lists for `index` (for example `0x00CC0020`
+    /// for `0xCC`).
+    #[must_use]
+    pub fn code(index: u8) -> u32 {
+        (u32::from(index) << 16) | u32::from(ROP3_TABLE[usize::from(index)].0)
+    }
+
+    /// The Boolean function in Reverse Polish Notation (`D` destination, `P` pattern, `S` source,
+    /// `a` AND, `o` OR, `x` XOR, `n` NOT; `0` and `1` for the constant functions).
+    #[must_use]
+    pub fn rpn(index: u8) -> &'static str {
+        ROP3_TABLE[usize::from(index)].1
+    }
+
+    /// The index whose listed code is `code`, if any.
+    #[must_use]
+    pub fn index_of_code(code: u32) -> Option<u8> {
+        let index = u8::try_from((code >> 16) & 0xFFFF).ok()?;
+        (self::code(index) == code).then_some(index)
+    }
+
+    /// The GDI name the page prints in parentheses after the code (`SRCCOPY`, `PATCOPY`, ...),
+    /// for the fifteen indices that have one.
+    #[must_use]
+    pub fn name(index: u8) -> Option<&'static str> {
+        Some(match index {
+            0x00 => "BLACKNESS",
+            0x11 => "NOTSRCERASE",
+            0x33 => "NOTSRCCOPY",
+            0x44 => "SRCERASE",
+            0x55 => "DSTINVERT",
+            0x5A => "PATINVERT",
+            0x66 => "SRCINVERT",
+            0x88 => "SRCAND",
+            0xBB => "MERGEPAINT",
+            0xC0 => "MERGECOPY",
+            0xCC => "SRCCOPY",
+            0xEE => "SRCPAINT",
+            0xF0 => "PATCOPY",
+            0xFB => "PATPAINT",
+            0xFF => "WHITENESS",
+            _ => return None,
+        })
+    }
+
+    /// The index of a GDI name from [`name`].
+    #[must_use]
+    pub fn index_of_name(name: &str) -> Option<u8> {
+        (0..=u8::MAX).find(|i| self::name(*i) == Some(name))
+    }
+
+    /// Evaluates the RPN of `index` on the three operand bit patterns, bitwise. The 8-bit truth
+    /// table with D = 0xAA, P = 0xF0, S = 0xCC is the index itself.
+    #[must_use]
+    pub fn eval(index: u8, d: u8, p: u8, s: u8) -> u8 {
+        let rpn = rpn(index);
+        if rpn == "0" {
+            return 0;
+        }
+        if rpn == "1" {
+            return 0xFF;
+        }
+        let mut stack = [0u8; 16];
+        let mut sp = 0usize;
+        for c in rpn.bytes() {
+            match c {
+                b'D' | b'P' | b'S' => {
+                    stack[sp] = match c {
+                        b'D' => d,
+                        b'P' => p,
+                        _ => s,
+                    };
+                    sp += 1;
+                }
+                b'n' => stack[sp - 1] = !stack[sp - 1],
+                _ => {
+                    let b = stack[sp - 1];
+                    let a = stack[sp - 2];
+                    sp -= 1;
+                    stack[sp - 1] = match c {
+                        b'a' => a & b,
+                        b'o' => a | b,
+                        _ => a ^ b,
+                    };
+                }
+            }
+        }
+        stack[0]
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Order Capability Set mapping (MS-RDPBCGR 2.2.7.1.3)
+// ---------------------------------------------------------------------------------------------
+
+/// `orderFlags` bits of the Order Capability Set (MS-RDPBCGR 2.2.7.1.3).
+pub mod order_flags {
+    pub const NEGOTIATEORDERSUPPORT: u16 = 0x0002;
+    pub const ZEROBOUNDSDELTASSUPPORT: u16 = 0x0008;
+    pub const COLORINDEXSUPPORT: u16 = 0x0020;
+    pub const SOLIDPATTERNBRUSHONLY: u16 = 0x0040;
+    pub const ORDERFLAGS_EXTRA_FLAGS: u16 = 0x0080;
+    /// `orderSupportExFlags`: `ORDERFLAGS_EX_CACHE_BITMAP_REV3_SUPPORT`.
+    pub const EX_CACHE_BITMAP_REV3_SUPPORT: u16 = 0x0002;
+    /// `orderSupportExFlags`: `ORDERFLAGS_EX_ALTSEC_FRAME_MARKER_SUPPORT`.
+    pub const EX_ALTSEC_FRAME_MARKER_SUPPORT: u16 = 0x0004;
+}
+
+/// Negotiation indices (`TS_NEG_*_INDEX`) of the `orderSupport` array. They differ from the
+/// encoding order numbers for OpaqueRect (1, shared with PatBlt), MemBlt, Mem3Blt, LineTo and
+/// MultiDrawNineGrid.
+pub mod neg_index {
+    pub const DSTBLT: u8 = 0x00;
+    pub const PATBLT: u8 = 0x01;
+    pub const SCRBLT: u8 = 0x02;
+    pub const MEMBLT: u8 = 0x03;
+    pub const MEM3BLT: u8 = 0x04;
+    pub const DRAWNINEGRID: u8 = 0x07;
+    pub const LINETO: u8 = 0x08;
+    pub const MULTI_DRAWNINEGRID: u8 = 0x09;
+    pub const SAVEBITMAP: u8 = 0x0B;
+    pub const MULTIDSTBLT: u8 = 0x0F;
+    pub const MULTIPATBLT: u8 = 0x10;
+    pub const MULTISCRBLT: u8 = 0x11;
+    pub const MULTIOPAQUERECT: u8 = 0x12;
+    pub const FAST_INDEX: u8 = 0x13;
+    pub const POLYGON_SC: u8 = 0x14;
+    pub const POLYGON_CB: u8 = 0x15;
+    pub const POLYLINE: u8 = 0x16;
+    pub const FAST_GLYPH: u8 = 0x18;
+    pub const ELLIPSE_SC: u8 = 0x19;
+    pub const ELLIPSE_CB: u8 = 0x1A;
+    pub const INDEX: u8 = 0x1B;
+}
+
+/// The negotiation index (position in `orderSupport`) of a primary order type, from the
+/// "Negotiation order number" line of each order's page; `None` for an unknown type.
+#[must_use]
+pub fn negotiation_index(order_type: u8) -> Option<u8> {
+    use primary_type as t;
+    Some(match order_type {
+        t::DSTBLT => neg_index::DSTBLT,
+        t::PATBLT | t::OPAQUERECT => neg_index::PATBLT,
+        t::SCRBLT => neg_index::SCRBLT,
+        t::MEMBLT => neg_index::MEMBLT,
+        t::MEM3BLT => neg_index::MEM3BLT,
+        t::DRAWNINEGRID => neg_index::DRAWNINEGRID,
+        t::LINETO => neg_index::LINETO,
+        t::MULTI_DRAWNINEGRID => neg_index::MULTI_DRAWNINEGRID,
+        t::SAVEBITMAP => neg_index::SAVEBITMAP,
+        t::MULTIDSTBLT => neg_index::MULTIDSTBLT,
+        t::MULTIPATBLT => neg_index::MULTIPATBLT,
+        t::MULTISCRBLT => neg_index::MULTISCRBLT,
+        t::MULTIOPAQUERECT => neg_index::MULTIOPAQUERECT,
+        t::FAST_INDEX => neg_index::FAST_INDEX,
+        t::POLYGON_SC => neg_index::POLYGON_SC,
+        t::POLYGON_CB => neg_index::POLYGON_CB,
+        t::POLYLINE => neg_index::POLYLINE,
+        t::FAST_GLYPH => neg_index::FAST_GLYPH,
+        t::ELLIPSE_SC => neg_index::ELLIPSE_SC,
+        t::ELLIPSE_CB => neg_index::ELLIPSE_CB,
+        t::INDEX => neg_index::INDEX,
+        _ => return None,
+    })
+}
+
+/// Whether an order is allowed by the Order Capability Set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Support {
+    Allowed,
+    Denied,
+    /// The order is not governed by the Order Capability Set's `orderSupport` or
+    /// `orderSupportExFlags` (cache orders and most alternate secondary orders are negotiated
+    /// by other capability sets).
+    NotNegotiatedHere,
+}
+
+/// The primary-order permissions of an Order Capability Set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrderSupport {
+    order_flags: u16,
+    order_support: [u8; crate::caps::ORDER_SUPPORT_LEN],
+    order_support_ex_flags: u16,
+}
+
+impl OrderSupport {
+    /// Takes the three fields from a parsed capability set.
+    #[must_use]
+    pub fn from_caps(c: &crate::caps::Order) -> Self {
+        Self {
+            order_flags: c.order_flags,
+            order_support: c.order_support,
+            order_support_ex_flags: c.order_support_ex_flags,
+        }
+    }
+
+    /// Builds the permissions from the raw fields.
+    #[must_use]
+    pub fn from_raw(
+        order_flags: u16,
+        order_support: [u8; crate::caps::ORDER_SUPPORT_LEN],
+        order_support_ex_flags: u16,
+    ) -> Self {
+        Self {
+            order_flags,
+            order_support,
+            order_support_ex_flags,
+        }
+    }
+
+    /// Whether `ZEROBOUNDSDELTASSUPPORT` is set.
+    #[must_use]
+    pub fn zero_bounds_deltas(&self) -> bool {
+        self.order_flags & order_flags::ZEROBOUNDSDELTASSUPPORT != 0
+    }
+
+    /// Whether `COLORINDEXSUPPORT` is set.
+    #[must_use]
+    pub fn color_index(&self) -> bool {
+        self.order_flags & order_flags::COLORINDEXSUPPORT != 0
+    }
+
+    /// Whether `SOLIDPATTERNBRUSHONLY` is set.
+    #[must_use]
+    pub fn solid_pattern_brush_only(&self) -> bool {
+        self.order_flags & order_flags::SOLIDPATTERNBRUSHONLY != 0
+    }
+
+    /// Whether the byte at a negotiation index is 0x01, the value the page requires for a
+    /// supported order.
+    #[must_use]
+    pub fn index_set(&self, index: u8) -> bool {
+        self.order_support.get(usize::from(index)) == Some(&1)
+    }
+
+    /// Whether the primary order type (an `orderType`, not a negotiation index) is allowed;
+    /// `None` for a type this module does not know.
+    #[must_use]
+    pub fn primary_type_allowed(&self, order_type: u8) -> Option<bool> {
+        negotiation_index(order_type).map(|i| self.index_set(i))
+    }
+
+    /// Whether a decoded primary order is allowed.
+    #[must_use]
+    pub fn primary_allowed(&self, order: &PrimaryOrder) -> bool {
+        self.primary_type_allowed(order.order_type()) == Some(true)
+    }
+
+    /// Whether the extended flags are valid (`ORDERFLAGS_EXTRA_FLAGS`) and `flag` is set in them.
+    #[must_use]
+    pub fn ex_flag(&self, flag: u16) -> bool {
+        self.order_flags & order_flags::ORDERFLAGS_EXTRA_FLAGS != 0
+            && self.order_support_ex_flags & flag != 0
+    }
+
+    /// Whether an order may be sent: primary orders by `orderSupport`, Cache Bitmap Revision 3
+    /// and Frame Marker by `orderSupportExFlags`, everything else is not decided here.
+    #[must_use]
+    pub fn check(&self, order: &Order) -> Support {
+        let gate = |allowed: bool| {
+            if allowed {
+                Support::Allowed
+            } else {
+                Support::Denied
+            }
+        };
+        match order {
+            Order::Primary { order, .. } => gate(self.primary_allowed(order)),
+            Order::CacheBitmapV3(_) => {
+                gate(self.ex_flag(order_flags::EX_CACHE_BITMAP_REV3_SUPPORT))
+            }
+            Order::FrameMarker { .. } => {
+                gate(self.ex_flag(order_flags::EX_ALTSEC_FRAME_MARKER_SUPPORT))
+            }
+            _ => Support::NotNegotiatedHere,
+        }
+    }
+}
+
+impl PrimaryOrder {
+    /// The `orderType` of this order.
+    #[must_use]
+    pub fn order_type(&self) -> u8 {
+        use primary_type as t;
+        match self {
+            PrimaryOrder::DstBlt(_) => t::DSTBLT,
+            PrimaryOrder::MultiDstBlt(_) => t::MULTIDSTBLT,
+            PrimaryOrder::PatBlt(_) => t::PATBLT,
+            PrimaryOrder::MultiPatBlt(_) => t::MULTIPATBLT,
+            PrimaryOrder::OpaqueRect(_) => t::OPAQUERECT,
+            PrimaryOrder::MultiOpaqueRect(_) => t::MULTIOPAQUERECT,
+            PrimaryOrder::ScrBlt(_) => t::SCRBLT,
+            PrimaryOrder::MultiScrBlt(_) => t::MULTISCRBLT,
+            PrimaryOrder::MemBlt(_) => t::MEMBLT,
+            PrimaryOrder::Mem3Blt(_) => t::MEM3BLT,
+            PrimaryOrder::LineTo(_) => t::LINETO,
+            PrimaryOrder::SaveBitmap(_) => t::SAVEBITMAP,
+            PrimaryOrder::GlyphIndex(_) => t::INDEX,
+            PrimaryOrder::FastIndex(_) => t::FAST_INDEX,
+            PrimaryOrder::FastGlyph(_) => t::FAST_GLYPH,
+            PrimaryOrder::PolygonSc(_) => t::POLYGON_SC,
+            PrimaryOrder::PolygonCb(_) => t::POLYGON_CB,
+            PrimaryOrder::Polyline(_) => t::POLYLINE,
+            PrimaryOrder::EllipseSc(_) => t::ELLIPSE_SC,
+            PrimaryOrder::EllipseCb(_) => t::ELLIPSE_CB,
+            PrimaryOrder::DrawNineGrid(_) => t::DRAWNINEGRID,
+            PrimaryOrder::MultiDrawNineGrid(_) => t::MULTI_DRAWNINEGRID,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Typed views of opaque order data
+// ---------------------------------------------------------------------------------------------
+
+/// `CBR3_IGNORABLE_FLAG` in the Cache Bitmap Revision 3 `flags` (MS-RDPEGDI 2.2.2.2.1.2.8).
+pub const CBR3_IGNORABLE_FLAG: u16 = 0x08;
+/// `CBR3_DO_NOT_CACHE`: `cacheIndex` is ignored and the bitmap goes to the last cache entry.
+pub const CBR3_DO_NOT_CACHE: u16 = 0x10;
+/// `BITMAPCACHE_WAITING_LIST_INDEX`: the `cacheIndex` the page requires with `CBR3_DO_NOT_CACHE`.
+pub const BITMAPCACHE_WAITING_LIST_INDEX: u16 = 32767;
+/// `EX_COMPRESSED_BITMAP_HEADER_PRESENT` in the extended bitmap data `flags`.
+pub const EX_COMPRESSED_BITMAP_HEADER_PRESENT: u8 = 0x01;
+
+/// `TS_COMPRESSED_BITMAP_HEADER_EX` (MS-RDPBCGR 2.2.9.2.1.1.1): 24 octets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExBitmapDataHeader {
+    pub high_unique_id: u32,
+    pub low_unique_id: u32,
+    pub tm_milliseconds: u64,
+    pub tm_seconds: u64,
+}
+
+/// `TS_BITMAP_DATA_EX` (MS-RDPBCGR 2.2.9.2.1.1), the `bitmapData` of a Cache Bitmap Revision 3.
+///
+/// `bitmapDataLength` is derived from `data` on writing. `codec_id` 0 means the data is not
+/// encoded; any other value names a client-assigned codec (MS-RDPBCGR 2.2.7.2.10), and the data
+/// stays opaque here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtendedBitmapData {
+    pub bpp: u8,
+    /// Only bit 0 (`EX_COMPRESSED_BITMAP_HEADER_PRESENT`) is defined; it is derived from
+    /// `header` on writing.
+    pub flags: u8,
+    /// The `reserved` octet (the page says it MUST be zero; the 4.2.7 dump labels the two
+    /// octets after `bpp` `reserved1` and `reserved2`).
+    pub reserved: u8,
+    pub codec_id: u8,
+    pub width: u16,
+    pub height: u16,
+    pub header: Option<ExBitmapDataHeader>,
+    pub data: Vec<u8>,
+}
+
+impl ExtendedBitmapData {
+    /// The fixed part: bpp, flags, reserved, codecID, width, height, bitmapDataLength.
+    const FIXED: usize = 12;
+
+    /// Parses the structure; `buf` must be exactly the structure (the length field must agree
+    /// with the octets left).
+    pub fn parse(buf: &[u8]) -> Result<Self, Error> {
+        let mut r = Reader::new(buf);
+        let bpp = r.u8()?;
+        let flags = r.u8()?;
+        let reserved = r.u8()?;
+        let codec_id = r.u8()?;
+        let width = r.u16()?;
+        let height = r.u16()?;
+        let len = r.u32()? as usize;
+        let header = if flags & EX_COMPRESSED_BITMAP_HEADER_PRESENT != 0 {
+            let high_unique_id = r.u32()?;
+            let low_unique_id = r.u32()?;
+            let ms = r.take(8)?;
+            let s = r.take(8)?;
+            let mut a = [0u8; 8];
+            a.copy_from_slice(ms);
+            let mut b = [0u8; 8];
+            b.copy_from_slice(s);
+            Some(ExBitmapDataHeader {
+                high_unique_id,
+                low_unique_id,
+                tm_milliseconds: u64::from_le_bytes(a),
+                tm_seconds: u64::from_le_bytes(b),
+            })
+        } else {
+            None
+        };
+        if len != r.remaining() {
+            return Err(Error::Invalid("extended bitmap data length"));
+        }
+        let data = r.take(len)?.to_vec();
+        Ok(Self {
+            bpp,
+            flags,
+            reserved,
+            codec_id,
+            width,
+            height,
+            header,
+            data,
+        })
+    }
+
+    /// Serialises the structure. Fails when the data does not fit the 32-bit length.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, Error> {
+        let len = u32::try_from(self.data.len())
+            .map_err(|_| Error::Invalid("extended bitmap data too long"))?;
+        let flags = if self.header.is_some() {
+            self.flags | EX_COMPRESSED_BITMAP_HEADER_PRESENT
+        } else {
+            self.flags & !EX_COMPRESSED_BITMAP_HEADER_PRESENT
+        };
+        let mut out = Vec::with_capacity(Self::FIXED + 24 + self.data.len());
+        out.extend_from_slice(&[self.bpp, flags, self.reserved, self.codec_id]);
+        out.extend_from_slice(&self.width.to_le_bytes());
+        out.extend_from_slice(&self.height.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        if let Some(h) = &self.header {
+            out.extend_from_slice(&h.high_unique_id.to_le_bytes());
+            out.extend_from_slice(&h.low_unique_id.to_le_bytes());
+            out.extend_from_slice(&h.tm_milliseconds.to_le_bytes());
+            out.extend_from_slice(&h.tm_seconds.to_le_bytes());
+        }
+        out.extend_from_slice(&self.data);
+        Ok(out)
+    }
+}
+
+impl CacheBitmapV3 {
+    /// The typed `bitmapData`.
+    pub fn extended_bitmap_data(&self) -> Result<ExtendedBitmapData, Error> {
+        ExtendedBitmapData::parse(&self.bitmap_data)
+    }
+
+    /// Whether `CBR3_DO_NOT_CACHE` is set.
+    #[must_use]
+    pub fn do_not_cache(&self) -> bool {
+        self.flags & CBR3_DO_NOT_CACHE != 0
+    }
+
+    /// The colour depth named by `bitsPerPixelId` (`CBR23_8BPP` 0x3 to `CBR23_32BPP` 0x6).
+    #[must_use]
+    pub fn bits_per_pixel(&self) -> Option<u8> {
+        match self.bits_per_pixel_id {
+            3 => Some(8),
+            4 => Some(16),
+            5 => Some(24),
+            6 => Some(32),
+            _ => None,
+        }
+    }
+}
+
+/// `iBitmapFormat` of a Cache Brush order.
+pub mod brush_format {
+    pub const BMF_1BPP: u8 = 0x01;
+    pub const BMF_8BPP: u8 = 0x03;
+    /// 15 or 16 bits per pixel.
+    pub const BMF_16BPP: u8 = 0x04;
+    pub const BMF_24BPP: u8 = 0x05;
+    pub const BMF_32BPP: u8 = 0x06;
+}
+
+/// `COMPRESSED_COLOR_BRUSH` (2.2.2.2.1.2.7.1): sixteen octets holding 64 two-bit indices
+/// (`P1` to `P64`), then four colour entries. The page does not say which bits of an octet hold
+/// `P1`, so the indices stay packed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompressedColorBrush {
+    /// The pixel octets, as on the wire.
+    pub pixels: [u8; 16],
+    /// How many octets each colour entry takes: 1 (8 bpp), 2 (15/16 bpp), 3 (24 bpp) or, from
+    /// the `iBytes` value 32 the Cache Brush page gives, 4 (32 bpp).
+    pub color_size: usize,
+    /// The four entries, each assembled little-endian from its wire octets.
+    pub colors: [u32; 4],
+}
+
+impl CompressedColorBrush {
+    /// The octets one colour entry takes for a Cache Brush `iBitmapFormat`; `None` for 1 bpp and
+    /// unknown formats.
+    #[must_use]
+    pub fn color_size_for(bitmap_format: u8) -> Option<usize> {
+        match bitmap_format {
+            brush_format::BMF_8BPP => Some(1),
+            brush_format::BMF_16BPP => Some(2),
+            brush_format::BMF_24BPP => Some(3),
+            brush_format::BMF_32BPP => Some(4),
+            _ => None,
+        }
+    }
+
+    /// Parses `brushData` of a Cache Brush with colour format `bitmap_format`; the length must be
+    /// 16 plus four entries (the `iBytes` values 20, 24, 28 and 32).
+    pub fn parse(bitmap_format: u8, data: &[u8]) -> Result<Self, Error> {
+        let color_size = Self::color_size_for(bitmap_format)
+            .ok_or(Error::Invalid("compressed brush colour format"))?;
+        if data.len() != 16 + 4 * color_size {
+            return Err(Error::Invalid("compressed brush length"));
+        }
+        let mut pixels = [0u8; 16];
+        pixels.copy_from_slice(&data[..16]);
+        let mut colors = [0u32; 4];
+        for (c, chunk) in colors.iter_mut().zip(data[16..].chunks_exact(color_size)) {
+            for (i, b) in chunk.iter().enumerate() {
+                *c |= u32::from(*b) << (8 * i);
+            }
+        }
+        Ok(Self {
+            pixels,
+            color_size,
+            colors,
+        })
+    }
+
+    /// The `brushData` octets.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 + 4 * self.color_size);
+        out.extend_from_slice(&self.pixels);
+        for c in self.colors {
+            out.extend_from_slice(&c.to_le_bytes()[..self.color_size.min(4)]);
+        }
+        out
+    }
+}
+
+/// The typed `brushData` of a Cache Brush order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrushData {
+    /// 1 bpp: eight octets, one per row, the bottom row first (the page: "the rows are encoded
+    /// in reverse order").
+    Mono([u8; 8]),
+    Compressed(CompressedColorBrush),
+    /// More than four colours: the page says the data is copied uncompressed.
+    Raw(Vec<u8>),
+}
+
+impl BrushData {
+    /// For [`BrushData::Mono`]: the pixel at column `x` (0 left) of row `y` (0 top). The 4.2.6
+    /// annotation prints octet 0xAA as `1 0 1 0 1 0 1 0`, so column 0 is the most significant
+    /// bit.
+    #[must_use]
+    pub fn mono_pixel(rows: &[u8; 8], x: usize, y: usize) -> bool {
+        x < 8 && y < 8 && (rows[7 - y] >> (7 - x)) & 1 == 1
+    }
+}
+
+impl CacheBrush {
+    /// Interprets `brush_data` by `bitmap_format` and the data size.
+    pub fn data(&self) -> Result<BrushData, Error> {
+        if self.bitmap_format == brush_format::BMF_1BPP {
+            let mut rows = [0u8; 8];
+            if self.brush_data.len() != 8 {
+                return Err(Error::Invalid("mono brush length"));
+            }
+            rows.copy_from_slice(&self.brush_data);
+            return Ok(BrushData::Mono(rows));
+        }
+        match CompressedColorBrush::color_size_for(self.bitmap_format) {
+            Some(size) if self.brush_data.len() == 16 + 4 * size => Ok(BrushData::Compressed(
+                CompressedColorBrush::parse(self.bitmap_format, &self.brush_data)?,
+            )),
+            Some(_) => Ok(BrushData::Raw(self.brush_data.clone())),
+            None => Err(Error::Invalid("brush bitmap format")),
+        }
+    }
+}
+
+/// `NINEGRID_BITMAP_INFO::flFlags` (MS-RDPEGDI 2.2.2.2.1.3.4.1).
+pub mod dsdng {
+    pub const STRETCH: u32 = 0x0000_0001;
+    pub const TILE: u32 = 0x0000_0002;
+    pub const PERPIXELALPHA: u32 = 0x0000_0004;
+    pub const TRANSPARENT: u32 = 0x0000_0008;
+    pub const MUSTFLIP: u32 = 0x0000_0010;
+    pub const TRUESIZE: u32 = 0x0000_0020;
+}
+
+impl CreateNineGridBitmap {
+    /// `crTransparent` as `TS_COLORREF`: red, green, blue, then a pad octet (the 4.3.3
+    /// annotation labels the four octets in this order).
+    #[must_use]
+    pub fn transparent_color(&self) -> (u8, u8, u8) {
+        let b = self.cr_transparent.to_le_bytes();
+        (b[0], b[1], b[2])
+    }
+}
+
+/// `STREAM_BITMAP_END` in a Stream Bitmap `bitmapFlags`.
+pub const STREAM_BITMAP_END: u8 = 0x01;
+/// `STREAM_BITMAP_COMPRESSED`.
+pub const STREAM_BITMAP_COMPRESSED: u8 = 0x02;
+/// `STREAM_BITMAP_REV2`: the bitmap size is a 32-bit field.
+pub const STREAM_BITMAP_REV2: u8 = 0x04;
+/// `TS_DRAW_NINEGRID_BITMAP_CACHE`, the `bitmapType` the 4.3.4 and 4.3.5 dumps use.
+pub const TS_DRAW_NINEGRID_BITMAP_CACHE: u16 = 0x0001;
+
+/// `DRAW_GDIPLUS_CACHE_TYPE` values (MS-RDPEGDI 2.2.2.2.1.3.6.1.1).
+pub mod gdip_cache_type {
+    pub const GRAPHICS_DATA: u16 = 0x0001;
+    pub const OBJECT_BRUSH: u16 = 0x0002;
+    pub const OBJECT_PEN: u16 = 0x0003;
+    pub const OBJECT_IMAGE: u16 = 0x0004;
+    pub const OBJECT_IMAGEATTRIBUTES: u16 = 0x0005;
+}
+
+/// `SV_SAVEBITS`: the SaveBitmap `Operation` that saves.
+pub const SV_SAVEBITS: u8 = 0x00;
+/// `SV_RESTOREBITS`: the SaveBitmap `Operation` that restores.
+pub const SV_RESTOREBITS: u8 = 0x01;
+/// The width in pixels of the client-side Save Bitmap (the page: 480 x 480).
+pub const SAVE_BITMAP_WIDTH: u32 = 480;
+
+/// The area a `width` by `height` rectangle occupies in the Save Bitmap (2.2.2.2.1.1.2.12): each
+/// dimension is rounded up to its granularity.
+pub fn save_bitmap_area(
+    width: u16,
+    height: u16,
+    x_granularity: u16,
+    y_granularity: u16,
+) -> Result<u32, Error> {
+    if x_granularity == 0 || y_granularity == 0 {
+        return Err(Error::Invalid("save bitmap granularity"));
+    }
+    let round = |v: u16, g: u16| u32::from(v).div_ceil(u32::from(g)) * u32::from(g);
+    round(width, x_granularity)
+        .checked_mul(round(height, y_granularity))
+        .ok_or(Error::Invalid("save bitmap area"))
+}
+
+/// The (X, Y) position in the Save Bitmap of a `SavedBitmapPosition` (2.2.2.2.1.1.2.12 and 4.5).
+pub fn save_bitmap_position_xy(position: u32, y_granularity: u16) -> Result<(u32, u32), Error> {
+    if y_granularity == 0 {
+        return Err(Error::Invalid("save bitmap granularity"));
+    }
+    let g = u32::from(y_granularity);
+    let y = (position / (SAVE_BITMAP_WIDTH * g)) * g;
+    let x = (position - y * SAVE_BITMAP_WIDTH) / g;
+    Ok((x, y))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Delta-list encoders (the inverse of decode_delta_rects and decode_delta_points)
+// ---------------------------------------------------------------------------------------------
+
+/// Appends one packed signed value: one octet for -64 to 63, else two for -16384 to 16383.
+fn put_packed_signed(out: &mut Vec<u8>, v: i32) -> Result<(), Error> {
+    if (-64..=63).contains(&v) {
+        out.push((v & 0x7F) as u8);
+    } else if (-16384..=16383).contains(&v) {
+        let u = (v & 0x7FFF) as u16;
+        out.push(0x80 | (u >> 8) as u8);
+        out.push((u & 0xFF) as u8);
+    } else {
+        return Err(Error::Invalid("delta value out of range"));
+    }
+    Ok(())
+}
+
+/// Encodes rectangles as a `DELTA_RECTS_FIELD`; returns the count and the octets. `left` and
+/// `top` are deltas from the previous rectangle (flagged zero when unchanged); `width` and
+/// `height` are always written, which every reading of the page accepts.
+pub fn encode_delta_rects(rects: &[DeltaRect]) -> Result<(u8, Vec<u8>), Error> {
+    if rects.len() > MAX_DELTA_RECTS {
+        return Err(Error::Invalid("more than 45 delta rectangles"));
+    }
+    let mut zero = alloc::vec![0u8; rects.len().div_ceil(2)];
+    let mut body = Vec::new();
+    let (mut left, mut top) = (0i32, 0i32);
+    for (k, r) in rects.iter().enumerate() {
+        let mut nib = 0u8;
+        let dl = i32::from(r.left) - left;
+        let dt = i32::from(r.top) - top;
+        if dl == 0 {
+            nib |= 0x8;
+        } else {
+            put_packed_signed(&mut body, dl)?;
+        }
+        if dt == 0 {
+            nib |= 0x4;
+        } else {
+            put_packed_signed(&mut body, dt)?;
+        }
+        put_packed_signed(&mut body, i32::from(r.width))?;
+        put_packed_signed(&mut body, i32::from(r.height))?;
+        zero[k / 2] |= if k % 2 == 0 { nib << 4 } else { nib };
+        left = i32::from(r.left);
+        top = i32::from(r.top);
+    }
+    zero.extend_from_slice(&body);
+    Ok((rects.len() as u8, zero))
+}
+
+/// Encodes absolute points as a `DELTA_PTS_FIELD` starting from `start`; returns the count and
+/// the octets. A zero delta is flagged and omitted.
+pub fn encode_delta_points(
+    start: (i16, i16),
+    points: &[(i16, i16)],
+) -> Result<(u8, Vec<u8>), Error> {
+    let count = u8::try_from(points.len()).map_err(|_| Error::Invalid("too many points"))?;
+    let mut zero = alloc::vec![0u8; points.len().div_ceil(4)];
+    let mut body = Vec::new();
+    let (mut x, mut y) = (i32::from(start.0), i32::from(start.1));
+    for (k, p) in points.iter().enumerate() {
+        let sh = 2 * (k % 4);
+        let (dx, dy) = (i32::from(p.0) - x, i32::from(p.1) - y);
+        if dx == 0 {
+            zero[k / 4] |= 0x80 >> sh;
+        } else {
+            put_packed_signed(&mut body, dx)?;
+        }
+        if dy == 0 {
+            zero[k / 4] |= 0x40 >> sh;
+        } else {
+            put_packed_signed(&mut body, dy)?;
+        }
+        x = i32::from(p.0);
+        y = i32::from(p.1);
+    }
+    zero.extend_from_slice(&body);
+    Ok((count, zero))
+}
+
+// ---------------------------------------------------------------------------------------------
+// The primary-order encoder
+// ---------------------------------------------------------------------------------------------
+
+/// Choices the encoder makes where the wire format offers several encodings of one order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncodeOptions {
+    /// Set `TS_DELTA_COORDINATES` when every Coord field that changed moved by -128 to 127.
+    pub delta_coordinates: bool,
+    /// Write a bounds component as a one-octet delta when its change fits one (otherwise as an
+    /// absolute 16-bit value). The annotated dumps of MS-RDPEGDI 4.1 follow this rule.
+    pub delta_bounds: bool,
+    /// Set `TS_ZERO_BOUNDS_DELTAS` when the bounds equal the previous ones (needs the peer's
+    /// `ZEROBOUNDSDELTASSUPPORT`).
+    pub zero_bounds_deltas: bool,
+}
+
+impl Default for EncodeOptions {
+    fn default() -> Self {
+        Self {
+            delta_coordinates: true,
+            delta_bounds: true,
+            zero_bounds_deltas: true,
+        }
+    }
+}
+
+/// Accumulates the field-flag bits and field octets of one primary order against its history.
+struct FieldWriter {
+    flags: u32,
+    out: Vec<u8>,
+    delta: bool,
+    /// Every changed Coord moved by an `i8`.
+    fit: bool,
+    any_coord: bool,
+    err: Option<Error>,
+}
+
+impl FieldWriter {
+    fn new(delta: bool) -> Self {
+        Self {
+            flags: 0,
+            out: Vec::new(),
+            delta,
+            fit: true,
+            any_coord: false,
+            err: None,
+        }
+    }
+    fn mark(&mut self, n: u32) {
+        self.flags |= 1 << (n - 1);
+    }
+    fn coord(&mut self, n: u32, prev: i16, new: i16) {
+        if new == prev {
+            return;
+        }
+        self.mark(n);
+        self.any_coord = true;
+        let d = i32::from(new) - i32::from(prev);
+        if !(-128..=127).contains(&d) {
+            self.fit = false;
+        }
+        if self.delta {
+            self.out.push(d as i8 as u8);
+        } else {
+            self.out.extend_from_slice(&new.to_le_bytes());
+        }
+    }
+    fn byte(&mut self, n: u32, prev: u8, new: u8) {
+        if new != prev {
+            self.mark(n);
+            self.out.push(new);
+        }
+    }
+    fn sbyte(&mut self, n: u32, prev: i8, new: i8) {
+        self.byte(n, prev as u8, new as u8);
+    }
+    fn word(&mut self, n: u32, prev: u16, new: u16) {
+        if new != prev {
+            self.mark(n);
+            self.out.extend_from_slice(&new.to_le_bytes());
+        }
+    }
+    fn sword(&mut self, n: u32, prev: i16, new: i16) {
+        self.word(n, prev as u16, new as u16);
+    }
+    fn dword(&mut self, n: u32, prev: u32, new: u32) {
+        if new != prev {
+            self.mark(n);
+            self.out.extend_from_slice(&new.to_le_bytes());
+        }
+    }
+    fn color(&mut self, n: u32, prev: Color, new: Color) {
+        if new != prev {
+            self.mark(n);
+            self.out
+                .extend_from_slice(&[new.red_or_index, new.green, new.blue]);
+        }
+    }
+    fn brush(&mut self, n: u32, prev: &Brush, new: &Brush) {
+        self.sbyte(n, prev.org_x, new.org_x);
+        self.sbyte(n + 1, prev.org_y, new.org_y);
+        self.byte(n + 2, prev.style, new.style);
+        self.byte(n + 3, prev.hatch, new.hatch);
+        if new.extra != prev.extra {
+            self.mark(n + 4);
+            self.out.extend_from_slice(&new.extra);
+        }
+    }
+    fn var1(&mut self, n: u32, prev: &[u8], new: &[u8]) {
+        if new != prev {
+            match u8::try_from(new.len()) {
+                Ok(len) => {
+                    self.mark(n);
+                    self.out.push(len);
+                    self.out.extend_from_slice(new);
+                }
+                Err(_) => self.err = Some(Error::Invalid("variable field longer than 255")),
+            }
+        }
+    }
+    fn var2(&mut self, n: u32, prev: &[u8], new: &[u8]) {
+        if new != prev {
+            match u16::try_from(new.len()) {
+                Ok(len) => {
+                    self.mark(n);
+                    self.out.extend_from_slice(&len.to_le_bytes());
+                    self.out.extend_from_slice(new);
+                }
+                Err(_) => self.err = Some(Error::Invalid("variable field longer than 65535")),
+            }
+        }
+    }
+}
+
+impl DstBlt {
+    fn write(&self, p: &Self, w: &mut FieldWriter) {
+        w.coord(1, p.left, self.left);
+        w.coord(2, p.top, self.top);
+        w.coord(3, p.width, self.width);
+        w.coord(4, p.height, self.height);
+        w.byte(5, p.rop, self.rop);
+    }
+}
+
+impl MultiDstBlt {
+    fn write(&self, p: &Self, w: &mut FieldWriter) -> Result<(), Error> {
+        w.coord(1, p.left, self.left);
+        w.coord(2, p.top, self.top);
+        w.coord(3, p.width, self.width);
+        w.coord(4, p.height, self.height);
+        w.byte(5, p.rop, self.rop);
+        w.byte(6, p.delta_entries, self.delta_entries);
+        w.var2(7, &p.coded_delta_list, &self.coded_delta_list);
+        self.rects().map(|_| ())
+    }
+}
+
+impl PatBlt {
+    fn write(&self, p: &Self, w: &mut FieldWriter) {
+        w.coord(1, p.left, self.left);
+        w.coord(2, p.top, self.top);
+        w.coord(3, p.width, self.width);
+        w.coord(4, p.height, self.height);
+        w.byte(5, p.rop, self.rop);
+        w.color(6, p.back, self.back);
+        w.color(7, p.fore, self.fore);
+        w.brush(8, &p.brush, &self.brush);
+    }
+}
+
+impl MultiPatBlt {
+    fn write(&self, p: &Self, w: &mut FieldWriter) -> Result<(), Error> {
+        w.coord(1, p.left, self.left);
+        w.coord(2, p.top, self.top);
+        w.coord(3, p.width, self.width);
+        w.coord(4, p.height, self.height);
+        w.byte(5, p.rop, self.rop);
+        w.color(6, p.back, self.back);
+        w.color(7, p.fore, self.fore);
+        w.brush(8, &p.brush, &self.brush);
+        w.byte(13, p.delta_entries, self.delta_entries);
+        w.var2(14, &p.coded_delta_list, &self.coded_delta_list);
+        self.rects().map(|_| ())
+    }
+}
+
+impl OpaqueRect {
+    fn write(&self, p: &Self, w: &mut FieldWriter) {
+        w.coord(1, p.left, self.left);
+        w.coord(2, p.top, self.top);
+        w.coord(3, p.width, self.width);
+        w.coord(4, p.height, self.height);
+        w.byte(5, p.color.red_or_index, self.color.red_or_index);
+        w.byte(6, p.color.green, self.color.green);
+        w.byte(7, p.color.blue, self.color.blue);
+    }
+}
+
+impl MultiOpaqueRect {
+    fn write(&self, p: &Self, w: &mut FieldWriter) -> Result<(), Error> {
+        w.coord(1, p.left, self.left);
+        w.coord(2, p.top, self.top);
+        w.coord(3, p.width, self.width);
+        w.coord(4, p.height, self.height);
+        w.byte(5, p.color.red_or_index, self.color.red_or_index);
+        w.byte(6, p.color.green, self.color.green);
+        w.byte(7, p.color.blue, self.color.blue);
+        w.byte(8, p.delta_entries, self.delta_entries);
+        w.var2(9, &p.coded_delta_list, &self.coded_delta_list);
+        self.rects().map(|_| ())
+    }
+}
+
+impl ScrBlt {
+    fn write(&self, p: &Self, w: &mut FieldWriter) {
+        w.coord(1, p.left, self.left);
+        w.coord(2, p.top, self.top);
+        w.coord(3, p.width, self.width);
+        w.coord(4, p.height, self.height);
+        w.byte(5, p.rop, self.rop);
+        w.coord(6, p.x_src, self.x_src);
+        w.coord(7, p.y_src, self.y_src);
+    }
+}
+
+impl MultiScrBlt {
+    fn write(&self, p: &Self, w: &mut FieldWriter) -> Result<(), Error> {
+        w.coord(1, p.left, self.left);
+        w.coord(2, p.top, self.top);
+        w.coord(3, p.width, self.width);
+        w.coord(4, p.height, self.height);
+        w.byte(5, p.rop, self.rop);
+        w.coord(6, p.x_src, self.x_src);
+        w.coord(7, p.y_src, self.y_src);
+        w.byte(8, p.delta_entries, self.delta_entries);
+        w.var2(9, &p.coded_delta_list, &self.coded_delta_list);
+        self.rects().map(|_| ())
+    }
+}
+
+impl MemBlt {
+    fn write(&self, p: &Self, w: &mut FieldWriter) {
+        w.word(1, p.cache_id, self.cache_id);
+        w.coord(2, p.left, self.left);
+        w.coord(3, p.top, self.top);
+        w.coord(4, p.width, self.width);
+        w.coord(5, p.height, self.height);
+        w.byte(6, p.rop, self.rop);
+        w.coord(7, p.x_src, self.x_src);
+        w.coord(8, p.y_src, self.y_src);
+        w.word(9, p.cache_index, self.cache_index);
+    }
+}
+
+impl Mem3Blt {
+    fn write(&self, p: &Self, w: &mut FieldWriter) {
+        w.word(1, p.cache_id, self.cache_id);
+        w.coord(2, p.left, self.left);
+        w.coord(3, p.top, self.top);
+        w.coord(4, p.width, self.width);
+        w.coord(5, p.height, self.height);
+        w.byte(6, p.rop, self.rop);
+        w.coord(7, p.x_src, self.x_src);
+        w.coord(8, p.y_src, self.y_src);
+        w.color(9, p.back, self.back);
+        w.color(10, p.fore, self.fore);
+        w.brush(11, &p.brush, &self.brush);
+        w.word(16, p.cache_index, self.cache_index);
+    }
+}
+
+impl LineTo {
+    fn write(&self, p: &Self, w: &mut FieldWriter) {
+        w.word(1, p.back_mode, self.back_mode);
+        w.coord(2, p.x_start, self.x_start);
+        w.coord(3, p.y_start, self.y_start);
+        w.coord(4, p.x_end, self.x_end);
+        w.coord(5, p.y_end, self.y_end);
+        w.color(6, p.back_color, self.back_color);
+        w.byte(7, p.rop2, self.rop2);
+        w.byte(8, p.pen_style, self.pen_style);
+        w.byte(9, p.pen_width, self.pen_width);
+        w.color(10, p.pen_color, self.pen_color);
+    }
+}
+
+impl SaveBitmap {
+    fn write(&self, p: &Self, w: &mut FieldWriter) {
+        w.dword(1, p.saved_bitmap_position, self.saved_bitmap_position);
+        w.coord(2, p.left, self.left);
+        w.coord(3, p.top, self.top);
+        w.coord(4, p.right, self.right);
+        w.coord(5, p.bottom, self.bottom);
+        w.byte(6, p.operation, self.operation);
+    }
+}
+
+impl GlyphIndex {
+    fn write(&self, p: &Self, w: &mut FieldWriter) {
+        w.byte(1, p.cache_id, self.cache_id);
+        w.byte(2, p.fl_accel, self.fl_accel);
+        w.byte(3, p.char_inc, self.char_inc);
+        w.byte(4, p.op_redundant, self.op_redundant);
+        w.color(5, p.back, self.back);
+        w.color(6, p.fore, self.fore);
+        w.sword(7, p.bk_left, self.bk_left);
+        w.sword(8, p.bk_top, self.bk_top);
+        w.sword(9, p.bk_right, self.bk_right);
+        w.sword(10, p.bk_bottom, self.bk_bottom);
+        w.sword(11, p.op_left, self.op_left);
+        w.sword(12, p.op_top, self.op_top);
+        w.sword(13, p.op_right, self.op_right);
+        w.sword(14, p.op_bottom, self.op_bottom);
+        w.brush(15, &p.brush, &self.brush);
+        w.sword(20, p.x, self.x);
+        w.sword(21, p.y, self.y);
+        w.var1(22, &p.variable_bytes, &self.variable_bytes);
+    }
+}
+
+impl FastText {
+    fn write(&self, p: &Self, w: &mut FieldWriter) {
+        w.byte(1, p.cache_id, self.cache_id);
+        w.word(2, p.f_drawing, self.f_drawing);
+        w.color(3, p.back, self.back);
+        w.color(4, p.fore, self.fore);
+        w.coord(5, p.bk_left, self.bk_left);
+        w.coord(6, p.bk_top, self.bk_top);
+        w.coord(7, p.bk_right, self.bk_right);
+        w.coord(8, p.bk_bottom, self.bk_bottom);
+        w.coord(9, p.op_left, self.op_left);
+        w.coord(10, p.op_top, self.op_top);
+        w.coord(11, p.op_right, self.op_right);
+        w.coord(12, p.op_bottom, self.op_bottom);
+        w.coord(13, p.x, self.x);
+        w.coord(14, p.y, self.y);
+        w.var1(15, &p.variable_bytes, &self.variable_bytes);
+    }
+}
+
+impl PolygonSc {
+    fn write(&self, p: &Self, w: &mut FieldWriter) -> Result<(), Error> {
+        w.coord(1, p.x_start, self.x_start);
+        w.coord(2, p.y_start, self.y_start);
+        w.byte(3, p.rop2, self.rop2);
+        w.byte(4, p.fill_mode, self.fill_mode);
+        w.color(5, p.brush_color, self.brush_color);
+        w.byte(6, p.num_delta_entries, self.num_delta_entries);
+        w.var1(7, &p.coded_delta_list, &self.coded_delta_list);
+        self.points().map(|_| ())
+    }
+}
+
+impl PolygonCb {
+    fn write(&self, p: &Self, w: &mut FieldWriter) -> Result<(), Error> {
+        w.coord(1, p.x_start, self.x_start);
+        w.coord(2, p.y_start, self.y_start);
+        w.byte(3, p.rop2, self.rop2);
+        w.byte(4, p.fill_mode, self.fill_mode);
+        w.color(5, p.back, self.back);
+        w.color(6, p.fore, self.fore);
+        w.brush(7, &p.brush, &self.brush);
+        w.byte(12, p.num_delta_entries, self.num_delta_entries);
+        w.var1(13, &p.coded_delta_list, &self.coded_delta_list);
+        self.points().map(|_| ())
+    }
+}
+
+impl Polyline {
+    fn write(&self, p: &Self, w: &mut FieldWriter) -> Result<(), Error> {
+        w.coord(1, p.x_start, self.x_start);
+        w.coord(2, p.y_start, self.y_start);
+        w.byte(3, p.rop2, self.rop2);
+        w.word(4, p.brush_cache_entry, self.brush_cache_entry);
+        w.color(5, p.pen_color, self.pen_color);
+        w.byte(6, p.num_delta_entries, self.num_delta_entries);
+        w.var1(7, &p.coded_delta_list, &self.coded_delta_list);
+        self.points().map(|_| ())
+    }
+}
+
+impl EllipseSc {
+    fn write(&self, p: &Self, w: &mut FieldWriter) {
+        w.coord(1, p.left, self.left);
+        w.coord(2, p.top, self.top);
+        w.coord(3, p.right, self.right);
+        w.coord(4, p.bottom, self.bottom);
+        w.byte(5, p.rop2, self.rop2);
+        w.byte(6, p.fill_mode, self.fill_mode);
+        w.color(7, p.color, self.color);
+    }
+}
+
+impl EllipseCb {
+    fn write(&self, p: &Self, w: &mut FieldWriter) {
+        w.coord(1, p.left, self.left);
+        w.coord(2, p.top, self.top);
+        w.coord(3, p.right, self.right);
+        w.coord(4, p.bottom, self.bottom);
+        w.byte(5, p.rop2, self.rop2);
+        w.byte(6, p.fill_mode, self.fill_mode);
+        w.color(7, p.back, self.back);
+        w.color(8, p.fore, self.fore);
+        w.brush(9, &p.brush, &self.brush);
+    }
+}
+
+impl DrawNineGrid {
+    fn write(&self, p: &Self, w: &mut FieldWriter) {
+        w.coord(1, p.src_left, self.src_left);
+        w.coord(2, p.src_top, self.src_top);
+        w.coord(3, p.src_right, self.src_right);
+        w.coord(4, p.src_bottom, self.src_bottom);
+        w.word(5, p.bitmap_id, self.bitmap_id);
+    }
+}
+
+impl MultiDrawNineGrid {
+    fn write(&self, p: &Self, w: &mut FieldWriter) -> Result<(), Error> {
+        w.coord(1, p.src_left, self.src_left);
+        w.coord(2, p.src_top, self.src_top);
+        w.coord(3, p.src_right, self.src_right);
+        w.coord(4, p.src_bottom, self.src_bottom);
+        w.word(5, p.bitmap_id, self.bitmap_id);
+        w.byte(6, p.delta_entries, self.delta_entries);
+        w.var2(7, &p.coded_delta_list, &self.coded_delta_list);
+        self.rects().map(|_| ())
+    }
+}
+
+/// The stateful primary-order encoder: the inverse of [`OrderDecoder`], with the same history
+/// (last order type, bounds, and the last value of every field of every type).
+///
+/// A field is written only when it differs from its previous value, so the field-flag octets
+/// are the minimum for the order; trailing zero flag octets are dropped through the two-bit
+/// count in the control octet. Orders are given with every field resolved, as the decoder
+/// returns them.
+#[derive(Debug, Clone)]
+pub struct OrderEncoder {
+    hist: OrderDecoder,
+    options: EncodeOptions,
+    support: Option<OrderSupport>,
+}
+
+impl Default for OrderEncoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OrderEncoder {
+    /// An encoder in the initial history state with the default [`EncodeOptions`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            hist: OrderDecoder::new(),
+            options: EncodeOptions::default(),
+            support: None,
+        }
+    }
+
+    /// An encoder with explicit options.
+    #[must_use]
+    pub fn with_options(options: EncodeOptions) -> Self {
+        Self {
+            options,
+            ..Self::new()
+        }
+    }
+
+    /// An encoder whose history is the current state of `peer`, the decoder at the other end
+    /// (for a stream whose earlier orders this encoder did not write).
+    #[must_use]
+    pub fn resume(peer: &OrderDecoder, options: EncodeOptions) -> Self {
+        Self {
+            hist: peer.clone(),
+            options,
+            support: None,
+        }
+    }
+
+    /// Restricts the encoder to the orders the peer's Order Capability Set allows and takes
+    /// `zero_bounds_deltas` from `ZEROBOUNDSDELTASSUPPORT`.
+    #[must_use]
+    pub fn with_support(mut self, support: OrderSupport) -> Self {
+        self.options.zero_bounds_deltas &= support.zero_bounds_deltas();
+        self.support = Some(support);
+        self
+    }
+
+    /// The bounding rectangle the peer currently holds.
+    #[must_use]
+    pub fn bounds(&self) -> Bounds {
+        self.hist.bounds
+    }
+
+    /// The `orderType` the peer would assume for an order without `TS_TYPE_CHANGE`.
+    #[must_use]
+    pub fn last_order_type(&self) -> u8 {
+        self.hist.last_type
+    }
+
+    /// Encodes any [`Order`]; only primary orders are supported.
+    pub fn encode_order(&mut self, order: &Order, out: &mut Vec<u8>) -> Result<(), Error> {
+        match order {
+            Order::Primary { bounds, order } => self.encode(*bounds, order, out),
+            _ => Err(Error::Unsupported("encoding non-primary orders")),
+        }
+    }
+
+    /// Encodes one primary order, with the clipping rectangle `bounds` when given, and appends
+    /// the `DRAWING_ORDER` octets to `out`. On error nothing is appended and the history is
+    /// unchanged.
+    pub fn encode(
+        &mut self,
+        bounds: Option<Bounds>,
+        order: &PrimaryOrder,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        let ty = order.order_type();
+        let n = field_count(ty).ok_or(Error::Unsupported("primary order type"))?;
+        if let Some(s) = &self.support {
+            if !s.primary_allowed(order) {
+                return Err(Error::Invalid("order not allowed by the capability set"));
+            }
+        }
+        let h = &self.hist;
+        let pass = |delta: bool| -> Result<FieldWriter, Error> {
+            use PrimaryOrder as P;
+            let mut w = FieldWriter::new(delta);
+            // The list-carrying orders check their coded list against its count; a field that
+            // cannot be written (too long) is reported before that check.
+            let checked: Result<(), Error> = match order {
+                P::DstBlt(x) => {
+                    x.write(&h.dst_blt, &mut w);
+                    Ok(())
+                }
+                P::MultiDstBlt(x) => x.write(&h.multi_dst_blt, &mut w),
+                P::PatBlt(x) => {
+                    x.write(&h.pat_blt, &mut w);
+                    Ok(())
+                }
+                P::MultiPatBlt(x) => x.write(&h.multi_pat_blt, &mut w),
+                P::OpaqueRect(x) => {
+                    x.write(&h.opaque_rect, &mut w);
+                    Ok(())
+                }
+                P::MultiOpaqueRect(x) => x.write(&h.multi_opaque_rect, &mut w),
+                P::ScrBlt(x) => {
+                    x.write(&h.scr_blt, &mut w);
+                    Ok(())
+                }
+                P::MultiScrBlt(x) => x.write(&h.multi_scr_blt, &mut w),
+                P::MemBlt(x) => {
+                    x.write(&h.mem_blt, &mut w);
+                    Ok(())
+                }
+                P::Mem3Blt(x) => {
+                    x.write(&h.mem3_blt, &mut w);
+                    Ok(())
+                }
+                P::LineTo(x) => {
+                    x.write(&h.line_to, &mut w);
+                    Ok(())
+                }
+                P::SaveBitmap(x) => {
+                    x.write(&h.save_bitmap, &mut w);
+                    Ok(())
+                }
+                P::GlyphIndex(x) => {
+                    x.write(&h.glyph_index, &mut w);
+                    Ok(())
+                }
+                P::FastIndex(x) => {
+                    x.write(&h.fast_index, &mut w);
+                    Ok(())
+                }
+                P::FastGlyph(x) => {
+                    x.write(&h.fast_glyph, &mut w);
+                    Ok(())
+                }
+                P::PolygonSc(x) => x.write(&h.polygon_sc, &mut w),
+                P::PolygonCb(x) => x.write(&h.polygon_cb, &mut w),
+                P::Polyline(x) => x.write(&h.polyline, &mut w),
+                P::EllipseSc(x) => {
+                    x.write(&h.ellipse_sc, &mut w);
+                    Ok(())
+                }
+                P::EllipseCb(x) => {
+                    x.write(&h.ellipse_cb, &mut w);
+                    Ok(())
+                }
+                P::DrawNineGrid(x) => {
+                    x.write(&h.draw_nine_grid, &mut w);
+                    Ok(())
+                }
+                P::MultiDrawNineGrid(x) => x.write(&h.multi_draw_nine_grid, &mut w),
+            };
+            if let Some(e) = w.err.take() {
+                return Err(e);
+            }
+            checked.map(|()| w)
+        };
+        let probe = pass(false)?;
+        let delta = self.options.delta_coordinates && probe.any_coord && probe.fit;
+        let w = if delta { pass(true)? } else { probe };
+
+        let mut ctrl = TS_STANDARD;
+        let mut buf = Vec::new();
+        if ty != self.hist.last_type {
+            ctrl |= TS_TYPE_CHANGE;
+            buf.push(ty);
+        }
+        // Field-flag octets: `ceil((n + 1) / 8)`, the top zero ones dropped (at most three).
+        let flag_bytes = ((n + 8) / 8) as usize;
+        let mut keep = flag_bytes;
+        while keep > 0 && flag_bytes - keep < 3 && (w.flags >> (8 * (keep - 1))) as u8 == 0 {
+            keep -= 1;
+        }
+        ctrl |= ((flag_bytes - keep) as u8) << 6;
+        for i in 0..keep {
+            buf.push((w.flags >> (8 * i)) as u8);
+        }
+        let mut new_bounds = self.hist.bounds;
+        if let Some(b) = bounds {
+            ctrl |= TS_BOUNDS;
+            if b == self.hist.bounds && self.options.zero_bounds_deltas {
+                ctrl |= TS_ZERO_BOUNDS_DELTAS;
+            } else {
+                let p = self.hist.bounds;
+                let mut desc = 0u8;
+                let mut data = Vec::new();
+                for (k, (old, new)) in [
+                    (p.left, b.left),
+                    (p.top, b.top),
+                    (p.right, b.right),
+                    (p.bottom, b.bottom),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if old == new {
+                        continue;
+                    }
+                    let d = i32::from(new) - i32::from(old);
+                    if self.options.delta_bounds && (-128..=127).contains(&d) {
+                        desc |= 0x10 << k;
+                        data.push(d as i8 as u8);
+                    } else {
+                        desc |= 1 << k;
+                        data.extend_from_slice(&new.to_le_bytes());
+                    }
+                }
+                buf.push(desc);
+                buf.extend_from_slice(&data);
+            }
+            new_bounds = b;
+        }
+        if delta {
+            ctrl |= TS_DELTA_COORDINATES;
+        }
+        buf.extend_from_slice(&w.out);
+
+        out.push(ctrl);
+        out.extend_from_slice(&buf);
+        // Commit: the order's fields become the history of its type.
+        let h = &mut self.hist;
+        h.last_type = ty;
+        h.bounds = new_bounds;
+        match order {
+            PrimaryOrder::DstBlt(x) => h.dst_blt = x.clone(),
+            PrimaryOrder::MultiDstBlt(x) => h.multi_dst_blt = x.clone(),
+            PrimaryOrder::PatBlt(x) => h.pat_blt = x.clone(),
+            PrimaryOrder::MultiPatBlt(x) => h.multi_pat_blt = x.clone(),
+            PrimaryOrder::OpaqueRect(x) => h.opaque_rect = x.clone(),
+            PrimaryOrder::MultiOpaqueRect(x) => h.multi_opaque_rect = x.clone(),
+            PrimaryOrder::ScrBlt(x) => h.scr_blt = x.clone(),
+            PrimaryOrder::MultiScrBlt(x) => h.multi_scr_blt = x.clone(),
+            PrimaryOrder::MemBlt(x) => h.mem_blt = x.clone(),
+            PrimaryOrder::Mem3Blt(x) => h.mem3_blt = x.clone(),
+            PrimaryOrder::LineTo(x) => h.line_to = x.clone(),
+            PrimaryOrder::SaveBitmap(x) => h.save_bitmap = x.clone(),
+            PrimaryOrder::GlyphIndex(x) => h.glyph_index = x.clone(),
+            PrimaryOrder::FastIndex(x) => h.fast_index = x.clone(),
+            PrimaryOrder::FastGlyph(x) => h.fast_glyph = x.clone(),
+            PrimaryOrder::PolygonSc(x) => h.polygon_sc = x.clone(),
+            PrimaryOrder::PolygonCb(x) => h.polygon_cb = x.clone(),
+            PrimaryOrder::Polyline(x) => h.polyline = x.clone(),
+            PrimaryOrder::EllipseSc(x) => h.ellipse_sc = x.clone(),
+            PrimaryOrder::EllipseCb(x) => h.ellipse_cb = x.clone(),
+            PrimaryOrder::DrawNineGrid(x) => h.draw_nine_grid = x.clone(),
+            PrimaryOrder::MultiDrawNineGrid(x) => h.multi_draw_nine_grid = x.clone(),
+        }
+        Ok(())
+    }
 }
