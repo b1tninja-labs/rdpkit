@@ -339,7 +339,11 @@ Read through `openspecs_read`: MS-RDPBCGR 3.2.5.3.8 (Channel Join; the skip rule
   MCS message channel only (2.2.15.2), Basic header with `SEC_TRANSPORT_RSP` when unencrypted, protected like any client PDU
   under Standard RDP Security. Refused before the channels are joined and without a message channel. `S_OK` is for a server
   that advertised `SOFTSYNC_TCP_TO_UDP` in its multitransport block; the session does not check that. Nothing answers a
-  request automatically. Test: `session_flow::multitransport_response_goes_out_on_the_message_channel`.
+  request automatically. Test: `session_flow::multitransport_response_goes_out_on_the_message_channel`. Since 2026-12-03 the
+  session also remembers each request and builds the response and the tunnel for the caller (`accept_multitransport`,
+  `refuse_multitransport`, `finish_multitransport`, `set_multitransport_softsync`); see `docs/notes/tunnel.md`, "The
+  `Session` side". Tests: `session_lifecycle::multitransport_request_becomes_a_tunnel_and_a_response`,
+  `session_lifecycle::a_refused_multitransport_request_sends_e_abort_and_forbids_a_tunnel`.
 
 ## Second review round: findings F1 to F8 (2026-12-02)
 
@@ -520,9 +524,10 @@ Network characteristics detection (`Session::set_autodetect_answers`, `set_time_
   channel, none on the unencrypted I/O channel), and per fast-path PDU the update octets after the header and signature. The
   Start's own frame and the Stop's frame are not counted. This reading of "bytes following the Security Header" is the
   crate's; no dump shows a measured exchange. The encrypted-header branch of the counter has no test.
-- A Stop with no measurement running is ignored. The lossy-UDP pair (0x0114 and 0x0629) only ends or starts the measurement:
-  its result belongs in an `RDP_TUNNEL_SUBHEADER` on a transport this crate does not have (open row), so the sequence number
-  store (3.2.1.18) is not kept. A connect-time Start is answered with a Network Characteristics Sync, the "or" branch of
+- A Stop with no measurement running is ignored. The lossy-UDP pair (0x0114 and 0x0629): since 2026-12-03 the session keeps
+  the sequence number store (3.2.1.18), answers a 0x0629 with the stored number as a tunnel datagram for the lossy tunnel
+  (`take_lossy_tunnel_datagrams`) and shares its stores with a tunnel (`handle_tunnel_datagram`); see `docs/notes/tunnel.md`.
+  A connect-time Start is answered with a Network Characteristics Sync, the "or" branch of
   3.2.5.14, only when the caller supplied previous values (see "Multi-monitor request and Network Characteristics Sync" below);
   otherwise the session clears and measures.
 - Network Characteristics Result messages update `network_characteristics()` whether or not answering is on; a field stays

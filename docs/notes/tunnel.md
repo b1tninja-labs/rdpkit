@@ -64,12 +64,44 @@ timer or speaks DTLS. What is built is the codec and the state a caller needs to
 - MS-RDPBCGR 3.2.5.14 gives 0x0014 two homes (a reliable tunnel and the main connection after the sequence); only the
   tunnel one is here, the main-connection one is the `Session`'s.
 
+## The `Session` side (2026-12-03)
+
+Read through `openspecs_read`: MS-RDPBCGR 2.2.15.1, 2.2.15.2, 3.2.5.15.1, 3.2.5.15.2 and 3.2.5.14 again in full. The
+page 3.2.5.15 itself has no text in the store; the two sub-pages carry it.
+
+| Source | Status | Facts taken |
+| --- | --- | --- |
+| MS-RDPBCGR 2.2.15.1 | read | The client SHOULD create the channel, secure it, then MUST send the Tunnel Create Request carrying the `requestId` and `securityCookie` |
+| MS-RDPBCGR 3.2.5.15.1 | read | The client MUST attempt the sideband channel; the response SHOULD be sent if it cannot start one; with `SOFTSYNC_TCP_TO_UDP` on both sides the response MUST be sent whether creation succeeded or failed |
+| MS-RDPBCGR 2.2.15.2, 3.2.5.15.2 | read | `S_OK` only to a server that advertised soft-sync; `E_ABORT` for failure; after a failure response the client MUST NOT create the channel; `initiator` is the user channel, `channelId` the message channel |
+| MS-RDPBCGR 3.2.5.14 (0x0114, 0x0629) | read | One Timer, Byte Count and Sequence Number store for the client; 0x0629 answers only for the stored number, "MUST be encapsulated in an RDP_TUNNEL_SUBHEADER ... over the lossy UDP multitransport channel" |
+
+Implemented in `Session` (all additive): `multitransport_request`, `accept_multitransport` (builds the `TunnelClient` for the
+requested protocol and the create request), `refuse_multitransport` and `finish_multitransport` (the response),
+`set_multitransport_softsync`, `handle_tunnel_datagram` (a tunnel run on the session's stores through
+`TunnelClient::handle_shared`) and `take_lossy_tunnel_datagrams`.
+
+Decisions, none stated by the text, all unverified against a peer:
+
+- Soft-sync is declared by the caller (`set_multitransport_softsync`); the session does not parse the 2.2.1.3.8 and 2.2.1.4.6
+  blocks, which were not read. Off: a success sends nothing (the text asks for a response only on failure), a failure sends
+  `E_ABORT`. On: `S_OK` after success, `E_ABORT` after failure.
+- A request stays pending until `refuse_multitransport` or `finish_multitransport`; eight are remembered, the oldest is
+  dropped, and a repeated `requestId` replaces the earlier request. A finished or refused id cannot be accepted: that is
+  the MUST NOT of 3.2.5.15.2.
+- `handle_tunnel_datagram` gives the tunnel the session's clock (`set_time_ms`), so both paths read one timeline.
+- A 0x0629 that arrives on the main connection is answered as the text says for the lossy tunnel: a tunnel Data PDU with the
+  Bandwidth Measure Results in a subheader, queued for `take_lossy_tunnel_datagrams`, never as a main-connection PDU (the text
+  gives it no such form). A different sequence number leaves the measurement running; the timer stops at the first answer
+  and a repeated Stop is answered again, as in `TunnelClient`. Answers are produced only when `set_autodetect_answers` is on.
+- A 0x0114 on the main connection stores the sequence number (3.2.1.18); before this change the session dropped it.
+- Not done: the Byte Count of a 0x0114 measurement does not count main-connection frames (only `TunnelClient` counts tunnel
+  payloads); 0x0014 counting on the main connection is as before.
+
 ## Left out
 
-- The `Session` does not see the tunnel. `session.rs` still ends its measurement at a 0x0629 on the main connection without an
-  answer; handing it a tunnel's stores, or sending the Initiate Multitransport Response when a tunnel is made, is a
-  follow-up in `src/session.rs`, which this change did not touch. The caller can run `TunnelClient` beside the `Session`
-  today: each keeps its own stores, which is what 3.2.5.14 describes for the two paths.
+- (Done, see "The `Session` side" above.) The `Session` used to end its measurement at a 0x0629 on the main connection
+  without an answer and did not see the tunnel.
 - RDP-UDP (MS-RDPEUDP, MS-RDPEUDP2), TLS and DTLS, tunnel creation timing, termination (1.3.3), the server's side.
 - Static virtual channel traffic tunnelled over dynamic channels (MS-RDPEDYC 3.1.5.4): read, not built. It needs the
   Channel PDU Header flags recovered from the DVC PDU kinds (3.1.5.4.4) and chunks delivered without reassembly

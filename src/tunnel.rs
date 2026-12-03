@@ -17,9 +17,10 @@
 //!
 //! The caller supplies time (`now_ms`, any monotonic millisecond scale) and the octets; the crate
 //! holds no clock. What this does not do: open the UDP transport or the (D)TLS session, send the
-//! Initiate Multitransport Response on the main connection ([`crate::redirect`] has its body), choose
-//! when to create a tunnel, or feed the main connection's `Session` the tunnel's auto-detect state
-//! (`docs/notes/tunnel.md`).
+//! Initiate Multitransport Response on the main connection ([`crate::session::Session`] does, from
+//! `finish_multitransport`) or choose when to create a tunnel. A tunnel can run on a `Session`'s
+//! auto-detect stores ([`TunnelClient::handle_shared`], `Session::handle_tunnel_datagram`;
+//! `docs/notes/tunnel.md`).
 //!
 //! The layouts are those of MS-RDPEMT 2.2.1.1, 2.2.1.1.1 and 2.2.2.1 to 2.2.2.3. The vectors are the
 //! annotated dumps of 4.1 and 4.2, and the auto-detect octets are derived from MS-RDPBCGR 2.2.14.
@@ -406,12 +407,28 @@ enum State {
 
 /// One bandwidth measurement: the Network Characteristics Timer and Byte Count stores (3.2.2.2,
 /// 3.2.1.17).
-#[derive(Debug, Clone, Copy)]
-struct Measure {
-    started_ms: u64,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BandwidthMeasure {
+    /// The Bandwidth Measure Start that began it.
+    pub kind: BwStartKind,
+    /// The caller's clock at the Start message, milliseconds.
+    pub started_ms: u64,
     /// Set when the Stop has been answered: the timer is stopped, the count no longer grows.
-    stopped_ms: Option<u64>,
-    bytes: u64,
+    pub stopped_ms: Option<u64>,
+    /// The Network Characteristics Byte Count store, octets.
+    pub bytes: u64,
+}
+
+/// The auto-detect stores of 3.2.1.17, 3.2.1.18 and 3.2.2.2. The specification names one of each
+/// for the whole client, whichever path a Bandwidth Measure message arrives on, so a main
+/// connection ([`crate::session::Session`]) and its tunnels share one set: see
+/// [`TunnelClient::handle_shared`] and `Session::handle_tunnel_datagram`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AutoDetectStores {
+    /// The Byte Count store and Timer of the measurement in progress or answered last.
+    pub measure: Option<BandwidthMeasure>,
+    /// The Network Characteristics Sequence Number store (3.2.1.18).
+    pub sequence_number: Option<u16>,
 }
 
 /// The client end of one multitransport tunnel. See the module documentation.
@@ -419,9 +436,7 @@ struct Measure {
 pub struct TunnelClient {
     kind: TunnelKind,
     state: State,
-    measure: Option<Measure>,
-    /// The Network Characteristics Sequence Number store (3.2.1.18).
-    sequence_store: Option<u16>,
+    stores: AutoDetectStores,
 }
 
 impl TunnelClient {
@@ -444,8 +459,7 @@ impl TunnelClient {
             Self {
                 kind,
                 state: State::AwaitingResponse,
-                measure: None,
-                sequence_store: None,
+                stores: AutoDetectStores::default(),
             },
             request,
         ))
@@ -467,14 +481,14 @@ impl TunnelClient {
     /// Bandwidth Measure Start 0x0114.
     #[must_use]
     pub fn sequence_number_store(&self) -> Option<u16> {
-        self.sequence_store
+        self.stores.sequence_number
     }
 
     /// The Network Characteristics Byte Count store (3.2.1.17) of the measurement in progress or
     /// answered last, in octets.
     #[must_use]
     pub fn byte_count(&self) -> Option<u64> {
-        self.measure.map(|m| m.bytes)
+        self.stores.measure.map(|m| m.bytes)
     }
 
     /// Wrap DVC PDUs (or any higher-layer data) as an `RDP_TUNNEL_DATA` for this tunnel.
@@ -491,6 +505,30 @@ impl TunnelClient {
             payload: payload.to_vec(),
         }
         .encode()
+    }
+
+    /// The stores this tunnel holds.
+    #[must_use]
+    pub fn stores(&self) -> &AutoDetectStores {
+        &self.stores
+    }
+
+    /// [`Self::handle`] against stores the caller shares with other paths (3.2.1.17, 3.2.1.18 and
+    /// 3.2.2.2 are one set per client): the tunnel's own stores are swapped for `stores` for the
+    /// call. The stores are left as the datagram made them, also on an error.
+    ///
+    /// # Errors
+    /// As [`Self::handle`].
+    pub fn handle_shared(
+        &mut self,
+        now_ms: u64,
+        datagram: &[u8],
+        stores: &mut AutoDetectStores,
+    ) -> Result<TunnelOutput, Error> {
+        core::mem::swap(&mut self.stores, stores);
+        let result = self.handle(now_ms, datagram);
+        core::mem::swap(&mut self.stores, stores);
+        result
     }
 
     /// Process one datagram from the server. `now_ms` is the caller's clock, in milliseconds on any
@@ -528,7 +566,7 @@ impl TunnelClient {
                     payload,
                 },
             ) => {
-                if let Some(m) = self.measure.as_mut() {
+                if let Some(m) = self.stores.measure.as_mut() {
                     if m.stopped_ms.is_none() {
                         m.bytes = m.bytes.saturating_add(payload.len() as u64);
                     }
@@ -572,13 +610,14 @@ impl TunnelClient {
                     (BwStartKind::Continuous, TunnelKind::Reliable) => {}
                     (BwStartKind::LossyUdp, TunnelKind::Lossy) => {
                         // 0x0114 step 1: save the sequenceNumber.
-                        self.sequence_store = Some(sequence_number);
+                        self.stores.sequence_number = Some(sequence_number);
                     }
                     _ => return Err(Error::Invalid("bandwidth start for another tunnel")),
                 }
                 // Step 1 (clear both stores) and step 2 (start the timer); a Start during a
                 // measurement begins again (step 4).
-                self.measure = Some(Measure {
+                self.stores.measure = Some(BandwidthMeasure {
+                    kind,
                     started_ms: now_ms,
                     stopped_ms: None,
                     bytes: 0,
@@ -591,7 +630,7 @@ impl TunnelClient {
                 (BwStopKind::Continuous, TunnelKind::Reliable) => {
                     // 0x0429: stop the timer and answer. A stop with no measurement running, or
                     // one already answered, is ignored.
-                    if self.measure.is_some_and(|m| m.stopped_ms.is_none()) {
+                    if self.stores.measure.is_some_and(|m| m.stopped_ms.is_none()) {
                         self.answer(now_ms, sequence_number, out)?;
                     }
                 }
@@ -599,7 +638,9 @@ impl TunnelClient {
                     // 0x0629 step 1: the sequence number must be the stored one, or step 2 is
                     // skipped. A repeated Stop (its answer may have been lost) is answered again
                     // with the same values.
-                    if self.sequence_store == Some(sequence_number) && self.measure.is_some() {
+                    if self.stores.sequence_number == Some(sequence_number)
+                        && self.stores.measure.is_some()
+                    {
                         self.answer(now_ms, sequence_number, out)?;
                     }
                 }
@@ -624,7 +665,7 @@ impl TunnelClient {
         sequence_number: u16,
         out: &mut TunnelOutput,
     ) -> Result<(), Error> {
-        let Some(m) = self.measure.as_mut() else {
+        let Some(m) = self.stores.measure.as_mut() else {
             return Ok(());
         };
         let stop = *m.stopped_ms.get_or_insert(now_ms);

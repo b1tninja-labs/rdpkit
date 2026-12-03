@@ -50,6 +50,7 @@ use rdpkit::session::{
     client_info, default_capabilities,
 };
 use rdpkit::share::{ConfirmActive, DataBody, DataPdu, DemandActive, SERVER_CHANNEL_ID, SharePdu};
+use rdpkit::tunnel::{Subheader, TunnelClient, TunnelEvent, TunnelPdu};
 use rdpkit::update::{
     ErrorInfo, PDUTYPE2_POINTER, PDUTYPE2_SET_ERROR_INFO, PDUTYPE2_UPDATE, Point, PointerUpdate,
     SaveSessionInfo,
@@ -1164,7 +1165,7 @@ fn network_characteristics_results_are_kept() {
 /// MS-RDPBCGR 3.2.5.14, 0x0114 and 0x0629, in an `RDP_TUNNEL_SUBHEADER` (MS-RDPEMT 2.2.1.1.1) on the
 /// lossy tunnel. The caller of the `Session` owns the tunnel, so it is the `TunnelClient` of
 /// `rdpkit::tunnel` that answers; the octets are DERIVED (no dump exists) and written out by hand.
-/// `Session` does not see the tunnel (`docs/notes/tunnel.md`).
+/// `Session` shares its stores with a tunnel in the tests of the multitransport section below.
 #[test]
 fn autodetect_over_the_lossy_udp_tunnel_is_answered() {
     use rdpkit::redirect::SecurityCookie;
@@ -1303,4 +1304,201 @@ fn connect_time_autodetect_is_short_circuited_by_a_sync_on_reconnect() {
     s.set_reconnect_network_characteristics(nc.bandwidth.unwrap(), nc.average_rtt.unwrap());
     s.feed(&start).unwrap();
     assert_eq!(drain(&mut s).1, [expected]);
+}
+
+// ---- multitransport in the Session (MS-RDPBCGR 2.2.15.1, 2.2.15.2, 3.2.5.15, 3.2.5.14) ------------------
+
+fn mt_request(id: u32, protocol: RequestedProtocol) -> InitiateMultitransportRequest {
+    InitiateMultitransportRequest {
+        request_id: id,
+        requested_protocol: protocol,
+        security_cookie: SecurityCookie([0x5C; 16]),
+    }
+}
+
+fn feed_mt(s: &mut Session, r: &InitiateMultitransportRequest) {
+    s.feed(&indication(
+        MSG,
+        &security_pdu(SEC_TRANSPORT_REQ, &r.encode()),
+    ))
+    .unwrap();
+    assert_eq!(drain(s).0, vec![Event::Multitransport(*r)]);
+}
+
+fn mt_response(id: u32, hr: u32) -> Vec<u8> {
+    let mut body = id.to_le_bytes().to_vec();
+    body.extend_from_slice(&hr.to_le_bytes());
+    request_on(MSG, &security_pdu(SEC_TRANSPORT_RSP, &body))
+}
+
+#[test]
+fn multitransport_request_becomes_a_tunnel_and_a_response() {
+    use rdpkit::tunnel::TunnelKind;
+
+    let mut s = joined();
+    let r = mt_request(0x0A0B_0C0D, RequestedProtocol::UdpFecLossy);
+    assert!(s.multitransport_request(r.request_id).is_none());
+    feed_mt(&mut s, &r);
+    assert_eq!(s.multitransport_request(r.request_id), Some(&r));
+
+    // The create request carries the request id and cookie of the PDU (2.2.15.1).
+    let (tunnel, create) = s.accept_multitransport(r.request_id).unwrap();
+    assert_eq!(tunnel.kind(), TunnelKind::Lossy);
+    assert_eq!(
+        TunnelPdu::decode(&create).unwrap(),
+        TunnelPdu::CreateRequest {
+            request_id: r.request_id,
+            security_cookie: r.security_cookie
+        }
+    );
+    assert!(s.accept_multitransport(r.request_id).is_err());
+    assert!(drain(&mut s).1.is_empty(), "accepting sends nothing");
+
+    // Without soft-sync a created channel needs no response (3.2.5.15.1); the request is finished.
+    s.finish_multitransport(r.request_id, true).unwrap();
+    assert!(drain(&mut s).1.is_empty());
+    assert!(s.multitransport_request(r.request_id).is_none());
+    assert!(s.finish_multitransport(r.request_id, true).is_err());
+
+    // With soft-sync the response MUST go out either way: S_OK after success, E_ABORT after failure.
+    s.set_multitransport_softsync(true);
+    for (id, created, hr) in [(1, true, 0), (2, false, 0x8000_4004)] {
+        feed_mt(&mut s, &mt_request(id, RequestedProtocol::UdpFecReliable));
+        let (t, _) = s.accept_multitransport(id).unwrap();
+        assert_eq!(t.kind(), TunnelKind::Reliable);
+        s.finish_multitransport(id, created).unwrap();
+        assert_eq!(drain(&mut s).1, [mt_response(id, hr)]);
+    }
+}
+
+#[test]
+fn a_refused_multitransport_request_sends_e_abort_and_forbids_a_tunnel() {
+    let mut s = joined();
+    let r = mt_request(77, RequestedProtocol::UdpFecReliable);
+    feed_mt(&mut s, &r);
+    s.refuse_multitransport(77).unwrap();
+    assert_eq!(drain(&mut s).1, [mt_response(77, 0x8000_4004)]);
+    // 3.2.5.15.2: no channel after a failure response; an id that is not pending is an error.
+    assert!(s.accept_multitransport(77).is_err());
+    assert!(s.refuse_multitransport(77).is_err());
+    assert!(s.refuse_multitransport(78).is_err());
+    assert!(drain(&mut s).1.is_empty());
+    // The pending list is bounded: many requests never grow it without limit.
+    for id in 0..100 {
+        feed_mt(&mut s, &mt_request(id, RequestedProtocol::UdpFecLossy));
+    }
+    assert!(s.multitransport_request(0).is_none());
+    assert!(s.multitransport_request(99).is_some());
+}
+
+fn tunnel_pdu(subs: Vec<Subheader>, payload: &[u8]) -> Vec<u8> {
+    TunnelPdu::Data {
+        subheaders: subs,
+        payload: payload.to_vec(),
+    }
+    .encode()
+    .unwrap()
+}
+
+fn lossy_results(seq: u16, delta: u32, bytes: u32) -> Vec<u8> {
+    let mut v = vec![0x02, 0x00, 0x00, 0x12, 0x0E, 0x01];
+    v.extend_from_slice(&seq.to_le_bytes());
+    v.extend_from_slice(&[0x0B, 0x00]);
+    v.extend_from_slice(&delta.to_le_bytes());
+    v.extend_from_slice(&bytes.to_le_bytes());
+    v
+}
+
+fn main_start(seq: u16) -> AutoDetectRequest {
+    AutoDetectRequest::BwStart {
+        sequence_number: seq,
+        kind: BwStartKind::LossyUdp,
+    }
+}
+
+fn main_stop(seq: u16) -> AutoDetectRequest {
+    AutoDetectRequest::BwStop {
+        sequence_number: seq,
+        kind: BwStopKind::LossyUdp,
+    }
+}
+
+fn open_lossy(s: &mut Session) -> TunnelClient {
+    feed_mt(s, &mt_request(5, RequestedProtocol::UdpFecLossy));
+    let (mut t, _) = s.accept_multitransport(5).unwrap();
+    let out = s
+        .handle_tunnel_datagram(&mut t, &[0x01, 0x04, 0x00, 0x04, 0, 0, 0, 0])
+        .unwrap();
+    assert_eq!(out.events, vec![TunnelEvent::Opened]);
+    drain(s);
+    t
+}
+
+#[test]
+fn bandwidth_stores_are_shared_between_the_main_connection_and_the_lossy_tunnel() {
+    // Start 0x0114 on the main connection stores the sequence number (3.2.1.18); the data that
+    // arrives on the tunnel counts into the same byte count; a Stop 0x0629 on the main connection
+    // with the stored number is answered in a tunnel subheader for the lossy tunnel (3.2.5.14),
+    // and not on the main connection.
+    let mut s = answering();
+    let mut t = open_lossy(&mut s);
+    s.set_time_ms(1_000);
+    s.feed(&autodetect(&main_start(5))).unwrap();
+    s.set_time_ms(1_050);
+    s.handle_tunnel_datagram(&mut t, &tunnel_pdu(vec![], &[0xAA; 100]))
+        .unwrap();
+    s.set_time_ms(1_100);
+    // A Stop with another number is not answered and the measurement goes on.
+    s.feed(&autodetect(&main_stop(6))).unwrap();
+    assert!(s.take_lossy_tunnel_datagrams().is_empty());
+    s.handle_tunnel_datagram(&mut t, &tunnel_pdu(vec![], &[0xAA; 20]))
+        .unwrap();
+    s.set_time_ms(1_250);
+    s.feed(&autodetect(&main_stop(5))).unwrap();
+    assert_eq!(
+        s.take_lossy_tunnel_datagrams(),
+        [lossy_results(5, 250, 120)]
+    );
+    assert!(drain(&mut s).1.is_empty(), "nothing on the main connection");
+    // The timer stopped and the count froze; a repeated Stop is answered again with the same values.
+    s.set_time_ms(1_400);
+    s.handle_tunnel_datagram(&mut t, &tunnel_pdu(vec![], &[0xAA; 999]))
+        .unwrap();
+    s.feed(&autodetect(&main_stop(5))).unwrap();
+    assert_eq!(
+        s.take_lossy_tunnel_datagrams(),
+        [lossy_results(5, 250, 120)]
+    );
+    assert!(s.take_lossy_tunnel_datagrams().is_empty());
+}
+
+#[test]
+fn a_start_on_the_tunnel_and_a_stop_on_the_main_connection_agree() {
+    let mut s = answering();
+    let mut t = open_lossy(&mut s);
+    s.set_time_ms(2_000);
+    s.handle_tunnel_datagram(
+        &mut t,
+        &tunnel_pdu(vec![Subheader::AutoDetectRequest(main_start(9))], &[]),
+    )
+    .unwrap();
+    s.set_time_ms(2_300);
+    s.feed(&autodetect(&main_stop(9))).unwrap();
+    assert_eq!(s.take_lossy_tunnel_datagrams(), [lossy_results(9, 300, 0)]);
+    // And the other way round: a Start on the main connection, a Stop on the tunnel.
+    s.set_time_ms(3_000);
+    s.feed(&autodetect(&main_start(11))).unwrap();
+    s.set_time_ms(3_100);
+    let out = s
+        .handle_tunnel_datagram(
+            &mut t,
+            &tunnel_pdu(vec![Subheader::AutoDetectRequest(main_stop(11))], &[]),
+        )
+        .unwrap();
+    assert_eq!(out.replies, [lossy_results(11, 100, 0)]);
+    // Off by default: the session does not answer on its own unless the caller turned answers on.
+    let mut quiet = joined();
+    quiet.feed(&autodetect(&main_start(1))).unwrap();
+    quiet.feed(&autodetect(&main_stop(1))).unwrap();
+    assert!(quiet.take_lossy_tunnel_datagrams().is_empty());
 }

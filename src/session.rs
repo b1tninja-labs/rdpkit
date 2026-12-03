@@ -52,7 +52,12 @@
 //! Shutdown Request and the MCS Disconnect Provider Ultimatum in both directions, Status Info, and, when
 //! the caller opts in, answers to the RTT and bandwidth auto-detect messages with a caller-supplied clock.
 //!
-//! Out of scope, stated as such: the Persistent Key List, heartbeat, multitransport and licensing
+//! Multitransport without a transport: an Initiate Multitransport Request is kept for the caller, who accepts it
+//! ([`Session::accept_multitransport`] builds a [`crate::tunnel::TunnelClient`]), refuses it or reports the outcome
+//! ([`Session::finish_multitransport`] sends the response); a tunnel runs on the session's auto-detect stores
+//! ([`Session::handle_tunnel_datagram`]). No socket, DTLS or UDP is here.
+//!
+//! Out of scope, stated as such: the Persistent Key List, heartbeat and licensing
 //! requests (surfaced as events), compressed Data PDUs and compressed fast-path updates (refused,
 //! [`Error::Unsupported`]).
 
@@ -89,9 +94,9 @@ use crate::preconnect::PreconnectionPdu;
 use crate::redirect::{
     AutoDetectRequest, AutoDetectResponse, BwResultsKind, BwStartKind, BwStopKind,
     EnhancedServerRedirection, HeartbeatPdu, InitiateMultitransportRequest,
-    InitiateMultitransportResponse, NetCharForm, SEC_AUTODETECT_REQ, SEC_AUTODETECT_RSP,
-    SEC_HEARTBEAT, SEC_REDIRECTION_PKT, SEC_TRANSPORT_REQ, SEC_TRANSPORT_RSP,
-    ServerRedirectionPacket,
+    InitiateMultitransportResponse, MultitransportResult, NetCharForm, RequestedProtocol,
+    SEC_AUTODETECT_REQ, SEC_AUTODETECT_RSP, SEC_HEARTBEAT, SEC_REDIRECTION_PKT, SEC_TRANSPORT_REQ,
+    SEC_TRANSPORT_RSP, ServerRedirectionPacket,
 };
 use crate::security::{
     EncryptionMethod, EncryptionPolicy, ProprietaryCertificate, Role, RsaPublicKey,
@@ -102,6 +107,10 @@ use crate::share::{
     PDUTYPE_CONFIRMACTIVEPDU, PDUTYPE_DATAPDU, PDUTYPE_DEACTIVATEALLPDU, PDUTYPE_DEMANDACTIVEPDU,
     PDUTYPE_SERVER_REDIR_PKT, SERVER_CHANNEL_ID, STREAM_LOW, ShareControlHeader, SharePdu,
     Synchronize,
+};
+use crate::tunnel::{
+    AutoDetectStores, BandwidthMeasure, Subheader, TunnelClient, TunnelKind, TunnelOutput,
+    TunnelPdu,
 };
 use crate::update::{
     AutoReconnectStatus, ErrorInfo, MonitorLayout, PDUTYPE2_ARC_STATUS, PDUTYPE2_MONITOR_LAYOUT,
@@ -351,7 +360,24 @@ struct BwMeasure {
     bytes: u64,
     /// Counts starts, so that the start message's own frame is not counted into its measurement.
     generation: u32,
+    /// Set when a Stop has been answered over a tunnel (0x0629): the timer is stopped and the
+    /// count no longer grows, as in [`crate::tunnel`].
+    stopped_ms: Option<u64>,
 }
+
+/// An Initiate Multitransport Request the caller has not finished with
+/// ([`Session::accept_multitransport`], [`Session::refuse_multitransport`],
+/// [`Session::finish_multitransport`]).
+#[derive(Debug, Clone, Copy)]
+struct PendingTransport {
+    request: InitiateMultitransportRequest,
+    /// [`Session::accept_multitransport`] built the tunnel.
+    accepted: bool,
+}
+
+/// How many unanswered Initiate Multitransport Requests are remembered; the oldest goes first. A
+/// server asks for one or two transports.
+const MAX_PENDING_TRANSPORTS: usize = 8;
 
 // ---------------------------------------------------------------------------------------------
 // MCS domain PDUs (PER, ALIGNED)
@@ -1611,6 +1637,15 @@ pub struct Session {
     bw: Option<BwMeasure>,
     /// Starts seen, for [`BwMeasure::generation`].
     bw_generation: u32,
+    /// The Network Characteristics Sequence Number store (3.2.1.18).
+    bw_sequence: Option<u16>,
+    /// Tunnel datagrams answering a 0x0629 that came in on the main connection, for the lossy
+    /// tunnel ([`Session::take_lossy_tunnel_datagrams`]).
+    lossy_outbox: Vec<Vec<u8>>,
+    /// Initiate Multitransport Requests not yet finished.
+    transports: Vec<PendingTransport>,
+    /// [`Session::set_multitransport_softsync`].
+    softsync: bool,
     /// The last Network Characteristics Result values.
     net_chars: NetworkCharacteristics,
     /// [`Session::set_reconnect_network_characteristics`]: previously detected bandwidth (kbit/s)
@@ -1746,6 +1781,10 @@ impl Session {
             now_ms: 0,
             bw: None,
             bw_generation: 0,
+            bw_sequence: None,
+            lossy_outbox: Vec::new(),
+            transports: Vec::new(),
+            softsync: false,
             net_chars: NetworkCharacteristics::default(),
             reconnect_net: None,
             monitor_request: None,
@@ -2182,6 +2221,148 @@ impl Session {
         }
         self.check_joined()?;
         self.queue_protected(self.message_channel_id, SEC_TRANSPORT_RSP, &rsp.encode())
+    }
+
+    /// Say whether both sides advertised `SOFTSYNC_TCP_TO_UDP` (0x200) in the multitransport
+    /// channel data (2.2.1.3.8, 2.2.1.4.6). The session does not read those blocks; the caller does.
+    /// With soft-sync the Initiate Multitransport Response MUST be sent whether the sideband channel
+    /// came up or not (3.2.5.15.1), and `S_OK` may only go to a server that advertised it
+    /// (2.2.15.2); without it only a failure is reported, and that with SHOULD. Off by default.
+    pub fn set_multitransport_softsync(&mut self, on: bool) {
+        self.softsync = on;
+    }
+
+    /// An Initiate Multitransport Request that was handed out as [`Event::Multitransport`] and has
+    /// not been finished: its `request_id` and `security_cookie` are what the Tunnel Create Request
+    /// of [`Self::accept_multitransport`] carries.
+    #[must_use]
+    pub fn multitransport_request(
+        &self,
+        request_id: u32,
+    ) -> Option<&InitiateMultitransportRequest> {
+        self.transports
+            .iter()
+            .map(|t| &t.request)
+            .find(|r| r.request_id == request_id)
+    }
+
+    /// The caller will create the sideband channel (3.2.5.15.1: the client MUST attempt it) for a
+    /// pending request: build the tunnel client for the requested protocol and the Tunnel Create
+    /// Request to send first on it once the transport and its (D)TLS session are up
+    /// (2.2.15.1). Nothing is sent on the main connection: call [`Self::finish_multitransport`]
+    /// with the outcome.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] for a request that is not pending (unknown, already finished, refused: the
+    /// client MUST NOT create a channel after a failure response, 3.2.5.15.2) or already accepted.
+    pub fn accept_multitransport(
+        &mut self,
+        request_id: u32,
+    ) -> Result<(TunnelClient, Vec<u8>), Error> {
+        let t = self
+            .transports
+            .iter_mut()
+            .find(|t| t.request.request_id == request_id)
+            .ok_or(Error::Invalid("no such pending multitransport request"))?;
+        if t.accepted {
+            return Err(Error::Invalid("multitransport request already accepted"));
+        }
+        let kind = match t.request.requested_protocol {
+            RequestedProtocol::UdpFecReliable => TunnelKind::Reliable,
+            RequestedProtocol::UdpFecLossy => TunnelKind::Lossy,
+        };
+        let made = TunnelClient::new(kind, t.request.request_id, t.request.security_cookie)?;
+        t.accepted = true;
+        Ok(made)
+    }
+
+    /// Refuse a pending request: send the Initiate Multitransport Response with `E_ABORT`
+    /// (2.2.15.2, 3.2.5.15.2) and forget the request. After it no tunnel may be made for the id.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] for a request that is not pending, and the errors of
+    /// [`Self::send_multitransport_response`].
+    pub fn refuse_multitransport(&mut self, request_id: u32) -> Result<(), Error> {
+        self.finish_multitransport(request_id, false)
+    }
+
+    /// Report the outcome of an accepted (or never started) request and forget it. `created` false
+    /// sends `E_ABORT`; `created` true sends `S_OK` when [`Self::set_multitransport_softsync`] is
+    /// on and nothing otherwise (3.2.5.15.1 asks for a response only on failure unless soft-sync is
+    /// in use; MS-RDPEMT 1.3.1 sends it after each transport is created).
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] for a request that is not pending, and the errors of
+    /// [`Self::send_multitransport_response`]; a request whose response could not be queued stays
+    /// pending.
+    pub fn finish_multitransport(&mut self, request_id: u32, created: bool) -> Result<(), Error> {
+        let pos = self
+            .transports
+            .iter()
+            .position(|t| t.request.request_id == request_id)
+            .ok_or(Error::Invalid("no such pending multitransport request"))?;
+        let result = if created {
+            self.softsync.then_some(MultitransportResult::Ok)
+        } else {
+            Some(MultitransportResult::Abort)
+        };
+        if let Some(result) = result {
+            self.send_multitransport_response(&InitiateMultitransportResponse {
+                request_id,
+                result,
+            })?;
+        }
+        self.transports.remove(pos);
+        Ok(())
+    }
+
+    /// Process one datagram that arrived on `tunnel` with this session's auto-detect stores
+    /// (3.2.1.17, 3.2.1.18, 3.2.2.2: one set for the client), so that a Bandwidth Measure Start
+    /// or Stop on the tunnel and one on the main connection act on the same timer, byte count
+    /// and sequence number. The tunnel is given the session's clock ([`Self::set_time_ms`]).
+    ///
+    /// # Errors
+    /// As [`TunnelClient::handle`]; the stores are updated also on an error.
+    pub fn handle_tunnel_datagram(
+        &mut self,
+        tunnel: &mut TunnelClient,
+        datagram: &[u8],
+    ) -> Result<TunnelOutput, Error> {
+        let before = self.bw;
+        let mut stores = AutoDetectStores {
+            measure: self.bw.map(|b| BandwidthMeasure {
+                kind: b.kind,
+                started_ms: b.started_ms,
+                stopped_ms: b.stopped_ms,
+                bytes: b.bytes,
+            }),
+            sequence_number: self.bw_sequence,
+        };
+        let result = tunnel.handle_shared(self.now_ms, datagram, &mut stores);
+        self.bw_sequence = stores.sequence_number;
+        self.bw = stores.measure.map(|m| {
+            let same = before.is_some_and(|b| b.kind == m.kind && b.started_ms == m.started_ms);
+            if !same {
+                self.bw_generation = self.bw_generation.wrapping_add(1);
+            }
+            BwMeasure {
+                kind: m.kind,
+                started_ms: m.started_ms,
+                bytes: m.bytes,
+                generation: self.bw_generation,
+                stopped_ms: m.stopped_ms,
+            }
+        });
+        result
+    }
+
+    /// The tunnel datagrams the session has made for the lossy tunnel: the Bandwidth Measure Results
+    /// that answer a Bandwidth Measure Stop 0x0629 received on the main connection, which 3.2.5.14
+    /// says MUST go in an `RDP_TUNNEL_SUBHEADER` over the lossy multitransport channel. Send them
+    /// with [`TunnelClient::encode_data`]'s framing, i.e. as they are, on the open lossy tunnel; they
+    /// are empty unless [`Self::set_autodetect_answers`] is on.
+    pub fn take_lossy_tunnel_datagrams(&mut self) -> Vec<Vec<u8>> {
+        core::mem::take(&mut self.lossy_outbox)
     }
 
     /// Queue one message on a static virtual channel, chunked with the Channel PDU Header.
@@ -3145,6 +3326,17 @@ impl Session {
             Some(Event::AutoDetect(r)) => Some(r.clone()),
             _ => None,
         };
+        if let Some(Event::Multitransport(r)) = &event {
+            self.transports
+                .retain(|t| t.request.request_id != r.request_id);
+            if self.transports.len() >= MAX_PENDING_TRANSPORTS {
+                self.transports.remove(0);
+            }
+            self.transports.push(PendingTransport {
+                request: *r,
+                accepted: false,
+            });
+        }
         self.events
             .push_back(event.unwrap_or(Event::ChannelData { channel_id, data }));
         match request {
@@ -3159,7 +3351,7 @@ impl Session {
     /// frame received (`Bandwidth Measure Start` 0x0014).
     fn bw_generation_if_continuous(&self) -> Option<u32> {
         self.bw
-            .filter(|b| b.kind == BwStartKind::Continuous)
+            .filter(|b| b.kind == BwStartKind::Continuous && b.stopped_ms.is_none())
             .map(|b| b.generation)
     }
 
@@ -3189,7 +3381,7 @@ impl Session {
     }
 
     fn count_octets(&mut self, n: usize) {
-        if let Some(b) = self.bw.as_mut() {
+        if let Some(b) = self.bw.as_mut().filter(|b| b.stopped_ms.is_none()) {
             b.bytes = b.bytes.saturating_add(n as u64);
         }
     }
@@ -3252,24 +3444,30 @@ impl Session {
                     rtt,
                 })
             }
-            AutoDetectRequest::BwStart { kind, .. } => {
+            AutoDetectRequest::BwStart {
+                kind,
+                sequence_number,
+            } => {
                 // Every kind clears the stores and starts the timer; the connect-time kind is
                 // answered with a Network Characteristics Sync instead when the caller supplied
-                // previous values (the arm above). The Network Characteristics
-                // Sequence Number store (3.2.1.18) only matters for the lossy-UDP stop, which
-                // this crate cannot answer, so it is not kept.
+                // previous values (the arm above). 0x0114 also saves the sequence number
+                // (3.2.1.18) for the 0x0629 that is answered over the lossy tunnel.
+                if *kind == BwStartKind::LossyUdp {
+                    self.bw_sequence = Some(*sequence_number);
+                }
                 self.bw_generation = self.bw_generation.wrapping_add(1);
                 self.bw = Some(BwMeasure {
                     kind: *kind,
                     started_ms: self.now_ms,
                     bytes: 0,
                     generation: self.bw_generation,
+                    stopped_ms: None,
                 });
                 Ok(())
             }
             AutoDetectRequest::BwPayload { payload, .. } => {
                 let n = (payload.len() as u64).saturating_add(AUTODETECT_PAYLOAD_HEADER);
-                if let Some(b) = self.bw.as_mut() {
+                if let Some(b) = self.bw.as_mut().filter(|b| b.stopped_ms.is_none()) {
                     b.bytes = b.bytes.saturating_add(n);
                 }
                 Ok(())
@@ -3284,9 +3482,13 @@ impl Session {
 
     /// A Bandwidth Measure Stop ends the measurement and, for the two forms that travel on the main
     /// connection, is answered with the timer and byte count. A stop with no measurement running
-    /// is ignored. The lossy-UDP stop (0x0629) is answered over a transport this crate does not
-    /// have, so it only ends the measurement.
+    /// is ignored. The lossy-UDP stop (0x0629) is answered only when its sequence number is the
+    /// stored one, and the answer is a tunnel datagram for the lossy tunnel
+    /// ([`Session::take_lossy_tunnel_datagrams`]), never a main-connection PDU.
     fn on_bandwidth_stop(&mut self, sequence_number: u16, kind: &BwStopKind) -> Result<(), Error> {
+        if *kind == BwStopKind::LossyUdp {
+            return self.answer_lossy_stop(sequence_number);
+        }
         let Some(b) = self.bw.take() else {
             return Ok(());
         };
@@ -3305,6 +3507,33 @@ impl Session {
             time_delta: u32::try_from(delta).unwrap_or(u32::MAX),
             byte_count: u32::try_from(b.bytes.saturating_add(extra)).unwrap_or(u32::MAX),
         })
+    }
+
+    /// 3.2.5.14, 0x0629: a different sequence number than the store skips the answer (and leaves
+    /// the measurement running). The timer stops at the first answer; a repeated Stop with the
+    /// stored number is answered again with the same values, as in [`crate::tunnel::TunnelClient`].
+    fn answer_lossy_stop(&mut self, sequence_number: u16) -> Result<(), Error> {
+        if self.bw_sequence != Some(sequence_number) {
+            return Ok(());
+        }
+        let now = self.now_ms;
+        let Some(b) = self.bw.as_mut() else {
+            return Ok(());
+        };
+        let stop = *b.stopped_ms.get_or_insert(now);
+        let rsp = AutoDetectResponse::BwResults {
+            sequence_number,
+            kind: BwResultsKind::Continuous,
+            time_delta: u32::try_from(stop.saturating_sub(b.started_ms)).unwrap_or(u32::MAX),
+            byte_count: u32::try_from(b.bytes).unwrap_or(u32::MAX),
+        };
+        let datagram = TunnelPdu::Data {
+            subheaders: alloc::vec![Subheader::AutoDetectResponse(rsp)],
+            payload: Vec::new(),
+        }
+        .encode()?;
+        self.lossy_outbox.push(datagram);
+        Ok(())
     }
 
     fn queue_autodetect(&mut self, rsp: &AutoDetectResponse) -> Result<(), Error> {

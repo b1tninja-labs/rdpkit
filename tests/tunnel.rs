@@ -488,3 +488,35 @@ fn no_single_octet_change_or_prefix_makes_the_decoder_or_client_panic() {
 #[test]
 #[ignore = "not implemented: needs the RDP-UDP transports with TLS and DTLS, which the core does not own (ROADMAP.md D6), and a live server; also the Session wiring, a Lite compressor and tunnelled static channels (docs/notes/tunnel.md)"]
 fn live_multitransport_session_carries_dvc_data_and_autodetect() {}
+
+#[test]
+fn shared_stores_replace_the_tunnels_own_for_one_call() {
+    use rdpkit::tunnel::AutoDetectStores;
+
+    let mut c = opened(TunnelKind::Lossy);
+    let mut shared = AutoDetectStores::default();
+    c.handle_shared(
+        100,
+        &data(vec![start(4, BwStartKind::LossyUdp)], &[]),
+        &mut shared,
+    )
+    .unwrap();
+    // The Start went to the shared stores; the tunnel's own are untouched.
+    assert_eq!(shared.sequence_number, Some(4));
+    assert_eq!(c.sequence_number_store(), None);
+    assert_eq!(c.stores(), &AutoDetectStores::default());
+    c.handle_shared(150, &data(vec![], &[0; 30]), &mut shared)
+        .unwrap();
+    let out = c
+        .handle_shared(
+            200,
+            &data(vec![stop(4, BwStopKind::LossyUdp)], &[]),
+            &mut shared,
+        )
+        .unwrap();
+    assert_eq!(out.replies, vec![results_pdu(4, 100, 30)]);
+    // An error leaves the stores swapped back all the same.
+    assert!(c.handle_shared(210, &[0xFF], &mut shared).is_err());
+    assert_eq!(shared.sequence_number, Some(4));
+    assert_eq!(c.stores(), &AutoDetectStores::default());
+}
