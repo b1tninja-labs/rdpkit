@@ -47,3 +47,10 @@ Read through `openspecs_read` on 2026-12-02. No specification text is held here;
 - Demand Active and Confirm Active PDU bodies (share ID, source descriptor, lengths, session ID) and the Share Control Header.
 - RAIL and Window List sets, NSCodec and RemoteFX property structures, Compression Host, Bitmap Cache v3 as a capability set, Monitor sets.
 - Flag and enum names beyond raw integers, except the Input flags and the codec GUIDs.
+
+## Figures pass, 2026-12-02 (re-synced `openspecs`, bit diagrams as tables, and `windows.zip` PDFs)
+
+- **Large Pointer width settled.** The `openspecs` transcription of the 2.2.7.2.7 bit diagram puts `largePointerSupportFlags` at row 2, bits 0 to 15, matching the text; the earlier "32-bit box" reading was wrong. The set is 6 octets (`large_pointer_is_six_octets_by_the_text`, comment updated; no assertion changed). The PDF figure itself is vector art with no raster, so the transcription is the source.
+- **`TS_CACHE_DEFINITION`** (MS-RDPBCGR 2.2.7.1.8.1): diagram `CacheEntries` and `CacheMaximumCellSize`, 16 bits each, maxima 254 entries and 2048 octets. Glyph Cache set diagram: `GlyphCache` 40 octets, `FragCache` 4, `GlyphSupportLevel` 2, `pad2octets` 2. Matches the code.
+- **GDI+** (MS-RDPEGDI 2.2.1.3 to 2.2.1.3.3): diagram widths `GdipCacheEntries` 10 octets (five `u16`), `GdipCacheChunkSize` 8 (four `u16`), `GdipImageCacheProperties` 6 (three `u16`), set length 40. Matches `DrawGdiPlus`. Unchanged.
+- **Demand Active header form** is settled by 2.2.1.13.1 (Basic header at `ENCRYPTION_LEVEL_LOW`, non-FIPS for methods 40, 56 and 128 bit, FIPS for method 0x10, none at level and method none); applied in `session.rs`, not here.

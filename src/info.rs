@@ -1216,6 +1216,469 @@ impl LicensePdu {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// MS-RDPELE message bodies (2.2.2.x), typed from the field tables and the 4.1 to 4.7 examples
+// ---------------------------------------------------------------------------------------------
+
+/// `KEY_EXCHANGE_ALG_RSA` (MS-RDPELE 2.2.2.1, 2.2.2.2).
+pub const KEY_EXCHANGE_ALG_RSA: u32 = 0x0000_0001;
+
+fn put_cb(out: &mut Vec<u8>, data: &[u8]) -> Result<(), Error> {
+    let n = u32::try_from(data.len()).map_err(|_| Error::TooLong("licensing field"))?;
+    out.extend_from_slice(&n.to_le_bytes());
+    out.extend_from_slice(data);
+    Ok(())
+}
+
+fn take_cb(r: &mut &[u8], zero_ok: bool) -> Result<Vec<u8>, Error> {
+    let n = usize::try_from(take_u32(r)?).map_err(|_| Error::Invalid("licensing length"))?;
+    if n == 0 && !zero_ok {
+        return Err(Error::Invalid("licensing string length of zero"));
+    }
+    Ok(take(r, n)?.to_vec())
+}
+
+fn finish_body(r: &[u8]) -> Result<(), Error> {
+    if r.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::Invalid("trailing octets in licensing message"))
+    }
+}
+
+/// `PRODUCT_INFO` (MS-RDPELE 2.2.2.1.1). The names are kept as the raw null-terminated UTF-16LE
+/// octets so the message re-encodes exactly; each `cb` includes the terminator and must be
+/// greater than zero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProductInfo {
+    /// `dwVersion`: major version in the high word, minor in the low word.
+    pub version: u32,
+    /// `pbCompanyName`.
+    pub company_name: Vec<u8>,
+    /// `pbProductId`.
+    pub product_id: Vec<u8>,
+}
+
+impl ProductInfo {
+    fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), Error> {
+        out.extend_from_slice(&self.version.to_le_bytes());
+        put_cb(out, &self.company_name)?;
+        put_cb(out, &self.product_id)
+    }
+
+    fn decode(r: &mut &[u8]) -> Result<Self, Error> {
+        Ok(Self {
+            version: take_u32(r)?,
+            company_name: take_cb(r, false)?,
+            product_id: take_cb(r, false)?,
+        })
+    }
+}
+
+/// `SERVER_LICENSE_REQUEST` (MS-RDPELE 2.2.2.1). Blob types are kept as received.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerLicenseRequest {
+    /// `ServerRandom`.
+    pub server_random: [u8; 32],
+    /// `ProductInfo`.
+    pub product_info: ProductInfo,
+    /// `KeyExchangeList`, `BB_KEY_EXCHG_ALG_BLOB`.
+    pub key_exchange_list: LicenseBlob,
+    /// `ServerCertificate`, `BB_CERTIFICATE_BLOB`; may be empty (`wBlobLen` 0). Opaque here.
+    pub server_certificate: LicenseBlob,
+    /// `ScopeList`: one `BB_SCOPE_BLOB` per scope (null-terminated ANSI names).
+    pub scopes: Vec<LicenseBlob>,
+}
+
+/// `CLIENT_NEW_LICENSE_REQUEST` (MS-RDPELE 2.2.2.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientNewLicenseRequest {
+    /// `PreferredKeyExchangeAlg`.
+    pub preferred_key_exchange_alg: u32,
+    /// `PlatformId`.
+    pub platform_id: u32,
+    /// `ClientRandom`.
+    pub client_random: [u8; 32],
+    /// `EncryptedPreMasterSecret`, `BB_RANDOM_BLOB`.
+    pub encrypted_premaster_secret: LicenseBlob,
+    /// `ClientUserName`, `BB_CLIENT_USER_NAME_BLOB`.
+    pub client_user_name: LicenseBlob,
+    /// `ClientMachineName`, `BB_CLIENT_MACHINE_NAME_BLOB`.
+    pub client_machine_name: LicenseBlob,
+}
+
+/// `CLIENT_LICENSE_INFO` (MS-RDPELE 2.2.2.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientLicenseInfo {
+    /// `PreferredKeyExchangeAlg`.
+    pub preferred_key_exchange_alg: u32,
+    /// `PlatformId`.
+    pub platform_id: u32,
+    /// `ClientRandom`.
+    pub client_random: [u8; 32],
+    /// `EncryptedPreMasterSecret`, `BB_RANDOM_BLOB`.
+    pub encrypted_premaster_secret: LicenseBlob,
+    /// `LicenseInfo`, `BB_DATA_BLOB`: the stored licence.
+    pub license_info: LicenseBlob,
+    /// `EncryptedHWID`.
+    pub encrypted_hwid: LicenseBlob,
+    /// `MACData`.
+    pub mac_data: [u8; 16],
+}
+
+/// `SERVER_PLATFORM_CHALLENGE` (MS-RDPELE 2.2.2.4). The example in 4.4 shows `ConnectFlags`
+/// and the blob type as ignored (0xFFFFFFFF and 0xF750), so neither is checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerPlatformChallenge {
+    /// `ConnectFlags`.
+    pub connect_flags: u32,
+    /// `EncryptedPlatformChallenge`.
+    pub encrypted_challenge: LicenseBlob,
+    /// `MACData`.
+    pub mac_data: [u8; 16],
+}
+
+/// `CLIENT_PLATFORM_CHALLENGE_RESPONSE` (MS-RDPELE 2.2.2.5). The example in 4.5 shows both blob
+/// types as `BB_DATA_BLOB` and ignored although the text says `BB_ENCRYPTED_DATA_BLOB`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientPlatformChallengeResponse {
+    /// `EncryptedPlatformChallengeResponse`.
+    pub encrypted_response: LicenseBlob,
+    /// `EncryptedHWID`.
+    pub encrypted_hwid: LicenseBlob,
+    /// `MACData`.
+    pub mac_data: [u8; 16],
+}
+
+/// `SERVER_UPGRADE_LICENSE` and `SERVER_NEW_LICENSE` (MS-RDPELE 2.2.2.6, 2.2.2.7: the same body).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerLicenseGrant {
+    /// `EncryptedLicenseInfo`, `BB_ENCRYPTED_DATA_BLOB`.
+    pub encrypted_license_info: LicenseBlob,
+    /// `MACData`.
+    pub mac_data: [u8; 16],
+}
+
+/// A typed MS-RDPELE licensing message; the `bMsgType` of the preamble selects the variant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
+pub enum LicenseMessage {
+    /// `LICENSE_REQUEST` (0x01).
+    LicenseRequest(ServerLicenseRequest),
+    /// `PLATFORM_CHALLENGE` (0x02).
+    PlatformChallenge(ServerPlatformChallenge),
+    /// `NEW_LICENSE` (0x03).
+    NewLicense(ServerLicenseGrant),
+    /// `UPGRADE_LICENSE` (0x04).
+    UpgradeLicense(ServerLicenseGrant),
+    /// `LICENSE_INFO` (0x12).
+    LicenseInfo(ClientLicenseInfo),
+    /// `NEW_LICENSE_REQUEST` (0x13).
+    NewLicenseRequest(ClientNewLicenseRequest),
+    /// `PLATFORM_CHALLENGE_RESPONSE` (0x15).
+    PlatformChallengeResponse(ClientPlatformChallengeResponse),
+    /// `ERROR_ALERT` (0xFF).
+    Error(LicenseErrorMessage),
+}
+
+impl LicenseMessage {
+    /// The `bMsgType` of this message.
+    #[must_use]
+    pub fn msg_type(&self) -> u8 {
+        match self {
+            Self::LicenseRequest(_) => LICENSE_REQUEST,
+            Self::PlatformChallenge(_) => PLATFORM_CHALLENGE,
+            Self::NewLicense(_) => NEW_LICENSE,
+            Self::UpgradeLicense(_) => UPGRADE_LICENSE,
+            Self::LicenseInfo(_) => LICENSE_INFO,
+            Self::NewLicenseRequest(_) => NEW_LICENSE_REQUEST,
+            Self::PlatformChallengeResponse(_) => PLATFORM_CHALLENGE_RESPONSE,
+            Self::Error(_) => ERROR_ALERT,
+        }
+    }
+
+    fn encode_body(&self) -> Result<Vec<u8>, Error> {
+        let mut o = Vec::new();
+        match self {
+            Self::LicenseRequest(m) => {
+                o.extend_from_slice(&m.server_random);
+                m.product_info.encode_into(&mut o)?;
+                m.key_exchange_list.encode_into(&mut o)?;
+                m.server_certificate.encode_into(&mut o)?;
+                let n = u32::try_from(m.scopes.len()).map_err(|_| Error::TooLong("ScopeCount"))?;
+                o.extend_from_slice(&n.to_le_bytes());
+                for s in &m.scopes {
+                    s.encode_into(&mut o)?;
+                }
+            }
+            Self::PlatformChallenge(m) => {
+                o.extend_from_slice(&m.connect_flags.to_le_bytes());
+                m.encrypted_challenge.encode_into(&mut o)?;
+                o.extend_from_slice(&m.mac_data);
+            }
+            Self::NewLicense(m) | Self::UpgradeLicense(m) => {
+                m.encrypted_license_info.encode_into(&mut o)?;
+                o.extend_from_slice(&m.mac_data);
+            }
+            Self::LicenseInfo(m) => {
+                o.extend_from_slice(&m.preferred_key_exchange_alg.to_le_bytes());
+                o.extend_from_slice(&m.platform_id.to_le_bytes());
+                o.extend_from_slice(&m.client_random);
+                m.encrypted_premaster_secret.encode_into(&mut o)?;
+                m.license_info.encode_into(&mut o)?;
+                m.encrypted_hwid.encode_into(&mut o)?;
+                o.extend_from_slice(&m.mac_data);
+            }
+            Self::NewLicenseRequest(m) => {
+                o.extend_from_slice(&m.preferred_key_exchange_alg.to_le_bytes());
+                o.extend_from_slice(&m.platform_id.to_le_bytes());
+                o.extend_from_slice(&m.client_random);
+                m.encrypted_premaster_secret.encode_into(&mut o)?;
+                m.client_user_name.encode_into(&mut o)?;
+                m.client_machine_name.encode_into(&mut o)?;
+            }
+            Self::PlatformChallengeResponse(m) => {
+                m.encrypted_response.encode_into(&mut o)?;
+                m.encrypted_hwid.encode_into(&mut o)?;
+                o.extend_from_slice(&m.mac_data);
+            }
+            Self::Error(m) => return m.encode_body(),
+        }
+        Ok(o)
+    }
+
+    fn decode_body(msg_type: u8, body: &[u8]) -> Result<Self, Error> {
+        let mut r = body;
+        let r = &mut r;
+        let m = match msg_type {
+            LICENSE_REQUEST => {
+                let server_random = take_array(r)?;
+                let product_info = ProductInfo::decode(r)?;
+                let key_exchange_list = LicenseBlob::decode(r)?;
+                let server_certificate = LicenseBlob::decode(r)?;
+                let count = take_u32(r)?;
+                // Every scope is at least a four-octet blob header.
+                if usize::try_from(count).map_or(true, |c| c > r.len() / 4) {
+                    return Err(Error::Invalid("ScopeCount"));
+                }
+                let mut scopes = Vec::new();
+                for _ in 0..count {
+                    scopes.push(LicenseBlob::decode(r)?);
+                }
+                Self::LicenseRequest(ServerLicenseRequest {
+                    server_random,
+                    product_info,
+                    key_exchange_list,
+                    server_certificate,
+                    scopes,
+                })
+            }
+            PLATFORM_CHALLENGE => Self::PlatformChallenge(ServerPlatformChallenge {
+                connect_flags: take_u32(r)?,
+                encrypted_challenge: LicenseBlob::decode(r)?,
+                mac_data: take_array(r)?,
+            }),
+            NEW_LICENSE | UPGRADE_LICENSE => {
+                let g = ServerLicenseGrant {
+                    encrypted_license_info: LicenseBlob::decode(r)?,
+                    mac_data: take_array(r)?,
+                };
+                if msg_type == NEW_LICENSE {
+                    Self::NewLicense(g)
+                } else {
+                    Self::UpgradeLicense(g)
+                }
+            }
+            LICENSE_INFO => Self::LicenseInfo(ClientLicenseInfo {
+                preferred_key_exchange_alg: take_u32(r)?,
+                platform_id: take_u32(r)?,
+                client_random: take_array(r)?,
+                encrypted_premaster_secret: LicenseBlob::decode(r)?,
+                license_info: LicenseBlob::decode(r)?,
+                encrypted_hwid: LicenseBlob::decode(r)?,
+                mac_data: take_array(r)?,
+            }),
+            NEW_LICENSE_REQUEST => Self::NewLicenseRequest(ClientNewLicenseRequest {
+                preferred_key_exchange_alg: take_u32(r)?,
+                platform_id: take_u32(r)?,
+                client_random: take_array(r)?,
+                encrypted_premaster_secret: LicenseBlob::decode(r)?,
+                client_user_name: LicenseBlob::decode(r)?,
+                client_machine_name: LicenseBlob::decode(r)?,
+            }),
+            PLATFORM_CHALLENGE_RESPONSE => {
+                Self::PlatformChallengeResponse(ClientPlatformChallengeResponse {
+                    encrypted_response: LicenseBlob::decode(r)?,
+                    encrypted_hwid: LicenseBlob::decode(r)?,
+                    mac_data: take_array(r)?,
+                })
+            }
+            ERROR_ALERT => return LicenseErrorMessage::decode_body(body).map(Self::Error),
+            _ => return Err(Error::Unsupported("licensing message type")),
+        };
+        finish_body(r)?;
+        Ok(m)
+    }
+}
+
+impl LicensePdu {
+    /// Interprets the body by `bMsgType` (MS-RDPELE 2.2.2).
+    ///
+    /// # Errors
+    /// [`Error::Unsupported`] for an unknown message type, [`Error::Truncated`] or
+    /// [`Error::Invalid`] for a body that does not match its layout exactly.
+    pub fn message(&self) -> Result<LicenseMessage, Error> {
+        LicenseMessage::decode_body(self.msg_type, &self.body)
+    }
+
+    /// Wraps a typed message with a preamble whose `flags` are `flags`
+    /// (`PREAMBLE_VERSION_3_0`, optionally with `EXTENDED_ERROR_MSG_SUPPORTED`).
+    ///
+    /// # Errors
+    /// [`Error::TooLong`] if a length does not fit its field.
+    pub fn from_message(msg: &LicenseMessage, flags: u8) -> Result<Self, Error> {
+        Ok(Self {
+            msg_type: msg.msg_type(),
+            flags,
+            body: msg.encode_body()?,
+        })
+    }
+}
+
+/// `CLIENT_HARDWARE_ID` (MS-RDPELE 2.2.2.3.1), the plaintext of an `EncryptedHWID` blob.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientHardwareId {
+    /// `PlatformId`.
+    pub platform_id: u32,
+    /// `Data1` to `Data4`.
+    pub data: [u32; 4],
+}
+
+impl ClientHardwareId {
+    /// Encodes the 20 octets.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut o = self.platform_id.to_le_bytes().to_vec();
+        for d in self.data {
+            o.extend_from_slice(&d.to_le_bytes());
+        }
+        o
+    }
+
+    /// Decodes exactly 20 octets.
+    ///
+    /// # Errors
+    /// [`Error::Truncated`] or [`Error::Invalid`] on a wrong length.
+    pub fn decode(buf: &[u8]) -> Result<Self, Error> {
+        let mut r = buf;
+        let platform_id = take_u32(&mut r)?;
+        let mut data = [0u32; 4];
+        for d in &mut data {
+            *d = take_u32(&mut r)?;
+        }
+        finish_body(r)?;
+        Ok(Self { platform_id, data })
+    }
+}
+
+/// `PLATFORM_CHALLENGE_RESPONSE_DATA` (MS-RDPELE 2.2.2.5.1), the plaintext of the encrypted
+/// challenge response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlatformChallengeResponseData {
+    /// `wVersion`, 0x0100.
+    pub version: u16,
+    /// `wClientType`.
+    pub client_type: u16,
+    /// `wLicenseDetailLevel` (1 simple, 2 moderate, 3 detail).
+    pub license_detail_level: u16,
+    /// `pbChallenge`.
+    pub challenge: Vec<u8>,
+}
+
+impl PlatformChallengeResponseData {
+    /// Encodes the structure.
+    ///
+    /// # Errors
+    /// [`Error::TooLong`] if the challenge exceeds 65535 octets.
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        let cb = u16::try_from(self.challenge.len()).map_err(|_| Error::TooLong("pbChallenge"))?;
+        let mut o = Vec::new();
+        o.extend_from_slice(&self.version.to_le_bytes());
+        o.extend_from_slice(&self.client_type.to_le_bytes());
+        o.extend_from_slice(&self.license_detail_level.to_le_bytes());
+        o.extend_from_slice(&cb.to_le_bytes());
+        o.extend_from_slice(&self.challenge);
+        Ok(o)
+    }
+
+    /// Decodes the structure; nothing may follow it.
+    ///
+    /// # Errors
+    /// [`Error::Truncated`] or [`Error::Invalid`].
+    pub fn decode(buf: &[u8]) -> Result<Self, Error> {
+        let mut r = buf;
+        let version = take_u16(&mut r)?;
+        let client_type = take_u16(&mut r)?;
+        let license_detail_level = take_u16(&mut r)?;
+        let cb = usize::from(take_u16(&mut r)?);
+        let challenge = take(&mut r, cb)?.to_vec();
+        finish_body(r)?;
+        Ok(Self {
+            version,
+            client_type,
+            license_detail_level,
+            challenge,
+        })
+    }
+}
+
+/// `NEW_LICENSE_INFO` (MS-RDPELE 2.2.2.6.1), the plaintext of `EncryptedLicenseInfo`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewLicenseInfo {
+    /// `dwVersion`.
+    pub version: u32,
+    /// `pbScope`, null-terminated ANSI.
+    pub scope: Vec<u8>,
+    /// `pbCompanyName`, null-terminated UTF-16LE.
+    pub company_name: Vec<u8>,
+    /// `pbProductId`, null-terminated UTF-16LE.
+    pub product_id: Vec<u8>,
+    /// `pbLicenseInfo`: the opaque licence (an X.509 chain).
+    pub license_info: Vec<u8>,
+}
+
+impl NewLicenseInfo {
+    /// Encodes the structure.
+    ///
+    /// # Errors
+    /// [`Error::TooLong`] if a field exceeds `u32`.
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        let mut o = self.version.to_le_bytes().to_vec();
+        put_cb(&mut o, &self.scope)?;
+        put_cb(&mut o, &self.company_name)?;
+        put_cb(&mut o, &self.product_id)?;
+        put_cb(&mut o, &self.license_info)?;
+        Ok(o)
+    }
+
+    /// Decodes the structure; nothing may follow it.
+    ///
+    /// # Errors
+    /// [`Error::Truncated`] or [`Error::Invalid`].
+    pub fn decode(buf: &[u8]) -> Result<Self, Error> {
+        let mut r = buf;
+        let m = Self {
+            version: take_u32(&mut r)?,
+            scope: take_cb(&mut r, true)?,
+            company_name: take_cb(&mut r, true)?,
+            product_id: take_cb(&mut r, true)?,
+            license_info: take_cb(&mut r, true)?,
+        };
+        finish_body(r)?;
+        Ok(m)
+    }
+}
+
 /// A Licensing PDU's user data (2.2.1.12): a security header carrying `SEC_LICENSE_PKT` and the
 /// plaintext packet. A packet sent under Standard RDP Security with `SEC_ENCRYPT` is decrypted by
 /// the caller; use [`SecurityHeader::decode`] and [`LicensePdu::decode`] separately for that.

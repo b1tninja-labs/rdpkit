@@ -350,3 +350,22 @@ fn end_to_end_output_pdu_with_fragments() {
     }
     assert_eq!(done.unwrap().data, [1, 0, 0, 0]);
 }
+
+/// MS-RDPBCGR 3.2.5.8.1.2 says the data after `dataSignature` can be encrypted, and the packet
+/// layout figures of 5.3.8 draw only header, length, MAC and one encrypted "Data" box, so the
+/// optional `numEvents` octet is ciphertext when the PDU is encrypted.
+#[test]
+fn encrypted_event_count_octet_is_part_of_the_ciphertext() {
+    let mut wire = vec![0x80, 0x00]; // flags ENCRYPTED, header numEvents 0, length1
+    wire.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]); // dataSignature
+    wire.extend_from_slice(&[0x10, 0xAA, 0xBB]); // ciphertext, first octet is the count
+    wire[1] = u8::try_from(wire.len()).unwrap();
+    let (pdu, used) = InputPdu::decode(&wire, false).unwrap();
+    assert_eq!(used, wire.len());
+    assert_eq!(pdu.num_events, 0);
+    assert_eq!(pdu.events, [0x10, 0xAA, 0xBB]);
+    assert_eq!(pdu.encode().unwrap(), wire);
+    let mut too_many = pdu.clone();
+    too_many.num_events = 20;
+    assert!(too_many.encode().is_err());
+}

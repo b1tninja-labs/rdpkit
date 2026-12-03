@@ -42,3 +42,8 @@ Read through `openspecs_read` on 2026-12-02. No specification text is held here;
 - The Client Info PDU, the security headers and everything below the share PDU (TPKT, X.224, MCS Send Data framing).
 - Deactivate All, Server Redirection, and every Data PDU other than the five above.
 - Bulk decompression (MPPC) and the compression-related capability negotiation.
+
+## Figures pass, 2026-12-02 (re-synced `openspecs`, bit diagrams as tables, and `windows.zip` PDFs)
+
+- Demand Active header: 2.2.1.13.1 text and diagram (`securityHeader` after `mcsSDin`): see `caps.md` of this pass. The caller strips it before `share`; nothing changes here.
+- Uninitialised fields: `flagsHi` is uninitialised unless `SEC_FLAGSHI_VALID` (0x8000) is set (2.2.8.1.1.2.1 to .3); the 4.1.18 and 4.1.19 annotations mark `flagsHi`, `pad1` and `targetUser` as such. Already kept raw.

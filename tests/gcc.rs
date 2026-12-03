@@ -578,3 +578,239 @@ fn message_channel_blocks_are_found() {
     assert!(requests_message_channel(&client));
     assert!(!requests_message_channel(&[]));
 }
+
+// ---------------------------------------------------------------------------------------------
+// The PER wrapper derived from T.124 (01/2007) Parts 2 and 3 with X.691 (02/2021), ALIGNED variant.
+// `PerWriter` is written from the X.691 clauses cited at each method, not from the dumps.
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Default)]
+struct PerWriter {
+    bits: Vec<bool>,
+}
+
+impl PerWriter {
+    fn bit(&mut self, b: bool) -> &mut Self {
+        self.bits.push(b);
+        self
+    }
+    fn field(&mut self, value: u32, width: u32) -> &mut Self {
+        for i in (0..width).rev() {
+            self.bits.push(value >> i & 1 == 1);
+        }
+        self
+    }
+    fn align(&mut self) -> &mut Self {
+        while self.bits.len() % 8 != 0 {
+            self.bits.push(false);
+        }
+        self
+    }
+    fn octets(&mut self, o: &[u8]) -> &mut Self {
+        self.align();
+        for &b in o {
+            self.field(u32::from(b), 8);
+        }
+        self
+    }
+    /// X.691 11.9.3.5 to 11.9.3.7: unconstrained length, one octet below 128, two below 16K.
+    fn length(&mut self, n: usize) -> &mut Self {
+        self.align();
+        let n = u32::try_from(n).unwrap();
+        if n < 128 {
+            self.field(n, 8)
+        } else {
+            self.field(0x8000 | n, 16)
+        }
+    }
+    /// X.691 30.5: `SimpleNumericString`, 4 bits per digit (0 to 9 map to 0 to 9), length 1..255
+    /// as an 8-bit bit-field (range 255, X.691 11.5.7.1), the characters octet-aligned.
+    fn numeric(&mut self, digits: &str) -> &mut Self {
+        self.field(u32::try_from(digits.len() - 1).unwrap(), 8)
+            .align();
+        for c in digits.bytes() {
+            self.field(u32::from(c - b'0'), 4);
+        }
+        self
+    }
+    /// X.691 24: an OBJECT IDENTIFIER is its BER contents behind an unconstrained length. The
+    /// `Key` CHOICE bit (X.691 23) is written first: 0 selects `object`.
+    fn oid_key(&mut self, contents: &[u8]) -> &mut Self {
+        self.bit(false).length(contents.len()).octets(contents)
+    }
+    /// `Key` CHOICE bit 1 selects `h221NonStandard`, an OCTET STRING of 4..255 octets (range 252,
+    /// an 8-bit bit-field, X.691 11.5.7.1), then the octets aligned (X.691 17).
+    fn h221_key(&mut self, key: &[u8]) -> &mut Self {
+        self.bit(true)
+            .field(u32::try_from(key.len() - 4).unwrap(), 8)
+            .octets(key)
+    }
+    fn finish_octets(&mut self) -> Vec<u8> {
+        self.align();
+        self.bits
+            .chunks(8)
+            .map(|c| c.iter().fold(0u8, |a, &b| a << 1 | u8::from(b)))
+            .collect()
+    }
+}
+
+/// `ConnectData` (T.124 Part 3): `t124Identifier` Key `object` {0 0 20 124 0 1}, then `connectPDU`.
+fn connect_data(pdu: &[u8]) -> Vec<u8> {
+    let mut w = PerWriter::default();
+    w.oid_key(&[0x00, 0x14, 0x7C, 0x00, 0x01]).length(pdu.len());
+    let mut out = w.finish_octets();
+    out.extend_from_slice(pdu);
+    out
+}
+
+fn client_blocks_of(dump: &[u8]) -> Vec<u8> {
+    dump[23..].to_vec()
+}
+
+/// The request RDP sends, built field by field from the ASN.1 of `ConferenceCreateRequest`.
+fn derived_request(blocks: &[u8]) -> Vec<u8> {
+    let mut w = PerWriter::default();
+    w.bit(false).field(0, 3); // ConnectGCCPDU: extension bit, index 0 of 8 (X.691 23)
+    w.bit(false); // ConferenceCreateRequest extension bit (X.691 19.1)
+    w.field(0b0000_0001, 8); // eight optional components, only userData present (19.2)
+    w.bit(false).bit(false).numeric("1"); // ConferenceName: extension, text absent, numeric "1"
+    w.bit(false).bit(false).bit(false); // locked, listed, conductible: FALSE (X.691 12)
+    w.bit(false).bit(false); // TerminationMethod: extension bit, automatic (X.691 14)
+    w.length(1); // userData SET OF: one element (X.691 20.6, 11.9)
+    w.bit(true); // value present
+    w.h221_key(b"Duca");
+    w.length(blocks.len()).octets(blocks);
+    connect_data(&w.finish_octets())
+}
+
+#[test]
+fn request_wrapper_is_the_x691_encoding_of_the_t124_asn1() {
+    let dump = request_dump();
+    let blocks = client_blocks_of(&dump);
+    let derived = derived_request(&blocks);
+    // The derivation reproduces the 4.1.3 dump octet for octet.
+    assert_eq!(derived, dump);
+    // And the encoder agrees with it.
+    let req = ConferenceCreateRequest::decode(&derived).unwrap();
+    assert_eq!(req.encode().unwrap(), derived);
+}
+
+#[test]
+fn response_wrapper_is_the_x691_encoding_of_the_t124_asn1() {
+    let dump = response_dump();
+    let blocks = dump[dump.len() - 264..].to_vec();
+    let mut w = PerWriter::default();
+    w.bit(false).field(1, 3); // ConnectGCCPDU index 1: conferenceCreateResponse
+    w.bit(false).bit(true); // ConferenceCreateResponse: extension bit, userData present
+    w.align().field(0x760A, 16); // nodeID less 1001 (range 64535: two aligned octets)
+    w.length(1).octets(&[1]); // tag INTEGER 1 (X.691 13.2.4)
+    w.bit(false).field(0, 3); // result: extension bit, success (X.691 14)
+    w.length(1); // userData SET OF: one element
+    w.bit(true);
+    w.h221_key(b"McDn");
+    w.length(blocks.len()).octets(&blocks);
+    let derived = connect_data(&w.finish_octets());
+    let resp = ConferenceCreateResponse::decode(&derived).unwrap();
+    assert_eq!(resp.node_id, 0x760A + 1001);
+    assert_eq!(resp.tag, 1);
+    // The dump has the same octets after its (wrong, ignored) connectPDU length.
+    assert_eq!(&derived[10..], &dump[9..]);
+    assert_eq!(resp.encode().unwrap(), derived);
+}
+
+#[test]
+fn request_decoder_reads_general_per_not_a_pattern() {
+    let dump = request_dump();
+    let blocks = client_blocks_of(&dump);
+    let want = ConferenceCreateRequest::decode(&dump).unwrap();
+    let mut w = PerWriter::default();
+    w.bit(false).field(0, 3).bit(false);
+    // convenerPassword, password, conductorPrivileges, conductedPrivileges, nonConductedPrivileges,
+    // conferenceDescription, callerIdentifier, userData all present.
+    w.field(0xFF, 8);
+    w.bit(false).bit(true).numeric("123456"); // name with text
+    w.align().field(2, 8); // SimpleTextString length (range 256, one aligned octet)
+    w.field(u32::from(b'h'), 8).field(u32::from(b'i'), 8); // 8 bits per character (FROM 0..255)
+    w.bit(false).bit(false).numeric("42"); // convenerPassword: numeric only
+    w.bit(false).bit(false).numeric("7"); // password
+    w.bit(true).bit(false).bit(true); // locked, listed, conductible
+    w.bit(false).bit(true); // TerminationMethod manual
+    w.length(2); // conductorPrivileges: two entries
+    w.bit(false).field(0, 3).bit(false).field(4, 3);
+    w.length(1).bit(false).field(2, 3); // conductedPrivileges
+    w.length(0); // nonConductedPrivileges: empty
+    w.align().field(1, 8).field(0x0041, 16); // conferenceDescription: TextString, 16 bits a char
+    w.align().field(0, 8); // callerIdentifier: empty
+    // userData: an unrelated object-keyed set without a value first, then the Duca set.
+    w.length(2);
+    w.bit(false).bit(false).length(2).octets(&[0x2A, 0x03]);
+    w.bit(true).h221_key(b"Duca");
+    w.length(blocks.len()).octets(&blocks);
+    let got = ConferenceCreateRequest::decode(&connect_data(&w.finish_octets())).unwrap();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn request_decoder_refuses_what_it_cannot_read() {
+    let dump = request_dump();
+    let blocks = client_blocks_of(&dump);
+    let build = |f: &dyn Fn(&mut PerWriter)| {
+        let mut w = PerWriter::default();
+        f(&mut w);
+        connect_data(&w.finish_octets())
+    };
+    // ConnectGCCPDU extension bit set.
+    let got = build(&|w| {
+        w.bit(true).field(0, 3);
+    });
+    assert!(matches!(
+        ConferenceCreateRequest::decode(&got),
+        Err(Error::Unsupported(_))
+    ));
+    // A conferenceCreateResponse where a request is expected.
+    let got = build(&|w| {
+        w.bit(false).field(1, 3);
+    });
+    assert!(matches!(
+        ConferenceCreateRequest::decode(&got),
+        Err(Error::Unsupported(_))
+    ));
+    // No userData in the presence bitmap.
+    let got = build(&|w| {
+        w.bit(false).field(0, 3).bit(false).field(0, 8);
+        w.bit(false).bit(false).numeric("1");
+        w.field(0, 3).field(0, 2);
+    });
+    assert!(matches!(
+        ConferenceCreateRequest::decode(&got),
+        Err(Error::Unsupported(_))
+    ));
+    // A user-data set that is not Duca.
+    let got = build(&|w| {
+        w.bit(false).field(0, 3).bit(false).field(1, 8);
+        w.bit(false).bit(false).numeric("1");
+        w.field(0, 3).field(0, 2);
+        w.length(1).bit(true).h221_key(b"McDn");
+        w.length(blocks.len()).octets(&blocks);
+    });
+    assert!(matches!(
+        ConferenceCreateRequest::decode(&got),
+        Err(Error::Unsupported(_))
+    ));
+    // A non-digit in the conference name is refused: the digit nibble of the dump's name.
+    let mut bad = request_dump();
+    let at = bad.windows(2).position(|w| w == [0x00, 0x10]).unwrap() + 1;
+    bad[at] = 0xF0;
+    assert!(ConferenceCreateRequest::decode(&bad).is_err());
+}
+
+#[test]
+fn response_tag_at_or_above_128_is_a_two_octet_integer() {
+    let dump = response_dump();
+    let mut resp = ConferenceCreateResponse::decode(&dump).unwrap();
+    resp.tag = 0x80;
+    let wire = resp.encode().unwrap();
+    // INTEGER 128 needs a leading zero octet in two's complement (X.691 13.2.4, X.690 8.3).
+    assert_eq!(&wire[12..15], &[0x02, 0x00, 0x80]);
+    assert_eq!(ConferenceCreateResponse::decode(&wire).unwrap().tag, 0x80);
+}

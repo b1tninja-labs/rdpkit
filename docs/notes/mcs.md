@@ -47,3 +47,12 @@ This file is a hand-off for whoever updates `docs/sources.md`.
 ## Left out
 
 Connect-Additional and Connect-Result (RDP does not use them, not read for this row), GCC/T.124 and the client/server data blocks, the PER-encoded MCS PDUs (Erect Domain, Attach User, Channel Join, Send Data), and the 4.1.3 / 4.1.4 sections beyond the BER part.
+
+## Figures pass, 2026-12-02 (re-synced `openspecs`, bit diagrams as tables, and `windows.zip` PDFs)
+
+Source: `T.125-1998-02.pdf` (`pdftotext -raw`), clauses 7, 9 and 11; MS-RDPBCGR 4.1.5 to 4.1.8.x annotations. The PER domain PDUs are encoded in `session.rs`, not in this module; this is the check of that layout.
+
+- T.125 clause 9, version 2: connect PDUs are BER and all domain MCSPDUs are "the ALIGNED variant of BASIC-PER" applied to `DomainMCSPDU` of clause 7. Clause 7 (the `[APPLICATION n] IMPLICIT SEQUENCE` module, no extension markers) is what RDP uses; the `...`-bearing modules belong to version 3. That is why the dumps have no CHOICE extension bit and no sequence extension bits.
+- Derived layouts, each equal to its dump: `DomainMCSPDU` is a 6-bit index (`erectDomainRequest` 1, `attachUserRequest` 10, `attachUserConfirm` 11, `channelJoinRequest` 14, `channelJoinConfirm` 15, `sendDataRequest` 25, `sendDataIndication` 26); optional components are bits right after the index (`AttachUserConfirm.initiator`, `ChannelJoinConfirm.channelId`); `Result` is `ENUMERATED` of 16 values in 4 bits; `UserId` is `INTEGER 1001..65535` as two aligned octets less 1001; `ChannelId` `INTEGER 0..65535` as two aligned octets; `DataPriority` 2 bits, `Segmentation` a 2-bit string, then an aligned unconstrained `userData` length (`70` is high plus begin and end); `ErectDomainRequest` fields are `INTEGER (0..MAX)`: an aligned length octet then the value. The first octets `04`, `28`, `2e`, `38`, `3e`, `64`, `68` follow. The 4.1.7 and 4.1.8.1.2 annotations show the same bit rows.
+- X.224 `02 f0 80` was already settled (`docs/notes/x224.md`). No code change here; `session.rs` agrees with all of the above and is not mine to edit.
+- Still open: whether real servers accept a padded INTEGER in a Connect Initial.

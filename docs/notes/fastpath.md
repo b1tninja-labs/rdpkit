@@ -39,3 +39,10 @@ Sections of MS-RDPBCGR read through `openspecs_read`, and what was taken from ea
 
 - Encryption, MAC generation and verification, compression, the update bodies other than the bitmap and palette hand-off, and the FIPS padding.
 - Capability gating (General and Multifragment Update capability sets), and the Multifragment maximum request size.
+
+## Figures pass, 2026-12-02 (re-synced `openspecs`, bit diagrams as tables, and `windows.zip` PDFs)
+
+Sources: MS-RDPBCGR 2.2.8.1.2 (bit diagram), 3.2.5.8.1.2, and Figures 11 and 12 of 5.3.8 (the non-FIPS and FIPS fast-path packet layouts). `openspecs` carries only `[image: ...]` placeholders for them; the PNGs were read from `[MS-RDPBCGR].pdf` in `D:\reference\msos\zips\windows.zip`.
+
+- **The `numEvents` octet is encrypted.** The 2.2.8.1.2 diagram puts the optional `numEvents` after `dataSignature`; 3.2.5.8.1.2 says the data following the optional `dataSignature` can be encrypted; the figures draw header, length, [FIPS information,] MAC signature as unencrypted and one grey "Data" box as encrypted, with nothing between the signature and the data. So the count octet is inside the encrypted region. Change: for an encrypted PDU `InputPdu::decode` no longer reads a clear count octet (header count 0 gives `num_events` 0 and all octets after the signature in `events`); `encode` of an encrypted PDU writes no separate octet, accepts `num_events` 0 to 15 and refuses more. Test: `encrypted_event_count_octet_is_part_of_the_ciphertext` (fails before: the count octet was taken out of the ciphertext). No existing assertion changed. This rests on figure plus text, not a dump (4.7 has one event).
+- Still open: FIPS `length` byte order (little-endian by the general rule), `fipsInformation` without the encrypted flag, compression value 0x1, output-PDU vectors (no dump exists).

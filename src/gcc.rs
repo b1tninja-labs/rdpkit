@@ -6,11 +6,14 @@
 //! set holding concatenated MS-RDPBCGR data blocks, each preceded by a `TS_UD_HEADER`
 //! (2.2.1.3.1: type, length including the header, both little-endian).
 //!
-//! The PER (aligned) wrapper is **not** general PER. It is the fixed octet pattern shown in the
-//! annotated dumps of MS-RDPBCGR 4.1.3 and 4.1.4, plus a PER length determinant for the
-//! `connectPDU` and the user-data value. Anything that deviates from that pattern is rejected
-//! as [`Error::Unsupported`]. See `docs/notes/gcc.md` for what was verified and what was taken
-//! from the dumps.
+//! The PER (ALIGNED variant) wrapper is derived from the ASN.1 of T.124 (01/2007) Part 3 and Part 2
+//! with the rules of X.691 (clauses 11.5, 11.9, 12, 14, 19, 20, 22, 23, 24, 30), and the encoder's
+//! constant octets are exactly what those rules give for the one request and response RDP sends
+//! (`tests/gcc.rs` re-derives them bit by bit). The decoders are not a pattern match: they read the
+//! preamble bits, the numeric conference name, the booleans, the optional passwords, privilege
+//! sets and descriptions, and every user-data set, and pick the one whose `h221NonStandard` key is
+//! `Duca` or `McDn`. PER extension additions and a `result` other than success are
+//! [`Error::Unsupported`]. See `docs/notes/gcc.md`.
 //!
 //! Block layouts: MS-RDPBCGR 2.2.1.3.2 to 2.2.1.3.4.1 (client) and 2.2.1.4.2 to 2.2.1.4.4
 //! (server). Block types this module does not decode (cluster, monitor, message channel,
@@ -47,21 +50,23 @@ pub const SERVER_RANDOM_LEN: usize = 32;
 /// `ConnectData::t124Identifier` as the dumps encode it: Key CHOICE `object`, length 5, the
 /// OID `{0 0 20 124 0 1}`.
 const CONNECT_DATA_KEY: [u8; 7] = [0x00, 0x05, 0x00, 0x14, 0x7C, 0x00, 0x01];
-/// `ConferenceCreateRequest` up to its user-data key, from the 4.1.3 dump: PDU choice and
-/// presence bitmap (only `userData`), numeric conference name "1", default booleans and
-/// termination method, one user-data set, `h221NonStandard` key present with length 4.
+/// `ConferenceCreateRequest` up to its user-data key: PDU choice and presence bitmap (only
+/// `userData`), numeric conference name "1", false booleans and `automatic` termination, one
+/// user-data set, `h221NonStandard` key present with length 4. This is the PER (ALIGNED) encoding
+/// of that value; `tests/gcc.rs` derives it from T.124 and X.691 and it equals the 4.1.3 dump.
 const REQUEST_PREFIX: [u8; 8] = [0x00, 0x08, 0x00, 0x10, 0x00, 0x01, 0xC0, 0x00];
 /// H.221 key of client-to-server user data.
 const KEY_CLIENT: [u8; 4] = *b"Duca";
 /// H.221 key of server-to-client user data.
 const KEY_SERVER: [u8; 4] = *b"McDn";
-/// First octet of a `ConferenceCreateResponse` carrying user data (4.1.4 dump).
+/// First octet of a `ConferenceCreateResponse` carrying user data: choice extension bit 0, choice
+/// index 1 in three bits, sequence extension bit 0, `userData` present, two padding bits.
 const RESPONSE_HEAD: u8 = 0x14;
-/// Minimum `UserID` (T.124 `UserID` lower bound, per the 4.1.4 annotation).
+/// Lower bound of `UserID ::= DynamicChannelID ::= INTEGER (1001..65535)` (T.124 Part 2).
 const USER_ID_BASE: u16 = 1001;
-/// Octets after the tag in the response, as the 4.1.4 dump shows them: `result` success, a
-/// user-data set count of one, and the octet `0xC0` that precedes the key length (the key CHOICE
-/// is `h221NonStandard`). The key length octet itself (`0x00`, a length of 4) is written
+/// Octets after the tag in the response: `result` success (extension bit and three index bits,
+/// padded), a user-data set count of one, and the octet `0xC0` (value present, key CHOICE
+/// `h221NonStandard`, padding). The key length octet itself (`0x00`, a length of 4) is written
 /// separately, after this constant.
 const RESPONSE_MID: [u8; 3] = [0x00, 0x01, 0xC0];
 
@@ -739,6 +744,177 @@ pub fn decode_server_blocks(data: &[u8]) -> Result<Vec<ServerBlock>, Error> {
 }
 
 // ---------------------------------------------------------------------------------------------
+// PER (ALIGNED variant) bit reader for the T.124 wrapper
+// ---------------------------------------------------------------------------------------------
+
+/// A bit reader with the alignment rule of ALIGNED PER (X.691 11.5.7 and 30.5).
+struct Per<'a> {
+    buf: &'a [u8],
+    bit: usize,
+}
+
+impl<'a> Per<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, bit: 0 }
+    }
+
+    fn bit(&mut self) -> Result<bool, Error> {
+        let byte = *self.buf.get(self.bit / 8).ok_or(Error::Truncated)?;
+        let v = (byte >> (7 - self.bit % 8)) & 1 == 1;
+        self.bit += 1;
+        Ok(v)
+    }
+
+    fn bits(&mut self, n: u32) -> Result<u32, Error> {
+        let mut v = 0u32;
+        for _ in 0..n {
+            v = (v << 1) | u32::from(self.bit()?);
+        }
+        Ok(v)
+    }
+
+    fn align(&mut self) {
+        self.bit = self.bit.div_ceil(8) * 8;
+    }
+
+    /// `n` whole octets, after aligning.
+    fn octets(&mut self, n: usize) -> Result<&'a [u8], Error> {
+        self.align();
+        let at = self.bit / 8;
+        let end = at.checked_add(n).ok_or(Error::Truncated)?;
+        let out = self.buf.get(at..end).ok_or(Error::Truncated)?;
+        self.bit = end * 8;
+        Ok(out)
+    }
+
+    /// A constrained whole number with `range` values, offset from its lower bound (X.691
+    /// 11.5.7): a bit-field of the table's width up to 255 values, one aligned octet for 256, two
+    /// aligned octets up to 64K.
+    fn constrained(&mut self, range: u32) -> Result<u32, Error> {
+        if range <= 1 {
+            Ok(0)
+        } else if range <= 255 {
+            self.bits(u32::BITS - (range - 1).leading_zeros())
+        } else if range == 256 {
+            self.align();
+            self.bits(8)
+        } else if range <= 65536 {
+            self.align();
+            self.bits(16)
+        } else {
+            Err(Error::Unsupported("PER constrained whole number above 64K"))
+        }
+    }
+
+    /// An unconstrained length determinant (X.691 11.9.3.5 to 11.9.3.8): one octet below 128,
+    /// two octets below 16K, fragmentation unsupported.
+    fn length(&mut self) -> Result<usize, Error> {
+        self.align();
+        let first = usize::try_from(self.bits(8)?).map_err(|_| Error::Invalid("PER length"))?;
+        if first & 0x80 == 0 {
+            Ok(first)
+        } else if first & 0x40 == 0 {
+            let second =
+                usize::try_from(self.bits(8)?).map_err(|_| Error::Invalid("PER length"))?;
+            Ok((first & 0x3F) << 8 | second)
+        } else {
+            Err(Error::Unsupported("fragmented PER length"))
+        }
+    }
+
+    /// The octets that remain, after aligning, without consuming them.
+    fn rest(&mut self) -> &'a [u8] {
+        self.align();
+        self.buf.get(self.bit / 8..).unwrap_or(&[])
+    }
+
+    /// `SimpleNumericString ::= NumericString (SIZE (1..255)) (FROM ("0123456789"))`: an 8-bit
+    /// length less one (range 255), then four bits per digit in an octet-aligned field (X.691
+    /// 30.5.2 to 30.5.7).
+    fn numeric_string(&mut self) -> Result<(), Error> {
+        let n = self.constrained(255)? + 1;
+        self.align();
+        for _ in 0..n {
+            if self.bits(4)? > 9 {
+                return Err(Error::Invalid("numeric string digit"));
+            }
+        }
+        Ok(())
+    }
+
+    /// A `BMPString (SIZE (0..255))`: an aligned length octet (range 256), then `char_bits` per
+    /// character, 8 under the `FROM (0..255)` of `SimpleTextString` and 16 for `TextString`.
+    fn bmp_string(&mut self, char_bits: u32) -> Result<(), Error> {
+        let n = self.constrained(256)?;
+        if n > 0 {
+            self.align();
+            for _ in 0..n {
+                self.bits(char_bits)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `Password ::= SEQUENCE { numeric, text OPTIONAL, ... }` with extension additions refused.
+    fn password(&mut self) -> Result<(), Error> {
+        if self.bit()? {
+            return Err(Error::Unsupported("Password extension"));
+        }
+        let text = self.bit()?;
+        self.numeric_string()?;
+        if text {
+            self.bmp_string(8)?;
+        }
+        Ok(())
+    }
+
+    /// `SET OF Privilege`: aligned count, each `ENUMERATED { ..., 5 root values }` as an
+    /// extension bit and three index bits.
+    fn privileges(&mut self) -> Result<(), Error> {
+        for _ in 0..self.length()? {
+            if self.bit()? {
+                return Err(Error::Unsupported("Privilege extension"));
+            }
+            if self.bits(3)? > 4 {
+                return Err(Error::Invalid("Privilege"));
+            }
+        }
+        Ok(())
+    }
+
+    /// `UserData ::= SET OF SEQUENCE { key Key, value OCTET STRING OPTIONAL }`. Returns the value
+    /// of the first set whose key is the `h221NonStandard` identifier `want`.
+    fn user_data(&mut self, want: [u8; 4]) -> Result<Option<&'a [u8]>, Error> {
+        let mut found = None;
+        for _ in 0..self.length()? {
+            let has_value = self.bit()?;
+            let h221 = self.bit()?;
+            let key: Option<&[u8]> = if h221 {
+                // H221NonStandardIdentifier ::= OCTET STRING (SIZE (4..255)): range 252.
+                let n = usize::try_from(self.constrained(252)?)
+                    .map_err(|_| Error::Invalid("H.221 key length"))?
+                    + 4;
+                Some(self.octets(n)?)
+            } else {
+                let n = self.length()?;
+                self.octets(n)?;
+                None
+            };
+            let value = if has_value {
+                let n = self.length()?;
+                Some(self.octets(n)?)
+            } else {
+                None
+            };
+            if found.is_none() && key == Some(&want[..]) {
+                found = Some(value.unwrap_or(&[]));
+            }
+        }
+        Ok(found)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // GCC wrapper
 // ---------------------------------------------------------------------------------------------
 
@@ -773,9 +949,14 @@ impl ConferenceCreateRequest {
 
     /// Decodes the `userData` of an MCS Connect-Initial.
     ///
+    /// The `ConferenceCreateRequest` is read as PER (T.124 Part 2 with X.691): any numeric
+    /// conference name, booleans and termination method are accepted, optional passwords,
+    /// privilege sets and descriptions are skipped, and the user-data set keyed `Duca` is used.
+    ///
     /// # Errors
     /// [`Error::Truncated`] when short, [`Error::Invalid`] on a length that disagrees with the
-    /// buffer, [`Error::Unsupported`] when the fixed GCC pattern differs.
+    /// buffer, [`Error::Unsupported`] for another `ConnectGCCPDU`, a PER extension addition or a
+    /// request without a `Duca` set.
     pub fn decode(buf: &[u8]) -> Result<Self, Error> {
         let mut r = Reader::new(buf);
         r.expect(&CONNECT_DATA_KEY, "GCC t124Identifier")?;
@@ -786,17 +967,65 @@ impl ConferenceCreateRequest {
         if r.len() > pdu_len {
             return Err(Error::Invalid("connectPDU length"));
         }
-        r.expect(&REQUEST_PREFIX, "ConferenceCreateRequest layout")?;
-        r.expect(&KEY_CLIENT, "client H.221 key")?;
-        let blocks_len = r.per_length()?;
-        if r.len() < blocks_len {
-            return Err(Error::Truncated);
+        let mut p = Per::new(r.take(pdu_len)?);
+        // ConnectGCCPDU: extension bit, then three index bits (eight root alternatives);
+        // conferenceCreateRequest is index 0 (X.691 23).
+        if p.bit()? {
+            return Err(Error::Unsupported("ConnectGCCPDU extension"));
         }
-        if r.len() > blocks_len {
-            return Err(Error::Invalid("user data length"));
+        if p.bits(3)? != 0 {
+            return Err(Error::Unsupported("not a ConferenceCreateRequest"));
+        }
+        // ConferenceCreateRequest: extension bit and eight optional-component bits (X.691 19).
+        if p.bit()? {
+            return Err(Error::Unsupported("ConferenceCreateRequest extension"));
+        }
+        let present = p.bits(8)?;
+        // conferenceName: ConferenceName extension bit, text-present bit, numeric, text.
+        if p.bit()? {
+            return Err(Error::Unsupported("ConferenceName extension"));
+        }
+        let name_text = p.bit()?;
+        p.numeric_string()?;
+        if name_text {
+            p.bmp_string(8)?;
+        }
+        if present & 0x80 != 0 {
+            p.password()?;
+        }
+        if present & 0x40 != 0 {
+            p.password()?;
+        }
+        // lockedConference, listedConference, conductibleConference.
+        p.bits(3)?;
+        // terminationMethod: extension bit, then one index bit (two root values).
+        if p.bit()? {
+            return Err(Error::Unsupported("TerminationMethod extension"));
+        }
+        p.bit()?;
+        for flag in [0x20, 0x10, 0x08] {
+            if present & flag != 0 {
+                p.privileges()?;
+            }
+        }
+        for flag in [0x04, 0x02] {
+            if present & flag != 0 {
+                p.bmp_string(16)?;
+            }
+        }
+        if present & 0x01 == 0 {
+            return Err(Error::Unsupported(
+                "ConferenceCreateRequest without userData",
+            ));
+        }
+        let data = p
+            .user_data(KEY_CLIENT)?
+            .ok_or(Error::Unsupported("no client H.221 user data"))?;
+        if !p.rest().is_empty() {
+            return Err(Error::Invalid("octets after the ConferenceCreateRequest"));
         }
         Ok(Self {
-            blocks: decode_client_blocks(r.take(blocks_len)?)?,
+            blocks: decode_client_blocks(data)?,
         })
     }
 }
@@ -830,7 +1059,12 @@ impl ConferenceCreateResponse {
         let mut inner = Vec::new();
         inner.push(RESPONSE_HEAD);
         inner.extend_from_slice(&node.to_be_bytes());
-        inner.extend_from_slice(&[0x01, self.tag]);
+        if self.tag < 0x80 {
+            inner.extend_from_slice(&[0x01, self.tag]);
+        } else {
+            // A two's-complement INTEGER needs a leading zero octet for 0x80 and above.
+            inner.extend_from_slice(&[0x02, 0x00, self.tag]);
+        }
         inner.extend_from_slice(&RESPONSE_MID);
         inner.push(0x00);
         inner.extend_from_slice(&KEY_SERVER);
@@ -847,44 +1081,59 @@ impl ConferenceCreateResponse {
     /// not compared with the buffer: MS-RDPBCGR 4.1.4 says the client ignores it, and its own
     /// dump gets it wrong.
     ///
+    /// The `ConferenceCreateResponse` is read as PER (T.124 Part 2 with X.691). `tag` is skipped
+    /// when it is one to four octets; a `result` other than success and any extension addition
+    /// are [`Error::Unsupported`].
+    ///
     /// # Errors
     /// As [`ConferenceCreateRequest::decode`].
     pub fn decode(buf: &[u8]) -> Result<Self, Error> {
         let mut r = Reader::new(buf);
         r.expect(&CONNECT_DATA_KEY, "GCC t124Identifier")?;
         let _ignored = r.per_length()?;
-        if r.u8()? != RESPONSE_HEAD {
-            return Err(Error::Unsupported("ConferenceCreateResponse layout"));
+        let n = r.len();
+        let mut p = Per::new(r.take(n)?);
+        if p.bit()? {
+            return Err(Error::Unsupported("ConnectGCCPDU extension"));
         }
-        let node_id = u16::from_be_bytes(r.array()?)
-            .checked_add(USER_ID_BASE)
-            .ok_or(Error::Invalid("nodeID"))?;
-        // `tag` is an unconstrained INTEGER: a length octet and that many octets. The client
-        // ignores every Conference Create Response field except `userData` (3.2.5.3.4), so any
-        // length that is one to four octets is skipped. `tag` keeps the low-order octet.
-        let tag_len = usize::from(r.u8()?);
+        if p.bits(3)? != 1 {
+            return Err(Error::Unsupported("not a ConferenceCreateResponse"));
+        }
+        if p.bit()? {
+            return Err(Error::Unsupported("ConferenceCreateResponse extension"));
+        }
+        let has_user_data = p.bit()?;
+        // nodeID: UserID (1001..65535), range 64535, two aligned octets.
+        let node_id = u16::try_from(p.constrained(64_535)? + u32::from(USER_ID_BASE))
+            .map_err(|_| Error::Invalid("nodeID"))?;
+        // `tag` is an unconstrained INTEGER: a length determinant and that many octets. The
+        // client ignores every Conference Create Response field except `userData` (3.2.5.3.4),
+        // so any length of one to four octets is skipped and the low-order octet is kept.
+        let tag_len = p.length()?;
         if !(1..=4).contains(&tag_len) {
             return Err(Error::Unsupported("tag length"));
         }
-        let tag = *r.take(tag_len)?.last().unwrap_or(&0);
-        r.expect(&[0x00], "ConferenceCreateResponse result")?;
-        r.expect(
-            &RESPONSE_MID[1..],
-            "ConferenceCreateResponse user data header",
-        )?;
-        r.expect(&[0x00], "ConferenceCreateResponse key length")?;
-        r.expect(&KEY_SERVER, "server H.221 key")?;
-        let blocks_len = r.per_length()?;
-        if r.len() < blocks_len {
-            return Err(Error::Truncated);
+        let tag = *p.octets(tag_len)?.last().unwrap_or(&0);
+        // result: ENUMERATED with an extension marker and five root values (extension bit and
+        // three index bits); only `success` (0) is represented.
+        if p.bit()? || p.bits(3)? != 0 {
+            return Err(Error::Unsupported("ConferenceCreateResponse result"));
         }
-        if r.len() > blocks_len {
+        if !has_user_data {
+            return Err(Error::Unsupported(
+                "ConferenceCreateResponse without userData",
+            ));
+        }
+        let data = p
+            .user_data(KEY_SERVER)?
+            .ok_or(Error::Unsupported("no server H.221 user data"))?;
+        if !p.rest().is_empty() {
             return Err(Error::Invalid("user data length"));
         }
         Ok(Self {
             node_id,
             tag,
-            blocks: decode_server_blocks(r.take(blocks_len)?)?,
+            blocks: decode_server_blocks(data)?,
         })
     }
 }

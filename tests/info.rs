@@ -467,3 +467,214 @@ fn opaque_license_envelopes_round_trip() {
     padded.extend_from_slice(&[0, 0, 0]);
     assert_eq!(LicensePdu::decode(&padded).unwrap().1, &[0, 0, 0]);
 }
+
+// ---------------------------------------------------------------------------------------------
+// MS-RDPELE sections 4.1 to 4.7: the first hexadecimal dump of each example, extracted from the
+// specification (tests/data/rdpele_4_N.hex). Typed messages round-trip byte for byte.
+// ---------------------------------------------------------------------------------------------
+
+use rdpkit::info::{
+    ClientHardwareId, LicenseMessage, NewLicenseInfo, PlatformChallengeResponseData,
+};
+
+fn rdpele(n: u8) -> Vec<u8> {
+    let text = match n {
+        1 => include_str!("data/rdpele_4_1.hex"),
+        2 => include_str!("data/rdpele_4_2.hex"),
+        3 => include_str!("data/rdpele_4_3.hex"),
+        4 => include_str!("data/rdpele_4_4.hex"),
+        5 => include_str!("data/rdpele_4_5.hex"),
+        6 => include_str!("data/rdpele_4_6.hex"),
+        _ => include_str!("data/rdpele_4_7.hex"),
+    };
+    hex(text)
+}
+
+fn round_trip(n: u8) -> (LicenseMessage, usize) {
+    let wire = rdpele(n);
+    let (pdu, rest) = LicensePdu::decode(&wire).unwrap();
+    let msg = pdu.message().unwrap();
+    assert_eq!(msg.msg_type(), pdu.msg_type);
+    let back = LicensePdu::from_message(&msg, pdu.flags).unwrap();
+    assert_eq!(back, pdu, "example 4.{n}");
+    assert_eq!(back.encode().unwrap(), wire[..wire.len() - rest.len()]);
+    (msg, rest.len())
+}
+
+#[test]
+fn rdpele_4_1_server_license_request() {
+    let (LicenseMessage::LicenseRequest(m), rest) = round_trip(1) else {
+        panic!("not a license request");
+    };
+    assert_eq!(rest, 0);
+    assert_eq!(m.server_random[..4], [0x84, 0xef, 0xae, 0x20]);
+    assert_eq!(m.product_info.version, 0x0006_0000);
+    assert_eq!(m.product_info.company_name.len(), 0x2c);
+    assert_eq!(m.product_info.product_id, b"A\0\x30\0\x32\0\0\0".to_vec());
+    assert_eq!(m.key_exchange_list.blob_type, 0x0D);
+    assert_eq!(m.key_exchange_list.data, [1, 0, 0, 0]);
+    assert_eq!(m.server_certificate.blob_type, 0x03);
+    assert_eq!(m.server_certificate.data.len(), 0x812);
+    assert_eq!(m.scopes.len(), 1);
+    assert_eq!(m.scopes[0].blob_type, 0x0E);
+    assert_eq!(m.scopes[0].data, b"microsoft.com\0");
+}
+
+#[test]
+fn rdpele_4_2_client_new_license_request() {
+    let (LicenseMessage::NewLicenseRequest(m), _) = round_trip(2) else {
+        panic!("not a new license request");
+    };
+    assert_eq!(m.preferred_key_exchange_alg, 1);
+    assert_eq!(m.platform_id, 0x0401_0000);
+    assert_eq!(m.encrypted_premaster_secret.data.len(), 0x108);
+    assert_eq!(m.client_user_name.data, b"Administrator\0");
+    assert_eq!(m.client_machine_name.data, b"RODENT\0");
+}
+
+#[test]
+fn rdpele_4_3_client_license_info() {
+    let (LicenseMessage::LicenseInfo(m), _) = round_trip(3) else {
+        panic!("not a license info");
+    };
+    assert_eq!(m.license_info.blob_type, 0x01);
+    assert_eq!(m.license_info.data.len(), 0x799);
+    assert_eq!(m.encrypted_hwid.data.len(), 0x14);
+}
+
+#[test]
+fn rdpele_4_4_platform_challenge_ignored_fields_round_trip() {
+    let (LicenseMessage::PlatformChallenge(m), _) = round_trip(4) else {
+        panic!("not a platform challenge");
+    };
+    // The annotation marks ConnectFlags and the blob type as ignored: they hold 0xFFFFFFFF
+    // and 0xF750, and are kept as received.
+    assert_eq!(m.connect_flags, 0xFFFF_FFFF);
+    assert_eq!(m.encrypted_challenge.blob_type, 0xF750);
+    assert_eq!(m.encrypted_challenge.data.len(), 0x0A);
+}
+
+#[test]
+fn rdpele_4_5_platform_challenge_response_and_its_plaintexts() {
+    let (LicenseMessage::PlatformChallengeResponse(m), _) = round_trip(5) else {
+        panic!("not a challenge response");
+    };
+    // The text says BB_ENCRYPTED_DATA_BLOB (9); the example carries 1 and marks it ignored.
+    assert_eq!(m.encrypted_response.blob_type, 1);
+    assert_eq!(m.encrypted_hwid.data.len(), 0x14);
+    // The decrypted structures printed with the example.
+    let resp = PlatformChallengeResponseData {
+        version: 0x0100,
+        client_type: 0x0100,
+        license_detail_level: 3,
+        challenge: b"T\0E\0S\0T\0\0\0".to_vec(),
+    };
+    let bytes = resp.encode().unwrap();
+    assert_eq!(
+        bytes,
+        hex("00 01 00 01 03 00 0a 00 54 00 45 00 53 00 54 00 00 00")[..]
+    );
+    assert_eq!(bytes.len(), m.encrypted_response.data.len());
+    assert_eq!(PlatformChallengeResponseData::decode(&bytes).unwrap(), resp);
+    let hwid = ClientHardwareId {
+        platform_id: 2,
+        data: [0x3e87_59f1, 0xaf98_d8c9, 0xf3f8_0224, 0x26f0_3a29],
+    };
+    let bytes = hwid.encode();
+    assert_eq!(
+        bytes,
+        hex("02 00 00 00 f1 59 87 3e c9 d8 98 af 24 02 f8 f3 29 3a f0 26")
+    );
+    assert_eq!(bytes.len(), m.encrypted_hwid.data.len());
+    assert_eq!(ClientHardwareId::decode(&bytes).unwrap(), hwid);
+    assert!(ClientHardwareId::decode(&bytes[..19]).is_err());
+}
+
+#[test]
+fn rdpele_4_6_server_new_license() {
+    let (LicenseMessage::NewLicense(m), rest) = round_trip(6) else {
+        panic!("not a new license");
+    };
+    assert_eq!(rest, 0);
+    assert_eq!(m.encrypted_license_info.blob_type, 9);
+    assert_eq!(m.encrypted_license_info.data.len(), 0x7ef);
+    // The decrypted NEW_LICENSE_INFO has the header the example prints: version, scope
+    // "microsoft.com", company name, product id "A02" and a 0x799-octet licence.
+    let info = NewLicenseInfo {
+        version: 0x0006_0000,
+        scope: b"microsoft.com\0".to_vec(),
+        company_name: "Microsoft Corporation\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect(),
+        product_id: "A02\0".encode_utf16().flat_map(u16::to_le_bytes).collect(),
+        license_info: vec![0x30; 0x799],
+    };
+    let bytes = info.encode().unwrap();
+    // 4 + (4 + 14) + (4 + 44) + (4 + 8) + (4 + 0x799) octets, the size the encrypted blob has.
+    assert_eq!(bytes.len(), 0x7ef);
+    assert_eq!(&bytes[4..8], &[0x0e, 0, 0, 0]);
+    assert_eq!(NewLicenseInfo::decode(&bytes).unwrap(), info);
+    assert!(NewLicenseInfo::decode(&bytes[..bytes.len() - 1]).is_err());
+}
+
+#[test]
+fn rdpele_4_7_server_upgrade_license_has_one_uncounted_trailing_octet() {
+    let wire = rdpele(7);
+    // wMsgSize is 0x1b95 but the dump holds 0x1b96 octets: one trailing zero, outside the
+    // packet. `LicensePdu::decode` hands it back instead of rejecting it.
+    let (LicenseMessage::UpgradeLicense(m), rest) = round_trip(7) else {
+        panic!("not an upgrade license");
+    };
+    assert_eq!(rest, 1);
+    assert_eq!(wire.len(), 0x1b96);
+    assert_eq!(m.encrypted_license_info.data.len(), 0x1b7d);
+}
+
+#[test]
+fn typed_licensing_messages_reject_bad_bodies() {
+    let wire = rdpele(4);
+    let (pdu, _) = LicensePdu::decode(&wire).unwrap();
+    let mut longer = pdu.clone();
+    longer.body.push(0);
+    assert!(matches!(longer.message(), Err(Error::Invalid(_))));
+    let mut shorter = pdu.clone();
+    shorter.body.pop();
+    assert!(shorter.message().is_err());
+    let unknown = LicensePdu {
+        msg_type: 0x77,
+        flags: 3,
+        body: Vec::new(),
+    };
+    assert!(matches!(unknown.message(), Err(Error::Unsupported(_))));
+    // A scope count larger than the data left is refused before any allocation.
+    let (req, _) = LicensePdu::decode(&rdpele(1)).unwrap();
+    let mut bad = req.clone();
+    let at = bad.body.len() - (4 + 4 + 14);
+    bad.body[at..at + 4].copy_from_slice(&0x00ff_ffffu32.to_le_bytes());
+    assert!(bad.message().is_err());
+    // cbCompanyName of zero violates "MUST be greater than zero".
+    let mut zero = req;
+    zero.body[32 + 4..32 + 8].copy_from_slice(&0u32.to_le_bytes());
+    assert!(zero.message().is_err());
+}
+
+/// The figure of MS-RDPBCGR 2.2.1.11.1.1.1 (bit diagram, rows 11 to 18) orders the tail
+/// `cbAutoReconnectCookie`, cookie, `reserved1`, `reserved2`, `cbDynamicDSTTimeZoneKeyName`, the
+/// key name and `dynamicDaylightTimeDisabled`; this spells the bytes out in that order.
+#[test]
+fn extended_info_dynamic_dst_tail_follows_the_figure_order() {
+    let mut ext = InfoPacket::decode(&hex(INFO_PACKET_DUMP)).unwrap();
+    let e = ext.extra.as_mut().unwrap();
+    e.auto_reconnect = Some(ReconnectCookie::Absent);
+    e.dynamic_dst = Some(DynamicDst {
+        key_name: "UTC".into(),
+        daylight_time_disabled: true,
+    });
+    let wire = ext.encode().unwrap();
+    let tail = &wire[wire.len() - (2 + 2 + 2 + 2 + 6 + 2)..];
+    assert_eq!(
+        tail,
+        hex("00 00  00 00  00 00  06 00  55 00 54 00 43 00  01 00")
+    );
+}

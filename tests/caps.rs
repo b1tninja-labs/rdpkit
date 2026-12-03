@@ -846,8 +846,8 @@ fn cache_definition_is_entries_then_cell_size() {
 
 /// Large Pointer (2.2.7.2.7): no dump of this set exists in 4.1.12, 4.1.13 or any other page of
 /// MS-RDPBCGR read (the one `1b 00` in 4.1.3 is GCC data), so the width of
-/// `largePointerSupportFlags` stays as the text states it (2 octets). A 32-bit form is rejected
-/// rather than guessed.
+/// `largePointerSupportFlags` is 2 octets: the text, and the bit diagram of 2.2.7.2.7 (bits 0 to 15
+/// of row 2). A 32-bit form is rejected.
 #[test]
 fn large_pointer_is_six_octets_by_the_text() {
     let set = CapabilitySet::LargePointer(LargePointer { flags: 2 });

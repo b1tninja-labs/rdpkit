@@ -417,10 +417,10 @@ pub struct DrawGdiPlus {
 
 /// The Large Pointer Capability Set (MS-RDPBCGR 2.2.7.2.7).
 ///
-/// The text gives `largePointerSupportFlags` as 2 octets while the figure draws a 32-bit box and
-/// the flag values are written as 32-bit constants; this crate follows the text (a 6-octet
-/// set). No dump of this set exists in the pages read (4.1.12, 4.1.13), so the question is not
-/// settled by an example.
+/// `largePointerSupportFlags` is 2 octets: the text says so and the bit diagram of 2.2.7.2.7, as
+/// the re-synced `openspecs` collection transcribes it, puts it at bits 0 to 15 of the second row
+/// (the earlier reading of a 32-bit box was wrong). The set is 6 octets; another length is
+/// rejected. No dump of this set exists in the pages read (4.1.12, 4.1.13).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LargePointer {
     /// `largePointerSupportFlags` (0x0001 up to 96x96, 0x0002 up to 384x384).

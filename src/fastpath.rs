@@ -166,7 +166,7 @@ fn parse_prefix(
         at += SIGNATURE_LEN;
     }
     let mut extra = None;
-    if with_num_events && first & 0x3C == 0 {
+    if with_num_events && first & 0x3C == 0 && security.signature.is_none() {
         extra = Some(*pdu.get(at).ok_or(SHORT)?);
         at += 1;
     }
@@ -220,9 +220,11 @@ fn encode_pdu(
 pub struct InputPdu {
     /// Flags, `fipsInformation` and `dataSignature`.
     pub security: Security,
-    /// The number of events in `events` (1 to 255).
+    /// The number of events in `events` (1 to 255). For an encrypted PDU this is the header
+    /// `numEvents` field (1 to 15, or 0 when the count is above 15 and so inside the ciphertext).
     pub num_events: u8,
-    /// `fpInputEvents`: the event octets, ciphertext when `security.signature` is present.
+    /// `fpInputEvents`: the event octets, ciphertext when `security.signature` is present (then
+    /// including the optional `numEvents` octet, which is encrypted).
     pub events: Vec<u8>,
 }
 
@@ -249,6 +251,20 @@ impl InputPdu {
     ///
     /// [`Error::Invalid`] for zero events, [`Error::TooLong`] if the PDU exceeds 0x7FFF octets.
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        if self.security.signature.is_some() {
+            // The optional `numEvents` octet follows `dataSignature`, and the data after the
+            // signature is the encrypted region (MS-RDPBCGR 3.2.5.8.1.2, figures 11 and 12 of 5.3.8),
+            // so for an encrypted PDU it belongs to the ciphertext in `events`: header count 0.
+            if self.events.is_empty() {
+                return Err(Error::Invalid("fast-path input with no events"));
+            }
+            return match self.num_events {
+                0..=15 => encode_pdu(self.num_events, &self.security, None, &self.events),
+                _ => Err(Error::Invalid(
+                    "encrypted fast-path input count above 15 lives inside the ciphertext; use 0",
+                )),
+            };
+        }
         if self.num_events == 0 {
             return Err(Error::Invalid("fast-path input event count of zero"));
         }
