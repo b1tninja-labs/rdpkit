@@ -100,3 +100,12 @@ attributes, building `CS_MONITOR` and `CS_MONITOR_EX` only when the server's ear
 a cluster block with `REDIRECTED_SESSIONID_FIELD_VALID` for session-ID reconnect, and `DISP`/`Screen` use of the primary monitor
 size. Stub: `gcc_blocks::session_config_requests_multi_monitor_desktop` (ROADMAP row `[open]`).
 
+
+## Session wiring, 2026-12-03
+
+The follow-ups above are done in `src/session.rs`: `gcc::monitor_blocks`, `gcc::cluster_reconnect_block` and
+`gcc::with_client_blocks` build, validate and place the blocks; `Session::set_monitors` and `Session::set_reconnect_session_id`
+(setters, not a `Config` field; reasons in `docs/notes/session.md`) use them. Added in `gcc.rs`: exactly one monitor carries
+`TS_MONITOR_PRIMARY` (this crate's reading of 2.2.1.3.6.1; the decoder still accepts a list with none). The `EXTENDED_CLIENT_DATA_SUPPORTED`
+gate, read from 2.2.1.2.1, lives in the session. Not done: `DISP`/`Screen` use of the primary monitor size; the specification states
+no overlap rule, so none is applied.

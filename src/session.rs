@@ -71,8 +71,9 @@ use crate::fastpath::{
     bitmap_rects, parse_updates as parse_fast_updates,
 };
 use crate::gcc::{
-    ClientBlock, ConferenceCreateRequest, ConferenceCreateResponse, ServerBlock,
-    ServerSecurityData, requests_message_channel, server_message_channel_id,
+    ClientBlock, ConferenceCreateRequest, ConferenceCreateResponse, MonitorAttributes, MonitorDef,
+    ServerBlock, ServerSecurityData, cluster_reconnect_block, monitor_blocks,
+    requests_message_channel, server_message_channel_id, with_client_blocks,
     with_server_selected_protocol,
 };
 use crate::info::{
@@ -121,6 +122,10 @@ const RNS_UD_CS_SUPPORT_SKIP_CHANNELJOIN: u16 = 0x0800;
 /// `RNS_UD_SC_SKIP_CHANNELJOIN_SUPPORTED` of the Server Core Data `earlyCapabilityFlags`
 /// (MS-RDPBCGR 2.2.1.4.2).
 const RNS_UD_SC_SKIP_CHANNELJOIN_SUPPORTED: u32 = 0x0000_0008;
+
+/// `EXTENDED_CLIENT_DATA_SUPPORTED`, bit 0 of the `flags` octet of the RDP Negotiation Response
+/// (MS-RDPBCGR 2.2.1.2.1): the server accepts Extended Client Data Blocks.
+const EXTENDED_CLIENT_DATA_SUPPORTED: u8 = 0x01;
 
 /// The one error for octets that follow the Connection Confirm that selected TLS or `CredSSP`
 /// before [`Session::security_upgrade_done`] is called. Whether they arrive in the same read as
@@ -1608,6 +1613,17 @@ pub struct Session {
     bw_generation: u32,
     /// The last Network Characteristics Result values.
     net_chars: NetworkCharacteristics,
+    /// [`Session::set_reconnect_network_characteristics`]: previously detected bandwidth (kbit/s)
+    /// and round-trip time (ms) for the Network Characteristics Sync.
+    reconnect_net: Option<(u32, u32)>,
+    /// [`Session::set_monitors`]: the `CS_MONITOR` (and `CS_MONITOR_EX`) blocks to send.
+    monitor_request: Option<Vec<ClientBlock>>,
+    /// [`Session::set_reconnect_session_id`]: the `CS_CLUSTER` block to send.
+    cluster_request: Option<ClientBlock>,
+    /// The `flags` octet of the server's RDP Negotiation Response; zero without one.
+    server_neg_flags: u8,
+    /// The Connect Initial carried the monitor blocks.
+    monitor_blocks_sent: bool,
 }
 
 /// `Debug` shows the state and sizes, never a buffer: the queued packets can hold a Client Info
@@ -1731,6 +1747,11 @@ impl Session {
             bw: None,
             bw_generation: 0,
             net_chars: NetworkCharacteristics::default(),
+            reconnect_net: None,
+            monitor_request: None,
+            cluster_request: None,
+            server_neg_flags: 0,
+            monitor_blocks_sent: false,
         })
     }
 
@@ -1998,6 +2019,78 @@ impl Session {
     #[must_use]
     pub fn network_characteristics(&self) -> NetworkCharacteristics {
         self.net_chars
+    }
+
+    /// Supply previously detected network characteristics (bandwidth in kilobits per second,
+    /// round-trip time in milliseconds), normally the values of an earlier connection taken from
+    /// [`Self::network_characteristics`], so that connect-time detection is short-circuited in the
+    /// case of an auto-reconnect (MS-RDPBCGR 3.2.5.14, 2.2.14.2.3, 1.3.1.5). With these set and
+    /// [`Self::set_autodetect_answers`] on, a connect-time Bandwidth Measure Start (`requestType`
+    /// 0x1014) is answered with a Network Characteristics Sync and no measurement is started.
+    /// The session reads no clock and keeps nothing between connections: the caller stores and
+    /// supplies the values.
+    pub fn set_reconnect_network_characteristics(&mut self, bandwidth_kbps: u32, rtt_ms: u32) {
+        self.reconnect_net = Some((bandwidth_kbps, rtt_ms));
+    }
+
+    /// Request a multi-monitor desktop: the Connect Initial then carries `CS_MONITOR` and, when
+    /// `attributes` is given, `CS_MONITOR_EX` (MS-RDPBCGR 2.2.1.3.6, 2.2.1.3.10), replacing any
+    /// such block already in the caller's Conference Create Request. Both are Extended Client
+    /// Data Blocks that MUST NOT be sent to a server that did not set
+    /// `EXTENDED_CLIENT_DATA_SUPPORTED` in its RDP Negotiation Response (2.2.1.2.1), so they are
+    /// left out when it did not; [`Self::monitor_blocks_sent`] tells which happened. The
+    /// `desktopWidth` and `desktopHeight` of the Core Data are not changed.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] after the Connect Initial was queued, or for a layout that
+    /// [`crate::gcc::monitor_blocks`] refuses (monitor count, primary monitor, virtual desktop
+    /// size, attribute count).
+    pub fn set_monitors(
+        &mut self,
+        monitors: &[MonitorDef],
+        attributes: Option<&[MonitorAttributes]>,
+    ) -> Result<(), Error> {
+        self.check_before_connect_initial()?;
+        self.monitor_request = Some(monitor_blocks(monitors, attributes)?);
+        Ok(())
+    }
+
+    /// Ask to be connected to the existing session `session_id`: the Connect Initial carries a
+    /// `CS_CLUSTER` block with `REDIRECTION_SUPPORTED`, the version mask `redirection_version` (0
+    /// to 5) and `REDIRECTED_SESSIONID_FIELD_VALID` (MS-RDPBCGR 2.2.1.3.5). The block is a basic
+    /// client data block, so it is not gated on `EXTENDED_CLIENT_DATA_SUPPORTED`.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] after the Connect Initial was queued or for a version above 5.
+    pub fn set_reconnect_session_id(
+        &mut self,
+        session_id: u32,
+        redirection_version: u8,
+        smartcard: bool,
+    ) -> Result<(), Error> {
+        self.check_before_connect_initial()?;
+        self.cluster_request = Some(cluster_reconnect_block(
+            session_id,
+            redirection_version,
+            smartcard,
+        )?);
+        Ok(())
+    }
+
+    /// Whether the Connect Initial carried the blocks of [`Self::set_monitors`]; `false` before
+    /// it is sent and when the server did not advertise Extended Client Data Blocks.
+    #[must_use]
+    pub fn monitor_blocks_sent(&self) -> bool {
+        self.monitor_blocks_sent
+    }
+
+    fn check_before_connect_initial(&self) -> Result<(), Error> {
+        match self.state {
+            State::AwaitConnectionConfirm
+            | State::AwaitSecurityUpgrade
+            | State::AwaitEarlyUserAuthorization => Ok(()),
+            _ => Err(Error::Invalid("Connect Initial already queued")),
+        }
     }
 
     /// Queue `data` as a Send Data Request on `channel_id` (for example a hand-built PDU on the
@@ -2354,8 +2447,12 @@ impl Session {
                 return Err(Error::Invalid("server refused the negotiation"));
             }
             Some(NegData::Response {
-                selected_protocol, ..
-            }) => selected_protocol,
+                selected_protocol,
+                flags,
+            }) => {
+                self.server_neg_flags = flags;
+                selected_protocol
+            }
             None => PROTOCOL_RDP,
         };
         if self.policy.require_requested_protocol
@@ -2389,6 +2486,19 @@ impl Session {
             Ok(patched) => initial.user_data = patched,
             Err(e) if self.selected_protocol != PROTOCOL_RDP => return Err(e),
             Err(_) => {}
+        }
+        let mut extra = Vec::new();
+        if let Some(c) = &self.cluster_request {
+            extra.push(c.clone());
+        }
+        if let Some(m) = &self.monitor_request {
+            if self.server_neg_flags & EXTENDED_CLIENT_DATA_SUPPORTED != 0 {
+                extra.extend(m.iter().cloned());
+                self.monitor_blocks_sent = true;
+            }
+        }
+        if !extra.is_empty() {
+            initial.user_data = with_client_blocks(&initial.user_data, extra)?;
         }
         self.tx.push_back(initial.encode()?);
         self.state = State::AwaitConnectResponse;
@@ -3126,10 +3236,26 @@ impl Session {
             } => self.queue_autodetect(&AutoDetectResponse::RttResponse {
                 sequence_number: *sequence_number,
             }),
+            AutoDetectRequest::BwStart {
+                kind: BwStartKind::ConnectTime,
+                sequence_number,
+            } if self.reconnect_net.is_some() => {
+                // 3.2.5.14, 0x1014: the "or" branch. Send the Network Characteristics Sync and
+                // skip starting the timer. The sequence number echoes the Start's: the text
+                // says the most recent RTT Measure Request or Bandwidth Measure Stop, and
+                // neither exists yet at this point (unverified reading).
+                self.bw = None;
+                let (bandwidth, rtt) = self.reconnect_net.unwrap_or_default();
+                self.queue_autodetect(&AutoDetectResponse::NetCharSync {
+                    sequence_number: *sequence_number,
+                    bandwidth,
+                    rtt,
+                })
+            }
             AutoDetectRequest::BwStart { kind, .. } => {
-                // Every kind clears the stores and starts the timer; the connect-time kind could
-                // instead be answered with a Network Characteristics Sync, which needs previously
-                // detected values this session does not keep. The Network Characteristics
+                // Every kind clears the stores and starts the timer; the connect-time kind is
+                // answered with a Network Characteristics Sync instead when the caller supplied
+                // previous values (the arm above). The Network Characteristics
                 // Sequence Number store (3.2.1.18) only matters for the lossy-UDP stop, which
                 // this crate cannot answer, so it is not kept.
                 self.bw_generation = self.bw_generation.wrapping_add(1);

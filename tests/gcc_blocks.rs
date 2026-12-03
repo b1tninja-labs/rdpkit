@@ -7,10 +7,13 @@
 use rdpkit::Error;
 use rdpkit::gcc::{
     CLUSTER_REDIRECTED_SESSIONID_FIELD_VALID, CLUSTER_REDIRECTION_SUPPORTED, ClientBlock,
-    ClientClusterData, ClientMonitorData, ClientMonitorExData, MAX_MONITORS, MONITOR_PRIMARY,
-    MonitorAttributes, MonitorDef, decode_client_blocks, encode_client_blocks,
-    requests_message_channel,
+    ClientClusterData, ClientMonitorData, ClientMonitorExData, ConferenceCreateRequest,
+    MAX_MONITORS, MONITOR_PRIMARY, MonitorAttributes, MonitorDef, decode_client_blocks,
+    encode_client_blocks, requests_message_channel,
 };
+use rdpkit::mcs::ConnectInitial;
+use rdpkit::session::{Config, Session};
+use rdpkit::x224::{ConnectionRequest, NegReq};
 
 fn le(vals: &[u32]) -> Vec<u8> {
     vals.iter().flat_map(|v| v.to_le_bytes()).collect()
@@ -302,12 +305,224 @@ fn message_channel_and_unused1_are_strict() {
     );
 }
 
+fn hex(s: &str) -> Vec<u8> {
+    let digits: Vec<u8> = s
+        .bytes()
+        .filter(u8::is_ascii_hexdigit)
+        .map(|c| u8::try_from((c as char).to_digit(16).unwrap()).unwrap())
+        .collect();
+    digits.chunks(2).map(|p| (p[0] << 4) | p[1]).collect()
+}
+
+/// MS-RDPBCGR 4.1.3, 416 octets.
+fn initial_dump() -> Vec<u8> {
+    hex("03 00 01 a0 02 f0 80 7f 65 82 01 94 04 01 01 04
+         01 01 01 01 ff 30 19 02 01 22 02 01 02 02 01 00
+         02 01 01 02 01 00 02 01 01 02 02 ff ff 02 01 02
+         30 19 02 01 01 02 01 01 02 01 01 02 01 01 02 01
+         00 02 01 01 02 02 04 20 02 01 02 30 1c 02 02 ff
+         ff 02 02 fc 17 02 02 ff ff 02 01 01 02 01 00 02
+         01 01 02 02 ff ff 02 01 02 04 82 01 33 00 05 00
+         14 7c 00 01 81 2a 00 08 00 10 00 01 c0 00 44 75
+         63 61 81 1c 01 c0 d8 00 04 00 08 00 00 05 00 04
+         01 ca 03 aa 09 04 00 00 ce 0e 00 00 45 00 4c 00
+         54 00 4f 00 4e 00 53 00 2d 00 44 00 45 00 56 00
+         32 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00
+         00 00 00 00 0c 00 00 00 00 00 00 00 00 00 00 00
+         00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+         00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+         00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+         00 00 00 00 00 00 00 00 01 ca 01 00 00 00 00 00
+         18 00 07 00 01 00 36 00 39 00 37 00 31 00 32 00
+         2d 00 37 00 38 00 33 00 2d 00 30 00 33 00 35 00
+         37 00 39 00 37 00 34 00 2d 00 34 00 32 00 37 00
+         31 00 34 00 00 00 00 00 00 00 00 00 00 00 00 00
+         00 00 00 00 00 00 00 00 00 00 00 00 04 c0 0c 00
+         0d 00 00 00 00 00 00 00 02 c0 0c 00 1b 00 00 00
+         00 00 00 00 03 c0 2c 00 03 00 00 00 72 64 70 64
+         72 00 00 00 00 00 80 80 63 6c 69 70 72 64 72 00
+         00 00 a0 c0 72 64 70 73 6e 64 00 00 00 00 00 c0")
+}
+
+// ---- the Session asks for a multi-monitor desktop (MS-RDPBCGR 2.2.1.3.5, 2.2.1.3.6, 2.2.1.3.10) ----
+
+/// MS-RDPBCGR 4.1.2, the Connection Confirm with `RDP_NEG_RSP.flags` set to `flags`.
+fn confirm(flags: u8) -> Vec<u8> {
+    let mut v = vec![
+        0x03, 0x00, 0x00, 0x13, 0x0e, 0xd0, 0x00, 0x00, 0x12, 0x34, 0x00, 0x02, 0x00, 0x08, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+    ];
+    v[12] = flags;
+    v
+}
+
+fn session() -> Session {
+    Session::new(Config {
+        connection_request: ConnectionRequest {
+            src_ref: 0,
+            routing: b"Cookie: mstshash=eltons\r\n".to_vec(),
+            neg_req: Some(NegReq {
+                flags: 0,
+                requested_protocols: 0,
+            }),
+            correlation_id: None,
+        },
+        connect_initial: ConnectInitial::decode(&initial_dump()).unwrap(),
+        capabilities: Vec::new(),
+        source_descriptor: b"MSTSC\0".to_vec(),
+    })
+    .unwrap()
+}
+
+/// Feeds the confirm and returns the blocks of the Connect Initial the session queued.
+fn connect_initial_blocks(s: &mut Session, neg_flags: u8) -> Vec<ClientBlock> {
+    s.feed(&confirm(neg_flags)).unwrap();
+    let mut sent = Vec::new();
+    while let Some(p) = s.poll_transmit() {
+        sent.push(p);
+    }
+    assert_eq!(sent.len(), 2, "Connection Request and Connect Initial");
+    let ci = ConnectInitial::decode(&sent[1]).unwrap();
+    ConferenceCreateRequest::decode(&ci.user_data)
+        .unwrap()
+        .blocks
+}
+
+fn desk() -> Vec<MonitorDef> {
+    two_monitors().monitors
+}
+
 #[test]
-#[ignore = "not implemented: Config cannot request a multi-monitor desktop; session.rs is owned by another change (docs/notes/gcc.md follow-ups)"]
 fn session_config_requests_multi_monitor_desktop() {
-    unreachable!(
-        "stub: client Config monitors field, CS_MONITOR and CS_MONITOR_EX in the Connect Initial"
+    // The server advertises EXTENDED_CLIENT_DATA_SUPPORTED (flags 0x01, 2.2.1.2.1): the Connect
+    // Initial carries CS_MONITOR and CS_MONITOR_EX and the cluster block of a session-ID reconnect.
+    let mut s = session();
+    s.set_monitors(&desk(), Some(&[attrs(), attrs()])).unwrap();
+    s.set_reconnect_session_id(0x0102_0304, 3, false).unwrap();
+    let blocks = connect_initial_blocks(&mut s, 0x01);
+    assert!(s.monitor_blocks_sent());
+    let monitors: Vec<_> = blocks
+        .iter()
+        .filter(|b| matches!(b, ClientBlock::Monitor(_)))
+        .collect();
+    assert_eq!(monitors, [&ClientBlock::Monitor(two_monitors())]);
+    assert!(
+        blocks.contains(&ClientBlock::MonitorEx(ClientMonitorExData {
+            attributes: vec![attrs(), attrs()],
+        }))
     );
+    // REDIRECTION_SUPPORTED | REDIRECTED_SESSIONID_FIELD_VALID | version value 3 in bits 2..5; the
+    // dump's own cluster block (flags 0x0D) is replaced, not duplicated.
+    let clusters: Vec<_> = blocks
+        .iter()
+        .filter(|b| matches!(b, ClientBlock::Cluster(_)))
+        .collect();
+    assert_eq!(
+        clusters,
+        [&ClientBlock::Cluster(ClientClusterData {
+            flags: 0x01 | 0x02 | (3 << 2),
+            redirected_session_id: 0x0102_0304,
+        })]
+    );
+    // The basic blocks of the caller's request are untouched, and the cluster block stays among them.
+    assert!(matches!(blocks[0], ClientBlock::Core(_)));
+    assert!(matches!(blocks[1], ClientBlock::Security(_)));
+    assert!(matches!(blocks[2], ClientBlock::Network(_)));
+    assert!(matches!(blocks[3], ClientBlock::Cluster(_)));
+
+    // A server that did not set EXTENDED_CLIENT_DATA_SUPPORTED must not get the extended blocks
+    // (2.2.1.3.6: "MUST NOT be sent"); the cluster block is a basic block and still goes.
+    let mut s = session();
+    s.set_monitors(&desk(), Some(&[attrs(), attrs()])).unwrap();
+    s.set_reconnect_session_id(7, 0, true).unwrap();
+    let blocks = connect_initial_blocks(&mut s, 0x00);
+    assert!(!s.monitor_blocks_sent());
+    assert!(
+        !blocks
+            .iter()
+            .any(|b| matches!(b, ClientBlock::Monitor(_) | ClientBlock::MonitorEx(_)))
+    );
+    assert!(blocks.contains(&ClientBlock::Cluster(ClientClusterData {
+        flags: 0x01 | 0x02 | 0x40,
+        redirected_session_id: 7,
+    })));
+
+    // Without a request nothing is added: monitors and cluster are the caller's own.
+    let mut s = session();
+    let blocks = connect_initial_blocks(&mut s, 0x01);
+    assert!(
+        !blocks
+            .iter()
+            .any(|b| matches!(b, ClientBlock::Monitor(_) | ClientBlock::MonitorEx(_)))
+    );
+    assert!(blocks.contains(&ClientBlock::Cluster(ClientClusterData {
+        flags: 0x0D,
+        redirected_session_id: 0,
+    })));
+
+    // CS_MONITOR alone (no attributes) is allowed.
+    let mut s = session();
+    s.set_monitors(&desk(), None).unwrap();
+    let blocks = connect_initial_blocks(&mut s, 0x01);
+    assert!(blocks.contains(&ClientBlock::Monitor(two_monitors())));
+    assert!(
+        !blocks
+            .iter()
+            .any(|b| matches!(b, ClientBlock::MonitorEx(_)))
+    );
+}
+
+#[test]
+fn session_refuses_bad_monitor_requests_with_an_error() {
+    let mut s = session();
+    let primary = def(0, 0, 1919, 1079, MONITOR_PRIMARY);
+    let other = def(1920, 0, 3839, 1079, 0);
+    // none, empty, two primaries
+    assert!(s.set_monitors(&[], None).is_err());
+    assert!(s.set_monitors(&[other], None).is_err());
+    assert!(
+        s.set_monitors(&[primary, def(1920, 0, 3839, 1079, MONITOR_PRIMARY)], None)
+            .is_err()
+    );
+    // primary not at the origin, inverted rectangle, undefined flag
+    assert!(
+        s.set_monitors(&[def(5, 0, 1924, 1079, MONITOR_PRIMARY)], None)
+            .is_err()
+    );
+    assert!(
+        s.set_monitors(&[def(0, 0, -1, 1079, MONITOR_PRIMARY)], None)
+            .is_err()
+    );
+    assert!(s.set_monitors(&[def(0, 0, 1919, 1079, 3)], None).is_err());
+    // more than 16 monitors
+    let mut many = vec![primary];
+    for i in 1..=16 {
+        many.push(def(1920 * i, 0, 1920 * i + 99, 1079, 0));
+    }
+    assert!(s.set_monitors(&many, None).is_err());
+    // virtual desktop below 200 or above 32,766
+    assert!(
+        s.set_monitors(&[def(0, 0, 99, 99, MONITOR_PRIMARY)], None)
+            .is_err()
+    );
+    assert!(
+        s.set_monitors(&[primary, def(1920, 0, 1920 + 32_766, 1079, 0)], None)
+            .is_err()
+    );
+    // extreme coordinates cannot wrap
+    assert!(
+        s.set_monitors(&[primary, def(i32::MIN, 0, i32::MIN + 10, 5, 0)], None)
+            .is_err()
+    );
+    // attribute count differs from the monitor count
+    assert!(s.set_monitors(&desk(), Some(&[attrs()])).is_err());
+    // cluster version above 5
+    assert!(s.set_reconnect_session_id(1, 6, false).is_err());
+
+    // After the Connect Initial is queued the request can no longer be made.
+    s.feed(&confirm(0x01)).unwrap();
+    assert!(s.set_monitors(&desk(), None).is_err());
+    assert!(s.set_reconnect_session_id(1, 0, false).is_err());
 }
 
 fn u(v: i32) -> u32 {

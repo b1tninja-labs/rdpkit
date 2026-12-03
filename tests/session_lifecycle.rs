@@ -1170,7 +1170,92 @@ fn autodetect_over_the_lossy_udp_tunnel_is_answered() {
 }
 
 #[test]
-#[ignore = "not implemented: Network Characteristics Sync for an auto-reconnect (2.2.14.2.3) needs stored previous results"]
 fn connect_time_autodetect_is_short_circuited_by_a_sync_on_reconnect() {
-    unimplemented!("MS-RDPBCGR 3.2.5.14 (0x1014, second alternative), 2.2.14.2.3, 1.3.1.5");
+    // MS-RDPBCGR 3.2.5.14, requestType 0x1014: with previous values the client sends the Network
+    // Characteristics Sync (2.2.14.2.3) instead of starting the timer. Octets written out from the
+    // field table: headerLength 0x0E, headerTypeId 0x01, sequenceNumber, responseType 0x0018,
+    // bandwidth (8000 kbit/s = 0x1F40), rtt (40 ms).
+    let sync = [
+        0x0E, 0x01, 0x09, 0x00, 0x18, 0x00, 0x40, 0x1F, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00,
+    ];
+    let expected = request_on(MSG, &security_pdu(SEC_AUTODETECT_RSP, &sync));
+    let start = autodetect(&AutoDetectRequest::BwStart {
+        sequence_number: 9,
+        kind: BwStartKind::ConnectTime,
+    });
+
+    let mut s = answering();
+    s.set_reconnect_network_characteristics(8000, 40);
+    s.set_time_ms(1000);
+    s.feed(&start).unwrap();
+    let (events, out) = drain(&mut s);
+    assert_eq!(events.len(), 1, "the Start is still an event");
+    assert_eq!(out, std::slice::from_ref(&expected));
+    // Short-circuited: no measurement is running, so the payload and Stop are not answered.
+    s.feed(&autodetect(&AutoDetectRequest::BwPayload {
+        sequence_number: 9,
+        payload: vec![0xA5; 10],
+    }))
+    .unwrap();
+    s.set_time_ms(1100);
+    s.feed(&autodetect(&AutoDetectRequest::BwStop {
+        sequence_number: 10,
+        kind: BwStopKind::ConnectTime {
+            payload: vec![0x5A; 4],
+        },
+    }))
+    .unwrap();
+    assert!(drain(&mut s).1.is_empty());
+
+    // Only the connect-time Start is short-circuited: a continuous Start is still measured.
+    s.set_time_ms(2000);
+    s.feed(&autodetect(&AutoDetectRequest::BwStart {
+        sequence_number: 11,
+        kind: BwStartKind::Continuous,
+    }))
+    .unwrap();
+    assert!(drain(&mut s).1.is_empty());
+    s.set_time_ms(2300);
+    s.feed(&autodetect(&AutoDetectRequest::BwStop {
+        sequence_number: 12,
+        kind: BwStopKind::Continuous,
+    }))
+    .unwrap();
+    assert_eq!(
+        drain(&mut s).1,
+        [answer(&AutoDetectResponse::BwResults {
+            sequence_number: 12,
+            kind: BwResultsKind::Continuous,
+            time_delta: 300,
+            byte_count: 0,
+        })]
+    );
+
+    // Without previous values the connect-time Start is measured, not answered with a Sync.
+    let mut s = answering();
+    s.feed(&start).unwrap();
+    assert!(drain(&mut s).1.is_empty());
+
+    // With answering off nothing is sent whatever was supplied.
+    let mut s = joined();
+    s.set_reconnect_network_characteristics(8000, 40);
+    s.feed(&start).unwrap();
+    assert!(drain(&mut s).1.is_empty());
+
+    // The values come from an earlier connection's results, kept by the caller.
+    let mut old = joined();
+    old.feed(&autodetect(&AutoDetectRequest::NetCharResult {
+        sequence_number: 1,
+        form: NetCharForm::All {
+            base_rtt: 20,
+            bandwidth: 8000,
+            average_rtt: 40,
+        },
+    }))
+    .unwrap();
+    let nc = old.network_characteristics();
+    let mut s = answering();
+    s.set_reconnect_network_characteristics(nc.bandwidth.unwrap(), nc.average_rtt.unwrap());
+    s.feed(&start).unwrap();
+    assert_eq!(drain(&mut s).1, [expected]);
 }

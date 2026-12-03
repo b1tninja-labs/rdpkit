@@ -19,6 +19,7 @@
 //! (server). Block types this module does not decode (cluster, monitor, message channel,
 //! multitransport and anything newer) are kept as [`UnknownBlock`] and re-encode unchanged.
 
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::Error;
@@ -1551,4 +1552,114 @@ pub fn requests_message_channel(blocks: &[ClientBlock]) -> bool {
         ClientBlock::Unknown(u) => u.block_type == CS_MCS_MSGCHANNEL,
         _ => false,
     })
+}
+
+/// Builds the `CS_MONITOR` block, and the `CS_MONITOR_EX` block when `attributes` is given, for a
+/// client that wants a multi-monitor desktop (MS-RDPBCGR 2.2.1.3.6, 2.2.1.3.10).
+///
+/// Checked here, so a caller gets an [`Error`] and never a panic: one to [`MAX_MONITORS`]
+/// monitors, a rectangle with `right >= left` and `bottom >= top`, a virtual desktop of
+/// [`MIN_VIRTUAL_DESKTOP`] to [`MAX_VIRTUAL_DESKTOP`] on each axis, a primary monitor at the
+/// origin, and one attribute entry per monitor. Exactly one monitor must carry
+/// [`MONITOR_PRIMARY`]: 2.2.1.3.6.1 measures every coordinate from "the monitor designated as the
+/// primary display monitor", so none (or two) leaves the origin undefined. The specification
+/// states no rule about monitors that overlap, so none is applied.
+///
+/// # Errors
+/// [`Error::Invalid`] for any of the above.
+pub fn monitor_blocks(
+    monitors: &[MonitorDef],
+    attributes: Option<&[MonitorAttributes]>,
+) -> Result<Vec<ClientBlock>, Error> {
+    let primaries = monitors
+        .iter()
+        .filter(|m| m.flags & MONITOR_PRIMARY != 0)
+        .count();
+    if primaries != 1 {
+        return Err(Error::Invalid("exactly one primary monitor is required"));
+    }
+    let mut blocks = vec![ClientBlock::Monitor(ClientMonitorData {
+        monitors: monitors.to_vec(),
+    })];
+    if let Some(attrs) = attributes {
+        blocks.push(ClientBlock::MonitorEx(ClientMonitorExData {
+            attributes: attrs.to_vec(),
+        }));
+    }
+    // Encoding runs the one validator the decoder uses, including the count pairing.
+    encode_client_blocks(&blocks)?;
+    Ok(blocks)
+}
+
+/// Builds the `CS_CLUSTER` block of a client that asks to be connected to an existing session
+/// (MS-RDPBCGR 2.2.1.3.5): `REDIRECTION_SUPPORTED` with `redirection_version` (0 for version 1 up
+/// to 5 for version 6) in the version mask, `REDIRECTED_SESSIONID_FIELD_VALID` and `session_id`
+/// as `RedirectedSessionID`, and `REDIRECTED_SMARTCARD` when `smartcard` is set.
+///
+/// # Errors
+/// [`Error::Invalid`] when `redirection_version` is above 5.
+pub fn cluster_reconnect_block(
+    session_id: u32,
+    redirection_version: u8,
+    smartcard: bool,
+) -> Result<ClientBlock, Error> {
+    let mut flags = CLUSTER_REDIRECTION_SUPPORTED
+        | CLUSTER_REDIRECTED_SESSIONID_FIELD_VALID
+        | (u32::from(redirection_version) << 2);
+    if smartcard {
+        flags |= CLUSTER_REDIRECTED_SMARTCARD;
+    }
+    let data = ClientClusterData {
+        flags,
+        redirected_session_id: session_id,
+    };
+    data.validate()?;
+    Ok(ClientBlock::Cluster(data))
+}
+
+/// Returns `user_data`, a GCC Conference Create Request, with `blocks` added. A block replaces
+/// every block of its own kind already present (a `Monitor` block also replaces a `MonitorEx`
+/// block, whose count must match it). A `Cluster` block goes after the last basic block (core,
+/// security, network, cluster), the others at the end; every other block keeps its place.
+///
+/// # Errors
+/// Any decode error of the request, or the encode error of the result.
+pub fn with_client_blocks(user_data: &[u8], blocks: Vec<ClientBlock>) -> Result<Vec<u8>, Error> {
+    let mut request = ConferenceCreateRequest::decode(user_data)?;
+    for new in blocks {
+        match &new {
+            ClientBlock::Cluster(_) => {
+                request
+                    .blocks
+                    .retain(|b| !matches!(b, ClientBlock::Cluster(_)));
+                let at = request
+                    .blocks
+                    .iter()
+                    .rposition(|b| {
+                        matches!(
+                            b,
+                            ClientBlock::Core(_)
+                                | ClientBlock::Security(_)
+                                | ClientBlock::Network(_)
+                        )
+                    })
+                    .map_or(request.blocks.len(), |i| i + 1);
+                request.blocks.insert(at, new);
+            }
+            ClientBlock::Monitor(_) => {
+                request
+                    .blocks
+                    .retain(|b| !matches!(b, ClientBlock::Monitor(_) | ClientBlock::MonitorEx(_)));
+                request.blocks.push(new);
+            }
+            ClientBlock::MonitorEx(_) => {
+                request
+                    .blocks
+                    .retain(|b| !matches!(b, ClientBlock::MonitorEx(_)));
+                request.blocks.push(new);
+            }
+            _ => request.blocks.push(new),
+        }
+    }
+    request.encode()
 }

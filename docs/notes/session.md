@@ -522,8 +522,9 @@ Network characteristics detection (`Session::set_autodetect_answers`, `set_time_
   crate's; no dump shows a measured exchange. The encrypted-header branch of the counter has no test.
 - A Stop with no measurement running is ignored. The lossy-UDP pair (0x0114 and 0x0629) only ends or starts the measurement:
   its result belongs in an `RDP_TUNNEL_SUBHEADER` on a transport this crate does not have (open row), so the sequence number
-  store (3.2.1.18) is not kept. A connect-time Start is not answered with a Network Characteristics Sync, the "or" branch of
-  3.2.5.14 (open row); the session clears and measures instead.
+  store (3.2.1.18) is not kept. A connect-time Start is answered with a Network Characteristics Sync, the "or" branch of
+  3.2.5.14, only when the caller supplied previous values (see "Multi-monitor request and Network Characteristics Sync" below);
+  otherwise the session clears and measures.
 - Network Characteristics Result messages update `network_characteristics()` whether or not answering is on; a field stays
   `None` until a result that carries it arrives. The 0x0840 and 0x0880 forms leave the field they lack unchanged.
 - Not read: MS-RDPBCGR 3.3.5.14 (the server side), 1.3.1.5 and 2.2.4 (auto-reconnect), 1.3.9, MS-RDPEMT 2.2.1.1.1.
@@ -532,3 +533,55 @@ Mutation checks (each reverted): the payload header constant 8 changed to 7 fail
 counting every frame whatever the generation failed `continuous_bandwidth_counts_what_the_server_sends_after_the_start`;
 treating a denial as success failed `early_user_authorization_denial_fails_the_session_with_a_typed_event`; not entering
 `State::Disconnected` on a received Ultimatum failed `a_server_ultimatum_is_an_orderly_end_not_a_fault`.
+
+## Multi-monitor request and Network Characteristics Sync (2026-12-03)
+
+Read through `openspecs_read` on 2026-12-03: MS-RDPBCGR 2.2.1.2.1 (RDP Negotiation Response, `EXTENDED_CLIENT_DATA_SUPPORTED`
+0x01 in `flags`), 2.2.1.3.2 (Core Data, optional chain), 2.2.1.3.5, 2.2.1.3.6, 2.2.1.3.6.1, 2.2.1.3.10, 3.2.5.3.3, 3.2.5.14,
+2.2.14.1.2, 2.2.14.2.3, 1.3.1.5. Not read: 2.2.4 (the auto-reconnect cookie), 3.3.5.3.3 (server-side validation of the desktop
+size), 2.2.1.2.2, 3.2.5.3.1, 2.2.12 (Monitor Layout PDU).
+
+Multi-monitor request (`Session::set_monitors`, `Session::set_reconnect_session_id`, `Session::monitor_blocks_sent`):
+
+- The row says `Config`, but `Config` is built as a struct literal in `tests/robustness.rs`, `tests/session_flow.rs` and
+  `tests/transport.rs`, so a new field would break files outside this change; the request is made with setters before the
+  Connect Initial is queued (the same shape as `set_preconnection`). The setters error once the Connect Initial is queued.
+- Validation is `gcc::monitor_blocks`, which returns `Error::Invalid` and never panics: 1 to 16 monitors, rectangles with
+  `right >= left` and `bottom >= top`, a virtual desktop of 200 to 32,766 on each axis (measured in `i64`), a primary monitor
+  at the origin, one attribute entry per monitor. **Exactly one primary** is this crate's reading of 2.2.1.3.6.1 ("relative to
+  the monitor designated as the primary display monitor"): with none the origin is undefined, and the text never says two are
+  allowed. **No overlap check**: the specification states none. Attribute values outside their ranges are carried, as the
+  specification says a receiver ignores them.
+- Gating: 2.2.1.3.6 and 2.2.1.3.10 say the blocks MUST NOT be sent to a server that does not advertise
+  `EXTENDED_CLIENT_DATA_SUPPORTED`. The flag is read from the RDP Negotiation Response `flags` of the Connection Confirm; with no
+  Negotiation Response (legacy server) it is zero. When it is absent the monitor blocks are left out and the connection goes on
+  as a single-monitor one; `monitor_blocks_sent()` tells the caller. A silent downgrade rather than an error is a decision.
+- The cluster block is one of the basic blocks (3.2.5.3.3 lists 2.2.1.3.2 through 2.2.1.3.5), so it is not gated. The request
+  sets `REDIRECTION_SUPPORTED`, the version mask and `REDIRECTED_SESSIONID_FIELD_VALID` (flags `0x03 | version << 2`, plus
+  `REDIRECTED_SMARTCARD` 0x40 on request). A cluster block already in the caller's request is replaced; the new one is placed
+  after the last core, security, network or cluster block. Monitor blocks go at the end.
+- `desktopWidth` and `desktopHeight` of the Core Data are not derived from the monitors; whether a server validates them
+  against the virtual desktop (3.3.5.3.3) was not read.
+
+Network Characteristics Sync (`Session::set_reconnect_network_characteristics(bandwidth_kbps, rtt_ms)`):
+
+- 3.2.5.14, `requestType` 0x1014: "Clear the stores and the timer; or send the Network Characteristics Sync ... and then skip
+  step 2" (start the timer). With values supplied and `set_autodetect_answers(true)`, the session sends the 14-octet
+  `RDP_NETCHAR_SYNC` (2.2.14.2.3; `responseType` 0x0018, bandwidth then rtt, little-endian) on the message channel under
+  `SEC_AUTODETECT_RSP`, starts no measurement, and ignores the payloads and Stop that would follow (no measurement runs).
+  Other Start kinds (0x0014, 0x0114) are unchanged.
+- Values: the crate keeps nothing between connections and reads no clock. The caller stores `network_characteristics()` from
+  the old connection and passes a bandwidth and a round-trip time; which of `base_rtt` and `average_rtt` is "the previously
+  detected round-trip time" is not stated, so the caller chooses (the test uses `average_rtt`).
+- **Unverified**: the `sequenceNumber`. 2.2.14.2.3 says it SHOULD equal that of the most recent RTT Measure Request or Bandwidth
+  Measure Stop; at a Start neither has arrived in the Start's own exchange, so the Start's sequence number is echoed. The text
+  also says the Sync answers an RTT Measure Request too (2.2.14.2.3 intro), while the RTT branch of 3.2.5.14 says to send an RTT
+  Measure Response; only the Start branch is implemented. No dump exists; the 14 octets in the test are written from the field
+  table.
+- Whether a client is "an auto-reconnect" is the caller's decision (the cookie of 1.3.1.5 and 2.2.4 travels in the Client Info,
+  which the session already carries); the session ties the Sync to the supplied values only.
+
+Tests: `gcc_blocks::session_config_requests_multi_monitor_desktop`, `gcc_blocks::session_refuses_bad_monitor_requests_with_an_error`,
+`session_lifecycle::connect_time_autodetect_is_short_circuited_by_a_sync_on_reconnect`. Mutation checks (each reverted): ignoring
+the `EXTENDED_CLIENT_DATA_SUPPORTED` flag failed the first; not inserting the blocks failed the first; dropping the exactly-one-primary
+rule failed the second; disabling the Sync arm failed the third.
