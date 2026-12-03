@@ -9,8 +9,10 @@
 extern crate alloc;
 
 pub mod caps;
+pub mod gcc;
 pub mod input;
 pub mod mcs;
+pub mod share;
 pub mod x224;
 
 mod error;
