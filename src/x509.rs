@@ -14,8 +14,11 @@
 //!   path (RFC 5280 4.2).
 //! * [`validate_chain`]: signatures along the chain (RSASSA-PKCS1-v1_5 with SHA-1 or SHA-256,
 //!   RFC 8017 8.2.2 and 9.2), validity windows against a caller-supplied `now`, name chaining,
-//!   `basicConstraints` and `keyUsage` of every issuer, and `pathLenConstraint`, against a
-//!   caller-supplied set of trust anchors.
+//!   `basicConstraints` and `keyUsage` of every issuer, `pathLenConstraint`, and the usability
+//!   of the server's own key, against a caller-supplied set of trust anchors.
+//!   [`validate_chain_with`] adds [`ValidationOptions`]: the anchor as RFC 5280 6.1.1 (d) trust
+//!   anchor information, RFC 5280 7.1 name comparison for a bounded subset, a minimum RSA key
+//!   size, and optional leaf `keyUsage` and `extKeyUsage` checks.
 //!
 //! # What this module does not decide
 //!
@@ -31,9 +34,12 @@
 //!
 //! Limits: RSA keys of 512 to 2048 bits only, the range of [`RsaPublicKey`] (a longer issuer key
 //! is reported as [`ChainError::UnsupportedKey`], not as a bad signature), and exponents that
-//! fit 32 bits. Names are compared as DER octets, which is stricter than RFC 5280 7.1 (a
-//! re-encoded but equivalent name does not chain).
+//! fit 32 bits. By default names are compared as DER octets, which is stricter than RFC 5280 7.1
+//! (a re-encoded but equivalent name does not chain); [`NameMatching::Rfc5280`] implements the
+//! ASCII subset of 7.1 (see [`Name::matches`]). A [`Certificate`] larger than
+//! [`MAX_CERTIFICATE_LEN`] is refused.
 
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::{self, Write as _};
@@ -41,6 +47,11 @@ use core::fmt::{self, Write as _};
 use crate::Error;
 use crate::credssp::crypto::sha256;
 use crate::security::{RsaPublicKey, sha1};
+
+/// The largest certificate [`Certificate::parse`] looks at, in octets (1 MiB). Not from a
+/// specification: real certificates are a few kilobytes, and the cap bounds the parser's work (and
+/// the `Vec` of extensions) on a hostile input. A larger one is [`Error::TooLong`].
+pub const MAX_CERTIFICATE_LEN: usize = 1 << 20;
 
 /// `CERT_CHAIN_VERSION_2` (MS-RDPBCGR 2.2.1.4.3.1): `certData` is an X.509 certificate chain.
 pub const CERT_CHAIN_VERSION_X509: u32 = 2;
@@ -191,6 +202,20 @@ impl ServerCertificateChain {
         let slices: Vec<&[u8]> = self.certs.iter().map(Vec::as_slice).collect();
         validate_chain(&slices, anchors, now_unix)
     }
+
+    /// [`validate_chain_with`] on this chain.
+    ///
+    /// # Errors
+    /// See [`ValidationError`].
+    pub fn validate_with(
+        &self,
+        anchors: &[&[u8]],
+        now_unix: i64,
+        options: &ValidationOptions,
+    ) -> Result<ChainReport, ValidationError> {
+        let slices: Vec<&[u8]> = self.certs.iter().map(Vec::as_slice).collect();
+        validate_chain_with(&slices, anchors, now_unix, options)
+    }
 }
 
 fn u32_le(b: &[u8], i: usize) -> Result<u32, Error> {
@@ -211,6 +236,8 @@ const TAG_NULL: u8 = 0x05;
 const TAG_OID: u8 = 0x06;
 const TAG_UTC_TIME: u8 = 0x17;
 const TAG_GENERALIZED_TIME: u8 = 0x18;
+const TAG_PRINTABLE_STRING: u8 = 0x13;
+const TAG_UTF8_STRING: u8 = 0x0c;
 const TAG_SEQUENCE: u8 = 0x30;
 const TAG_SET: u8 = 0x31;
 
@@ -507,6 +534,45 @@ impl<'a> Name<'a> {
         self.der
     }
 
+    /// Whether two names match in the sense of RFC 5280 7.1, for the subset this module
+    /// implements: the same number of RDNs in the same order; in each RDN the same number of
+    /// attributes with, for each attribute of one, an attribute of the other with the same type
+    /// and a matching value. Two values match when they are the same octets, or when both are
+    /// `PrintableString` or `UTF8String` holding only ASCII and are equal after ASCII case folding
+    /// and the space compression of RFC 4518 2.6.1 (leading and trailing spaces dropped, a run of
+    /// spaces equal to a single space, an empty value equal to one of spaces).
+    ///
+    /// **Not implemented**, so such names compare as unequal unless their octets are equal: the
+    /// rest of the RFC 4518 string preparation (Unicode normalisation, the mapping and
+    /// prohibition steps, case folding beyond ASCII), `TeletexString`, `BMPString` and
+    /// `UniversalString` (optional in 7.1), the special handling of `domainComponent` (7.3), and
+    /// matching rules other than `caseIgnoreMatch` (an `IA5String` or a numeric value compares
+    /// exactly). An RDN of more than 32 attributes is compared as octets. This errs on the side
+    /// of refusing a chain, never of accepting a name that differs.
+    #[must_use]
+    pub fn matches(&self, other: &Name<'_>) -> bool {
+        if self.der == other.der {
+            return true;
+        }
+        let (Ok((a, _)), Ok((b, _))) = (read_tlv(self.der), read_tlv(other.der)) else {
+            return false;
+        };
+        let (mut ra, mut rb) = (Reader::new(a.content), Reader::new(b.content));
+        loop {
+            match (ra.is_empty(), rb.is_empty()) {
+                (true, true) => return true,
+                (false, false) => {}
+                _ => return false,
+            }
+            let (Ok(x), Ok(y)) = (ra.read(), rb.read()) else {
+                return false;
+            };
+            if !rdn_matches(x, y) {
+                return false;
+            }
+        }
+    }
+
     /// Whether the name has no attributes.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -551,6 +617,63 @@ impl<'a> Name<'a> {
         }
         out
     }
+}
+
+/// Most attributes of one RDN that [`Name::matches`] compares pairwise.
+const MAX_RDN_ATTRIBUTES: usize = 32;
+
+/// The attribute type (OID contents) and value of each `AttributeTypeAndValue` of an RDN, or
+/// `None` for one that has more than [`MAX_RDN_ATTRIBUTES`] or does not read.
+fn rdn_attributes(set: Tlv<'_>) -> Option<Vec<(&[u8], Tlv<'_>)>> {
+    let mut out = Vec::new();
+    let mut atvs = Reader::new(set.content);
+    while !atvs.is_empty() {
+        if out.len() == MAX_RDN_ATTRIBUTES {
+            return None;
+        }
+        let atv = atvs.read().ok()?;
+        let mut r = Reader::new(atv.content);
+        let ty = r.read().ok()?;
+        let val = r.read().ok()?;
+        out.push((ty.content, val));
+    }
+    Some(out)
+}
+
+fn rdn_matches(a: Tlv<'_>, b: Tlv<'_>) -> bool {
+    if a.raw == b.raw {
+        return true;
+    }
+    let (Some(xa), Some(xb)) = (rdn_attributes(a), rdn_attributes(b)) else {
+        return false;
+    };
+    xa.len() == xb.len()
+        && xa.iter().all(|(ta, va)| {
+            xb.iter()
+                .any(|(tb, vb)| ta == tb && attribute_value_matches(*va, *vb))
+        })
+}
+
+fn ascii_words(s: &[u8]) -> impl Iterator<Item = &[u8]> {
+    s.split(|c| *c == b' ').filter(|w| !w.is_empty())
+}
+
+fn attribute_value_matches(a: Tlv<'_>, b: Tlv<'_>) -> bool {
+    if a.raw == b.raw {
+        return true;
+    }
+    let directory_string = |t: u8| t == TAG_PRINTABLE_STRING || t == TAG_UTF8_STRING;
+    if !(directory_string(a.tag)
+        && directory_string(b.tag)
+        && a.content.is_ascii()
+        && b.content.is_ascii())
+    {
+        return false;
+    }
+    // Space compression and ASCII case folding: compare the words.
+    let words = |s| ascii_words(s).collect::<Vec<_>>();
+    let (wa, wb) = (words(a.content), words(b.content));
+    wa.len() == wb.len() && wa.iter().zip(&wb).all(|(x, y)| x.eq_ignore_ascii_case(y))
 }
 
 /// Labels for the attribute types of RFC 5280 4.1.2.4 that carry a short name (`id-at` is
@@ -827,9 +950,13 @@ impl<'a> Certificate<'a> {
     /// signature is not checked here.
     ///
     /// # Errors
-    /// [`Error::Truncated`] or [`Error::Invalid`]; [`Error::Unsupported`] for a version above 3.
+    /// [`Error::Truncated`] or [`Error::Invalid`]; [`Error::Unsupported`] for a version above 3;
+    /// [`Error::TooLong`] for an input above [`MAX_CERTIFICATE_LEN`].
     #[allow(clippy::too_many_lines)]
     pub fn parse(der: &'a [u8]) -> Result<Self, Error> {
+        if der.len() > MAX_CERTIFICATE_LEN {
+            return Err(Error::TooLong("certificate"));
+        }
         let mut top = Reader::new(der);
         let cert = top.expect(TAG_SEQUENCE, "Certificate")?;
         top.finish()?;
@@ -911,7 +1038,7 @@ impl<'a> Certificate<'a> {
                 return Err(Error::Invalid("empty Extensions"));
             }
             let mut list = Reader::new(exts.content);
-            let mut seen: Vec<&[u8]> = Vec::new();
+            let mut seen: BTreeSet<&[u8]> = BTreeSet::new();
             while !list.is_empty() {
                 let ext = list.expect(TAG_SEQUENCE, "Extension")?;
                 let mut x = Reader::new(ext.content);
@@ -928,10 +1055,9 @@ impl<'a> Certificate<'a> {
                 };
                 let value = x.expect(TAG_OCTET_STRING, "extnValue")?;
                 x.finish()?;
-                if seen.contains(&id.content) {
+                if !seen.insert(id.content) {
                     return Err(Error::Invalid("duplicate extension (RFC 5280 4.2)"));
                 }
-                seen.push(id.content);
                 match id.content {
                     c if c == OID_BASIC_CONSTRAINTS => {
                         basic_constraints = Some(parse_basic_constraints(value.content, critical)?);
@@ -1238,9 +1364,13 @@ pub enum ChainError {
         /// Path index.
         index: usize,
     },
-    /// The issuing certificate's key is not an RSA key of 512 to 2048 bits.
+    /// The key of the certificate at `index` is not a usable RSA key of 512 to 2048 bits (or is
+    /// below [`ValidationOptions::min_rsa_bits`]): an issuing certificate, whose key could not
+    /// verify the next signature, or the last certificate, the server's own, whose key the client
+    /// random is encrypted under (no `rsaEncryption`, parameters other than `NULL` or absent,
+    /// trailing data in the `RSAPublicKey`, a negative or zero modulus or exponent).
     UnsupportedKey {
-        /// Path index of the issuing certificate.
+        /// Path index of the certificate whose key is refused.
         index: usize,
     },
     /// `now` is before `notBefore`.
@@ -1315,6 +1445,114 @@ pub struct ChainReport {
     pub path_len: usize,
 }
 
+/// How [`validate_chain_with`] compares distinguished names (issuer against the previous
+/// subject, a trust anchor's subject against the first certificate's issuer, and the
+/// self-issued test of `pathLenConstraint`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NameMatching {
+    /// Equal DER octets. Stricter than RFC 5280 7.1 and the default: a name that is the same text
+    /// encoded as `PrintableString` in one certificate and `UTF8String` in the other does not chain.
+    #[default]
+    Der,
+    /// [`Name::matches`]: the subset of RFC 5280 7.1 this module implements (ASCII case folding and
+    /// space compression, `PrintableString` equal to `UTF8String`).
+    Rfc5280,
+}
+
+/// Options of [`validate_chain_with`]. [`ValidationOptions::default`] is what [`validate_chain`]
+/// does: the trust anchor is checked like any certificate, names are compared as DER, there is no
+/// key-size policy beyond the 512 to 2048 bit range of [`RsaPublicKey`], and the leaf's key usage
+/// and extended key usage are not examined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ValidationOptions {
+    /// Treat the trust anchor as RFC 5280 6.1.1 (d) *trust anchor information*: only its subject
+    /// name and `subjectPublicKeyInfo` are used. Its validity window, `basicConstraints` (so a v1
+    /// certificate or one without the extension can be a CA), `keyUsage`, `pathLenConstraint` and
+    /// critical extensions are then **not** examined, because 6.1.1 (d) lists none of them as input.
+    /// (OpenSSL accepts a v1 or basicConstraints-less root the same way, but does check a root's
+    /// validity window; a caller who wants that sets the anchor's expiry elsewhere.) The anchor's
+    /// key is still used to verify the next certificate and is subject to `min_rsa_bits`. Default `false`: the anchor must be in its validity window,
+    /// carry no unprocessed critical extension and, when it issues, be a CA.
+    pub anchor_is_trust_information: bool,
+    /// How names are compared. Default [`NameMatching::Der`].
+    pub names: NameMatching,
+    /// The smallest RSA modulus, in bits (the position of its highest set bit), accepted for any
+    /// key that verifies a signature (the anchor's and every issuer's) and for the leaf's key. A
+    /// shorter key is reported as [`ChainError::UnsupportedKey`]. Default 0: only the 512 to 2048
+    /// bit range of [`RsaPublicKey`] applies, which is a limit of the implementation and not a
+    /// statement that a 512-bit modulus is safe (it can be factored by an attacker with modest
+    /// resources, so a caller that trusts a 512-bit anchor is trusting a key anyone can forge
+    /// with). A caller that wants a floor sets it, for example to 1024 or 2048.
+    pub min_rsa_bits: u32,
+    /// Require the leaf's `keyUsage`, when the extension is present, to include `keyEncipherment`
+    /// (RFC 5280 4.2.1.3; the client random is RSA-encrypted under the leaf's key, MS-RDPBCGR
+    /// 5.3.4.1). An absent extension passes. Default `false`.
+    pub require_key_encipherment: bool,
+    /// Require the leaf's `extKeyUsage`, when the extension is present, to include
+    /// `id-kp-serverAuth` (RFC 5280 4.2.1.12). A certificate that names only
+    /// `anyExtendedKeyUsage` is refused, which 4.2.1.12 allows ("MAY reject") and OpenSSL's
+    /// `sslserver` purpose does. An absent extension passes. Default `false`.
+    pub require_server_auth: bool,
+}
+
+impl Default for ValidationOptions {
+    fn default() -> Self {
+        Self {
+            anchor_is_trust_information: false,
+            names: NameMatching::Der,
+            min_rsa_bits: 0,
+            require_key_encipherment: false,
+            require_server_auth: false,
+        }
+    }
+}
+
+/// Why [`validate_chain_with`] refused a chain: the failures of [`validate_chain`], and the two
+/// optional leaf-policy checks of [`ValidationOptions`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValidationError {
+    /// The chain itself did not validate.
+    Chain(ChainError),
+    /// `require_key_encipherment` is set and the leaf's `keyUsage` lacks `keyEncipherment`.
+    KeyUsage {
+        /// Path index of the leaf.
+        index: usize,
+    },
+    /// `require_server_auth` is set and the leaf's `extKeyUsage` does not name `id-kp-serverAuth`.
+    ExtendedKeyUsage {
+        /// Path index of the leaf.
+        index: usize,
+    },
+}
+
+impl From<ChainError> for ValidationError {
+    fn from(e: ChainError) -> Self {
+        Self::Chain(e)
+    }
+}
+
+impl fmt::Display for ValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Chain(e) => e.fmt(f),
+            Self::KeyUsage { index } => {
+                write!(f, "certificate {index}: key usage lacks keyEncipherment")
+            }
+            Self::ExtendedKeyUsage { index } => {
+                write!(
+                    f,
+                    "certificate {index}: extended key usage lacks serverAuth"
+                )
+            }
+        }
+    }
+}
+
+impl core::error::Error for ValidationError {}
+
+/// `id-kp-serverAuth`, 1.3.6.1.5.5.7.3.1 (RFC 4.2.1.12 with `id-pkix` of A.1), OID contents.
+const OID_KP_SERVER_AUTH: [u8; 8] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+
 /// Validates a certificate chain (root first, the server's certificate last: the order of
 /// MS-RDPBCGR 5.3.3.2) against `anchors` at time `now_unix`.
 ///
@@ -1326,10 +1564,18 @@ pub struct ChainReport {
 /// issues another must have `basicConstraints` with `cA` set and, if `keyUsage` is present,
 /// `keyCertSign`; its `pathLenConstraint` bounds the non-self-issued certificates between it and
 /// the last. The trust anchor's own signature is not checked (it is trusted by being in the set)
-/// but its validity window, constraints and critical extensions are.
+/// but its validity window, constraints and critical extensions are (see
+/// [`ValidationOptions::anchor_is_trust_information`] to relax that).
 ///
-/// Anything not listed is out of scope: host name, revocation, policies, name constraints,
-/// the extended key usage. The caller decides what a failure means for the connection.
+/// The server's own `SubjectPublicKeyInfo` is examined too, so a chain that validates always has a
+/// leaf for which [`Certificate::public_key`] (and so
+/// [`ServerCertificateChain::server_public_key`]) succeeds: `rsaEncryption` with `NULL` or absent
+/// parameters, an `RSAPublicKey` with no trailing data, a positive modulus and exponent, 512 to
+/// 2048 bits. A leaf that fails this is [`ChainError::UnsupportedKey`] at the leaf's index.
+///
+/// Anything not listed is out of scope: host name, revocation, policies, name constraints. The
+/// leaf's key usage and extended key usage are examined only when asked, by
+/// [`validate_chain_with`]. The caller decides what a failure means for the connection.
 ///
 /// # Errors
 /// See [`ChainError`]. When several anchors match by name, the error of the first is reported.
@@ -1337,6 +1583,52 @@ pub fn validate_chain(
     chain: &[&[u8]],
     anchors: &[&[u8]],
     now_unix: i64,
+) -> Result<ChainReport, ChainError> {
+    validate_core(chain, anchors, now_unix, ValidationOptions::default())
+}
+
+/// [`validate_chain`] with [`ValidationOptions`]: the trust anchor as trust anchor information,
+/// RFC 5280 7.1 name comparison, a minimum RSA key size, and the optional checks of the leaf's
+/// key usage and extended key usage.
+///
+/// # Errors
+/// [`ValidationError::Chain`] with what [`validate_chain`] would say, or the leaf-policy errors
+/// when the chain is otherwise valid.
+pub fn validate_chain_with(
+    chain: &[&[u8]],
+    anchors: &[&[u8]],
+    now_unix: i64,
+    options: &ValidationOptions,
+) -> Result<ChainReport, ValidationError> {
+    let report = validate_core(chain, anchors, now_unix, *options)?;
+    let index = report.path_len - 1;
+    // The chain parsed in `validate_core`, so the last element parses again.
+    let Some(leaf) = chain.last().and_then(|d| Certificate::parse(d).ok()) else {
+        return Ok(report);
+    };
+    if options.require_key_encipherment
+        && leaf
+            .key_usage
+            .is_some_and(|ku| ku & KU_KEY_ENCIPHERMENT == 0)
+    {
+        return Err(ValidationError::KeyUsage { index });
+    }
+    if options.require_server_auth
+        && leaf
+            .ext_key_usage
+            .as_ref()
+            .is_some_and(|purposes| !purposes.iter().any(|p| *p == OID_KP_SERVER_AUTH))
+    {
+        return Err(ValidationError::ExtendedKeyUsage { index });
+    }
+    Ok(report)
+}
+
+fn validate_core(
+    chain: &[&[u8]],
+    anchors: &[&[u8]],
+    now_unix: i64,
+    options: ValidationOptions,
 ) -> Result<ChainReport, ChainError> {
     if chain.is_empty() {
         return Err(ChainError::EmptyChain);
@@ -1358,7 +1650,7 @@ pub fn validate_chain(
         })?;
         let rest: &[Certificate<'_>] = if anchor_der == &chain[0] {
             &parsed[1..]
-        } else if anchor.subject == parsed[0].issuer {
+        } else if same_name(options.names, &anchor.subject, &parsed[0].issuer) {
             &parsed
         } else {
             continue;
@@ -1366,7 +1658,7 @@ pub fn validate_chain(
         let mut path = Vec::with_capacity(rest.len() + 1);
         path.push(anchor);
         path.extend(rest.iter().cloned());
-        match validate_path(&path, now_unix) {
+        match validate_path(&path, now_unix, options) {
             Ok(()) => {
                 return Ok(ChainReport {
                     anchor: anchor_index,
@@ -1381,25 +1673,56 @@ pub fn validate_chain(
     Err(first_error.unwrap_or(ChainError::UntrustedRoot))
 }
 
-fn validate_path(path: &[Certificate<'_>], now: i64) -> Result<(), ChainError> {
+fn same_name(how: NameMatching, a: &Name<'_>, b: &Name<'_>) -> bool {
+    match how {
+        NameMatching::Der => a.der == b.der,
+        NameMatching::Rfc5280 => a.matches(b),
+    }
+}
+
+/// The length in bits of the modulus (the position of its highest set bit).
+fn modulus_bits(parts: &RsaKeyParts<'_>) -> u32 {
+    let first = parts.modulus_be.first().copied().unwrap_or(0);
+    let octets = u32::try_from(parts.modulus_be.len()).unwrap_or(u32::MAX);
+    octets
+        .saturating_mul(8)
+        .saturating_sub(first.leading_zeros())
+}
+
+fn validate_path(
+    path: &[Certificate<'_>],
+    now: i64,
+    options: ValidationOptions,
+) -> Result<(), ChainError> {
     let n = path.len();
     for (i, cert) in path.iter().enumerate() {
-        if cert.unprocessed_critical {
+        // Trust anchor information carries a name and a key only (RFC 5280 6.1.1 (d)).
+        let info = i == 0 && options.anchor_is_trust_information;
+        if cert.unprocessed_critical && !info {
             return Err(ChainError::UnsupportedCriticalExtension { index: i });
         }
         if i > 0 {
             let issuer = &path[i - 1];
-            if cert.issuer != issuer.subject {
+            if !same_name(options.names, &cert.issuer, &issuer.subject) {
                 return Err(ChainError::IssuerMismatch { index: i });
             }
             if cert.signature_algorithm().is_none() {
                 return Err(ChainError::UnsupportedSignatureAlgorithm { index: i });
             }
-            let key = issuer
-                .public_key()
+            let parts = issuer
+                .rsa_key_parts()
+                .map_err(|_| ChainError::UnsupportedKey { index: i - 1 })?;
+            if modulus_bits(&parts) < options.min_rsa_bits {
+                return Err(ChainError::UnsupportedKey { index: i - 1 });
+            }
+            let key = parts
+                .to_public_key()
                 .map_err(|_| ChainError::UnsupportedKey { index: i - 1 })?;
             cert.verify_signature(&key)
                 .map_err(|_| ChainError::BadSignature { index: i })?;
+        }
+        if info {
+            continue;
         }
         if now < cert.not_before.to_unix() {
             return Err(ChainError::NotYetValid { index: i });
@@ -1417,7 +1740,7 @@ fn validate_path(path: &[Certificate<'_>], now: i64) -> Result<(), ChainError> {
                 // Intermediates after this CA: everything but the last, not self-issued.
                 let following = path[i + 1..n - 1]
                     .iter()
-                    .filter(|c| !c.is_self_issued())
+                    .filter(|c| !same_name(options.names, &c.issuer, &c.subject))
                     .count();
                 if following > limit as usize {
                     return Err(ChainError::PathLenExceeded { index: i });
@@ -1425,5 +1748,16 @@ fn validate_path(path: &[Certificate<'_>], now: i64) -> Result<(), ChainError> {
             }
         }
     }
+    // The server's own key: the one the client random is encrypted under must be usable.
+    let leaf = n - 1;
+    let parts = path[leaf]
+        .rsa_key_parts()
+        .map_err(|_| ChainError::UnsupportedKey { index: leaf })?;
+    if modulus_bits(&parts) < options.min_rsa_bits {
+        return Err(ChainError::UnsupportedKey { index: leaf });
+    }
+    parts
+        .to_public_key()
+        .map_err(|_| ChainError::UnsupportedKey { index: leaf })?;
     Ok(())
 }

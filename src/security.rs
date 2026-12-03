@@ -423,9 +423,14 @@ impl RsaPublicKey {
     ///
     /// # Errors
     /// [`Error::Invalid`] when the modulus is not 64 to 256 octets, is even or is 1, or when
-    /// `exponent` is below 3. The 512 to 2048 bit range and the odd modulus are implementation
-    /// limits (the arithmetic is Montgomery); the specification states neither, and does not
-    /// require the top octet to be non-zero or the length to be a multiple of 4 octets.
+    /// `exponent` is below 3 or even. The 512 to 2048 bit range and the odd modulus are
+    /// implementation limits (the arithmetic is Montgomery); the specification states neither, and
+    /// does not require the top octet to be non-zero or the length to be a multiple of 4 octets.
+    /// An even exponent is refused because RFC 8017 3.1 requires `GCD(e, lambda(n)) = 1` for a valid
+    /// public key and `lambda(n)` of a product of odd primes is even, so a valid `e` is odd (this is
+    /// derived from that sentence, which does not say "odd"). The upper bound `e <= n - 1` of the
+    /// same section cannot fail for a 32-bit exponent and a modulus of 512 bits or more.
+    /// Nothing here makes a key *safe*: a 512-bit modulus is within range and can be factored.
     pub fn new(modulus_le: &[u8], exponent: u32) -> Result<Self, Error> {
         if !(MIN_MODULUS_LEN..=MAX_MODULUS_LEN).contains(&modulus_le.len()) {
             return Err(Error::Invalid("RSA modulus length"));
@@ -433,7 +438,7 @@ impl RsaPublicKey {
         if !modulus_usable(modulus_le) {
             return Err(Error::Invalid("RSA modulus"));
         }
-        if exponent < 3 {
+        if exponent < 3 || exponent % 2 == 0 {
             return Err(Error::Invalid("RSA public exponent"));
         }
         Ok(Self {
@@ -1307,7 +1312,9 @@ struct Stream {
     initial: Vec<u8>,
     current: Vec<u8>,
     rc4: Rc4,
-    /// Packets since the last key update.
+    /// Packets since the last key update. Under FIPS there is no key update (MS-RDPBCGR 5.3.7),
+    /// so it is never reset and never consulted there: it saturates at `u32::MAX` instead of
+    /// overflowing after 2^32 packets (a panic in a debug build).
     used: u32,
     /// Cumulative count of packets, the `EncryptionCount` of the salted MAC under
     /// [`SaltedCountMode::Cumulative`].
@@ -1361,7 +1368,7 @@ impl Stream {
     }
 
     fn advance(&mut self, method: EncryptionMethod, salted: bool) {
-        self.used += 1;
+        self.used = self.used.saturating_add(1);
         self.total = self.total.wrapping_add(1);
         if salted {
             self.salted_total = self.salted_total.wrapping_add(1);
@@ -1769,5 +1776,23 @@ impl SecurityContext {
             return Err(Error::Invalid("MAC signature"));
         }
         Ok((header, plain))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Under FIPS the packet counter that drives key updates is never reset; it must saturate, not
+    /// overflow (a panic in a debug build), after 2^32 packets.
+    #[test]
+    fn fips_packet_counter_saturates() {
+        let mut s = Stream::new(&[7u8; 24]);
+        s.used = u32::MAX - 1;
+        for _ in 0..4 {
+            s.advance(EncryptionMethod::Fips, false);
+        }
+        assert_eq!(s.used, u32::MAX);
+        assert_eq!(s.total, 4);
     }
 }

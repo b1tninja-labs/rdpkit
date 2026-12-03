@@ -218,3 +218,17 @@ Re-read: MS-RDPBCGR 2.2.1.4.3.1, 2.2.1.4.3.1.1, 2.2.1.4.3.1.1.1, 5.3.3.1, 5.3.3.
   `signature_blob_of_64_octets_is_accepted_and_verifies`, `key_blob_bit_length_need_only_be_a_multiple_of_8`,
   `dw_version_t_bit_is_kept`. Assertion changed: `rsa_refuses_bad_moduli_and_operands` used to require that a zero top
   octet is refused; it now requires it to be accepted and a modulus of 1 refused.
+
+## Fifth review, findings I6 and I7 (2026-12-02)
+
+- **Even public exponents (I6), confirmed, fixed.** `RsaPublicKey::new` refuses every even exponent (it already refused
+  below 3). RFC 8017 3.1 (read) requires `GCD(e, lambda(n)) = 1` for a valid key and `lambda(n)` of a product of odd primes is
+  even, so a valid `e` is odd; the RFC does not say "odd", so this is derived from that sentence. The bound `e <= n - 1`
+  cannot fail for a 32-bit exponent and a modulus of 512 bits or more. A 512-bit modulus stays accepted (an implementation
+  range, not a safety statement; the minimum is `x509::ValidationOptions::min_rsa_bits`). Test:
+  `rsa_public_exponents_must_be_odd`. Existing tests: none changed (the existing exponents in `tests/security.rs` and
+  `tests/robustness.rs` are all odd or below 3).
+- **Packet counter (I7), confirmed, fixed.** `Stream::used` is never reset under FIPS (there is no key update, MS-RDPBCGR
+  5.3.7) and was incremented with `+=`, which panics in a debug build after 2^32 packets. It now saturates at `u32::MAX`; it is
+  not consulted under FIPS, so nothing else changes. `total` and `salted_total` already wrapped. The test is a unit test in
+  `src/security.rs` (`fips_packet_counter_saturates`) because `Stream` is private and 2^32 packets cannot be sent.

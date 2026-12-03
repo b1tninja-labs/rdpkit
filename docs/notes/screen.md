@@ -23,7 +23,7 @@ store, a dirty rectangle and a list of what it did not draw. No I/O, no clock.
   one uncompressed rectangle (bottom-up rows) and calls `Screenshot::from_framebuffer`. The result is a `Capture`:
   the screenshot (untrusted, with the caller's provenance) plus `unrendered_orders` and the `unsupported` list, because
   `Pixels` has no field for them. `Capture::is_complete()` is false when anything was counted.
-- **Bounds.** Edge at most 16384 (`MAX_DIMENSION`), canvas at most 256 MiB, EGFX surfaces together 256 MiB and 1024 of
+- **Bounds.** Edge at most 32766 (`MAX_DIMENSION`, MS-RDPEGFX 2.2.2.14; it was 16384 before the fifth review), canvas at most 256 MiB, EGFX surfaces together 256 MiB and 1024 of
   them, EGFX cache 64 MiB, pointer cache 256 entries. None of these numbers is from a specification. Errors are
   `Error`, never panics (truncation sweep and garbage in the tests).
 - **Dirty rectangle.** One bounding box (`Rect`, exclusive right and bottom) of everything drawn since `take_dirty`.
@@ -31,8 +31,8 @@ store, a dirty rectangle and a list of what it did not draw. No I/O, no clock.
   `Pdu::decode_segmented_with` with a screen-owned `Rdp8Decompressor`. The caller still sends the replies
   (capabilities advertise, frame acknowledge, create response).
 - **Surface codec ids** are client-assigned (MS-RDPBCGR 2.2.9.2.1.1, `codecID`), so `set_surface_codec_ids(nscodec,
-  remotefx)` names them; the default is NSCodec = 1 (the value MS-RDPBCGR 2.2.7.2.10.1.1 requires, per `caps.rs`) and no
-  RemoteFX. `default_capabilities` advertises neither, so a default session never receives Surface Commands.
+  remotefx)` names them; the default is NSCodec = 1 (the value MS-RDPBCGR 2.2.7.2.10.1.1 requires, per `caps.rs`) and RemoteFX = 3
+  (since the fifth review; the id `CapabilityProfile::with_bitmap_codecs` advertises). `default_capabilities` advertises neither, so a default session never receives Surface Commands.
 
 ## Rendered
 
@@ -127,3 +127,44 @@ and the pointer mask bit order: not read, marked unverified.
 ## `docs/layout.md` and `lib.rs`
 
 `screen` belongs in the Session driver or a new "Assembly" row; `lib.rs` already lists it under Support.
+
+## Fifth review, findings I1 to I3 and I7 (2026-12-02)
+
+All confirmed by test. None of the numbers below is from a specification.
+
+- **I1, a Bitmap Update's decoded size.** The geometry of every rectangle is validated, and the sum of `width x height` is
+  bounded by `UPDATE_CANVAS_FACTOR` (2) times the canvas, *before the first rectangle is decoded*; beyond it the update is
+  `Error::TooLong` and nothing is drawn. Each rectangle was already limited to the canvas size, which bounds a compressed
+  rectangle that has no `cbUncompressedSize` (its decoded size is `width x height`; the decoder allocates exactly that).
+  The decoded pixels are held until the update is drawn (the all-or-nothing rule), so the retained memory is at most
+  twice the canvas plus one rectangle in flight. Two canvases, not one, because rectangle widths are padded and a full-screen
+  update may legitimately sum to a little over the canvas. Test: `bitmap_update_decoded_size_is_capped_before_decoding` (the
+  review's four full-canvas rectangles on 4096 x 4096 in under 4,000 octets, which used to peak at 288 MiB).
+- **I2, EGFX work.** One graphics pipeline message (`apply_egfx_message`) or one direct `apply_egfx` call has a budget of
+  `EGFX_WORK_FACTOR` (4) times the larger of the canvas and the biggest surface, in pixels touched by solid fills, surface
+  copies (one extraction plus one blit per destination point), cache stores and cache copies, each rectangle costing at least
+  one. A command that would exceed it is refused as a whole with `Error::TooLong` before it changes anything; the copy of a changed
+  region to the output is charged after the fact (the budget may be overdrawn by one surface, and the next command then
+  refuses). Allocation has its own allowance per message (the pixel count of the canvas and surface byte caps together), charged
+  by `CreateSurface` and `ResetGraphics`; creating a surface raises the fill budget to at least four times its size, so a message
+  may create a surface and fill it. A command carries at most `MAX_EGFX_RECTS` (8192) rectangles or destination points. Earlier
+  commands of a refused message stay applied, as for any error. Tests: `egfx_solid_fill_work_is_budgeted`,
+  `egfx_rectangle_count_is_capped_even_when_each_is_cheap`, `egfx_copies_are_budgeted_and_refused_whole`,
+  `egfx_message_budget_spans_its_commands_and_surface_creation_is_budgeted`.
+- **I3, 32-bit arithmetic.** `w x h x 4` goes through a checked helper in `Surface::new`, `blit`, `extract`, the size check, the
+  Create Surface byte cap, the bitmap-update allocation and the pointer conversion; the 64-bit tests cannot overflow, but
+  `desktop_sizes_up_to_the_egfx_maximum_are_accepted_within_the_byte_cap` runs the products at 32766 x 32766 through the
+  checked path. Not run on a 32-bit target.
+- **I7, limits and defaults.** `MAX_DIMENSION` is now 32766, the maximum of MS-RDPEGFX 2.2.2.14 (read); the byte caps still
+  bound the allocation (a 32766 x 32766 canvas is refused, 32766 x 2048 is the tallest canvas of that width that fits 256 MiB).
+  `apply_pointer` checks the dimensions itself: Color and New Pointer at most `update::MAX_POINTER_DIM` (96), Large Pointer at
+  most `update::MAX_LARGE_POINTER_DIM` (384), the values `update.rs` read from MS-RDPBCGR, as `Error::Invalid` before the masks are
+  converted (the review's 65535 x 256 1-bpp pointer would otherwise store 63 MiB). `Screen::new` now expects RemoteFX under codec
+  id 3 (`DEFAULT_RFX_CODEC_ID`, shared with `caps::CODEC_ID_REMOTEFX`, which is the id
+  `CapabilityProfile::with_bitmap_codecs` advertises) and NSCodec under 1 (`DEFAULT_NSCODEC_ID`), so the documented defaults line
+  up; `screen.rs` imports the constants from `caps`, not from `session`. Existing assertion changed:
+  `surface_bits_with_other_codecs_are_counted_not_dropped` called an id of 3 "unknown because RemoteFX was not configured"; it
+  now calls `set_surface_codec_ids(Some(1), None)` first, and `default_codec_ids_agree_with_the_capability_profile` asserts the
+  new default. Tests: `desktop_sizes_up_to_the_egfx_maximum_are_accepted_within_the_byte_cap`,
+  `pointer_dimensions_are_limited_before_conversion`.
+- Mutation done once for each cap (budget comparison, rectangle cap, pointer limit): the test that names it failed; reverted.

@@ -47,7 +47,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::bulk::Rdp8Decompressor;
-use crate::caps::CapabilitySet;
+use crate::caps::{CODEC_ID_NSCODEC, CODEC_ID_REMOTEFX, CapabilitySet};
 use crate::clearcodec::ClearCodec;
 use crate::display::{BitmapRect, Framebuffer, parse_bitmap_update};
 use crate::dvc::DvcPdu;
@@ -56,14 +56,15 @@ use crate::orders::Order;
 use crate::provenance::{Pixels, Provenance, Screenshot};
 use crate::session::Event;
 use crate::update::{
-    ColorPointer, LargePointer, PointerUpdate, SurfaceBits, SurfaceCommand, and_mask_stride,
-    xor_mask_stride,
+    ColorPointer, LargePointer, MAX_LARGE_POINTER_DIM, MAX_POINTER_DIM, PointerUpdate, SurfaceBits,
+    SurfaceCommand, and_mask_stride, xor_mask_stride,
 };
 use crate::{Error, nscodec, rfx};
 
-/// Largest desktop or surface edge accepted, in pixels. Not from the specification: it bounds the
-/// allocation a hostile peer can cause (EGFX allows 32766; the screenshot type is `u16`).
-pub const MAX_DIMENSION: u16 = 16384;
+/// Largest desktop or surface edge accepted, in pixels: the 32766 that MS-RDPEGFX 2.2.2.14 gives as
+/// the maximum width and height of the graphics output buffer. The byte caps below, not this edge,
+/// bound the allocation a hostile peer can cause (a canvas of 32766 x 32766 is refused).
+pub const MAX_DIMENSION: u16 = 32766;
 /// Largest canvas in octets (64 Mi pixels at four octets).
 pub const MAX_CANVAS_BYTES: usize = 256 << 20;
 /// Largest total of all EGFX surfaces in octets.
@@ -74,6 +75,33 @@ pub const MAX_CACHE_BYTES: usize = 64 << 20;
 pub const MAX_SURFACES: usize = 1024;
 /// Pointer cache entries held; an index at or past this is counted and not stored.
 pub const MAX_POINTER_CACHE: u16 = 256;
+/// The `codecID` this screen expects for `NSCodec` Surface Bits by default
+/// ([`crate::caps::CODEC_ID_NSCODEC`], the value MS-RDPBCGR 2.2.7.2.10.1.1 requires).
+pub const DEFAULT_NSCODEC_ID: u8 = CODEC_ID_NSCODEC;
+/// The `codecID` this screen expects for `RemoteFX` Surface Bits by default. It is the id
+/// [`crate::session::CapabilityProfile::with_bitmap_codecs`] advertises
+/// ([`crate::caps::CODEC_ID_REMOTEFX`], 3, this crate's own choice), so a default session and a
+/// default screen agree; a caller that advertised another id calls
+/// [`Screen::set_surface_codec_ids`].
+pub const DEFAULT_RFX_CODEC_ID: u8 = CODEC_ID_REMOTEFX;
+/// A Bitmap Update may decode at most this many canvases' worth of pixels in total (the sum of its
+/// rectangles' `width x height`), counted before any rectangle is decoded. Two, not one, because
+/// rectangle widths are padded and a full-screen update may be sent twice over; the number is not
+/// from a specification. It bounds the pixels held until the update is drawn (it must stay
+/// atomic) to `UPDATE_CANVAS_FACTOR` times the canvas.
+pub const UPDATE_CANVAS_FACTOR: usize = 2;
+/// The work budget of one graphics pipeline message (or of one direct [`Screen::apply_egfx`]
+/// call), as a multiple of the larger of the canvas and the biggest surface, in pixels touched by
+/// solid fills, surface copies and cache copies. Not from a specification.
+pub const EGFX_WORK_FACTOR: u64 = 4;
+/// Most rectangles or destination points one graphics pipeline command may carry. Not from a
+/// specification (the wire counts are 16 bits); a real server sends tens.
+pub const MAX_EGFX_RECTS: usize = 8192;
+
+/// `w x h x 4`, or `None` when it does not fit `usize` (a 32-bit target).
+fn px_bytes(w: usize, h: usize) -> Option<usize> {
+    w.checked_mul(h)?.checked_mul(4)
+}
 
 /// Something this screen did not draw or did not apply, counted by kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -158,6 +186,10 @@ fn to_i64(v: usize) -> i64 {
     i64::try_from(v).unwrap_or(i64::MAX)
 }
 
+fn to_u64(v: usize) -> u64 {
+    u64::try_from(v).unwrap_or(u64::MAX)
+}
+
 fn to_u32(v: i64) -> u32 {
     u32::try_from(v.max(0)).unwrap_or(u32::MAX)
 }
@@ -171,12 +203,21 @@ struct Surface {
 }
 
 impl Surface {
-    fn new(w: usize, h: usize) -> Self {
-        let mut data = vec![0u8; w * h * 4];
+    fn new(w: usize, h: usize) -> Result<Self, Error> {
+        let n = px_bytes(w, h).ok_or(Error::Unsupported("surface size above the byte cap"))?;
+        let mut data = vec![0u8; n];
         for p in data.chunks_exact_mut(4) {
             p[3] = 0xFF;
         }
-        Self { w, h, data }
+        Ok(Self { w, h, data })
+    }
+
+    /// The area in pixels of the part of the rectangle inside the surface, at least 1 (an empty or
+    /// outside rectangle still costs a step).
+    fn clip_area(&self, left: i64, top: i64, w: usize, h: usize) -> u64 {
+        self.clip(left, top, w, h).map_or(1, |(x0, y0, x1, y1)| {
+            u64::try_from((x1 - x0) * (y1 - y0)).unwrap_or(u64::MAX)
+        })
     }
 
     fn bytes(&self) -> usize {
@@ -216,7 +257,7 @@ impl Surface {
         src: &[u8],
         rgba: bool,
     ) -> Option<Rect> {
-        if src.len() < w * h * 4 {
+        if src.len() < px_bytes(w, h)? {
             return None;
         }
         let (x0, y0, x1, y1) = self.clip(left, top, w, h)?;
@@ -264,7 +305,7 @@ impl Surface {
             usize::try_from(x1 - x0).unwrap_or(0),
             usize::try_from(y1 - y0).unwrap_or(0),
         );
-        let mut out = Vec::with_capacity(cw * ch * 4);
+        let mut out = Vec::with_capacity(px_bytes(cw, ch)?);
         for y in y0..y1 {
             let a = self.at(x0, y);
             out.extend_from_slice(&self.data[a..a + cw * 4]);
@@ -358,6 +399,16 @@ pub struct Screen {
     egfx_channel: Option<u32>,
     rdp8: Rdp8Decompressor,
     clear: ClearCodec,
+    work: Work,
+}
+
+/// What one graphics pipeline message may still cost; see [`EGFX_WORK_FACTOR`].
+#[derive(Clone, Copy, Default)]
+struct Work {
+    /// Pixels the fills and copies may still touch.
+    fill: u64,
+    /// Pixels the surface and canvas allocations may still zero.
+    create: u64,
 }
 
 impl fmt::Debug for Screen {
@@ -382,7 +433,7 @@ fn check_size(w: usize, h: usize, cap: usize) -> Result<(), Error> {
     if w > usize::from(MAX_DIMENSION) || h > usize::from(MAX_DIMENSION) {
         return Err(Error::Unsupported("screen size above MAX_DIMENSION"));
     }
-    if w * h * 4 > cap {
+    if px_bytes(w, h).is_none_or(|n| n > cap) {
         return Err(Error::Unsupported("screen size above the byte cap"));
     }
     Ok(())
@@ -392,8 +443,9 @@ impl Screen {
     /// A screen with no canvas yet: the desktop size arrives with the server's capabilities
     /// ([`Event::ServerCapabilities`]) or [`Screen::set_desktop_size`].
     ///
-    /// `NSCodec` is expected under `codecID` 1, the value MS-RDPBCGR requires for it (see
-    /// [`Screen::set_surface_codec_ids`]).
+    /// `NSCodec` is expected under `codecID` 1, the value MS-RDPBCGR requires for it, and `RemoteFX`
+    /// under 3, the id [`crate::session::CapabilityProfile::with_bitmap_codecs`] advertises (see
+    /// [`DEFAULT_NSCODEC_ID`], [`DEFAULT_RFX_CODEC_ID`] and [`Screen::set_surface_codec_ids`]).
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -404,8 +456,8 @@ impl Screen {
             server_depth: None,
             last_depth: None,
             awaiting_reactivation: false,
-            nscodec_id: Some(1),
-            rfx_id: None,
+            nscodec_id: Some(DEFAULT_NSCODEC_ID),
+            rfx_id: Some(DEFAULT_RFX_CODEC_ID),
             counts: BTreeMap::new(),
             pointer_cache: BTreeMap::new(),
             pointer: PointerState::Default,
@@ -416,6 +468,7 @@ impl Screen {
             egfx_channel: None,
             rdp8: Rdp8Decompressor::new(),
             clear: ClearCodec::new(),
+            work: Work::default(),
         }
     }
 
@@ -435,7 +488,7 @@ impl Screen {
     pub fn set_desktop_size(&mut self, width: u16, height: u16) -> Result<(), Error> {
         let (w, h) = (usize::from(width), usize::from(height));
         check_size(w, h, MAX_CANVAS_BYTES)?;
-        self.canvas = Some(Surface::new(w, h));
+        self.canvas = Some(Surface::new(w, h)?);
         self.dirty = Some(Rect {
             left: 0,
             top: 0,
@@ -706,21 +759,29 @@ impl Screen {
         Ok(())
     }
 
-    /// Apply a Bitmap Update body (as [`Event::Bitmap`] carries it). Every rectangle is decoded
-    /// first; nothing is drawn if any fails.
+    /// Apply a Bitmap Update body (as [`Event::Bitmap`] carries it). Every rectangle is checked
+    /// and decoded first; nothing is drawn if any fails.
+    ///
+    /// The decoded pixels are held until the update is drawn, so the geometry of every rectangle
+    /// is validated, and the total of their `width x height` bounded by
+    /// [`UPDATE_CANVAS_FACTOR`] times the canvas, before the first one is decoded. Each rectangle
+    /// is also no larger than the canvas. A compressed rectangle without the compression header
+    /// states no uncompressed size of its own; its decoded size is `width x height` and is bound
+    /// by those two caps (the decoder allocates exactly that).
     ///
     /// # Errors
     ///
     /// [`Error::Invalid`] before the desktop size is known or for a rectangle outside the canvas
-    /// or larger than it; everything [`Framebuffer::apply_rect`] and
-    /// [`crate::display::parse_bitmap_update`] return.
+    /// or larger than it; [`Error::TooLong`] when the rectangles together exceed the budget above;
+    /// everything [`Framebuffer::apply_rect`] and [`crate::display::parse_bitmap_update`] return.
     pub fn apply_bitmap_update(&mut self, buf: &[u8]) -> Result<(), Error> {
         let (cw, ch) = self.size().ok_or(Error::Invalid(
             "bitmap update before the desktop size is known",
         ))?;
         let rects = parse_bitmap_update(buf)?;
-        let mut ready = Vec::with_capacity(rects.len());
-        let mut last_depth = None;
+        let canvas_px = cw.saturating_mul(ch);
+        let budget = canvas_px.saturating_mul(UPDATE_CANVAS_FACTOR);
+        let mut total = 0usize;
         for r in &rects {
             if r.width == 0
                 || r.height == 0
@@ -732,9 +793,18 @@ impl Screen {
             if usize::from(r.dest_right) >= cw || usize::from(r.dest_bottom) >= ch {
                 return Err(Error::Invalid("bitmap outside the desktop"));
             }
-            if usize::from(r.width) * usize::from(r.height) > cw * ch {
+            let area = usize::from(r.width) * usize::from(r.height);
+            if area > canvas_px {
                 return Err(Error::Invalid("bitmap larger than the desktop"));
             }
+            total = total.saturating_add(area);
+            if total > budget {
+                return Err(Error::TooLong("bitmap update decoded size"));
+            }
+        }
+        let mut ready = Vec::with_capacity(rects.len());
+        let mut last_depth = None;
+        for r in &rects {
             let cols = r.width.min(r.dest_right - r.dest_left + 1);
             let rows = r.height.min(r.dest_bottom - r.dest_top + 1);
             let mut tmp = Framebuffer::new(r.width, r.height, r.bits_per_pixel)?;
@@ -749,7 +819,8 @@ impl Screen {
                 flags: r.flags,
                 data: r.data,
             })?;
-            let mut px = Vec::with_capacity(usize::from(cols) * usize::from(rows) * 4);
+            let mut px =
+                Vec::with_capacity(px_bytes(usize::from(cols), usize::from(rows)).unwrap_or(0));
             for y in 0..rows {
                 for x in 0..cols {
                     let v = tmp.pixel(x, y).unwrap_or(0);
@@ -841,9 +912,16 @@ impl Screen {
 
     /// Apply a pointer update.
     ///
+    /// A Color Pointer or New Pointer image may be at most [`MAX_POINTER_DIM`] (96) pixels each
+    /// way and a Large Pointer image [`MAX_LARGE_POINTER_DIM`] (384); the limits are those of
+    /// [`crate::update`], which read them from MS-RDPBCGR. The screen checks them itself, before
+    /// the masks are converted, because a conversion allocates four octets per pixel from masks
+    /// that carry one bit or less (a 65535 x 256 1-bpp pointer would otherwise store 63 MiB).
+    ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] when the mask lengths disagree with the dimensions.
+    /// [`Error::Invalid`] when the mask lengths disagree with the dimensions or a dimension is
+    /// above the limit.
     pub fn apply_pointer(&mut self, p: &PointerUpdate) -> Result<(), Error> {
         match p {
             PointerUpdate::Position(pt) => self.pointer_pos = Some((pt.x, pt.y)),
@@ -864,6 +942,9 @@ impl Screen {
     }
 
     fn store_pointer(&mut self, c: &ColorPointer, xor_bpp: u16) -> Result<(), Error> {
+        if c.width > MAX_POINTER_DIM || c.height > MAX_POINTER_DIM {
+            return Err(Error::Invalid("pointer dimensions above 96"));
+        }
         self.put_pointer(
             c.cache_index,
             c.hot_spot.x,
@@ -876,6 +957,9 @@ impl Screen {
     }
 
     fn store_large(&mut self, l: &LargePointer) -> Result<(), Error> {
+        if l.width > MAX_LARGE_POINTER_DIM || l.height > MAX_LARGE_POINTER_DIM {
+            return Err(Error::Invalid("pointer dimensions above 384"));
+        }
         self.put_pointer(
             l.cache_index,
             l.hot_spot.x,
@@ -932,9 +1016,42 @@ impl Screen {
     /// Decoding errors, then the first command error; earlier commands stay applied.
     pub fn apply_egfx_message(&mut self, data: &[u8]) -> Result<(), Error> {
         let pdus = Pdu::decode_segmented_with(data, &mut self.rdp8)?;
+        self.reset_work();
         for p in &pdus {
-            self.apply_egfx(p)?;
+            self.apply_egfx_pdu(p)?;
         }
+        Ok(())
+    }
+
+    /// Start a work budget: [`EGFX_WORK_FACTOR`] times the larger of the canvas and the biggest
+    /// surface, in pixels, plus an allowance to zero new surfaces and canvases.
+    fn reset_work(&mut self) {
+        let canvas = self.canvas.as_ref().map_or(0, |c| c.w * c.h);
+        let biggest = self.surfaces.values().map(|s| s.w * s.h).max().unwrap_or(0);
+        self.work = Work {
+            fill: EGFX_WORK_FACTOR.saturating_mul(to_u64(canvas.max(biggest))),
+            create: to_u64((MAX_CANVAS_BYTES + MAX_SURFACE_BYTES) / 4),
+        };
+    }
+
+    /// Spend `cost` pixels of the fill budget, or refuse before anything changed.
+    fn charge(&mut self, cost: u64) -> Result<(), Error> {
+        if cost > self.work.fill {
+            return Err(Error::TooLong("graphics pipeline work budget"));
+        }
+        self.work.fill -= cost;
+        Ok(())
+    }
+
+    /// Spend `pixels` of the allocation allowance, and make the fill budget at least
+    /// [`EGFX_WORK_FACTOR`] times them (a message that makes a surface may fill it).
+    fn charge_create(&mut self, pixels: usize) -> Result<(), Error> {
+        let px = to_u64(pixels);
+        if px > self.work.create {
+            return Err(Error::TooLong("graphics pipeline allocation budget"));
+        }
+        self.work.create -= px;
+        self.work.fill = self.work.fill.max(EGFX_WORK_FACTOR.saturating_mul(px));
         Ok(())
     }
 
@@ -966,6 +1083,9 @@ impl Screen {
         let Some((x0, y0, w, h, px)) = s.extract(l, t, rr, b) else {
             return;
         };
+        // The copy is charged after it was made, so the state stays consistent: the budget may be
+        // overdrawn by one surface and the next command then refuses.
+        self.work.fill = self.work.fill.saturating_sub(to_u64(w * h));
         let d = self
             .canvas
             .as_mut()
@@ -984,15 +1104,32 @@ impl Screen {
     /// # Errors
     ///
     /// [`Error::Unsupported`] for a surface or reset above the size bounds, [`Error::Invalid`]
-    /// for an inconsistent rectangle or a payload that does not decode.
-    #[allow(clippy::too_many_lines)]
+    /// for an inconsistent rectangle or a payload that does not decode, [`Error::TooLong`] for a
+    /// command with more than [`MAX_EGFX_RECTS`] rectangles or points, or when the work budget is
+    /// spent.
+    ///
+    /// Work budget: one call to this method, or one reassembled message
+    /// ([`Screen::apply_egfx_message`]), may fill and copy at most [`EGFX_WORK_FACTOR`] times the
+    /// larger of the canvas and the largest surface, in pixels (every rectangle costs at least
+    /// one), and zero new surfaces and canvases up to the byte caps' worth of pixels. A solid
+    /// fill, surface copy or cache copy that would exceed it is refused as a whole and changes
+    /// nothing; the copy of a changed region to the output is charged after the fact. Without the
+    /// budget 20 rectangles of 8192 x 8192 (160 octets) cost about 1.3 billion pixel writes.
     pub fn apply_egfx(&mut self, pdu: &Pdu) -> Result<(), Error> {
+        self.reset_work();
+        self.apply_egfx_pdu(pdu)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn apply_egfx_pdu(&mut self, pdu: &Pdu) -> Result<(), Error> {
         match pdu {
             Pdu::ResetGraphics { width, height, .. } => {
                 let (w, h) = (
                     u16::try_from(*width).map_err(|_| Error::Invalid("reset width"))?,
                     u16::try_from(*height).map_err(|_| Error::Invalid("reset height"))?,
                 );
+                check_size(usize::from(w), usize::from(h), MAX_CANVAS_BYTES)?;
+                self.charge_create(usize::from(w) * usize::from(h))?;
                 self.set_desktop_size(w, h)?;
                 // The output mappings stay; the surfaces' content is copied again as they change.
             }
@@ -1008,10 +1145,13 @@ impl Screen {
                 if !self.surfaces.contains_key(surface_id) && self.surfaces.len() >= MAX_SURFACES {
                     return Err(Error::Unsupported("too many surfaces"));
                 }
-                if self.surfaces_bytes() - old + w * h * 4 > MAX_SURFACE_BYTES {
+                if self.surfaces_bytes() - old + px_bytes(w, h).unwrap_or(usize::MAX)
+                    > MAX_SURFACE_BYTES
+                {
                     return Err(Error::Unsupported("surfaces above the byte cap"));
                 }
-                self.surfaces.insert(*surface_id, Surface::new(w, h));
+                self.charge_create(w * h)?;
+                self.surfaces.insert(*surface_id, Surface::new(w, h)?);
             }
             Pdu::DeleteSurface { surface_id } => {
                 self.surfaces.remove(surface_id);
@@ -1032,6 +1172,11 @@ impl Screen {
                     right: u32::try_from(s.w).unwrap_or(u32::MAX),
                     bottom: u32::try_from(s.h).unwrap_or(u32::MAX),
                 };
+                // Refuse before mapping when the copy could not be afforded; the copy itself
+                // charges the area again.
+                let area = to_u64(s.w * s.h);
+                self.charge(area)?;
+                self.work.fill += area;
                 self.mapped.insert(
                     *surface_id,
                     (i64::from(*output_origin_x), i64::from(*output_origin_y)),
@@ -1048,14 +1193,30 @@ impl Screen {
                 fill_pixel,
                 rects,
             } => {
-                let Some(s) = self.surfaces.get_mut(surface_id) else {
+                if rects.len() > MAX_EGFX_RECTS {
+                    return Err(Error::TooLong("solid fill rectangle count"));
+                }
+                let Some(s) = self.surfaces.get(surface_id) else {
                     self.unknown();
+                    return Ok(());
+                };
+                let size = |r: &egfx::Rect16| {
+                    (
+                        usize::from(r.right.saturating_sub(r.left)),
+                        usize::from(r.bottom.saturating_sub(r.top)),
+                    )
+                };
+                let cost = rects.iter().fold(0u64, |c, r| {
+                    let (w, h) = size(r);
+                    c.saturating_add(s.clip_area(i64::from(r.left), i64::from(r.top), w, h))
+                });
+                self.charge(cost)?;
+                let Some(s) = self.surfaces.get_mut(surface_id) else {
                     return Ok(());
                 };
                 let mut dirty = None;
                 for r in rects {
-                    let w = usize::from(r.right.saturating_sub(r.left));
-                    let h = usize::from(r.bottom.saturating_sub(r.top));
+                    let (w, h) = size(r);
                     dirty = merge(
                         dirty,
                         s.fill(
@@ -1084,8 +1245,16 @@ impl Screen {
                 else {
                     return Ok(());
                 };
-                let Some(dst) = self.surfaces.get_mut(surface_id_dest) else {
+                if dest_pts.len() > MAX_EGFX_RECTS {
+                    return Err(Error::TooLong("surface copy destination count"));
+                }
+                if !self.surfaces.contains_key(surface_id_dest) {
                     self.unknown();
+                    return Ok(());
+                }
+                // The extraction above and one blit per destination point.
+                self.charge(to_u64(w * h).saturating_mul(to_u64(dest_pts.len()) + 1))?;
+                let Some(dst) = self.surfaces.get_mut(surface_id_dest) else {
                     return Ok(());
                 };
                 let mut dirty = None;
@@ -1119,6 +1288,7 @@ impl Screen {
                 else {
                     return Ok(());
                 };
+                self.charge(to_u64(w * h))?;
                 let old = self.cache.get(cache_slot).map_or(0, Surface::bytes);
                 if self.cache_bytes() - old + px.len() > MAX_CACHE_BYTES {
                     return Err(Error::Unsupported("bitmap cache above the byte cap"));
@@ -1130,12 +1300,25 @@ impl Screen {
                 surface_id,
                 dest_pts,
             } => {
-                let Some(e) = self.cache.get(cache_slot) else {
+                let Some((ew, eh)) = self.cache.get(cache_slot).map(|e| (e.w, e.h)) else {
                     self.unknown();
                     return Ok(());
                 };
-                let Some(dst) = self.surfaces.get_mut(surface_id) else {
+                if dest_pts.len() > MAX_EGFX_RECTS {
+                    return Err(Error::TooLong("cache copy destination count"));
+                }
+                let Some(dst) = self.surfaces.get(surface_id) else {
                     self.unknown();
+                    return Ok(());
+                };
+                let cost = dest_pts.iter().fold(0u64, |c, p| {
+                    c.saturating_add(dst.clip_area(i64::from(p.x), i64::from(p.y), ew, eh))
+                });
+                self.charge(cost)?;
+                let (Some(dst), Some(e)) = (
+                    self.surfaces.get_mut(surface_id),
+                    self.cache.get(cache_slot),
+                ) else {
                     return Ok(());
                 };
                 let mut dirty = None;
@@ -1321,15 +1504,15 @@ fn pointer_to_rgba(
     let (wu, hu) = (usize::from(w), usize::from(h));
     let xs = xor_mask_stride(w, xor_bpp);
     let ans = and_mask_stride(w);
-    if xor.len() != xs * hu {
+    if xs.checked_mul(hu) != Some(xor.len()) {
         return Err(Error::Invalid("pointer XOR mask length"));
     }
-    if and.len() != ans * hu {
+    if ans.checked_mul(hu) != Some(and.len()) {
         return Err(Error::Invalid("pointer AND mask length"));
     }
     let bit = |row: &[u8], x: usize| (row[x / 8] >> (7 - x % 8)) & 1;
     let has_alpha = xor_bpp == 32 && (0..hu).any(|y| (0..wu).any(|x| xor[y * xs + x * 4 + 3] != 0));
-    let mut out = vec![0u8; wu * hu * 4];
+    let mut out = vec![0u8; px_bytes(wu, hu).ok_or(Error::TooLong("pointer size"))?];
     let mut invert = false;
     for y in 0..hu {
         // Masks are bottom-up.

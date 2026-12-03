@@ -19,11 +19,14 @@ use rdpkit::egfx::{
 };
 use rdpkit::orders::OrderDecoder;
 use rdpkit::provenance::Provenance;
-use rdpkit::screen::{MAX_DIMENSION, PointerState, Rect, Screen, Unsupported, bgra_to_rgba8888};
+use rdpkit::screen::{
+    DEFAULT_NSCODEC_ID, DEFAULT_RFX_CODEC_ID, EGFX_WORK_FACTOR, MAX_DIMENSION, MAX_EGFX_RECTS,
+    PointerState, Rect, Screen, Unsupported, bgra_to_rgba8888,
+};
 use rdpkit::session::Event;
 use rdpkit::update::{
-    ColorPointer, ExBitmapData, FrameAction, NewPointer, Point, PointerUpdate, SurfaceBits,
-    SurfaceCommand,
+    ColorPointer, ExBitmapData, FrameAction, LargePointer, NewPointer, Point, PointerUpdate,
+    SurfaceBits, SurfaceCommand,
 };
 
 /// MS-RDPNSC section 4, "COMPRESSED BITMAP DATA (158 bytes)", 16 octets per line.
@@ -490,6 +493,8 @@ fn nscodec_surface_bits_land_at_the_destination() {
 #[test]
 fn surface_bits_with_other_codecs_are_counted_not_dropped() {
     let mut s = screen(8, 8);
+    // The default ids are NSCodec 1 and RemoteFX 3; a caller that did not advertise RemoteFX says so.
+    s.set_surface_codec_ids(Some(1), None);
     s.apply_surface_commands(&[
         set_bits(0, 0, ex(0, 2, 2, vec![0; 16])),
         set_bits(0, 0, ex(9, 2, 2, vec![0; 16])),
@@ -937,5 +942,306 @@ fn egfx_allocation_is_bounded() {
             monitors: vec![]
         })
         .is_err()
+    );
+}
+
+// ---- fifth review (I1 to I3, I7) ------------------------------------------------------------
+
+/// An 8 bpp interleaved RLE stream with no compression header that decodes to `pixels` zero
+/// pixels: one `MEGA_MEGA_BG_RUN` order (three octets) per 65535 pixels.
+fn bg_runs(pixels: usize) -> Vec<u8> {
+    let mut v = Vec::new();
+    let mut left = pixels;
+    while left > 0 {
+        let n = left.min(65535);
+        v.push(0xF0);
+        v.extend((n as u16).to_le_bytes());
+        left -= n;
+    }
+    v
+}
+
+fn amplifier(edge: u16, copies: usize) -> Vec<u8> {
+    let flags = BITMAP_COMPRESSION | NO_BITMAP_COMPRESSION_HDR;
+    let rect = (
+        0,
+        0,
+        edge,
+        edge,
+        8,
+        flags,
+        bg_runs(usize::from(edge) * usize::from(edge)),
+    );
+    update(&vec![rect; copies])
+}
+
+#[test]
+fn bitmap_update_decoded_size_is_capped_before_decoding() {
+    // The review's amplification: four full-canvas rectangles of a 4096 x 4096 desktop, each a
+    // few hundred octets of runs that decode to 16 Mi pixels, peaked at 288 MiB. The budget is
+    // refused before the first rectangle is decoded, so this is also fast.
+    let mut s = screen(4096, 4096);
+    let big = amplifier(4096, 4);
+    assert!(big.len() < 4000, "{} octets", big.len());
+    assert!(matches!(
+        s.apply_bitmap_update(&big),
+        Err(Error::TooLong(_))
+    ));
+    assert_eq!(px(&s, 0, 0), [0, 0, 0, 255]);
+    assert!(s.last_bitmap_depth().is_none());
+    // A thousand copies of a small rectangle is the same refusal.
+    let mut s = screen(256, 256);
+    assert!(matches!(
+        s.apply_bitmap_update(&amplifier(256, 1000)),
+        Err(Error::TooLong(_))
+    ));
+    // Two canvases' worth is accepted (the cap is a multiple of the canvas, not tighter than a
+    // full-screen update sent twice), a third is not.
+    s.apply_bitmap_update(&amplifier(256, 2)).unwrap();
+    assert!(matches!(
+        s.apply_bitmap_update(&amplifier(256, 3)),
+        Err(Error::TooLong(_))
+    ));
+    // One full-canvas rectangle at 4096 x 4096 stays valid.
+    let mut s = screen(4096, 4096);
+    s.apply_bitmap_update(&amplifier(4096, 1)).unwrap();
+}
+
+fn create(id: u16, w: u16, h: u16) -> egfx::Pdu {
+    egfx::Pdu::CreateSurface {
+        surface_id: id,
+        width: w,
+        height: h,
+        pixel_format: PixelFormat::Xrgb8888,
+    }
+}
+
+fn map_to_origin(id: u16) -> egfx::Pdu {
+    egfx::Pdu::MapSurfaceToOutput {
+        surface_id: id,
+        output_origin_x: 0,
+        output_origin_y: 0,
+    }
+}
+
+#[test]
+fn egfx_solid_fill_work_is_budgeted() {
+    // The review's case: 20 rectangles of the whole surface, 160 octets, 269 ms in release at
+    // 8192 x 8192. Here 4096 x 4096; the budget is four surfaces per call.
+    let mut s = screen(64, 64);
+    s.apply_egfx(&create(1, 4096, 4096)).unwrap();
+    let full = r16(0, 0, 4096, 4096);
+    let twenty = fill(1, 9, 9, 9, vec![full; 20]);
+    assert!(matches!(s.apply_egfx(&twenty), Err(Error::TooLong(_))));
+    // Refused as a whole: nothing was filled (map the surface to look at it).
+    s.apply_egfx(&map_to_origin(1)).unwrap();
+    assert_eq!(px(&s, 0, 0), [0, 0, 0, 255]);
+    // Three whole-surface rectangles are within the budget (the map above charged the copy to the
+    // output, and so does each fill), a fifth is not; the budget is per call, so the next call
+    // may fill again.
+    assert_eq!(EGFX_WORK_FACTOR, 4);
+    s.apply_egfx(&fill(1, 9, 9, 9, vec![full; 1])).unwrap();
+    assert!(matches!(
+        s.apply_egfx(&fill(1, 1, 1, 1, vec![full; 5])),
+        Err(Error::TooLong(_))
+    ));
+    assert_eq!(px(&s, 0, 0), [9, 9, 9, 255]);
+    s.apply_egfx(&fill(1, 2, 2, 2, vec![full])).unwrap();
+    assert_eq!(px(&s, 0, 0), [2, 2, 2, 255]);
+}
+
+#[test]
+fn egfx_rectangle_count_is_capped_even_when_each_is_cheap() {
+    let mut s = screen(64, 64);
+    s.apply_egfx(&create(1, 64, 64)).unwrap();
+    let tiny = r16(0, 0, 1, 1);
+    s.apply_egfx(&fill(1, 1, 2, 3, vec![tiny; MAX_EGFX_RECTS]))
+        .unwrap();
+    assert!(matches!(
+        s.apply_egfx(&fill(1, 1, 2, 3, vec![tiny; MAX_EGFX_RECTS + 1])),
+        Err(Error::TooLong(_))
+    ));
+    let s2s = |n| egfx::Pdu::SurfaceToSurface {
+        surface_id_src: 1,
+        surface_id_dest: 1,
+        rect_src: tiny,
+        dest_pts: vec![Point16 { x: 0, y: 0 }; n],
+    };
+    s.apply_egfx(&s2s(MAX_EGFX_RECTS)).unwrap();
+    assert!(matches!(
+        s.apply_egfx(&s2s(MAX_EGFX_RECTS + 1)),
+        Err(Error::TooLong(_))
+    ));
+}
+
+#[test]
+fn egfx_copies_are_budgeted_and_refused_whole() {
+    let mut s = screen(64, 64);
+    s.apply_egfx(&create(1, 2048, 2048)).unwrap();
+    s.apply_egfx(&create(2, 2048, 2048)).unwrap();
+    s.apply_egfx(&map_to_origin(2)).unwrap();
+    let whole = r16(0, 0, 2048, 2048);
+    s.apply_egfx(&fill(1, 7, 7, 7, vec![whole])).unwrap();
+    // Surface to surface: one extraction plus one blit per point: five points cost six surfaces
+    // against a budget of four (plus one for the copy to the output, which is charged after).
+    let s2s = |n| egfx::Pdu::SurfaceToSurface {
+        surface_id_src: 1,
+        surface_id_dest: 2,
+        rect_src: whole,
+        dest_pts: vec![Point16 { x: 0, y: 0 }; n],
+    };
+    assert!(matches!(s.apply_egfx(&s2s(5)), Err(Error::TooLong(_))));
+    assert_eq!(px(&s, 0, 0), [0, 0, 0, 255]);
+    s.apply_egfx(&s2s(2)).unwrap();
+    assert_eq!(px(&s, 0, 0), [7, 7, 7, 255]);
+    // Cache to surface, ten points of the whole surface.
+    s.apply_egfx(&egfx::Pdu::SurfaceToCache {
+        surface_id: 1,
+        cache_key: 1,
+        cache_slot: 0,
+        rect_src: whole,
+    })
+    .unwrap();
+    s.apply_egfx(&fill(2, 0, 0, 0, vec![whole])).unwrap();
+    assert_eq!(px(&s, 0, 0), [0, 0, 0, 255]);
+    let c2s = |n| egfx::Pdu::CacheToSurface {
+        cache_slot: 0,
+        surface_id: 2,
+        dest_pts: vec![Point16 { x: 0, y: 0 }; n],
+    };
+    assert!(matches!(s.apply_egfx(&c2s(10)), Err(Error::TooLong(_))));
+    assert_eq!(px(&s, 0, 0), [0, 0, 0, 255]);
+    s.apply_egfx(&c2s(1)).unwrap();
+    assert_eq!(px(&s, 0, 0), [7, 7, 7, 255]);
+}
+
+#[test]
+fn egfx_message_budget_spans_its_commands_and_surface_creation_is_budgeted() {
+    let mut s = screen(64, 64);
+    s.apply_egfx(&create(1, 1024, 1024)).unwrap();
+    let full = r16(0, 0, 1024, 1024);
+    // One message of eight whole-surface fills: four fit, a later one is refused, the earlier
+    // ones stay applied (as for any command list).
+    let mut msg = vec![fill(1, 5, 5, 5, vec![full]); 4];
+    msg.push(fill(1, 6, 6, 6, vec![full; 3]));
+    msg.push(fill(1, 8, 8, 8, vec![full; 3]));
+    assert!(matches!(
+        s.apply_egfx_message(&egfx_msg(&msg)),
+        Err(Error::TooLong(_))
+    ));
+    s.apply_egfx(&map_to_origin(1)).unwrap();
+    assert_eq!(px(&s, 0, 0), [5, 5, 5, 255]);
+    // A message that makes surfaces: 8192 x 4096 is a quarter of the allowance of 512 MiB of
+    // pixels, so the fifth creation in one message is refused.
+    let mut pdus = Vec::new();
+    for _ in 0..5 {
+        pdus.push(create(2, 8192, 4096));
+        pdus.push(egfx::Pdu::DeleteSurface { surface_id: 2 });
+    }
+    assert!(matches!(
+        s.apply_egfx_message(&egfx_msg(&pdus)),
+        Err(Error::TooLong(_))
+    ));
+    // A creation followed by a fill of it in one message is fine.
+    s.apply_egfx_message(&egfx_msg(&[
+        create(3, 512, 512),
+        fill(3, 1, 1, 1, vec![r16(0, 0, 512, 512)]),
+    ]))
+    .unwrap();
+}
+
+#[test]
+fn desktop_sizes_up_to_the_egfx_maximum_are_accepted_within_the_byte_cap() {
+    assert_eq!(MAX_DIMENSION, 32766);
+    // MS-RDPEGFX 2.2.2.14: width and height up to 32766 each, here through a Demand Active.
+    let mut s = Screen::new();
+    s.on_event(&caps_event(32766, 64, 32)).unwrap();
+    assert_eq!(s.size(), Some((32766, 64)));
+    // The byte cap still binds, and the products do not wrap.
+    assert!(matches!(
+        s.on_event(&caps_event(32766, 32766, 32)),
+        Err(Error::Unsupported(_))
+    ));
+    assert!(matches!(
+        s.apply_egfx(&create(1, 32766, 32766)),
+        Err(Error::Unsupported(_))
+    ));
+    assert!(s.apply_egfx(&create(1, 32767, 1)).is_err());
+}
+
+#[test]
+fn pointer_dimensions_are_limited_before_conversion() {
+    let mut s = screen(4, 4);
+    // The review's case: 65535 x 256 at 1 bpp needs 2 MiB of mask and would store 63 MiB.
+    let large = |w: u16, h: u16, bpp: u16| {
+        let xs = (usize::from(w) * usize::from(bpp)).div_ceil(16) * 2;
+        let ans = usize::from(w).div_ceil(16) * 2;
+        PointerUpdate::Large(LargePointer {
+            xor_bpp: bpp,
+            cache_index: 0,
+            hot_spot: Point { x: 0, y: 0 },
+            width: w,
+            height: h,
+            xor_mask: vec![0; xs * usize::from(h)],
+            and_mask: vec![0; ans * usize::from(h)],
+        })
+    };
+    assert!(matches!(
+        s.apply_pointer(&large(65535, 256, 1)),
+        Err(Error::Invalid(_))
+    ));
+    assert!(s.cached_pointer(0).is_none());
+    assert!(s.apply_pointer(&large(385, 1, 1)).is_err());
+    assert!(s.apply_pointer(&large(1, 385, 1)).is_err());
+    s.apply_pointer(&large(384, 384, 1)).unwrap();
+    assert_eq!(s.cached_pointer(0).unwrap().rgba.len(), 384 * 384 * 4);
+    // Color and New pointers stop at 96.
+    let colour = |w: u16, h: u16| {
+        let xs = (usize::from(w) * 3).div_ceil(2) * 2;
+        let ans = usize::from(w).div_ceil(16) * 2;
+        ColorPointer {
+            cache_index: 1,
+            hot_spot: Point { x: 0, y: 0 },
+            width: w,
+            height: h,
+            xor_mask: vec![0; xs * usize::from(h)],
+            and_mask: vec![0; ans * usize::from(h)],
+        }
+    };
+    s.apply_pointer(&PointerUpdate::Color(colour(96, 96)))
+        .unwrap();
+    assert!(
+        s.apply_pointer(&PointerUpdate::Color(colour(97, 1)))
+            .is_err()
+    );
+    assert!(
+        s.apply_pointer(&PointerUpdate::New(NewPointer {
+            xor_bpp: 24,
+            pointer: colour(1, 97)
+        }))
+        .is_err()
+    );
+}
+
+#[test]
+fn default_codec_ids_agree_with_the_capability_profile() {
+    assert_eq!(DEFAULT_NSCODEC_ID, rdpkit::caps::CODEC_ID_NSCODEC);
+    assert_eq!(DEFAULT_RFX_CODEC_ID, rdpkit::caps::CODEC_ID_REMOTEFX);
+    // `CapabilityProfile::with_bitmap_codecs` advertises RemoteFX as CODEC_ID_REMOTEFX (3); a
+    // default screen therefore treats id 3 as RemoteFX (a payload that is not a RemoteFX
+    // message is an error, not an "unknown codec" count) and id 1 as NSCodec.
+    let mut s = screen(8, 8);
+    assert!(
+        s.apply_surface_commands(&[set_bits(0, 0, ex(3, 2, 2, vec![0; 16]))])
+            .is_err()
+    );
+    assert_eq!(s.unsupported().len(), 0);
+    // A caller can still say it did not advertise RemoteFX.
+    s.set_surface_codec_ids(Some(1), None);
+    s.apply_surface_commands(&[set_bits(0, 0, ex(3, 2, 2, vec![0; 16]))])
+        .unwrap();
+    assert_eq!(
+        s.unsupported(),
+        vec![(Unsupported::SurfaceBitsUnknownCodec, 1)]
     );
 }

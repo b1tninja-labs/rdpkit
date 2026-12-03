@@ -18,7 +18,9 @@
 use rdpkit::Error;
 use rdpkit::x509::{
     BasicConstraints, Certificate, ChainError, ChainReport, KU_DIGITAL_SIGNATURE, KU_KEY_CERT_SIGN,
-    KU_KEY_ENCIPHERMENT, ServerCertificateChain, SignatureAlgorithm, Time, validate_chain,
+    KU_KEY_ENCIPHERMENT, MAX_CERTIFICATE_LEN, NameMatching, ServerCertificateChain,
+    SignatureAlgorithm, Time, ValidationError, ValidationOptions, validate_chain,
+    validate_chain_with,
 };
 
 fn hex(s: &str) -> Vec<u8> {
@@ -299,6 +301,7 @@ const T_2026_03_01: i64 = 1_772_323_200;
 const T_2027_01_01: i64 = 1_798_761_600;
 const T_2027_07_01: i64 = 1_814_400_000;
 const T_2032_01_01: i64 = 1_956_528_000;
+const T_2031_01_01: i64 = 1_924_992_000;
 
 fn run(chain: &[&str], anchors: &[&str], now: i64) -> Result<ChainReport, ChainError> {
     let chain: Vec<Vec<u8>> = chain.iter().map(|h| hex(h)).collect();
@@ -798,4 +801,693 @@ fn error_text_does_not_carry_certificate_content() {
         ChainError::UntrustedRoot.to_string(),
         "no trust anchor for the chain"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fifth review (I4, I5, I6, I7): options, the leaf key, name matching, parse limits
+// ---------------------------------------------------------------------------------------------
+//
+// REAL, hand-built: the certificates below were assembled octet by octet by a Python script (a
+// small DER writer; v1 certificates, string types and exotic public keys are not something
+// `cryptography` will emit) and signed with RSA-1024 keys from `cryptography` (PKCS#1 v1.5,
+// SHA-256). Only public certificates are embedded; the keys were discarded.
+//
+//   ROOT_V1, LEAF_UNDER_V1       a version 1 self-signed root (no extensions), valid 2020-01-01 to
+//                                2026-06-01, and a leaf it signed (2026-01-01 to 2030-01-01)
+//   ROOT_BARE, LEAF_UNDER_BARE_ROOT a version 3 root without basicConstraints (keyUsage keyCertSign),
+//                                valid 2026-01-01 to 2036-01-01, and a leaf
+//   ROOT_C                       a normal root whose subject CN is a PrintableString, "Mixed Root"
+//   LEAF_ISSUER_UTF8             issuer CN "Mixed Root" as a UTF8String
+//   LEAF_ISSUER_FOLDED           issuer CN "  MIXED   root " as a PrintableString
+//   LEAF_ISSUER_DIFFERENT        issuer CN "Mixed Rooz"
+//   LEAF_ISSUER_SAME             issuer byte-identical to the root's subject
+//   LEAF_NO_ENCIPHERMENT, LEAF_CLIENT_AUTH_ONLY, LEAF_NO_KU_NO_EKU, LEAF_ANY_EKU
+//                                key usage and extended key usage variants
+//   LEAF_EC_KEY, LEAF_RSA_TRAILING, LEAF_RSA_NEGATIVE, LEAF_RSA_PARAMS
+//                                unusable leaf keys: an EC key, a trailing octet after the
+//                                RSAPublicKey, a modulus whose INTEGER has its top bit set
+//                                (negative), rsaEncryption with an OCTET STRING as parameters
+//
+// The expected outcomes are cross-checked against OpenSSL where a test says so.
+
+const ROOT_V1: &str = concat!(
+    "308201c53082012e020101300d06092a864886f70d01010b0500302b31173015060355040a130e7264706b69742072657669",
+    "6577353110300e06035504031307563120526f6f74301e170d3230303130313030303030305a170d32363036303130303030",
+    "30305a302b31173015060355040a130e7264706b697420726576696577353110300e06035504031307563120526f6f743081",
+    "9f300d06092a864886f70d010101050003818d0030818902818100af2476acc5183aa5f1393e551dcec21904b3d880f7672c",
+    "c6f11b4aef53ac6f6b4361b7f18f1807fb986d267c349b15e541a71a17f8ff993f7e116df04070c834842ad64e96693cfe5f",
+    "817415050313454ca72419f20ad0df73700915aa553f34858dab3f09e63b7a57e9a6ae177ab4377b8bc17992af443616d944",
+    "8ca4da17f70203010001300d06092a864886f70d01010b05000381810020bd154e2340734b34dda265f9b83cb4698db457f9",
+    "e97aa9414f5e6699101d8be7ff3677c86395dab719935431fb858322c7ac2400fe99608d7262649b0bbdb72ab91f4f737100",
+    "b35ea6c28a93ff9e188b64af7db687e3e1ae5367b21f7f37b6125972b0ee65fc6e9128e03ba6df152e0da23426790da6cbae",
+    "e61979d405ecee"
+);
+
+const LEAF_UNDER_V1: &str = concat!(
+    "308201fb30820164a003020102020102300d06092a864886f70d01010b0500302b31173015060355040a130e7264706b6974",
+    "20726576696577353110300e06035504031307563120526f6f74301e170d3236303130313030303030305a170d3330303130",
+    "313030303030305a303331173015060355040a130e7264706b69742072657669657735311830160603550403130f76312e65",
+    "78616d706c652e7465737430819f300d06092a864886f70d010101050003818d0030818902818100a4f2fcbf34a885fd2e92",
+    "cc5a84da317715ad2c2942587f8d716a5e5fa17e3e10bd601e2bdf9b3ba7b08eb3ba0de8ed5b30b3e5eb2f6dec153f0a599c",
+    "5bc00f02c93e3774ef0849e3fad8dcd0cbc7636ef9b92e190a6280b556e9516e80f760977d2c9ff6dbe94391c05733b6fde6",
+    "1a04cc7f1500a4a3b996346bd456ea0df4b90203010001a3273025300e0603551d0f0101ff0404030205a030130603551d25",
+    "040c300a06082b06010505070301300d06092a864886f70d01010b05000381810091fbe0a1d5c9d2f37e251fd2329028d184",
+    "5a212ec8c8cc028af4f2cbd0056be41a4de672bd0ae05111c56b7bf64b962d2b25a7994212dfb21030df93b1b80565eca4e0",
+    "23b19a78327c433d1b298243c7acb3bd2eebc3e2eee7cd621943ffec7b56e2095fb0f85102cbe175a9e32c2fdb500e7b16db",
+    "0ffba8a3f7aebd79403ddb"
+);
+
+const ROOT_BARE: &str = concat!(
+    "308201e43082014da003020102020103300d06092a864886f70d01010b0500302e31173015060355040a130e7264706b6974",
+    "2072657669657735311330110603550403130a4e6f20424320526f6f74301e170d3236303130313030303030305a170d3336",
+    "303130313030303030305a302e31173015060355040a130e7264706b69742072657669657735311330110603550403130a4e",
+    "6f20424320526f6f7430819f300d06092a864886f70d010101050003818d0030818902818100bf7a50b79cb42d409613e479",
+    "50405fcf760f2eb75f703a7e3bdccf27d179dc43c38ce20e61bedae59e99eed575fc01fe186ad159fcadce0189599473e2f0",
+    "381c286eee8050b89b850381cb41808346335735b9b2729915b220aeca38a25c6d03e0fef45016fb245b5155f1028c00725b",
+    "7222134e9237c2f8089cd3e5def162630203010001a3123010300e0603551d0f0101ff040403020204300d06092a864886f7",
+    "0d01010b0500038181002751f8eda007be85a5356828b373d676b5ba225becc494733723a1e450ab996b8eb1c475b3051d42",
+    "79dd2a16be8e1187b9b2dd0d43c47cb08e3ebc95f51830520f717760d4ed28696489a9991cdce74017ddee492d1ddb8dbc3d",
+    "d68873e8f95dfa2467164ea71c85309b4cebec738ae1e64824755672021860cac7653b8d6d1c"
+);
+
+const LEAF_UNDER_BARE_ROOT: &str = concat!(
+    "3082020030820169a003020102020104300d06092a864886f70d01010b0500302e31173015060355040a130e7264706b6974",
+    "2072657669657735311330110603550403130a4e6f20424320526f6f74301e170d3236303130313030303030305a170d3330",
+    "303130313030303030305a303531173015060355040a130e7264706b69742072657669657735311a3018060355040313116e",
+    "6f62632e6578616d706c652e7465737430819f300d06092a864886f70d010101050003818d0030818902818100bbd756724c",
+    "631710d979f1516dc551ed4751cdef0b1087461200b2c414ae82e6e5b9f6a12f11525b233f839717457de8081a83a7dbc046",
+    "5b5c45bd664efe3ab86236c64d814c05d94521be16626fbede3f1b6c17c4a6e3deb86e16561ed35029546e789e6793b0df2a",
+    "968a600b608af60d4184bfccc7fcf98249f93e1821696f0203010001a3273025300e0603551d0f0101ff0404030205a03013",
+    "0603551d25040c300a06082b06010505070301300d06092a864886f70d01010b0500038181008798e6bda085ba6ab530cbe1",
+    "eb2772543de7734c21dd6e6c61ed4662ca97f45279105d9a117a4963184f3c3853166aa92464cab1e76e0df1113b33b917bc",
+    "ed0f61a8ced9a963ef6be0d0afffcb49bf08bfde1dd1d12ef7e1226b47fbad4228439c6ed334f78b2f53fe6a30ba54cfa9a5",
+    "931ec680f01ae351fbe129c1641cf9a3"
+);
+
+const ROOT_C: &str = concat!(
+    "308201f53082015ea003020102020105300d06092a864886f70d01010b0500302e31173015060355040a130e7264706b6974",
+    "2072657669657735311330110603550403130a4d6978656420526f6f74301e170d3236303130313030303030305a170d3336",
+    "303130313030303030305a302e31173015060355040a130e7264706b69742072657669657735311330110603550403130a4d",
+    "6978656420526f6f7430819f300d06092a864886f70d010101050003818d0030818902818100bb06646a287cee89a3c6fb0f",
+    "e637bedb47a2200376832de08d1b77ea97d5cbc28fe9c6f19c4a7fb0cbf237e748a2b0d677780b2bd97e2ff43e4e6d98397b",
+    "cd875068e1169ad3c874803b2164c9ed16f30a8d92e4d40d8da2c9b8a957620626b8c80ced3743e8b191edb2470192b06617",
+    "9ffac8d8a559caec965de5e771a168210203010001a3233021300f0603551d130101ff040530030101ff300e0603551d0f01",
+    "01ff040403020204300d06092a864886f70d01010b0500038181005512c2942c70429a1aed16afd109f1738aa075045750c0",
+    "dd98852b9fb7e2fb10718a80ae8127914a2ffb7c845ff3e3742735be82936b3e33dd48572020a6dd32bbd616142f0aa54f22",
+    "28793d3e45a7e3904af33af12b6601400579ebbf73b9d57c5ee6902108ec3a9060f7cfa251a1d3ffcf49ba61f9615f9802c5",
+    "5e51f863fa"
+);
+
+const LEAF_ISSUER_UTF8: &str = concat!(
+    "3082020030820169a003020102020106300d06092a864886f70d01010b0500302e31173015060355040a130e7264706b6974",
+    "20726576696577353113301106035504030c0a4d6978656420526f6f74301e170d3236303130313030303030305a170d3330",
+    "303130313030303030305a303531173015060355040a130e7264706b69742072657669657735311a30180603550403131175",
+    "7466382e6578616d706c652e7465737430819f300d06092a864886f70d010101050003818d0030818902818100bd7640a2c8",
+    "d3dc5a9268dc0e49c21222affb80ff29865a5e9a5a44b3343da7b5cf71d7c027b17795385a4db3d9694e1099a08b159533c5",
+    "2ea0c417a36b2d7bce11b806e32455e4746cc669aaf14f1908a7f8258a4a83dc44a7122f206ee622f3713ed6a47fc1842e0e",
+    "25003781e0b40d04d198f51c0e9afd71fe11601a21ab910203010001a3273025300e0603551d0f0101ff0404030205a03013",
+    "0603551d25040c300a06082b06010505070301300d06092a864886f70d01010b050003818100397373f108221b6b4f2c0ccd",
+    "9533d1d30201f8a57fc389be2d0a5048d42b9ac8aeb815abcd2be55759bc4cf7e85a750ac9876ae4e77a060afd8abaa13f79",
+    "afcdc466a486daec6c125eba461e21ceacae4e7da712e4e5349f0ebd62a64571b2560c098d34f783ce47e5734197aa17e333",
+    "93340eadf1e2d9afd2e82ea7257e40bc"
+);
+
+const LEAF_ISSUER_FOLDED: &str = concat!(
+    "308202053082016ea003020102020107300d06092a864886f70d01010b0500303331173015060355040a130e7264706b6974",
+    "2072657669657735311830160603550403130f20204d49584544202020726f6f7420301e170d323630313031303030303030",
+    "5a170d3330303130313030303030305a303531173015060355040a130e7264706b69742072657669657735311a3018060355",
+    "04031311666f6c642e6578616d706c652e7465737430819f300d06092a864886f70d010101050003818d0030818902818100",
+    "d7e262c1f0f4554c8e653e01115cb97ab1f49d4529c5a15f3f849886b64b13baa3b36197ea84570e2e67dfc725d1dfe64bce",
+    "871caf75a843ccd2cdd2507510a17b49b549caf4cef891dcc6e9cd5dfe54ae2ae12d3a5d3527332435855ce64bdc1802fdc9",
+    "20f745e56e5b184021b3da347613331a1290144918535121d15797890203010001a3273025300e0603551d0f0101ff040403",
+    "0205a030130603551d25040c300a06082b06010505070301300d06092a864886f70d01010b05000381810040a573cf5b38cc",
+    "e414cee15cd3724945adf190d2f78a7cd65f96c7d28340066cdb2fe56389f996fbe32e593c6fda320e10080a57f74ea4f9d5",
+    "dd9e163e1d1306c602c43ae49a1a2f454637699888c4fe20ec41a6933a50d1fc8ee36eb8f5eed355ba7dbd1b0e312a115e86",
+    "f6fe19c504794294adac393e567431ae486292069a"
+);
+
+const LEAF_ISSUER_DIFFERENT: &str = concat!(
+    "308202013082016aa003020102020108300d06092a864886f70d01010b0500302e31173015060355040a130e7264706b6974",
+    "2072657669657735311330110603550403130a4d6978656420526f6f7a301e170d3236303130313030303030305a170d3330",
+    "303130313030303030305a303631173015060355040a130e7264706b69742072657669657735311b3019060355040313126f",
+    "746865722e6578616d706c652e7465737430819f300d06092a864886f70d010101050003818d0030818902818100ad9bd21b",
+    "a7de7851b21e854f92848520acd4607a341b7cc84a98be1823f9ba1d5843c1e25a990dbdec3921ccd9964ee2137986231d44",
+    "164a369ea0525c88e4ec8fd190f826ce10b752b0c691b0679f6e26b11e8e484e1d6028dfd094b2ae47f3876ba2ff9930cee1",
+    "00632df89a1487f5ea37c9587c7324992c34ca3699ffc0970203010001a3273025300e0603551d0f0101ff0404030205a030",
+    "130603551d25040c300a06082b06010505070301300d06092a864886f70d01010b050003818100abe12bc6f0ff3353f5bf0d",
+    "ae5f859ec62d67f61392fa3ff782f33b9d14d79a8fce51ad1ecf5e3a1e5a3f7242db172c1ff6d066d7391ba060d0cb72ef49",
+    "9b97a54201f1fb6e3490a1757be700b91ea88d7d9654e03cc517c9034d77aab2088a537bbf06055aef8db0cfca257ea3f637",
+    "a078438dc46b1bd0149dddb15dc0104f35"
+);
+
+const LEAF_ISSUER_SAME: &str = concat!(
+    "3082020030820169a003020102020109300d06092a864886f70d01010b0500302e31173015060355040a130e7264706b6974",
+    "2072657669657735311330110603550403130a4d6978656420526f6f74301e170d3236303130313030303030305a170d3330",
+    "303130313030303030305a303531173015060355040a130e7264706b69742072657669657735311a30180603550403131173",
+    "616d652e6578616d706c652e7465737430819f300d06092a864886f70d010101050003818d0030818902818100ce692d3453",
+    "b3b49e1e8734d14095c7726fb36ec8904f0c49788a1217cc0374d96145d7ed687ca5470b9676af2054fe2ec47899b54144f4",
+    "6c80a315136c84b75ec5886192c8db28ea4fcd578c2101dbf26821fb7d4bd7fb87e734c2e97e0b73a003423b43f86c515fcf",
+    "9f2d26aa6bd60286eb84f709968f8c548aa9e29e162b890203010001a3273025300e0603551d0f0101ff0404030205a03013",
+    "0603551d25040c300a06082b06010505070301300d06092a864886f70d01010b0500038181002d59f912dce147e959f9a4c6",
+    "d1065ff9da309ddc065dac403951931a5f0520a9f6a6abc521055ff45508cbce975030e893a93737f5065b76dc2da20f2692",
+    "67c46e8a1aefc70b7d36d5bc1c82de1e58d40c70bd8509457a0edde8b8900857b62cd1a6d374fb4fcf137d6cf6e6f1a672b5",
+    "912837866a2316f2ab1ce76cc87302ee"
+);
+
+const LEAF_NO_ENCIPHERMENT: &str = concat!(
+    "308202033082016ca00302010202010a300d06092a864886f70d01010b0500302e31173015060355040a130e7264706b6974",
+    "2072657669657735311330110603550403130a4d6978656420526f6f74301e170d3236303130313030303030305a170d3330",
+    "303130313030303030305a303831173015060355040a130e7264706b69742072657669657735311d301b0603550403131473",
+    "69676f6e6c792e6578616d706c652e7465737430819f300d06092a864886f70d010101050003818d0030818902818100bffe",
+    "d2b7ae6c24f7a35ffe0fdd6705fc56a0e101cd5dfbdd8ab5199b81b8a5e8fb056d4bc3287d53bf1014ac2cbcba575d6ae438",
+    "0700d182895f81ccc943ca79200d05ab504b17b810920e0ac74d6c73649469ca2865d1e8be1669b8473ad9e8828f3dfca3e2",
+    "ee4bc3937709e2f2081a4be28ed85d68b22a15100200b52b9a7b0203010001a3273025300e0603551d0f0101ff0404030207",
+    "8030130603551d25040c300a06082b06010505070301300d06092a864886f70d01010b0500038181000c9d9497c0c533caf3",
+    "f6071c817600120e5282a6f9c5fe0f3f173b3b23cb501a59cd43ad01f14925d1d439ed6aa30afa13ff458fc9fc504a4e5a01",
+    "dd38dfd7d021239ac1f3811a72b1c0e3798ac62661789b4fac43a66a1e40023f5fdbf8d52b1230d4fe1b7d30440594694562",
+    "719202d74997a066a7c7b88926610f5a35b698"
+);
+
+const LEAF_CLIENT_AUTH_ONLY: &str = concat!(
+    "308202023082016ba00302010202010b300d06092a864886f70d01010b0500302e31173015060355040a130e7264706b6974",
+    "2072657669657735311330110603550403130a4d6978656420526f6f74301e170d3236303130313030303030305a170d3330",
+    "303130313030303030305a303731173015060355040a130e7264706b69742072657669657735311c301a0603550403131363",
+    "6c69656e742e6578616d706c652e7465737430819f300d06092a864886f70d010101050003818d0030818902818100a0b916",
+    "0008012ea291a4982f4814936b584c236d042337322bfb8f0191fca571d4f757778710062650c93504dd0f394ca8220d8cfd",
+    "92a4ea5a31a04e5070ff41ece814c6144c4a40c5a720e97c5b904b02bd6d1c49b06a46aff3246b18fd90e19a8b0ebfbab270",
+    "051135c71c8d7f2a5b7851c49a20d717de217824bc59fd9e2b0203010001a3273025300e0603551d0f0101ff0404030205a0",
+    "30130603551d25040c300a06082b06010505070302300d06092a864886f70d01010b050003818100803f70bb2feca3b9fedb",
+    "3c699802cc974a76ce7a36fb5c2c66321821bad1d9c4aa195433a79a1d44af02f8957191741e90d6bb0904d54a81b3d8642a",
+    "577215ccaf5bd42737c0e02f8fc49b61462cdb9a0c999f1a3260c21a9bd32ecf55f0becb633ef5967698e8589da3ba9602a2",
+    "462a2653cf4f60f0409fca823a3b04313af0"
+);
+
+const LEAF_NO_KU_NO_EKU: &str = concat!(
+    "308201d830820141a00302010202010c300d06092a864886f70d01010b0500302e31173015060355040a130e7264706b6974",
+    "2072657669657735311330110603550403130a4d6978656420526f6f74301e170d3236303130313030303030305a170d3330",
+    "303130313030303030305a303631173015060355040a130e7264706b69742072657669657735311b30190603550403131270",
+    "6c61696e2e6578616d706c652e7465737430819f300d06092a864886f70d010101050003818d0030818902818100faa1e933",
+    "4d5d8b236ce7e2e05bc93d3d489afa49ba8e823cd35f59b7ca6b802b240ba7031c14ed8364d1d8d3480a5d9b89af4e240766",
+    "4658d63eaa36859fe96222de5008d7945ce06487be0b2e70f98576fd6e8254b58f285b7a3c53600320a6e9724bd10d9ac2a6",
+    "81fee95f477a7d66ae469d0f3e89e3bb03521606ea5ffb7f0203010001300d06092a864886f70d01010b0500038181006c8b",
+    "6641561abf7b943433f43ed03c0093cebf2fec6cb75bfd8d4564490aeb50fd91cd59994a1d5bbf2397e596bfe1c7202b8a38",
+    "742fe72259dcab55b22159686541e957f81ee3b93d0dc05a036d30b18a993893c9979b61ba510d9f57f1912e0ff7e506d1a3",
+    "30f29807b2d8643471a3c00e07f150f383f8ed4d65dde67387d8"
+);
+
+const LEAF_ANY_EKU: &str = concat!(
+    "308201eb30820154a00302010202010d300d06092a864886f70d01010b0500302e31173015060355040a130e7264706b6974",
+    "2072657669657735311330110603550403130a4d6978656420526f6f74301e170d3236303130313030303030305a170d3330",
+    "303130313030303030305a303431173015060355040a130e7264706b69742072657669657735311930170603550403131061",
+    "6e792e6578616d706c652e7465737430819f300d06092a864886f70d010101050003818d0030818902818100b54cdcc81f6a",
+    "9ed1428ff6630f8d43d23db9fb9f50c183e49d3d321088ded9d8dc87515ac2b66f651d466956ef0d5e3f202f6ef8041a8da3",
+    "978c653969312d86a259bbc00efe89e9f0e6aec914022975f84bb593c28c2a54385566e11579cb9668155275804ee21022fc",
+    "453d3a89f5161611255c22eb8aa8c1ae9b633dde98150203010001a3133011300f0603551d25040830060604551d2500300d",
+    "06092a864886f70d01010b05000381810063e159cce3ae8e2fba931b30a8c8436d375cf80e6ac5a0c4c3a42f2ae95ae2d017",
+    "a427a9fc45ee71f326e3f9532f24a15e5902858fbca722d7b356ceb3d4cdac15024cda850cbee4bc889b01df9747a1eb8bd3",
+    "4fbe64d2efa1cf889151d3908d21fdb8d7c062be64f0e56bb22ec01f992a113aa35260a19ffb8775c2f71a2aa9"
+);
+
+const LEAF_EC_KEY: &str = concat!(
+    "3082018d3081f7a00302010202010e300d06092a864886f70d01010b0500302e31173015060355040a130e7264706b697420",
+    "72657669657735311330110603550403130a4d6978656420526f6f74301e170d3236303130313030303030305a170d333030",
+    "3130313030303030305a303331173015060355040a130e7264706b69742072657669657735311830160603550403130f6563",
+    "2e6578616d706c652e746573743059301306072a8648ce3d020106082a8648ce3d030107034200045d84c4e02ced5aa9c68d",
+    "a0e2838e866fb776a3540674b01bfd3bf3ffda1eb09e83609b7b8ad6fd6c0bfd1121e9b0f3c993040073001eaf67b32edaa8",
+    "2518dc50300d06092a864886f70d01010b0500038181006d7b16da91338e8290beb9075b6d5bb80ef401dc7b437ccf2dc821",
+    "d78cc8ec373663a18033062b789c6bb9701f172c02f31645554464846df1e705ffe7e08afa83a5d7d832b9f2dd863442b1c9",
+    "e64145e417a2403b0b02a60e26c03e66d8c9a078b11c6fcd13ee5aa4f4e536626b44ee86f70b2c017b0cc2d42af1063c68e3",
+    "f1"
+);
+
+const LEAF_RSA_TRAILING: &str = concat!(
+    "308201d930820142a00302010202010f300d06092a864886f70d01010b0500302e31173015060355040a130e7264706b6974",
+    "2072657669657735311330110603550403130a4d6978656420526f6f74301e170d3236303130313030303030305a170d3330",
+    "303130313030303030305a303631173015060355040a130e7264706b69742072657669657735311b30190603550403131274",
+    "7261696c2e6578616d706c652e746573743081a0300d06092a864886f70d010101050003818e0030818902818100da3dbc39",
+    "a99e2b6908de359c29f6b0ac8768b4c01a4829f41891a9749ee3a96e88390b03ce7efec6b67d99f46dd2a7c257a03fd9fe47",
+    "62e44211133d6468d29ddd59893204207694405c8b83e5b193aabbf081c8b6998145cf872ef7e8d9aec49cc07a16e10ae7b1",
+    "400bace15d200000dc4864a91747985fd47afccaddbe69bb020301000100300d06092a864886f70d01010b05000381810083",
+    "936e1d810bb0730f74d5727e2ac2baa81d4b175ead76356bb11371bf521f9a8135f38fa9df3fe166a353526a19bd47c9f4fd",
+    "b4eaa34d56f5cd864df3f96bee02fc5b9edbf18494bdbe6ef9b6b8e5c854a42b8a7150b93d963a7ab79c1b52272652cad124",
+    "475945d86d935ddb9e2115f55a5cce391427f75eee418c3c26ec76"
+);
+
+const LEAF_RSA_NEGATIVE: &str = concat!(
+    "308201d53082013ea003020102020110300d06092a864886f70d01010b0500302e31173015060355040a130e7264706b6974",
+    "2072657669657735311330110603550403130a4d6978656420526f6f74301e170d3236303130313030303030305a170d3330",
+    "303130313030303030305a303431173015060355040a130e7264706b6974207265766965773531193017060355040313106e",
+    "65672e6578616d706c652e7465737430819e300d06092a864886f70d010101050003818c00308188028180d34b1d10bf7a8f",
+    "1b311799386ff313bbc94f08e841da29cdb12963578d889be60d3a658612df10943c6a7926e497eb1bf38d1e7c504c15a83b",
+    "6213960e3a6b65dcdb830df3f65a4bd2228955c7f0916ef01322cbed61f9c5fb9284faebfc05dd0b75b9ccf2204e96c0d53a",
+    "9bf0fdb25cb05d9d8535e7243963698d57ade057a90203010001300d06092a864886f70d01010b0500038181004e35d6a414",
+    "4746c32d80e628254748fa355d0aeed79545af4e432cfbcca94c762bb90ec2b98ac0ba8c3b569d735d051bb437c29b96f13c",
+    "ec654a33342012685326634719ab32cfc07592844737372f1c4f7dc17b05e2501e810f6f74baab0d9b31af6a07e3b19fb79c",
+    "4c6bf92ab1133b93cb677704323ee4c8d8963fe9814eb7"
+);
+
+const LEAF_RSA_PARAMS: &str = concat!(
+    "308201db30820144a003020102020111300d06092a864886f70d01010b0500302e31173015060355040a130e7264706b6974",
+    "2072657669657735311330110603550403130a4d6978656420526f6f74301e170d3236303130313030303030305a170d3330",
+    "303130313030303030305a303731173015060355040a130e7264706b69742072657669657735311c301a0603550403131370",
+    "6172616d732e6578616d706c652e746573743081a1300f06092a864886f70d0101010402010203818d0030818902818100cc",
+    "c4553dd06e8e9dcba4b845e20c9774ce6fe09e0be0674b24e1eb900172e30c06efc959f705b8dc7407470d384c04c12bfa26",
+    "e5e3ac37ca3711c67157865c8623fbbf37984b80551cb3489f39efa2ad878161e54a0340adb0cfb4d4a61e084b4ca667c3e8",
+    "f9a5ac93539c5c3dfcb3886614ab00e313f777fbb0a7d5c3d79db10203010001300d06092a864886f70d01010b0500038181",
+    "0074616a23f7a6df215beb60f5077cc524ae00cb139ec264445d4d49114c9090ad45d48d8b1e1e1118a02a18bc391cdf7963",
+    "ec244e531a1aba70d444e1c55dbc393eaea969ccdf5e9b38e47f02c6094ab4e16466761fa136d90546003a41c21993cc05ae",
+    "95bc342e761e1fc9231889a6e8b944ed19bb480648b01beb8a9f333486"
+);
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn run_with(
+    chain: &[&str],
+    anchors: &[&str],
+    now: i64,
+    options: &ValidationOptions,
+) -> Result<ChainReport, ValidationError> {
+    let chain: Vec<Vec<u8>> = chain.iter().map(|h| hex(h)).collect();
+    let anchors: Vec<Vec<u8>> = anchors.iter().map(|h| hex(h)).collect();
+    let c: Vec<&[u8]> = chain.iter().map(Vec::as_slice).collect();
+    let a: Vec<&[u8]> = anchors.iter().map(Vec::as_slice).collect();
+    validate_chain_with(&c, &a, now, options)
+}
+
+fn as_info() -> ValidationOptions {
+    ValidationOptions {
+        anchor_is_trust_information: true,
+        ..ValidationOptions::default()
+    }
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn ok(path_len: usize) -> Result<ChainReport, ValidationError> {
+    Ok(ChainReport {
+        anchor: 0,
+        path_len,
+    })
+}
+
+#[test]
+fn defaults_are_what_validate_chain_does() {
+    let d = ValidationOptions::default();
+    assert!(!d.anchor_is_trust_information);
+    assert_eq!(d.names, NameMatching::Der);
+    assert_eq!(d.min_rsa_bits, 0);
+    assert!(!d.require_key_encipherment && !d.require_server_auth);
+    // The same answer from both entry points, for a good chain and for a refused one.
+    assert_eq!(
+        run_with(&[ROOT, INTER, LEAF], &[ROOT], T_2026_12_02, &d),
+        Ok(run(&[ROOT, INTER, LEAF], &[ROOT], T_2026_12_02).unwrap())
+    );
+    assert_eq!(
+        run_with(&[ROOT, INTER, LEAF], &[ROOT], T_2027_07_01, &d),
+        Err(ValidationError::Chain(
+            run(&[ROOT, INTER, LEAF], &[ROOT], T_2027_07_01).unwrap_err()
+        ))
+    );
+}
+
+#[test]
+fn a_v1_root_is_usable_as_trust_anchor_information() {
+    // The review's `root_v1`: a version 1 root has no basicConstraints, so by default it is "not a
+    // CA"; `openssl verify` accepts it as a trust anchor (checked), and RFC 5280 6.1.1 (d) asks for
+    // no such thing. At 2026-03-01 the root is inside its validity window.
+    let chain = [LEAF_UNDER_V1];
+    assert_eq!(
+        run(&chain, &[ROOT_V1], T_2026_03_01),
+        Err(ChainError::NotCa { index: 0 })
+    );
+    assert_eq!(
+        run_with(&chain, &[ROOT_V1], T_2026_03_01, &as_info()),
+        ok(2)
+    );
+    // The root as the first chain certificate (byte-identical to the anchor) too.
+    assert_eq!(
+        run_with(
+            &[ROOT_V1, LEAF_UNDER_V1],
+            &[ROOT_V1],
+            T_2026_03_01,
+            &as_info()
+        ),
+        ok(2)
+    );
+    // At 2026-12-02 the root's own window has passed: refused by default (expired comes before
+    // the CA test), accepted as trust anchor information (6.1.1 (d) names no validity input;
+    // `openssl verify` does check a root's window and would say "expired" here); the leaf's
+    // window is still checked.
+    assert_eq!(
+        run(&chain, &[ROOT_V1], T_2026_12_02),
+        Err(ChainError::Expired { index: 0 })
+    );
+    assert_eq!(
+        run_with(&chain, &[ROOT_V1], T_2026_12_02, &as_info()),
+        ok(2)
+    );
+    assert_eq!(
+        run_with(&chain, &[ROOT_V1], T_2031_01_01, &as_info()),
+        Err(ValidationError::Chain(ChainError::Expired { index: 1 }))
+    );
+    // Information is not a free pass: a leaf signed by another key still fails.
+    assert_eq!(
+        run_with(&[LEAF_UNDER_V1], &[ROOT_C], T_2026_03_01, &as_info()),
+        Err(ValidationError::Chain(ChainError::UntrustedRoot))
+    );
+    assert_eq!(
+        run_with(&[LEAF_ISSUER_SAME], &[ROOT_V1], T_2026_03_01, &as_info()),
+        Err(ValidationError::Chain(ChainError::UntrustedRoot))
+    );
+}
+
+#[test]
+fn a_root_without_basic_constraints_is_usable_as_trust_anchor_information() {
+    // The review's `root_no_bc` (`openssl verify` accepts it).
+    let chain = [LEAF_UNDER_BARE_ROOT];
+    assert_eq!(
+        run(&chain, &[ROOT_BARE], T_2026_12_02),
+        Err(ChainError::NotCa { index: 0 })
+    );
+    assert_eq!(
+        run_with(&chain, &[ROOT_BARE], T_2026_12_02, &as_info()),
+        ok(2)
+    );
+    // The signature of the first certificate is still checked under the anchor's key: the leaf of
+    // the other root claims another issuer, and a name collision cannot be forged here.
+    assert_eq!(
+        run_with(
+            &[LEAF_UNDER_BARE_ROOT],
+            &[ROOT_V1],
+            T_2026_12_02,
+            &as_info()
+        ),
+        Err(ValidationError::Chain(ChainError::UntrustedRoot))
+    );
+}
+
+#[test]
+fn names_compare_by_rfc5280_7_1_for_ascii_when_asked() {
+    // The review's `issuer_printable_vs_utf8`: the same text, PrintableString in the root's
+    // subject and UTF8String in the leaf's issuer (`openssl verify` accepts the chain, as it does
+    // the case-folded and space-padded form). By default the DER differs, so no root matches.
+    let rfc = ValidationOptions {
+        names: NameMatching::Rfc5280,
+        ..ValidationOptions::default()
+    };
+    for leaf in [LEAF_ISSUER_UTF8, LEAF_ISSUER_FOLDED] {
+        assert_eq!(
+            run(&[leaf], &[ROOT_C], T_2026_12_02),
+            Err(ChainError::UntrustedRoot),
+            "default is DER octets"
+        );
+        assert_eq!(run_with(&[leaf], &[ROOT_C], T_2026_12_02, &rfc), ok(2));
+    }
+    // A different name stays different, and so does a different attribute type.
+    assert_eq!(
+        run_with(&[LEAF_ISSUER_DIFFERENT], &[ROOT_C], T_2026_12_02, &rfc),
+        Err(ValidationError::Chain(ChainError::UntrustedRoot))
+    );
+    // Identical names work in both modes.
+    assert_eq!(
+        run(&[LEAF_ISSUER_SAME], &[ROOT_C], T_2026_12_02).map(|r| r.path_len),
+        Ok(2)
+    );
+    assert_eq!(
+        run_with(&[LEAF_ISSUER_SAME], &[ROOT_C], T_2026_12_02, &rfc),
+        ok(2)
+    );
+    // The same at the Name level.
+    let root = hex(ROOT_C);
+    let root = Certificate::parse(&root).unwrap();
+    let utf8 = hex(LEAF_ISSUER_UTF8);
+    let utf8 = Certificate::parse(&utf8).unwrap();
+    let diff = hex(LEAF_ISSUER_DIFFERENT);
+    let diff = Certificate::parse(&diff).unwrap();
+    assert_ne!(utf8.issuer, root.subject);
+    assert!(utf8.issuer.matches(&root.subject));
+    assert!(root.subject.matches(&utf8.issuer));
+    assert!(!diff.issuer.matches(&root.subject));
+    assert!(root.subject.matches(&root.subject));
+    // The leaf's own subject is a different name entirely.
+    assert!(!utf8.subject.matches(&root.subject));
+}
+
+#[test]
+fn a_chain_that_validates_always_has_a_usable_server_key() {
+    // The review's lenient cases: a non-RSA leaf, trailing data in the RSAPublicKey, a negative
+    // modulus and garbage parameters used to validate while `server_public_key()` rejected them.
+    // (`openssl verify` still accepts these chains: it does not look at the leaf's key; this crate
+    // does because the key is the one the client random is encrypted under.)
+    for (name, leaf) in [
+        ("EC key", LEAF_EC_KEY),
+        ("trailing data", LEAF_RSA_TRAILING),
+        ("negative modulus", LEAF_RSA_NEGATIVE),
+        ("garbage parameters", LEAF_RSA_PARAMS),
+    ] {
+        let der = hex(leaf);
+        assert!(
+            Certificate::parse(&der).unwrap().public_key().is_err(),
+            "{name}: the key is not usable"
+        );
+        assert_eq!(
+            run(&[leaf], &[ROOT_C], T_2026_12_02),
+            Err(ChainError::UnsupportedKey { index: 1 }),
+            "{name}"
+        );
+        assert_eq!(
+            run_with(
+                &[ROOT_C, leaf],
+                &[ROOT_C],
+                T_2026_12_02,
+                &ValidationOptions::default()
+            ),
+            Err(ValidationError::Chain(ChainError::UnsupportedKey {
+                index: 1
+            })),
+            "{name}"
+        );
+    }
+    // The good leaves validate and their key is usable.
+    for leaf in [LEAF_NO_KU_NO_EKU, LEAF_ANY_EKU, LEAF_ISSUER_SAME] {
+        assert_eq!(
+            run(&[leaf], &[ROOT_C], T_2026_12_02).map(|r| r.path_len),
+            Ok(2)
+        );
+        assert!(Certificate::parse(&hex(leaf)).unwrap().public_key().is_ok());
+    }
+    // Through the container: `validate` and `server_public_key` agree.
+    let certs = vec![hex(ROOT_C), hex(LEAF_RSA_NEGATIVE)];
+    let chain = ServerCertificateChain::new(false, certs).unwrap();
+    let root = hex(ROOT_C);
+    assert!(chain.validate(&[root.as_slice()], T_2026_12_02).is_err());
+    assert!(chain.server_public_key().is_err());
+}
+
+#[test]
+fn leaf_key_usage_and_extended_key_usage_are_optional_checks() {
+    let both = ValidationOptions {
+        require_key_encipherment: true,
+        require_server_auth: true,
+        ..ValidationOptions::default()
+    };
+    let none = ValidationOptions::default();
+    // Without the options every one of these validates.
+    for leaf in [
+        LEAF_NO_ENCIPHERMENT,
+        LEAF_CLIENT_AUTH_ONLY,
+        LEAF_NO_KU_NO_EKU,
+        LEAF_ANY_EKU,
+    ] {
+        assert_eq!(run_with(&[leaf], &[ROOT_C], T_2026_12_02, &none), ok(2));
+    }
+    // keyUsage without keyEncipherment (digitalSignature only).
+    assert_eq!(
+        run_with(&[LEAF_NO_ENCIPHERMENT], &[ROOT_C], T_2026_12_02, &both),
+        Err(ValidationError::KeyUsage { index: 1 })
+    );
+    // extKeyUsage with clientAuth only.
+    assert_eq!(
+        run_with(&[LEAF_CLIENT_AUTH_ONLY], &[ROOT_C], T_2026_12_02, &both),
+        Err(ValidationError::ExtendedKeyUsage { index: 1 })
+    );
+    let sa = ValidationOptions {
+        require_server_auth: true,
+        ..none
+    };
+    let ke = ValidationOptions {
+        require_key_encipherment: true,
+        ..none
+    };
+    // Each option on its own looks only at its own extension.
+    assert_eq!(
+        run_with(&[LEAF_NO_ENCIPHERMENT], &[ROOT_C], T_2026_12_02, &sa),
+        ok(2)
+    );
+    assert_eq!(
+        run_with(&[LEAF_CLIENT_AUTH_ONLY], &[ROOT_C], T_2026_12_02, &ke),
+        ok(2)
+    );
+    // Absent extensions pass, and so does a certificate with serverAuth and keyEncipherment.
+    for leaf in [LEAF_NO_KU_NO_EKU, LEAF_ISSUER_SAME] {
+        assert_eq!(run_with(&[leaf], &[ROOT_C], T_2026_12_02, &both), ok(2));
+    }
+    // anyExtendedKeyUsage alone does not name serverAuth (RFC 5280 4.2.1.12: an application that
+    // needs a particular purpose MAY reject it; `openssl verify -purpose sslserver` does).
+    assert_eq!(
+        run_with(&[LEAF_ANY_EKU], &[ROOT_C], T_2026_12_02, &sa),
+        Err(ValidationError::ExtendedKeyUsage { index: 1 })
+    );
+    // A chain error is still a chain error.
+    assert_eq!(
+        run_with(&[LEAF_NO_ENCIPHERMENT], &[ROOT_C], T_2032_01_01, &both),
+        Err(ValidationError::Chain(ChainError::Expired { index: 1 }))
+    );
+    // The existing (real, OpenSSL-made) leaf has digitalSignature, keyEncipherment and serverAuth.
+    assert_eq!(
+        run_with(&[ROOT, INTER, LEAF], &[ROOT], T_2026_12_02, &both).map(|r| r.path_len),
+        Ok(3)
+    );
+    assert_eq!(
+        ValidationError::KeyUsage { index: 1 }.to_string(),
+        "certificate 1: key usage lacks keyEncipherment"
+    );
+    assert_eq!(
+        ValidationError::ExtendedKeyUsage { index: 1 }.to_string(),
+        "certificate 1: extended key usage lacks serverAuth"
+    );
+}
+
+#[test]
+fn min_rsa_bits_is_a_policy_the_caller_can_set() {
+    let at = |bits| ValidationOptions {
+        min_rsa_bits: bits,
+        ..ValidationOptions::default()
+    };
+    let chain = [ROOT, INTER, LEAF];
+    // All three keys have 1024-bit moduli.
+    assert_eq!(
+        run_with(&chain, &[ROOT], T_2026_12_02, &at(1024)).map(|r| r.path_len),
+        Ok(3)
+    );
+    assert_eq!(
+        run_with(&chain, &[ROOT], T_2026_12_02, &at(1025)),
+        Err(ValidationError::Chain(ChainError::UnsupportedKey {
+            index: 0
+        }))
+    );
+    assert_eq!(
+        run_with(&chain, &[ROOT], T_2026_12_02, &at(2048)),
+        Err(ValidationError::Chain(ChainError::UnsupportedKey {
+            index: 0
+        }))
+    );
+    // It applies to the anchor's key, which verifies the leaf.
+    assert_eq!(
+        run_with(&[LEAF_ISSUER_SAME], &[ROOT_C], T_2026_12_02, &at(2048)),
+        Err(ValidationError::Chain(ChainError::UnsupportedKey {
+            index: 0
+        }))
+    );
+    // As trust anchor information the anchor's key is still held to it.
+    let info = ValidationOptions {
+        min_rsa_bits: 2048,
+        ..as_info()
+    };
+    assert_eq!(
+        run_with(&[LEAF_UNDER_V1], &[ROOT_V1], T_2026_03_01, &info),
+        Err(ValidationError::Chain(ChainError::UnsupportedKey {
+            index: 0
+        }))
+    );
+}
+
+/// The low octet of `n`.
+fn byte(n: usize) -> u8 {
+    u8::try_from(n & 0xff).unwrap()
+}
+
+fn der(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut v = vec![tag];
+    match content.len() {
+        n if n < 0x80 => v.push(u8::try_from(n).unwrap()),
+        n if n < 0x100 => v.extend([0x81, u8::try_from(n).unwrap()]),
+        n if n < 0x1_0000 => v.extend([0x82, byte(n >> 8), byte(n)]),
+        n => v.extend([0x83, byte(n >> 16), byte(n >> 8), byte(n)]),
+    }
+    v.extend(content);
+    v
+}
+
+/// `LEAF_NO_KU_NO_EKU` re-assembled with `exts` as its extension list; the signature is the old one,
+/// which `Certificate::parse` does not check.
+fn with_extensions(exts: &[Vec<u8>]) -> Vec<u8> {
+    let base = hex(LEAF_NO_KU_NO_EKU);
+    let cert = Certificate::parse(&base).unwrap();
+    let tbs_at = offset_of(&base, cert.tbs);
+    let tbs_content = &cert.tbs[header_len(cert.tbs)..];
+    let rest = &base[tbs_at + cert.tbs.len()..];
+    let list: Vec<u8> = exts.concat();
+    let mut body = tbs_content.to_vec();
+    body.extend(der(0xa3, &der(0x30, &list)));
+    let mut whole = der(0x30, &body);
+    whole.extend(rest);
+    der(0x30, &whole)
+}
+
+fn header_len(tlv: &[u8]) -> usize {
+    if tlv[1] < 0x80 {
+        2
+    } else {
+        2 + usize::from(tlv[1] & 0x7f)
+    }
+}
+
+fn extension(oid_tail: [u8; 3]) -> Vec<u8> {
+    let oid = [
+        0x2b,
+        0x06,
+        0x01,
+        0x04,
+        0x01,
+        oid_tail[0],
+        oid_tail[1],
+        oid_tail[2],
+    ];
+    let mut v = der(0x06, &oid);
+    v.extend(der(0x04, &[]));
+    der(0x30, &v)
+}
+
+#[test]
+fn certificate_parse_is_bounded_and_the_duplicate_extension_check_scales() {
+    // Sizes: one octet over the cap is TooLong before any parsing; at the cap the input is
+    // parsed (and is of course not a certificate).
+    assert_eq!(MAX_CERTIFICATE_LEN, 1 << 20);
+    let big = vec![0x30u8; MAX_CERTIFICATE_LEN + 1];
+    assert_eq!(
+        Certificate::parse(&big).unwrap_err(),
+        Error::TooLong("certificate")
+    );
+    assert_ne!(
+        Certificate::parse(&big[..MAX_CERTIFICATE_LEN]).unwrap_err(),
+        Error::TooLong("certificate")
+    );
+    // The re-assembly helper with the same (empty) list as the original round-trips: sanity.
+    let one = with_extensions(&[extension([0, 0, 0])]);
+    Certificate::parse(&one).unwrap();
+    // 15 000 distinct non-critical extensions parse (the check used to compare each with all the
+    // earlier ones); a duplicate of any of them is refused, wherever it is.
+    let many: Vec<Vec<u8>> = (0..15_000usize)
+        .map(|i| extension([byte(i / 225), byte((i / 15) % 15), byte(i % 15)]))
+        .collect();
+    let der_many = with_extensions(&many);
+    assert!(der_many.len() < MAX_CERTIFICATE_LEN);
+    Certificate::parse(&der_many).unwrap();
+    for at in [0usize, 7_000, 14_999] {
+        let mut dup = many.clone();
+        dup.push(many[at].clone());
+        assert_eq!(
+            Certificate::parse(&with_extensions(&dup)).unwrap_err(),
+            Error::Invalid("duplicate extension (RFC 5280 4.2)")
+        );
+    }
 }

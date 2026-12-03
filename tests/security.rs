@@ -1861,3 +1861,20 @@ fn fips_key_material_is_redacted_in_debug_output() {
         assert!(!e.contains(secret.as_str()));
     }
 }
+
+#[test]
+fn rsa_public_exponents_must_be_odd() {
+    // RFC 8017 3.1: a valid e satisfies GCD(e, lambda(n)) = 1, and lambda(n) of a product of odd
+    // primes is even, so e is odd. 2 was already refused (below 3); every even exponent is now.
+    let modulus = hex(KEY48_MODULUS);
+    for e in [4u32, 6, 0x10000, 0x0001_0002, u32::MAX - 1] {
+        assert_eq!(
+            RsaPublicKey::new(&modulus, e).unwrap_err(),
+            rdpkit::Error::Invalid("RSA public exponent"),
+            "e = {e}"
+        );
+    }
+    for e in [3u32, 5, 17, 65537, u32::MAX] {
+        assert!(RsaPublicKey::new(&modulus, e).is_ok(), "e = {e}");
+    }
+}
