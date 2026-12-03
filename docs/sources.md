@@ -50,6 +50,8 @@ Connection layer with figures, 2026-12-02: T.124 Parts 2 and 3, T.125 clause 7 a
 
 MS-RDPEPS (Session Selection Extension, revision 17.0, 2024-04-23), read in full from the page JSON: 1.1 to 1.9, 2.1 to 2.2.1.2, 3.1, 3.2, 4 (all three dumps), 5, 6 (Appendix A footnotes 1 to 10); sections 7 and 8 and any errata not read (`docs/notes/preconnect.md`). Hyper-V transport research with the official Microsoft Learn Hyper-V sockets documentation and the quality of each source: `docs/notes/hyperv-transport.md`.
 
+FIPS 46-3 (IP, IP-1, E, P, the eight S-boxes, PC-1, PC-2, the shift schedule and the TDEA definition) and SP 800-20 Appendix A Tables A.1 to A.4 read from the pinned PDFs in `D:\reference\nist\corpus` (the `nist_*` tools were stale; tables extracted mechanically from `pdftotext -raw`); SP 800-67 present but not read; MS-RDPBCGR 5.3.6.2 and 2.2.8.1.1.2.3 for the FIPS packet path (`docs/notes/security.md`).
+
 ## Not found
 
 - **No official document of the Enhanced Session transport.** The catalogue's Hyper-V entries were listed by the
