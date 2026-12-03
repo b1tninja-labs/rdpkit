@@ -296,6 +296,24 @@ fn integer_padding_follows_x690_8_3_2() {
 }
 
 #[test]
+fn padded_integer_is_not_ber_and_stays_rejected() {
+    // X.690 8.3.2 is in clause 8, which BER shares: the minimal form is required in BER as well as
+    // DER (8.1.3.5 note 2 grants a sender's option for the length octets only, not for INTEGER).
+    // `02 04 00 00 ff ff` is therefore not BER and is rejected; the minimal spelling
+    // `02 03 00 ff ff` is what the encoder writes.
+    let padded = response_with_called_id(&[0x02, 0x04, 0x00, 0x00, 0xff, 0xff]);
+    assert_eq!(
+        ConnectResponse::decode(&padded),
+        Err(Error::Invalid("redundant INTEGER padding"))
+    );
+    let minimal = response_with_called_id(&[0x02, 0x03, 0x00, 0xff, 0xff]);
+    assert_eq!(
+        ConnectResponse::decode(&minimal).unwrap().encode().unwrap(),
+        minimal
+    );
+}
+
+#[test]
 fn domain_parameters_field_order_follows_t125_clause_7() {
     // T.125 clause 7 `DomainParameters`: maxChannelIds, maxUserIds, maxTokenIds, numPriorities,
     // minThroughput, maxHeight, maxMCSPDUsize, protocolVersion (confirmed with the text

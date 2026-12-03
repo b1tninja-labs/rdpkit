@@ -26,6 +26,19 @@ This file is a hand-off for whoever updates `docs/sources.md`.
 - BOOLEAN encodes as `ff`/`00`; any non-zero decodes as true.
 - Application tag is the two-octet high-tag form `7f 65` / `7f 66`, as in the dumps; other tag spellings are rejected.
 
+## Review follow-up, 2026-12-02 (finding B2)
+
+- **A padded INTEGER (`02 04 00 00 ff ff`) is not BER and stays rejected.** The finding assumed BER allows what DER forbids.
+  X.690 8.3.2 sits in clause 8 (the basic encoding rules, which BER, CER and DER share) and says the first contents octet and
+  bit 8 of the second shall not be all zeros or all ones, with a note that the value is always encoded in the fewest octets.
+  The only place clause 8 grants a sender's option to use more octets than necessary is the long-form length (8.1.3.5 note 2),
+  not INTEGER. T.125 clause 9 selects BER for connect PDUs, so a padded INTEGER is not a valid encoding of T.125 either. The
+  decoder therefore keeps rejecting it. The one deliberate leniency remains the unsigned reading of `ff ff` (and of a
+  single octet with bit 8 set), which exists because the MS-RDPBCGR 4.1.3 dump spells 65535 that way; no source seen spells a
+  padded form. If a peer that pads is ever found, tolerance would be a documented interop choice, not a reading of X.690.
+  The encoder writes the minimal form. Test: `padded_integer_is_not_ber_and_stays_rejected` (the existing
+  `integer_padding_follows_x690_8_3_2` is unchanged).
+
 ## Unverified
 
 - Behaviour on a `Result` other than successful: the decoder returns the PDU; MS-RDPBCGR guidance on that was not read.

@@ -30,8 +30,10 @@ const NEG_LEN: usize = 8;
 const CORRELATION_LEN: usize = 36;
 /// `CORRELATION_INFO_PRESENT` in the `RDP_NEG_REQ` flags (MS-RDPBCGR 2.2.1.1.1).
 pub const CORRELATION_INFO_PRESENT: u8 = 0x08;
-/// X.224 13.3: the CR-TPDU shall not exceed 128 octets (LI octet included).
-const CR_MAX: usize = 128;
+/// X.224 13.2.1: the length indicator is one octet, at most 254 (255 is reserved). This bounds a
+/// CR as well as a CC. X.224 13.3 also says a CR-TPDU shall not exceed 128 octets, but that
+/// statement is not applied here: see [`ConnectionRequest`].
+const LI_MAX: usize = 254;
 
 /// Encode a TPKT header for a TPDU of `tpdu_len` octets.
 ///
@@ -80,6 +82,15 @@ pub struct NegReq {
 /// by the MS-RDPBCGR layout only and rejects an X.224 parameter such as TPDU size (13.3.4 b),
 /// which 13.2.3 would have a receiver ignore in a CR-TPDU. User data are not permitted in
 /// class 0 (13.3.5) and are reported as unsupported.
+///
+/// Size limit. The bound is the one-octet length indicator of X.224 13.2.1 (254), not the
+/// 128 octets X.224 13.3 gives a CR-TPDU. MS-RDPBCGR 3.2.5.3.1 says a client in possession of a
+/// routing token MUST populate `routingToken`, and 2.2.13.1 says the token is the opaque
+/// `LoadBalanceInfo` of a Server Redirection PDU, which the client must pass on unchanged; neither
+/// bounds its length, and 2.2.1.1 only requires that its length be counted in the Length
+/// Indicator. A 128-octet cap would make a legitimate redirection token unusable. The 128-octet
+/// rule exists for a general X.224 receiver; RDP's own limit is what the length indicator can
+/// express. `encode` and `decode` apply the same bound.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionRequest {
     /// SRC-REF (DST-REF is always zero).
@@ -98,8 +109,8 @@ impl ConnectionRequest {
     ///
     /// # Errors
     /// [`Error::Invalid`] if `routing` does not end in CR LF, or if `correlation_id` and the
-    /// `CORRELATION_INFO_PRESENT` flag disagree; [`Error::TooLong`] if the TPDU exceeds the
-    /// 128-octet CR limit.
+    /// `CORRELATION_INFO_PRESENT` flag disagree; [`Error::TooLong`] if the length indicator
+    /// would exceed 254 (X.224 13.2.1).
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
         if !self.routing.is_empty() && !self.routing.ends_with(b"\r\n") {
             return Err(Error::Invalid("routing text terminator"));
@@ -114,7 +125,7 @@ impl ConnectionRequest {
             + if self.neg_req.is_some() { NEG_LEN } else { 0 }
             + if flagged { CORRELATION_LEN } else { 0 };
         let li = FIXED_AFTER_LI + var;
-        if li + 1 > CR_MAX {
+        if li > LI_MAX {
             return Err(Error::TooLong("CR TPDU"));
         }
         let mut out = Vec::with_capacity(TPKT_HEADER_LEN + li + 1);
@@ -285,7 +296,7 @@ impl ConnectionConfirm {
     /// [`Error::TooLong`] if the TPDU exceeds the 254-octet length-indicator maximum.
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
         let li = FIXED_AFTER_LI + self.variable.len();
-        if li > 254 {
+        if li > LI_MAX {
             return Err(Error::TooLong("CC TPDU"));
         }
         let mut out = Vec::with_capacity(TPKT_HEADER_LEN + li + 1);

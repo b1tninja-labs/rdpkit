@@ -84,7 +84,7 @@ fn malformed_requests_are_rejected() {
         Err(Error::Unsupported(_))
     ));
     let mut long = dump_request();
-    long.routing = b"x\r\n".repeat(50);
+    long.routing = [vec![b'x'; 270], b"\r\n".to_vec()].concat();
     assert!(matches!(long.encode(), Err(Error::TooLong(_))));
 }
 
@@ -214,23 +214,49 @@ fn cr_fixed_part_follows_x224_13_3_3() {
     );
 }
 
-#[test]
-fn cr_may_not_exceed_128_octets_x224_13_3() {
-    // The limit counts the LI octet: 7 fixed octets plus 121 of variable part is 128.
-    let mut routing = vec![b'x'; 119];
+fn token_request(token_len: usize) -> ConnectionRequest {
+    // `token_len` counts the terminating CR LF.
+    let mut routing = vec![b'x'; token_len - 2];
     routing.extend_from_slice(b"\r\n");
-    let at_limit = ConnectionRequest {
+    ConnectionRequest {
         src_ref: 0,
         routing,
         neg_req: None,
         correlation_id: None,
-    };
+    }
+}
+
+#[test]
+fn cr_routing_token_beyond_128_octets_round_trips() {
+    // MS-RDPBCGR 3.2.5.3.1 and 2.2.13.1: the token is opaque LoadBalanceInfo, so the bound is
+    // the one-octet LI (X.224 13.2.1), not the 128 octets of X.224 13.3. A 134-octet token with an
+    // rdpNegReq gives LI 6 + 134 + 8 = 148.
+    let mut cr = token_request(134);
+    cr.neg_req = Some(NegReq {
+        flags: 0,
+        requested_protocols: 3,
+    });
+    let bytes = cr.encode().unwrap();
+    assert_eq!(bytes[4], 148);
+    assert_eq!(bytes.len(), 4 + 149);
+    assert_eq!(ConnectionRequest::decode(&bytes).unwrap(), cr);
+}
+
+#[test]
+fn cr_length_indicator_maximum_is_254_for_encode_and_decode() {
+    // LI 254: 6 fixed + 248 routing octets (with CR LF).
+    let at_limit = token_request(248);
     let bytes = at_limit.encode().unwrap();
-    assert_eq!(bytes.len() - 4, 128);
+    assert_eq!(bytes[4], 254);
     assert_eq!(ConnectionRequest::decode(&bytes).unwrap(), at_limit);
-    let mut over = at_limit.clone();
-    over.routing.insert(0, b'x');
-    assert_eq!(over.encode(), Err(Error::TooLong("CR TPDU")));
+    assert_eq!(token_request(249).encode(), Err(Error::TooLong("CR TPDU")));
+    // decode agrees: LI 255 is reserved, and nothing above 254 can be expressed.
+    let mut reserved = bytes;
+    reserved[4] = 255;
+    assert_eq!(
+        ConnectionRequest::decode(&reserved),
+        Err(Error::Invalid("length indicator"))
+    );
 }
 
 #[test]
