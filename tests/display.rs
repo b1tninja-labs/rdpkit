@@ -942,3 +942,59 @@ fn spec_4_2_2_sixteen_bpp_32x32_flips_bottom_up() {
     assert_eq!(fb.pixel(0, 31), Some(0xFFFF));
     assert_eq!(fb.pixel(1, 31), Some(0xD699));
 }
+
+/// An allocation cap: a server picks the desktop size, so 65535 x 65535 must be refused before
+/// anything is allocated (17 GiB at 32 bpp), and the limit is exact at its boundary.
+#[test]
+fn framebuffer_allocation_is_capped() {
+    use rdpkit::display::{MAX_FRAMEBUFFER_BYTES, MAX_FRAMEBUFFER_PIXELS};
+    for bpp in [8, 15, 16, 24, 32] {
+        assert_eq!(
+            Framebuffer::new(65535, 65535, bpp).unwrap_err(),
+            Error::TooLong("framebuffer"),
+            "{bpp} bpp"
+        );
+    }
+    assert_eq!(MAX_FRAMEBUFFER_BYTES, 256 << 20);
+    assert_eq!(MAX_FRAMEBUFFER_PIXELS, MAX_FRAMEBUFFER_BYTES / 4);
+    // 4096 x 4096 x 4 is 64 MiB: under the default.
+    assert!(Framebuffer::new(4096, 4096, 32).is_ok());
+    // with_limit: exact boundary, in octets, depth included.
+    assert!(Framebuffer::with_limit(10, 10, 32, 400).is_ok());
+    assert_eq!(
+        Framebuffer::with_limit(10, 10, 32, 399).unwrap_err(),
+        Error::TooLong("framebuffer")
+    );
+    assert!(Framebuffer::with_limit(10, 10, 8, 100).is_ok());
+    assert_eq!(
+        Framebuffer::with_limit(10, 10, 8, 99).unwrap_err(),
+        Error::TooLong("framebuffer")
+    );
+    // The other checks still come first or alongside: depth and zero size.
+    assert!(matches!(
+        Framebuffer::with_limit(1, 1, 7, 0),
+        Err(Error::Unsupported(_))
+    ));
+    assert!(matches!(
+        Framebuffer::with_limit(0, 1, 8, 0),
+        Err(Error::Invalid(_))
+    ));
+}
+
+/// A planar plane too large to be a screen is refused before its buffer is allocated, even when
+/// the stream is long enough to pass the length check.
+#[test]
+fn rle_plane_beyond_the_pixel_cap_is_refused() {
+    use rdpkit::display::MAX_FRAMEBUFFER_PIXELS;
+    // 47 values per control octet at best: this stream could in principle fill the plane.
+    let stream = vec![0x1F; (MAX_FRAMEBUFFER_PIXELS + 1).div_ceil(47)];
+    assert_eq!(
+        decode_rle_plane(&stream, MAX_FRAMEBUFFER_PIXELS + 1, 1).unwrap_err(),
+        Error::TooLong("planar plane")
+    );
+    // A stream too short for even that is still reported as truncated, as before.
+    assert_eq!(
+        decode_rle_plane(&[0x1F], MAX_FRAMEBUFFER_PIXELS + 1, 1).unwrap_err(),
+        Error::Truncated
+    );
+}

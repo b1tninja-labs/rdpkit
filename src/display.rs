@@ -30,6 +30,14 @@ pub const BITMAP_COMPRESSION: u16 = 0x0001;
 /// `NO_BITMAP_COMPRESSION_HDR` flag of `TS_BITMAP_DATA` (2.2.9.1.1.3.1.2.2).
 pub const NO_BITMAP_COMPRESSION_HDR: u16 = 0x0400;
 
+/// The default ceiling on the octets a [`Framebuffer`] may hold (256 MiB), the same figure as
+/// `screen::MAX_CANVAS_BYTES`. A server chooses the desktop size, so a caller that sizes a
+/// framebuffer from it must not be able to ask for 65535 x 65535 x 4 octets (about 17 GiB).
+pub const MAX_FRAMEBUFFER_BYTES: usize = 256 << 20;
+/// The ceiling on the pixels of one planar color plane decode: [`MAX_FRAMEBUFFER_BYTES`] at the
+/// four octets per pixel a decoded 32 bpp bitmap occupies.
+pub const MAX_FRAMEBUFFER_PIXELS: usize = MAX_FRAMEBUFFER_BYTES / 4;
+
 const COMPRESSED_HEADER_LEN: usize = 8;
 const PALETTE_ENTRIES: usize = 256;
 
@@ -149,24 +157,43 @@ impl fmt::Debug for Framebuffer {
 }
 
 impl Framebuffer {
-    /// A black framebuffer.
+    /// A black framebuffer of at most [`MAX_FRAMEBUFFER_BYTES`] octets.
     ///
     /// # Errors
     ///
     /// [`Error::Unsupported`] for a depth other than 8, 15, 16, 24 or 32; [`Error::Invalid`] for a
-    /// zero dimension.
+    /// zero dimension; [`Error::TooLong`] when the pixels would exceed [`MAX_FRAMEBUFFER_BYTES`].
     pub fn new(width: u16, height: u16, bits_per_pixel: u16) -> Result<Self, Error> {
+        Self::with_limit(width, height, bits_per_pixel, MAX_FRAMEBUFFER_BYTES)
+    }
+
+    /// A black framebuffer of at most `max_bytes` octets, checked before anything is allocated.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::new`], with `max_bytes` in place of [`MAX_FRAMEBUFFER_BYTES`].
+    pub fn with_limit(
+        width: u16,
+        height: u16,
+        bits_per_pixel: u16,
+        max_bytes: usize,
+    ) -> Result<Self, Error> {
         let bytes_per_pixel =
             pixel_size(bits_per_pixel).ok_or(Error::Unsupported("framebuffer color depth"))?;
         if width == 0 || height == 0 {
             return Err(Error::Invalid("framebuffer size"));
         }
+        let bytes = usize::from(width)
+            .checked_mul(usize::from(height))
+            .and_then(|n| n.checked_mul(bytes_per_pixel))
+            .filter(|&n| n <= max_bytes)
+            .ok_or(Error::TooLong("framebuffer"))?;
         Ok(Self {
             width,
             height,
             bits_per_pixel,
             bytes_per_pixel,
-            pixels: vec![0; usize::from(width) * usize::from(height) * bytes_per_pixel],
+            pixels: vec![0; bytes],
             palette: if bits_per_pixel == 8 {
                 vec![[0; 3]; PALETTE_ENTRIES]
             } else {
@@ -717,6 +744,9 @@ pub fn decode_rle_plane(
     if total.div_ceil(PLANAR_MAX_VALUES_PER_OCTET) > src.len() {
         return Err(Error::Truncated);
     }
+    if total > MAX_FRAMEBUFFER_PIXELS {
+        return Err(Error::TooLong("planar plane"));
+    }
     if total == 0 {
         // No sample is read; without this a zero width and a huge height spin through every row.
         return Ok((Vec::new(), 0));
@@ -816,6 +846,12 @@ fn planar_decompress(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>
     } else {
         (width, height)
     };
+    if width
+        .checked_mul(height)
+        .is_none_or(|n| n > MAX_FRAMEBUFFER_PIXELS)
+    {
+        return Err(Error::TooLong("planar bitmap"));
+    }
     let mut dims = Vec::with_capacity(4);
     if alpha {
         dims.push((width, height));

@@ -225,3 +225,7 @@ of step); restored.
 ## Interop changes of 2026-12-02
 
 `supportedMech` in the first acceptor reply may be either Kerberos OID (MS-SPNG 3.2.5; RFC 4178 Appendix C); other values stay unsupported. `CredSsp::with_kerberos_wrap_style` and `CredSsp::kerberos_error` were added. See `kerberos.md`.
+
+## Constant provenance (review follow-up, 2026-12-02)
+
+`credssp::crypto::MD5_K` (RFC 1321 section 3.4) and `SHA256_K` (RFC 6234 section 5.1; FIPS 180-4 section 4.2.2) now carry source comments. Both tables were compared by a script with the RFC text in the local mirror (`rfc1321.txt` appendix A.3 reference code, `rfc6234.txt` `K[64]`): all 64 entries of each match. The RFC 1321 listing prints entry 22 as `0x2441453`, a dropped leading zero for `0x02441453`; the script read it as the number. Unit tests in `src/credssp.rs` recompute both from their definitions with integer arithmetic and no file access: `md5_k_is_floor_of_sine` (`floor(2^32 * abs(sin(i)))` in 2^-62 fixed point, `sin(1)` and `cos(1)` by Taylor series and angle addition) and `sha256_k_is_cube_root_fractions` (integer cube root of `p << 96`, low 32 bits, for the first 64 primes). The tables are `pub(crate)` for that test; no public item changed.

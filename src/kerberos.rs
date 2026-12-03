@@ -473,15 +473,51 @@ pub mod crypto {
         Ok(out)
     }
 
+    /// The largest output [`pbkdf2_hmac_sha1`] and [`pbkdf2_hmac_sha1_limited`] produce: 1024
+    /// octets, far above the 32 a Kerberos key needs.
+    pub const MAX_PBKDF2_LEN: usize = 1024;
+    /// The largest iteration count [`pbkdf2_hmac_sha1`] runs (2^24, minutes of CPU here). The
+    /// iteration count is a 32-bit field a peer may set; callers that need more pass their own
+    /// ceiling to [`pbkdf2_hmac_sha1_limited`].
+    pub const MAX_PBKDF2_ITERATIONS: u32 = 1 << 24;
+
     /// PBKDF2 with HMAC-SHA-1 as the pseudo-random function (RFC 2898 5.2; RFC 3962 4).
     ///
-    /// `iterations` of 0 yields an empty vector: the caller decides what 2^32 means.
+    /// Returns an empty vector, never panics and never allocates for a request that
+    /// [`pbkdf2_hmac_sha1_limited`] refuses: `iterations` of 0, `iterations` above
+    /// [`MAX_PBKDF2_ITERATIONS`], or `len` above [`MAX_PBKDF2_LEN`]. A caller that must tell
+    /// "refused" from "empty" calls [`pbkdf2_hmac_sha1_limited`].
     #[must_use]
     pub fn pbkdf2_hmac_sha1(password: &[u8], salt: &[u8], iterations: u32, len: usize) -> Vec<u8> {
-        let mut out = Vec::with_capacity(len + 20);
+        pbkdf2_hmac_sha1_limited(password, salt, iterations, len, MAX_PBKDF2_ITERATIONS)
+            .unwrap_or_default()
+    }
+
+    /// PBKDF2-HMAC-SHA-1 with a caller-chosen iteration ceiling (pass `u32::MAX` for the whole
+    /// 32-bit range).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for zero `iterations`; [`Error::TooLong`] when `iterations` exceeds
+    /// `max_iterations` or `len` exceeds [`MAX_PBKDF2_LEN`].
+    pub fn pbkdf2_hmac_sha1_limited(
+        password: &[u8],
+        salt: &[u8],
+        iterations: u32,
+        len: usize,
+        max_iterations: u32,
+    ) -> Result<Vec<u8>, Error> {
         if iterations == 0 {
-            return out;
+            return Err(Error::Invalid("PBKDF2 iteration count"));
         }
+        if iterations > max_iterations {
+            return Err(Error::TooLong("PBKDF2 iteration count"));
+        }
+        let cap = len
+            .checked_add(20)
+            .filter(|_| len <= MAX_PBKDF2_LEN)
+            .ok_or(Error::TooLong("PBKDF2 output"))?;
+        let mut out = Vec::with_capacity(cap);
         let mut block = 1u32;
         while out.len() < len {
             let mut msg = salt.to_vec();
@@ -505,14 +541,15 @@ pub mod crypto {
             super::wipe(&mut out[len..]);
         }
         out.truncate(len);
-        out
+        Ok(out)
     }
 
     /// `n-fold` of RFC 3961 5.1: stretch or fold `input` to `out_len` octets.
     ///
     /// # Panics
     ///
-    /// Panics if `input` is empty or `out_len` is zero.
+    /// Panics if `input` is empty, `out_len` is zero, or the least common multiple of the two
+    /// lengths overflows `usize`.
     #[must_use]
     pub fn n_fold(input: &[u8], out_len: usize) -> Vec<u8> {
         assert!(!input.is_empty() && out_len > 0, "n_fold of nothing");
@@ -521,7 +558,9 @@ pub mod crypto {
         while b != 0 {
             (a, b) = (b, a % b);
         }
-        let lcm = in_len / a * out_len;
+        let lcm = (in_len / a)
+            .checked_mul(out_len)
+            .expect("n_fold: input and output lengths too large");
         let in_bits = in_len * 8;
         // Copy k of the input, rotated right by 13k bits; the copies are laid end to end.
         let mut long = Vec::with_capacity(lcm);
@@ -4152,6 +4191,21 @@ const UNSEALED_RRC: u16 = 12;
 /// different from RRC alone". The two readings are not reconciled by any page read, and only a live
 /// Windows peer settles which it sends and reads (`docs/notes/kerberos-interop.md` 2.2). The receiver
 /// ([`GssContext::unwrap`]) does not depend on it: it tries both and lets the integrity check decide.
+///
+/// # Decision required before use against Windows
+///
+/// The default, [`WrapStyle::MsKile`], has never met a Windows peer. The three styles send
+/// different tokens for the same message:
+///
+/// * [`WrapStyle::MsKile`]: sealed `EC` 16 and `RRC` 28, unsealed `RRC` 12; the body is rotated
+///   by the `RRC` field (28 or 12), as RFC 4121 4.2.5 defines the field.
+/// * [`WrapStyle::MsKileLiteral`]: the same `EC` and `RRC` fields, but the body is rotated by
+///   `RRC + EC` (44 sealed), the other reading of MS-KILE 3.4.5.4.1.
+/// * [`WrapStyle::Rfc4121Plain`]: sealed `EC` 0 and `RRC` 0, unsealed `RRC` 0; no rotation.
+///
+/// Only a live capture of a Windows acceptor accepting one of them settles the choice; nothing in
+/// the specifications read here does. Until then a caller that talks to Windows must pick the
+/// style deliberately (see [`GssContext::with_wrap_style`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WrapStyle {
     /// The default: MS-KILE's numbers (sealed `EC` 16 and `RRC` 28, unsealed `RRC` 12) with the

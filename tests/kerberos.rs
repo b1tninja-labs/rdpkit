@@ -3376,3 +3376,59 @@ fn kerberos_name_fold_is_the_documented_policy_point() {
     assert!(!names_eq("\u{10400}", "\u{10428}"));
     assert!(names_eq("\u{10400}", "\u{10400}"));
 }
+
+/// PBKDF2 refuses what it cannot bound: a huge output length no longer overflows
+/// `len + 20`, a zero or absurd iteration count is refused at this level, and the RFC 3962
+/// ceiling stays reachable through the `limited` form.
+#[test]
+fn pbkdf2_bounds_length_and_iterations() {
+    use crypto::{MAX_PBKDF2_ITERATIONS, MAX_PBKDF2_LEN, pbkdf2_hmac_sha1_limited};
+    // usize::MAX would overflow len + 20; it must be a refusal, not a panic or an allocation.
+    assert_eq!(
+        pbkdf2_hmac_sha1_limited(b"p", b"s", 1, usize::MAX, MAX_PBKDF2_ITERATIONS),
+        Err(Error::TooLong("PBKDF2 output"))
+    );
+    assert_eq!(
+        pbkdf2_hmac_sha1_limited(b"p", b"s", 1, usize::MAX - 19, MAX_PBKDF2_ITERATIONS),
+        Err(Error::TooLong("PBKDF2 output"))
+    );
+    assert_eq!(
+        pbkdf2_hmac_sha1_limited(b"p", b"s", 1, MAX_PBKDF2_LEN + 1, 1),
+        Err(Error::TooLong("PBKDF2 output"))
+    );
+    assert_eq!(
+        pbkdf2_hmac_sha1_limited(b"p", b"s", 1, MAX_PBKDF2_LEN, 1)
+            .unwrap()
+            .len(),
+        MAX_PBKDF2_LEN
+    );
+    assert!(matches!(
+        pbkdf2_hmac_sha1_limited(b"p", b"s", 0, 16, 1),
+        Err(Error::Invalid(_))
+    ));
+    // Iterations above the ceiling are refused before any hashing (u32::MAX would run for hours).
+    assert_eq!(
+        pbkdf2_hmac_sha1_limited(b"p", b"s", u32::MAX, 16, MAX_PBKDF2_ITERATIONS),
+        Err(Error::TooLong("PBKDF2 iteration count"))
+    );
+    assert_eq!(
+        pbkdf2_hmac_sha1_limited(
+            b"p",
+            b"s",
+            MAX_PBKDF2_ITERATIONS + 1,
+            16,
+            MAX_PBKDF2_ITERATIONS
+        ),
+        Err(Error::TooLong("PBKDF2 iteration count"))
+    );
+    // The plain function maps every refusal to an empty vector.
+    assert_eq!(crypto::pbkdf2_hmac_sha1(b"p", b"s", u32::MAX, 16).len(), 0);
+    assert_eq!(crypto::pbkdf2_hmac_sha1(b"p", b"s", 1, usize::MAX).len(), 0);
+    assert_eq!(crypto::pbkdf2_hmac_sha1(b"p", b"s", 0, 16).len(), 0);
+    // A custom ceiling is honoured: 2 iterations pass a ceiling of 2 and the result matches the
+    // plain function.
+    assert_eq!(
+        pbkdf2_hmac_sha1_limited(b"password", b"salt", 2, 20, 2).unwrap(),
+        crypto::pbkdf2_hmac_sha1(b"password", b"salt", 2, 20)
+    );
+}
