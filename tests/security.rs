@@ -12,6 +12,12 @@
 //!   was made with a client random that 4.1.9 only gives encrypted under a key whose private
 //!   half is not published, so it cannot be decrypted here.
 
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::many_single_char_names
+)]
+
 use rdpkit::Error;
 use rdpkit::credssp::crypto::Rc4;
 use rdpkit::info::{
@@ -324,9 +330,14 @@ fn rsa_refuses_bad_moduli_and_operands() {
     let mut even = modulus.clone();
     even[0] &= 0xfe;
     assert!(RsaPublicKey::new(&even, 65537).is_err());
+    // a zero top octet is allowed (the specification fixes the octet count, not the top bit)
     let mut zero_top = modulus.clone();
     zero_top[63] = 0;
-    assert!(RsaPublicKey::new(&zero_top, 65537).is_err());
+    assert!(RsaPublicKey::new(&zero_top, 65537).is_ok());
+    // but a modulus of 1 is not
+    let mut one = vec![0u8; 64];
+    one[0] = 1;
+    assert!(RsaPublicKey::new(&one, 65537).is_err());
     assert!(RsaPublicKey::new(&modulus, 2).is_err());
     assert!(RsaPrivateKey::new(&modulus, &[0; 64]).is_err());
     assert!(RsaPrivateKey::new(&modulus, &[1; 65]).is_err());
@@ -966,3 +977,315 @@ fn f2_salted_count_mode_cumulative_and_salted_only() {
 #[test]
 #[ignore = "not implemented: Triple DES and the FIPS packet path (no DES source read; padding rule not stated); X.509 chains"]
 fn fips_triple_des_packet_path() {}
+
+/// (modulus, exponent, input, expected) little-endian hex, from an independent Python `pow`.
+const PRIV_VECTORS: &[(&str, &str, &str, &str)] = &[
+    (
+        "2f5ee72a9f9d2b9ca36a874f9d34ff02f74eecbaaf856ce04445f621808a15e7b6d69e8120ad953c4d79e98be3a97b3c8dd12d02687c314dfec065796573ca8e89",
+        "b8fcb4da89da525549ba1da7d191af26a095cd27cf292a133956de8f4da121117cd0a2af8a4a7255bf567b4f1c2432aa6aeb84ace22f065f33b38e7f222a84e9",
+        "72497439c4f03071a38518addc601f88c1de354af0961e6d3bc1fa1c4ce22d62d949ca8bed4e37ac416072a4be3ddf91242fd1d86f4ca42217a77f60f18540792c",
+        "2f968d51f64e9f3c440f50de77470e673141dd5129ada140d086b4766a44f8b9925994aaed6ea929671da69b9a987c800e8da1503b7a425450627cab80f2425d62",
+    ),
+    (
+        "a71d4459f9f54c3378f35d470d6038c9c5a83e783c140f799beecaf11245c93382a3836df2f357546eab30388d06f8f298ef2414e05c6e19744e0fdb8b1453b75593c700",
+        "33d7bb44db0ceb6d481bc35ab3ebf3614ebd7b9aa52dabcce4e1f975bd292547ed5a36c61efa2b43e8750274351fd326026d1a4681a68e77570517c9e76c0080",
+        "a26640657636053282715277627acd4eebdefb2eeb8d46af5a848160e8823189da562db2db4699e326a3a6ca315f56bba7eba71e9630501ca684cedd65751411149b8b00",
+        "1d131604bce39279e793368fde5e966d5940ca4c6cb3f88b19e3caf79040212f2d816f4a39d9bcd305cc7958d52e2a89a4520a1ce76058f952c4d8b8af7cf75d70995800",
+    ),
+    (
+        "892d9f521b2b01297050fd896f67e58d7a2f5312ebeb3bb80ccf3bed1827cce6aee6f6a0959c3e733758b9914680cfcd859b7f3f7383a73aae0511ab8e76ab677b3501548aedd316a2c707ce8834eb23c99482e0d9ac1ff8ba66e86cb1a958a3f55ae5730bf5b72d7749d2872748bce6277f0fde8f6ef43151e8be697f831fd0",
+        "c09bf1106a000761d5cee19c2a8bc3d5053a99e2ca5d2a6b441098abf1bd4967ee401b82195b2a13eb03d21dd915569223a49e481d0288e65d089743feab002701452d34c3917fbe259c5112f484716b783df40b2f65cb7b91f27c708d65be293d9a5006721d071b22ccc13a8b80bb78a25a10ca2e5a5a509311bc682c7bacac",
+        "dc000a6d21a3c344f949ff4fda57f8e45104df645ec8d782f34e68e0a1fe82364357e0010db70e93b7a734cde0b31344bb8b239d94a4a7a2bc9c1bbb1c43a85af4e3b00a92a17c94fe3197f9504aee9e97feb2d7370e7f44c69fd0062c9ce94a8912b7a2b8f2b8645559ac6790198ca4a83dd8b75f3e5c6bb6a1fd13fd0cf7bb",
+        "2150978887462e415945428ca545f189a54907beab966ac02631413a7817da2d59c9ed357af92e96a98fd5cae09780a93eebdb8ebbf9f6d6f75e96cc27eedd28fec9def1565daa6ab368e08434b4f74d3f1745b0f68ad5b9a99cad06e4981e20828c9548e140ea759557d7920150bee4a53be44c26b9ebe553745f126004660c",
+    ),
+    (
+        "712ab867c5e8ea59e10e73b5f9070ab48feb76dbb1717356fce97d9c7156bb8e99584b6d5b4d543a43c3faa578dec6fc9945ac72ca18ede004529a0180ec44efffeebec2fed0552a0f9903ee639ef308801a87af04b57657cdcdcf1b352c8933de0a55f97326a82dca219e9eb44523f437bf396b9c2e298f8679b7d506529087",
+        "00749dc46f9c531aef99748ce777fa84e97689281b750672d00375dc7e04cc6524122935b78ed84ce586814196adbb17c77c1d17cabf789c1a270f0ffd6e68322b8434e3ca45e699b4c09ecfa39406dc8511c5ffef88d2da1e2a4b1ff34e69f38cb7f55732a7d97a856894eb7a1a445527cfe0cc22f3fd862fd7f01cb70468da",
+        "702ab867c5e8ea59e10e73b5f9070ab48feb76dbb1717356fce97d9c7156bb8e99584b6d5b4d543a43c3faa578dec6fc9945ac72ca18ede004529a0180ec44efffeebec2fed0552a0f9903ee639ef308801a87af04b57657cdcdcf1b352c8933de0a55f97326a82dca219e9eb44523f437bf396b9c2e298f8679b7d506529087",
+        "0100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    ),
+    (
+        "a384733fb03214b2f894af9de693fe7ba5a09b54d0c76c03955fa1d5a2935ad896336483e14dd908cd10ff6ad1d9a3a25bb7dc787e6d0e7e1cc12a6930511e4d2c56e9cd60c67555757100813eae3380fb0dc1d10eed6edaa64e418b5a0404da3ecae2b508ba5e0b1a15f7c3c58a83e71212185e2a35b8317d35e43e2ef5742a6d10edac36fccfe32adae69d5f1d8244d6dd562eb5faa5cc37b0238c53973ca2614b7dd7c4804b37d498dee08b406ab31359c74979c301d6697f1fb990f9d4397d8189545537dc5f054e547817dbc11d8f8d829996572f39a7847d3790622845125eb171243b05ddcab8b9ad2d13821822900f466b6561b855e9920696ccd8bd",
+        "3aa18fc8592503b6514cfe5d9530f50241df175cb277b8500d0ae3d7df687ef4b7726a1b2751975ecbe7e6a12411218ee114b6ed0a5d55757980253193d6decefbb82d0804d713e79466737b84991ca612f702525c736ab5ce4ea56e5f42c31f343a95e5d4919d85b62ba53e06667d448ced043ce8470543b4e29487a34ce07ab9f1123f9a525fb63bf1153371b9d8ef5c82879025edaa431b73b56627acfd0a373bad47ac78c0230f8742c2a845ffa4085e8a36787d778180d420e378f1e7870c8e56d519b1061b5fd321bbf860e9f57ece79db2abaaa847812bd1151a85af6cb0c8f48bf3f571e373a01d5ac14da07d9d36e64765331791111a4265f377f85",
+        "c329bf74c5626c405cfb4e176940f93b9cae1f8c882b6785efe6f0754a2f349a9f9c77f96997e00a775082f16c35ce7aaa8ef0c4fc9f42461812a4bf9d38264371519c3d90e465b6f29c4bfbc41950c81b765e98f6ea1f1c39ee8882b31818b47bf6f8030098af0f85db155a3969a06ffd6d7ee529ae47db4eda08af3214a8d86290330a715a3961e99670476f1c114233f568656acafea9475615f15b944584eb6c36ede016e39d72c30ed146a248e46d7edc3b22a28b1524465c47cb4d1cc6908275fa2cbd3bc5d9b93365bbb940526ddc4c58f9ac44d5c48423785fab967f1fe41e4af6b14f65328ef68171eab286a1a9a30a7c89446de0430134b1c73c8a",
+        "27c58cf40a26719396acf9884c76ce362cddab692b9bf504fb3a52be29eea469d333d759bc58b02a55d75413eec7ae74e3253bf73a7fcf3b29af154dce90a6c78eb52d7b28bfc04ebc058c9abb2930dc2dba1f1e8daf554efe741f19b6a0e05562f9f235fed748186abcce0fa520825e6a725cee1187f4a2bf1b05bed99756f5c69f4878734345fd987fdb3fbf4f6fb1981c4716eac927a27046d485f94abb9744848e882b8fa9323a18e0192a17dad295c8c2b0d77b6c93fe58e980aa7ec35af72a31b4242e59d0bab69b8a0668991e2cb0aebe2867727c8e07aa19b45d80b2ca801b09ff00f05a1aa227635320de13f8d555f3b0a55bec392a086e17d96018",
+    ),
+    (
+        "e7424837b9b7f24982485489dbcb9cddddaab121243be81df32a5eb480b31a0642c800161bbeb9ad15ba5293f110d05fb739ff0f8a41792800cf2e1fd191fe4e9f10f8ec53571848fe0b5a544f0a27da607e19b3372d8e616bc87c3fdf45760482810fb2027edcdd77f745475591bd8932ac219e1bbd95c9e0487402371cdf1dc2e60b513d0638187f87788fadc1e5af1ed0e2eb36c4686883396f857eedb8d12df4bfa5a1b08c29ea68c5096b0211944ab3ae9fc08dc77703f0149af1bf5cb75c3f32deb1402f5af9bd6db686664598047d0394667af7b35c7503d3e8e2321285c4307c91e1fed5366c6607bc95bbfdb9d3af17cfe81ac581ccb06a9121dca9",
+        "011dc0941878041eb7303c58ecaa5134a60568fc778a15cf675ec13cd80b2c0e9e466e43e8acee2d5a03c03e2186fd985249c336114d1dea49c1f2a3691492395bf5bdf0392c297ed761158672a9a6666d0e820f1657ef9988d8e93bac59fa968a7653ef2de60062a33a1895d41e23cdb000f5d4224b12feb29a823bce2e4af14888f53c635b2221c60bba839d5547eb9c1a3665f4a7e55c91e392567707bcadb8236c4c482359b8e8c82c89b09865d13adf7f1e17539382db6a396ecf0204e79e56c3ea713ac97cc2b84f73fc918337c66c75cd6c43ac8a213e77601edad77e754bbd1115e608f9f90da1e55db965a5d2b3de98aeaf88915872747619eae2f9",
+        "01000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "01000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    ),
+    (
+        "8bdca9a18b7192441c65009a6c7de564f19815cee33ebd0cf6958fe5e9b00baa28e885c1fb83f0a190d77ebf1390cd41edb7757cace971411f997ad0d506383ecbdc52c0a8137dbbc6af8a4a6da093c2c08e7033b11cb8dfd1c1a43dda3716b617bd2674e4740fca4c33f7f48f9344957c6be0ff65020e94931218769e0a7c1f1f2805b76765179d06590eb6c48a5569e86d3d5a69265df0486e947c318a6f36b5d9d2df0a7c638f87387543b6ef98a637be015f3b8278593025a177c3b3326a99bf027919411b063163129fb509b5319ffd48ec41ef4964f88b4663779e4438a8d9b4e0a7abd6ed5a1cb6daef1f4ae45844e802040ff9e3ddf0f15073158cd0",
+        "9f9331a3301f5038ae8470e5c216e33bab5c8065f5a26e27c3a6018d1d4cabc889f66c7eb72c1f1d989d7228be2e6609fce31e2e86ae9ca4a7f4c7119dbb40f956a0c8d8ccece38fc7002439ffbf30ebbd3ab735e14a56032fb344664dbee95e08e537a01e39f9a65118c4600ae0da75382bc2c71bb7a30cbefe633a67e468db0651d2ea67557d700664070e8ffe1cab0eb9b7d57bce95bcddf849f44dcdcd62f1065725f6084dee7537fb23fb6eacb987b02fa082c470bb6597731f3e6807d70bc8289dac4c45a7ff54f17445b0d44912051d8f820cec9e6bfaf3f173c284e36a847a7d4b16e70c7dd84301f9e0e95f3bd7606cb45a387171da50d70ae0f2e9",
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    ),
+    (
+        "117405c573ab5a8c45d3453cb483dabe45cd62978b229216d383d89b40ecc80c18e092a983cf4b4a77fbf1c4c62d7b6113903707ee20ac8a81d391e11bcbd4df3d4f12894b75383dba429c2e44cb9e52a8a99e4ce04cfeabd09d3b47b413b733ba853ef8",
+        "2a1a",
+        "52fd359807f2f8d9f61f1a8191be0f5b470a1dca8ecbc3e52a43b233a9f702df057059d7b301ff83e1abb14f0d743204c38be56e2c5c2f9ffaad0e1038b4e5f7891d0e05f7a150fd498178524dae0e01d3ed1126d9cdf58086023f1efeea712a00d5e64f",
+        "44f5f343a8cd856da86d22c38edddb341c4fa7183839931a285fd44b8ef8559cc1eae7a90c238ac1313c328a25c34851bfd5d808b7341cae4f651bd6fcfd54dcd6b41ea8663c4ef8d089d8c59c622f9ae053b049219c849e919272ee51b112e1acfd80a7",
+    ),
+    (
+        "21fef03543be995afdba7914774e0e46f126403c230ea4bc2c6c24ddf86f394c3fdfc49c2f9dcdeb972d0d0f9d16a5938eaf8bd12b53c59c857042d1ee185393",
+        "c08f31f4eeff82f65f98a26d5cd2eee24547632d8aea2fa2fe22d3ef068b02d9a0bdfc0e3b211da8fb859212c7085a8044eaefb351827c81d5f0c2d47fd05284",
+        "02000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "b07a077d9d7f874a9ee79a67dce87c51ea382a5c8dce9a7fb8f09233c491defc92375d83cbf7633f71713c39783978731a3254c1926322be8ad0a3cfd2afca11",
+    ),
+];
+
+// ---------------------------------------------------------------------------------------------
+// Big-integer arithmetic: the fixed-window private path and the branch-free reduction
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn rsa_private_op_matches_independent_python_pow() {
+    // Odd lengths (65, 100 octets), a zero top octet (68), n - 1, 1, 0 and 2 as inputs, exponents
+    // as long as the modulus and a 13-bit one. The expected values come from Python's `pow`
+    // (the generating script is not kept in the repository).
+    for (i, (n, d, m, want)) in PRIV_VECTORS.iter().enumerate() {
+        let key = RsaPrivateKey::new(&hex(n), &hex(d)).unwrap();
+        let got = key.private_op(&hex(m)).unwrap();
+        assert_eq!(to_hex(&got), *want, "vector {i}");
+    }
+}
+
+fn add_mod(a: &[u8], b: &[u8], n: &[u8]) -> Vec<u8> {
+    let l = n.len();
+    let mut s = vec![0u8; l + 1];
+    let mut c = 0u16;
+    for i in 0..l {
+        let v = u16::from(a[i]) + u16::from(b[i]) + c;
+        s[i] = v as u8;
+        c = v >> 8;
+    }
+    s[l] = c as u8;
+    let ge = s[l] != 0 || s[..l].iter().rev().cmp(n.iter().rev()) != std::cmp::Ordering::Less;
+    if ge {
+        let mut br = 0i16;
+        for i in 0..l {
+            let v = i16::from(s[i]) - i16::from(n[i]) - br;
+            s[i] = v as u8;
+            br = i16::from(v < 0);
+        }
+    }
+    s.truncate(l);
+    s
+}
+
+fn mul_mod(a: &[u8], b: &[u8], n: &[u8]) -> Vec<u8> {
+    let mut r = vec![0u8; n.len()];
+    for byte in b.iter().rev() {
+        for bit in (0..8).rev() {
+            r = add_mod(&r, &r, n);
+            if (byte >> bit) & 1 == 1 {
+                r = add_mod(&r, a, n);
+            }
+        }
+    }
+    r
+}
+
+fn pow_mod_reference(base: &[u8], exp: &[u8], n: &[u8]) -> Vec<u8> {
+    let mut r = vec![0u8; n.len()];
+    r[0] = 1;
+    for byte in exp.iter().rev() {
+        for bit in (0..8).rev() {
+            r = mul_mod(&r, &r, n);
+            if (byte >> bit) & 1 == 1 {
+                r = mul_mod(&r, base, n);
+            }
+        }
+    }
+    r
+}
+
+struct XorShift(u64);
+impl XorShift {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn bytes(&mut self, n: usize) -> Vec<u8> {
+        (0..n).map(|_| self.next() as u8).collect()
+    }
+}
+
+#[test]
+fn both_exponent_paths_agree_with_a_schoolbook_reference() {
+    // The public path (plain square-and-multiply, public exponent) and the private path
+    // (fixed 4-bit windows, masked table scan) against a shift-and-add reference written here.
+    let mut rng = XorShift(0x9e37_79b9_7f4a_7c15);
+    for case in 0..12 {
+        let len = if case % 2 == 0 { 64 } else { 65 };
+        let mut n = rng.bytes(len);
+        n[0] |= 1;
+        if case % 3 == 0 {
+            n[len - 1] = 0; // zero top octet
+        } else {
+            n[len - 1] |= 0x80;
+        }
+        let mut m = rng.bytes(len);
+        // below n: clear the top octet (below any n whose top octet is non-zero); for the
+        // zero-top moduli clear two octets
+        m[len - 1] = 0;
+        if n[len - 1] == 0 {
+            m[len - 2] = 0;
+        }
+        let e = ((rng.next() as u32) & 0x000f_ffff) | 3;
+        let e_bytes = e.to_le_bytes();
+        let want = pow_mod_reference(&m, &e_bytes, &n);
+        let public = RsaPublicKey::new(&n, e).unwrap();
+        assert_eq!(public.public_op(&m).unwrap(), want, "public, case {case}");
+        let private = RsaPrivateKey::new(&n, &e_bytes).unwrap();
+        assert_eq!(
+            private.private_op(&m).unwrap(),
+            want,
+            "private, case {case}"
+        );
+    }
+}
+
+#[test]
+fn reduction_edges_survive_the_branch_free_final_subtraction() {
+    // Moduli of all-ones limbs make t >= n and a set top limb of t likely; the two exponent
+    // paths must agree with each other (and with the reference at 64 octets) on n-1, n-2, 1, 2.
+    for len in [64usize, 68, 128] {
+        let mut n = vec![0xffu8; len];
+        n[0] = 0xf1;
+        let mut nm1 = n.clone();
+        nm1[0] -= 1;
+        let mut nm2 = n.clone();
+        nm2[0] -= 2;
+        let mut one = vec![0u8; len];
+        one[0] = 1;
+        let mut two = vec![0u8; len];
+        two[0] = 2;
+        for m in [&nm1, &nm2, &one, &two] {
+            for e in [3u32, 0x0001_0001, 0xffff_ffff] {
+                let b = e.to_le_bytes();
+                let a = RsaPublicKey::new(&n, e).unwrap().public_op(m).unwrap();
+                let c = RsaPrivateKey::new(&n, &b).unwrap().private_op(m).unwrap();
+                assert_eq!(a, c, "len {len} e {e:#x}");
+                if len == 64 {
+                    assert_eq!(a, pow_mod_reference(m, &b, &n));
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// decrypt_client_random: one error
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn decrypt_client_random_refuses_everything_with_one_error() {
+    let modulus = hex(KEY48_MODULUS);
+    let public = RsaPublicKey::new(&modulus, 0x0001_0001).unwrap();
+    let private = RsaPrivateKey::new(&modulus, &hex(KEY48_D)).unwrap();
+    let good = public.encrypt_client_random(&arr32(CLIENT_RANDOM)).unwrap();
+    let mut bad_pad = good.clone();
+    bad_pad[70] = 1;
+    // a plaintext wider than 32 octets: encrypt 33 octets
+    let mut wide = vec![0u8; 64];
+    wide[..33].fill(0x11);
+    let mut wide_ct = public.public_op(&wide).unwrap();
+    wide_ct.resize(72, 0);
+    // an operand not below the modulus
+    let mut over = modulus.clone();
+    over.resize(72, 0);
+    let all: [Vec<u8>; 5] = [
+        bad_pad,
+        wide_ct,
+        over,
+        good[..63].to_vec(),
+        good[..71].to_vec(),
+    ];
+    for (i, buf) in all.iter().enumerate() {
+        assert_eq!(
+            private.decrypt_client_random(buf).unwrap_err(),
+            Error::Invalid("client random"),
+            "case {i}"
+        );
+    }
+    assert!(private.decrypt_client_random(&good).is_ok());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Certificate and key blob leniency (2.2.1.4.3.1.1, 2.2.1.4.3.1.1.1)
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn signature_blob_of_64_octets_is_accepted_and_verifies() {
+    // The text fixes no signature length; the 4.1.4 sample has 72 (8 zero octets of padding).
+    let good = hex(SERVER_CERT);
+    assert_eq!(good.len(), 184);
+    let mut c = good[..176].to_vec();
+    c[110] = 64;
+    let cert = ProprietaryCertificate::parse(&c).unwrap();
+    cert.verify_signature().unwrap();
+    // a non-zero octet past the 64th is not the same integer
+    let mut c = good.clone();
+    c[176] = 1;
+    assert!(ProprietaryCertificate::parse(&c).is_err());
+    // an empty signature blob
+    let mut c = good[..112].to_vec();
+    c[110] = 0;
+    assert!(ProprietaryCertificate::parse(&c).is_err());
+    // a 63-octet blob is the integer with a zero top octet: it parses, and does not verify
+    let mut c = good[..175].to_vec();
+    c[110] = 63;
+    assert!(
+        ProprietaryCertificate::parse(&c)
+            .unwrap()
+            .verify_signature()
+            .is_err()
+    );
+}
+
+fn key_blob(modulus: &[u8], bitlen: u32) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&0x3141_5352u32.to_le_bytes());
+    b.extend_from_slice(&(bitlen / 8 + 8).to_le_bytes());
+    b.extend_from_slice(&bitlen.to_le_bytes());
+    b.extend_from_slice(&(bitlen / 8 - 1).to_le_bytes());
+    b.extend_from_slice(&65537u32.to_le_bytes());
+    b.extend_from_slice(modulus);
+    b.extend_from_slice(&[0; 8]);
+    b
+}
+
+#[test]
+fn key_blob_bit_length_need_only_be_a_multiple_of_8() {
+    let mut n = vec![0xa5u8; 65];
+    n[0] |= 1;
+    n[64] = 0x01; // below the modulus bound used for the input below
+    let key = RsaPublicKey::from_blob(&key_blob(&n, 520)).unwrap();
+    assert_eq!(key.bit_len(), 520);
+    let out = key.public_op(&[7]).unwrap();
+    assert_eq!(out.len(), 65);
+    let mut seven = vec![0u8; 65];
+    seven[0] = 7;
+    assert_eq!(out, pow_mod_reference(&seven, &65537u32.to_le_bytes(), &n));
+    // a zero top octet: the octet count is what the blob fixes
+    let mut z = n.clone();
+    z[64] = 0;
+    assert!(RsaPublicKey::from_blob(&key_blob(&z, 520)).is_ok());
+    // not a multiple of 8, below 512 and above 2048 stay refused (implementation limits)
+    assert!(RsaPublicKey::from_blob(&key_blob(&n[..64], 516)).is_err());
+    assert!(RsaPublicKey::from_blob(&key_blob(&n[..32], 256)).is_err());
+}
+
+#[test]
+fn dw_version_t_bit_is_kept() {
+    // 2.2.1.4.3.1 defines dwVersion as a 31-bit version and the t bit; 2.2.1.4.3.1.1 says the
+    // field "MUST be set to" 0x00000001. The parser follows the first and reports the bit.
+    let mut c = hex(SERVER_CERT);
+    c[3] |= 0x80;
+    assert!(ProprietaryCertificate::parse(&c).unwrap().temporary);
+}

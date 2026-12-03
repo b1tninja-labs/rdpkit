@@ -13,9 +13,12 @@
 //! [`hmac_sha1`] and [`fips_signature`].
 //!
 //! Key material never appears in `Debug` output or in an [`Error`]; it is overwritten on drop
-//! (best effort: temporaries inside the hash computations are not). The big-integer arithmetic is
-//! **not constant time**: it is meant for the client's public-key operation and for tests, and a
-//! server using [`RsaPrivateKey`] on attacker-chosen input must not rely on it.
+//! (best effort: temporaries inside the hash computations are not). The big-integer arithmetic has
+//! no branch or table index that depends on the bits of a private exponent, and no early exit on
+//! the operands, but it is **not hardened against all side channels**: there is no blinding and no
+//! CRT, multiplication time is that of the target's 64-bit multiplier, and nothing was measured on
+//! hardware. The client needs only the public operation; a server using [`RsaPrivateKey`] on
+//! attacker-chosen input should not rely on this code. See `docs/notes/security.md`.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -154,14 +157,23 @@ fn limbs_to_le(limbs: &[u32], len: usize) -> Vec<u8> {
     out
 }
 
-/// `a >= b` for equal-length little-endian limb slices.
-fn limbs_ge(a: &[u32], b: &[u32]) -> bool {
-    for i in (0..a.len()).rev() {
-        if a[i] != b[i] {
-            return a[i] > b[i];
-        }
+/// Borrow out of `a - b` for equal-length little-endian limb slices (1 when `a < b`), without a
+/// data-dependent branch or early exit.
+#[allow(clippy::cast_possible_truncation)]
+fn limbs_borrow(a: &[u32], b: &[u32]) -> u32 {
+    let mut borrow = 0u64;
+    for i in 0..a.len() {
+        let d = u64::from(a[i])
+            .wrapping_sub(u64::from(b[i]))
+            .wrapping_sub(borrow);
+        borrow = (d >> 63) & 1;
     }
-    true
+    borrow as u32
+}
+
+/// `a >= b` for equal-length little-endian limb slices, in time that does not depend on the values.
+fn limbs_ge(a: &[u32], b: &[u32]) -> bool {
+    limbs_borrow(a, b) == 0
 }
 
 #[allow(clippy::cast_possible_truncation)]
@@ -176,10 +188,26 @@ fn limbs_sub_assign(a: &mut [u32], b: &[u32]) {
     }
 }
 
+/// An all-ones mask when `bit` is 1, zero when it is 0.
+fn mask_of(bit: u32) -> u32 {
+    0u32.wrapping_sub(bit & 1)
+}
+
+/// The modulus must be odd (Montgomery) and greater than one. The top octet may be zero: the
+/// specification (2.2.1.4.3.1.1.1) fixes only the octet count, not the position of the top bit.
+fn modulus_usable(m: &[u8]) -> bool {
+    m[0] & 1 == 1 && !(m[0] == 1 && m[1..].iter().all(|b| *b == 0))
+}
+
 struct Montgomery {
     n: Vec<u32>,
     n0inv: u32,
     r2: Vec<u32>,
+}
+
+/// Scratch space of one exponentiation, overwritten on drop.
+struct Scratch {
+    t: Vec<u32>,
 }
 
 impl Montgomery {
@@ -209,10 +237,13 @@ impl Montgomery {
         Self { n, n0inv, r2: x }
     }
 
+    /// Montgomery product `a * b / R mod n` into `out` (`out` is not `a` or `b`). `t` is scratch
+    /// of `s + 2` limbs. Every loop has a fixed trip count and the final reduction always computes
+    /// `t - n` and selects with a mask, so the time does not depend on the operands.
     #[allow(clippy::cast_possible_truncation, clippy::many_single_char_names)]
-    fn mul(&self, a: &[u32], b: &[u32]) -> Vec<u32> {
+    fn mul_into(&self, a: &[u32], b: &[u32], t: &mut [u32], out: &mut [u32]) {
         let s = self.n.len();
-        let mut t = vec![0u32; s + 2];
+        t.fill(0);
         for &bi in b {
             let mut carry = 0u64;
             for j in 0..s {
@@ -237,61 +268,123 @@ impl Montgomery {
             t[s] = v as u32;
             t[s + 1] = 0;
         }
-        let top = t[s];
-        t.truncate(s);
-        if top != 0 || limbs_ge(&t, &self.n) {
-            limbs_sub_assign(&mut t, &self.n);
+        // out = t - n, then keep it when t >= n (the top limb is set, or the subtraction did not
+        // borrow); otherwise keep t.
+        let mut borrow = 0u64;
+        for j in 0..s {
+            let d = u64::from(t[j])
+                .wrapping_sub(u64::from(self.n[j]))
+                .wrapping_sub(borrow);
+            out[j] = d as u32;
+            borrow = (d >> 63) & 1;
         }
-        t
+        let take = mask_of(t[s] | (borrow as u32 ^ 1));
+        for j in 0..s {
+            out[j] = t[j] ^ ((t[j] ^ out[j]) & take);
+        }
     }
 
-    /// `base^exp mod n` with `base < n`; `exp` is little-endian.
-    fn pow(&self, base: &[u32], exp: &[u8]) -> Vec<u32> {
+    /// `base^exp mod n` with `base < n`; `exp` is little-endian. With `exp_secret` the exponent
+    /// is processed in fixed 4-bit windows with a masked scan of the whole table, so neither the
+    /// branches nor the memory addresses depend on its bits (only on its length); without it the
+    /// exponent is public (an RSA public exponent) and plain square-and-multiply is used.
+    fn pow(&self, base: &[u32], exp: &[u8], exp_secret: bool) -> Vec<u32> {
         let s = self.n.len();
+        let mut sc = Scratch {
+            t: vec![0u32; s + 2],
+        };
         let mut one = vec![0u32; s];
         one[0] = 1;
-        let mut bm = self.mul(base, &self.r2);
-        let mut acc = self.mul(&one, &self.r2);
+        let mut one_m = vec![0u32; s];
+        self.mul_into(&one, &self.r2, &mut sc.t, &mut one_m);
+        let mut bm = vec![0u32; s];
+        self.mul_into(base, &self.r2, &mut sc.t, &mut bm);
+        let mut acc = one_m.clone();
+        let mut tmp = vec![0u32; s];
         // Every intermediate holds a function of the secret operand (the client random under a
-        // public key, the plaintext under a private one): overwrite each one that is replaced.
-        for byte in exp.iter().rev() {
-            for bit in (0..8).rev() {
-                let mut sq = self.mul(&acc, &acc);
-                wipe_words(&mut acc);
-                acc = sq;
-                if (byte >> bit) & 1 == 1 {
-                    sq = self.mul(&acc, &bm);
-                    wipe_words(&mut acc);
-                    acc = sq;
+        // public key, the plaintext under a private one): all of them are overwritten below.
+        if exp_secret {
+            let mut table: Vec<Vec<u32>> = Vec::with_capacity(16);
+            table.push(one_m.clone());
+            table.push(bm.clone());
+            for i in 2..16 {
+                let mut e = vec![0u32; s];
+                self.mul_into(&table[i - 1], &bm, &mut sc.t, &mut e);
+                table.push(e);
+            }
+            for k in (0..exp.len() * 2).rev() {
+                let digit = usize::from((exp[k / 2] >> (4 * (k % 2))) & 0xf);
+                for _ in 0..4 {
+                    self.mul_into(&acc, &acc, &mut sc.t, &mut tmp);
+                    core::mem::swap(&mut acc, &mut tmp);
+                }
+                // Masked scan of the whole table.
+                let mut sel = vec![0u32; s];
+                for (i, entry) in table.iter().enumerate() {
+                    let m = mask_of(u32::from(i == digit));
+                    for (o, e) in sel.iter_mut().zip(entry) {
+                        *o |= *e & m;
+                    }
+                }
+                self.mul_into(&acc, &sel, &mut sc.t, &mut tmp);
+                core::mem::swap(&mut acc, &mut tmp);
+                wipe_words(&mut sel);
+            }
+            for e in &mut table {
+                wipe_words(e);
+            }
+        } else {
+            for byte in exp.iter().rev() {
+                for bit in (0..8).rev() {
+                    self.mul_into(&acc, &acc, &mut sc.t, &mut tmp);
+                    core::mem::swap(&mut acc, &mut tmp);
+                    if (byte >> bit) & 1 == 1 {
+                        self.mul_into(&acc, &bm, &mut sc.t, &mut tmp);
+                        core::mem::swap(&mut acc, &mut tmp);
+                    }
                 }
             }
         }
-        let out = self.mul(&acc, &one);
+        let mut out = vec![0u32; s];
+        self.mul_into(&acc, &one, &mut sc.t, &mut out);
         wipe_words(&mut acc);
+        wipe_words(&mut tmp);
         wipe_words(&mut bm);
+        wipe_words(&mut one_m);
         out
     }
 }
 
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        wipe_words(&mut self.t);
+    }
+}
+
 /// Raw RSA: `input^exp mod modulus`, all little-endian. The result is `modulus.len()` octets.
-fn mod_pow(modulus: &[u8], exp: &[u8], input: &[u8]) -> Result<Vec<u8>, Error> {
-    if !(MIN_MODULUS_LEN..=MAX_MODULUS_LEN).contains(&modulus.len()) || modulus.len() % 4 != 0 {
+/// `exp_secret` says whether `exp` is a private exponent (see [`Montgomery::pow`]).
+///
+/// The comparison of the operand with the modulus does not branch on the values, but whether it
+/// succeeds is returned to the caller: for the public operation that is one bit about the secret
+/// input, for the private operation the input is the ciphertext.
+fn mod_pow(modulus: &[u8], exp: &[u8], input: &[u8], exp_secret: bool) -> Result<Vec<u8>, Error> {
+    if !(MIN_MODULUS_LEN..=MAX_MODULUS_LEN).contains(&modulus.len()) {
         return Err(Error::Invalid("RSA modulus length"));
     }
-    if modulus[0] & 1 == 0 || modulus[modulus.len() - 1] == 0 {
+    if !modulus_usable(modulus) {
         return Err(Error::Invalid("RSA modulus"));
     }
     if input.len() > modulus.len() || exp.len() > modulus.len() || exp.iter().all(|b| *b == 0) {
         return Err(Error::Invalid("RSA operand"));
     }
-    let s = modulus.len() / 4;
+    let s = modulus.len().div_ceil(4);
     let n = limbs_from_le(modulus, s);
     let mut base = limbs_from_le(input, s);
     if limbs_ge(&base, &n) {
         wipe_words(&mut base);
         return Err(Error::Invalid("RSA operand not below the modulus"));
     }
-    let mut r = Montgomery::new(n).pow(&base, exp);
+    let mut r = Montgomery::new(n).pow(&base, exp, exp_secret);
     let out = limbs_to_le(&r, modulus.len());
     wipe_words(&mut base);
     wipe_words(&mut r);
@@ -327,15 +420,15 @@ impl RsaPublicKey {
     /// Builds a key from a little-endian modulus and the public exponent.
     ///
     /// # Errors
-    /// [`Error::Invalid`] when the modulus is not 64, 68, ... 256 octets, is even, has a zero
-    /// top octet, or when `exponent` is below 3.
+    /// [`Error::Invalid`] when the modulus is not 64 to 256 octets, is even or is 1, or when
+    /// `exponent` is below 3. The 512 to 2048 bit range and the odd modulus are implementation
+    /// limits (the arithmetic is Montgomery); the specification states neither, and does not
+    /// require the top octet to be non-zero or the length to be a multiple of 4 octets.
     pub fn new(modulus_le: &[u8], exponent: u32) -> Result<Self, Error> {
-        if !(MIN_MODULUS_LEN..=MAX_MODULUS_LEN).contains(&modulus_le.len())
-            || modulus_le.len() % 4 != 0
-        {
+        if !(MIN_MODULUS_LEN..=MAX_MODULUS_LEN).contains(&modulus_le.len()) {
             return Err(Error::Invalid("RSA modulus length"));
         }
-        if modulus_le[0] & 1 == 0 || modulus_le[modulus_le.len() - 1] == 0 {
+        if !modulus_usable(modulus_le) {
             return Err(Error::Invalid("RSA modulus"));
         }
         if exponent < 3 {
@@ -352,7 +445,7 @@ impl RsaPublicKey {
     /// # Errors
     /// [`Error::Truncated`]; [`Error::Invalid`] for a wrong `magic`, a `keylen` other than
     /// `bitlen / 8 + 8`, a `datalen` other than `bitlen / 8 - 1`, non-zero padding, trailing
-    /// octets or a `bitlen` outside 512 to 2048 or not a multiple of 32.
+    /// octets or a `bitlen` outside 512 to 2048 or not a multiple of 8 (so that `bitlen / 8` is exact).
     pub fn from_blob(blob: &[u8]) -> Result<Self, Error> {
         if blob.len() < 20 {
             return Err(Error::Truncated);
@@ -365,7 +458,7 @@ impl RsaPublicKey {
         let bitlen = word(8) as usize;
         let datalen = word(12) as usize;
         let exponent = word(16);
-        if !(MIN_MODULUS_LEN * 8..=MAX_MODULUS_LEN * 8).contains(&bitlen) || bitlen % 32 != 0 {
+        if !(MIN_MODULUS_LEN * 8..=MAX_MODULUS_LEN * 8).contains(&bitlen) || bitlen % 8 != 0 {
             return Err(Error::Invalid("RSA public key bitlen"));
         }
         if keylen != bitlen / 8 + 8 || datalen != bitlen / 8 - 1 {
@@ -408,7 +501,7 @@ impl RsaPublicKey {
     /// # Errors
     /// [`Error::Invalid`] when `input` is not smaller than the modulus.
     pub fn public_op(&self, input_le: &[u8]) -> Result<Vec<u8>, Error> {
-        mod_pow(&self.modulus, &self.exponent.to_le_bytes(), input_le)
+        mod_pow(&self.modulus, &self.exponent.to_le_bytes(), input_le, false)
     }
 
     /// Encrypts the client random (5.3.4.1): the random is a little-endian integer, and the
@@ -487,34 +580,39 @@ impl RsaPrivateKey {
     /// # Errors
     /// [`Error::Invalid`] when `input` is not smaller than the modulus.
     pub fn private_op(&self, input_le: &[u8]) -> Result<Vec<u8>, Error> {
-        mod_pow(&self.modulus, &self.exponent, input_le)
+        mod_pow(&self.modulus, &self.exponent, input_le, true)
     }
 
     /// Decrypts a Security Exchange buffer (5.3.4.2) of `bitlen / 8 + 8` octets (or the
     /// `bitlen / 8` octets without the padding) to the 32-octet client random.
     ///
     /// # Errors
-    /// [`Error::Invalid`] on a wrong length, non-zero padding or a plaintext wider than 32 octets.
+    /// One undifferentiated [`Error::Invalid`] for every failure (a wrong length, non-zero
+    /// padding, an operand not below the modulus, a plaintext wider than 32 octets), so the
+    /// error does not tell a peer which check failed. The plaintext tail is checked without an
+    /// early exit. That a plaintext wider than 32 octets is refused at all still tells the peer
+    /// one bit; the format requires it.
     pub fn decrypt_client_random(&self, buf: &[u8]) -> Result<[u8; 32], Error> {
+        const FAIL: Error = Error::Invalid("client random");
         let n = self.modulus.len();
-        let ct = if buf.len() == n + 8 {
-            if buf[n..].iter().any(|b| *b != 0) {
-                return Err(Error::Invalid("Security Exchange padding"));
-            }
-            &buf[..n]
+        let (ct, pad_acc) = if buf.len() == n + 8 {
+            (&buf[..n], buf[n..].iter().fold(0u8, |a, b| a | *b))
         } else if buf.len() == n {
-            buf
+            (buf, 0u8)
         } else {
-            return Err(Error::Invalid("encrypted client random length"));
+            return Err(FAIL);
         };
-        let mut pt = self.private_op(ct)?;
-        if pt[32..].iter().any(|b| *b != 0) {
-            wipe(&mut pt);
-            return Err(Error::Invalid("client random"));
-        }
+        let Ok(mut pt) = self.private_op(ct) else {
+            return Err(FAIL);
+        };
+        let tail = pt[32..].iter().fold(0u8, |a, b| a | *b);
         let mut r = [0u8; 32];
         r.copy_from_slice(&pt[..32]);
         wipe(&mut pt);
+        if pad_acc | tail != 0 {
+            wipe(&mut r);
+            return Err(FAIL);
+        }
         Ok(r)
     }
 }
@@ -569,7 +667,7 @@ impl ProprietaryCertificate {
     /// # Errors
     /// [`Error::Unsupported`] for an X.509 chain (`CERT_CHAIN_VERSION_2`); [`Error::Truncated`];
     /// [`Error::Invalid`] for wrong algorithm identifiers or blob types, a bad key blob, a
-    /// signature blob that is not 72 octets with 8 trailing zeros, or trailing octets.
+    /// signature blob that is empty or has non-zero octets past the 64th, or trailing octets.
     pub fn parse(buf: &[u8]) -> Result<Self, Error> {
         fn u16_at(b: &[u8], i: usize) -> Result<u16, Error> {
             b.get(i..i + 2)
@@ -607,13 +705,17 @@ impl ProprietaryCertificate {
         if key_end + 4 + sig_len != buf.len() {
             return Err(Error::Invalid("trailing octets after certificate"));
         }
-        if sig.len() != MIN_MODULUS_LEN + 8 || sig[MIN_MODULUS_LEN..].iter().any(|b| *b != 0) {
+        // The text gives no signature length: it is "the signature bytes as an unsigned
+        // little-endian integer", made with a 64-octet key. The 4.1.4 sample is 72 octets (8 of
+        // zero padding); 64 octets, or any length whose octets past the 64th are zero, are the
+        // same integer.
+        if sig.is_empty() || sig.iter().skip(MIN_MODULUS_LEN).any(|b| *b != 0) {
             return Err(Error::Invalid("signature blob"));
         }
         Ok(Self {
             temporary: dw_version >> 31 == 1,
             public_key,
-            signature: sig[..MIN_MODULUS_LEN].to_vec(),
+            signature: sig[..sig.len().min(MIN_MODULUS_LEN)].to_vec(),
             signed_part: buf[..key_end].to_vec(),
         })
     }

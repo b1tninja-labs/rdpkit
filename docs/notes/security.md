@@ -54,7 +54,7 @@ RSA public/private raw operation (Montgomery, 32-bit limbs, 512 to 2048-bit modu
 - Fast-path framing of encrypted packets (the fast-path module owns the header; the MAC and RC4 here apply
   unchanged, but the fast-path variant of the header was not read for this work).
 - A random number generator; the caller supplies the client random.
-- Constant-time big-integer arithmetic.
+- Hardened (blinded, CRT) big-integer arithmetic; see the third review round below.
 
 ## Vectors
 
@@ -98,10 +98,12 @@ session key: that is the open verification gap.
   5.3.5.1; the server is the mirror.
 - **`t` bit of `dwVersion`.** Taken as bit 31: the 4.1.4 dump shows 01 00 00 00 for `CERT_CHAIN_VERSION_1`, so the
   version occupies the low 31 bits. The bit order of the diagram is not described in the text read.
-- **Public key checks.** `bitlen` must be 512..=2048 and a multiple of 32 (an implementation limit, the text names
-  none); `keylen`, `datalen`, zero padding and exact blob size follow the MUSTs.
-- **Signature blob.** Must be 72 octets with eight trailing zeros (the TS key is 512 bits). A proprietary
-  certificate signed by another key is rejected by `verify_signature`; no policy is applied beyond that.
+- **Public key checks.** `bitlen` must be 512..=2048 (an implementation limit, the text names none) and a multiple of 8
+  so that `bitlen / 8` is exact; `keylen`, `datalen`, zero padding and exact blob size follow the MUSTs. See the third
+  review round for what was loosened.
+- **Signature blob.** Any non-empty length whose octets past the 64th are zero (the TS key is 512 bits; the 4.1.4 sample
+  has 72). A proprietary certificate signed by another key is rejected by `verify_signature`; no policy is applied
+  beyond that.
 - A failed `unprotect` has already advanced the RC4 stream and the counters: the connection is to be dropped. (A packet refused before decryption, by `unprotect_expecting` or by the strict MAC form below, does not advance anything.)
 
 ## Review of 2026-12-02, findings C5 and C6
@@ -129,3 +131,42 @@ Re-read: MS-RDPBCGR 5.3.6, 5.3.6.1, 5.3.6.1.1, 5.3.8, 2.2.8.1.1.2.1, 2.2.1.12.
   Not settled: only a real Windows server, which sends salted MACs from some packet on, can show which count it uses.
   Tests: `f2_salted_count_mode_cumulative_and_salted_only` (each mode against `mac_signature` with the count it names, and a
   peer in the other mode fails at the first salted packet that follows plain ones).
+
+## Third review round, big-integer arithmetic and certificate strictness (2026-12-02)
+
+Re-read: MS-RDPBCGR 2.2.1.4.3.1, 2.2.1.4.3.1.1, 2.2.1.4.3.1.1.1, 5.3.3.1, 5.3.3.1.2, 5.3.3.1.3.
+
+- **(1) confirmed, fixed.** `Montgomery::pow` branched on every exponent bit and `mul`'s last step used an early-exit
+  comparison. Now: `mul_into` always computes `t - n` and selects with a mask (the top limb and the borrow decide), with
+  one scratch buffer and no allocation per product; `limbs_ge` no longer exits early; a private exponent (`exp_secret`)
+  runs in fixed 4-bit windows with a masked scan of the whole 16-entry table, so branches and addresses depend only on
+  the exponent's length; the public exponent of `RsaPublicKey::public_op` is not secret and keeps plain
+  square-and-multiply (the base, which is secret there, never steers a branch). The table, accumulator, scratch and
+  the selected entry are overwritten; the two top limbs that `mul` used to truncate live in the scratch and are wiped
+  with it. Results are unchanged: the 4.8 and 4.9 vectors, the earlier differential tests and the new ones below pass.
+  Cost, release build on the development machine: a 2048-bit private operation with a full-length exponent 13.0 ms
+  (15.6 ms before), a 2048-bit public operation with e = 65537 0.30 ms, 512-bit 0.019 ms. Tests:
+  `rsa_private_op_matches_independent_python_pow` (embedded values from Python `pow`, script kept outside the
+  repository), `both_exponent_paths_agree_with_a_schoolbook_reference` (shift-and-add reference written in the test),
+  `reduction_edges_survive_the_branch_free_final_subtraction`. Breaking the select (dropping the top-limb term) failed
+  five tests. **Still not hardened:** no blinding, no CRT, no measurement on hardware, the compiler may turn a mask into
+  a branch on some target, and the operand-below-modulus check reports its outcome. The client only needs the public
+  operation; a server must not treat `RsaPrivateKey` as side-channel safe.
+- **(2) confirmed, fixed.** `decrypt_client_random` returned three different errors. Every failure now returns
+  `Error::Invalid("client random")` (wrong length, padding, operand not below the modulus, plaintext wider than 32
+  octets); the padding and the plaintext tail are folded with OR instead of `any`. That a wide plaintext is refused at
+  all is one bit the format forces. Test: `decrypt_client_random_refuses_everything_with_one_error`.
+- **(3) partly confirmed.** The text of 2.2.1.4.3.1.1.1 fixes `keylen = bitlen/8 + 8`, `datalen = bitlen/8 - 1`, the
+  8 octets of zero padding and magic; it requires no multiple of 32, no non-zero top octet. 2.2.1.4.3.1.1 gives the
+  signature blob only a type and a length (5.3.3.1.2/3: an integer made with a 64-octet key), not 72 octets. Loosened:
+  the modulus may have any length from 64 to 256 octets (bit length a multiple of 8, since `bitlen/8` must be exact; a
+  520-bit key works, the arithmetic pads to whole limbs internally), a zero top octet is accepted (only a modulus of 1
+  or an even one is refused: Montgomery needs an odd modulus), and a signature blob may be 64 octets, 72 or any length
+  with zero octets past the 64th. The 512 to 2048 bit range stays as a documented implementation limit. Not loosened: a
+  `bitlen` that is not a multiple of 8 (the text divides by 8 without saying how to round). **`dwVersion` and the `t`
+  bit:** 2.2.1.4.3.1 defines `dwVersion` as 31 bits of version plus `t`; 2.2.1.4.3.1.1 says the same field "MUST be set
+  to" 0x00000001. The two statements disagree for a temporary certificate; the parser follows the first (a client should
+  accept what a server sends), reports `temporary`, and the signature covers the raw field. Tests:
+  `signature_blob_of_64_octets_is_accepted_and_verifies`, `key_blob_bit_length_need_only_be_a_multiple_of_8`,
+  `dw_version_t_bit_is_kept`. Assertion changed: `rsa_refuses_bad_moduli_and_operands` used to require that a zero top
+  octet is refused; it now requires it to be accepted and a modulus of 1 refused.
