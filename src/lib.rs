@@ -173,6 +173,7 @@ pub mod credssp;
 pub mod disp;
 pub mod display;
 pub mod dvc;
+pub mod dvc_manager;
 pub mod egfx;
 pub mod fastpath;
 pub mod gcc;

@@ -22,7 +22,7 @@ The list grows with the matrix; the crate documentation in `src/lib.rs` is the m
 | Session driver | `session` |
 | Updates | `fastpath`, `update`, `orders`, `display`, `input`, `touch` |
 | Codecs | `nscodec`, `rfx`, `clearcodec`, `bulk`, `egfx` |
-| Channels | `channel`, `dvc`, `clip`, `disp`, `webauthn`, `usb` |
+| Channels | `channel`, `dvc`, `dvc_manager`, `clip`, `disp`, `webauthn`, `usb` |
 | Authentication | `credssp`, `spnego`, `kerberos` |
 | Support | `error` (private; `Error` is re-exported), `provenance`, `screen` |
 
@@ -54,7 +54,7 @@ notes file is added):
 - `credssp.md`: CredSSP `TSRequest` and the NTLMv2 client, and the no-credential-leak rule (`credssp`).
 - `disp.md`: display control (MS-RDPEDISP, `disp`).
 - `display.md`: the framebuffer, bitmap, planar and interleaved RLE codecs and provenance (`display`, `provenance`).
-- `dvc.md`: static channel framing (`channel`) and the dynamic channel manager (`dvc`).
+- `dvc.md`: static channel framing (`channel`), the dynamic channel PDUs (`dvc`) and the manager (`dvc_manager`).
 - `egfx.md`: the graphics pipeline PDUs (`egfx`).
 - `fastpath.md`: fast-path input and output headers and update framing (`fastpath`).
 - `gcc.md`: GCC Conference Create and the client and server data blocks, and the later general-PER reading (`gcc`).
