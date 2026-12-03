@@ -72,3 +72,13 @@ What was read, by reference. No specification text is held here. This file is a 
 Codec payload decoding (ClearCodec, RemoteFX, RemoteFX Progressive, AVC, alpha, planar), Huffman decoding of RDP 8.0
 bulk compression and its encoder, the progressive context and bitmap cache state, frame acknowledgement bookkeeping,
 the DVC channel plumbing, and the persistent cache.
+
+## Figures and bit diagrams read (2026-12-02, second pass; finding D7)
+
+The openspecs tool returned `[image: ...]` placeholders for the figures but did hold the sentence of 2.2, so that part needed no PDF. The bit diagrams and Figure 4 (ClearCodec decompression) were read from `D:\reference\msos\zips\windows.zip`, member `[MS-RDPEGFX].pdf` (v20260511); images extracted with pypdf, text with `pdftotext -layout`.
+
+- **Byte order: settled.** 2.2 opens with the rule that all multi-byte fields are little-endian unless otherwise specified (`openspecs_read` of `MS-RDPEGFX§2.2` returns it; the earlier note missed it). The "Unverified: byte order" item is closed. No command PDU example exists in section 4 (it holds ClearCodec, progressive and bulk samples only), so command vectors stay derived.
+- **`RDPGFX_COLOR32` (2.2.1.3):** the bit diagram places B at bits 0 to 7, G at 8 to 15, R at 16 to 23, XA at 24 to 31, so the wire octets are B, G, R, XA, as `Color32` writes them. Bit 0 is the left end of the diagram and the first octet on the wire, hence the least significant bit of the little-endian word.
+- **`RDPGFX_HEADER`, `RDPGFX_POINT16`, `RDPGFX_RECT16`:** diagrams are cmdId, flags, pduLength (2, 2, 4 octets) and x, y / left, top, right, bottom as u16 in that order; matches the code.
+- **Start-frame timestamp: settled by the diagram convention (derived).** The diagram lists milliseconds (10 bits), seconds (6), minutes (6), hours (10) from bit 0. Given bit 0 is the least significant bit (previous item), milliseconds are bits 0 to 9 up to hours in bits 22 to 31. Added `egfx::FrameTime` (`from_raw`, `to_raw`); the PDU keeps the raw `u32`, so nothing existing changed. Test `frame_timestamp_fields_follow_the_diagram_order` is DERIVED (no dump exists).
+- **`uncompressed_pixels` length rule:** still derived; no figure addresses it.

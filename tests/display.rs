@@ -508,6 +508,24 @@ fn planar_ayco_cg_color_loss_and_subsampling() {
 }
 
 #[test]
+fn planar_chroma_is_a_nine_bit_value_shifted_back_not_a_signed_octet() {
+    // DERIVED from MS-RDPEGDI 3.1.9.1.2 (Co is 9-bit two's complement) and 3.1.9.1.4 (shifted
+    // toward zero with zeros in the high-order bits), the reading the MS-RDPNSC section 4 vector
+    // forces. Header 0x22: CLL 2, no subsampling, NA set (no alpha plane), RLE 0. 2x1.
+    //  Y  = 100 100
+    //  Co stored 0x7D -> 0x7D << 2 = 0x1F4 = -12 (nine bits); stored 0x10 -> 64
+    //  Cg stored 0
+    //  p0: R = 100 - 6 = 94, B = 100 + 6 = 106; p1: R = 132, B = 68; G = 100; R and B swapped.
+    // Read as a signed octet the first sample would be 125 << 2 = 500.
+    let s = [0x22, 100, 100, 0x7D, 0x10, 0, 0, 0x00];
+    let mut fb = Framebuffer::new(2, 1, 32).unwrap();
+    fb.apply_bitmap_update(&update(&[planar(2, 1, &s)]))
+        .unwrap();
+    assert_eq!(fb.pixel(0, 0), Some(0xFF6A_645E));
+    assert_eq!(fb.pixel(1, 0), Some(0xFF44_6484));
+}
+
+#[test]
 fn planar_rejects_inconsistent_streams() {
     let fb32 = || Framebuffer::new(2, 1, 32).unwrap();
     let run = |s: &[u8]| fb32().apply_bitmap_update(&update(&[planar(2, 1, s)]));

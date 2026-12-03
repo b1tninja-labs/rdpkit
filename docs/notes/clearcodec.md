@@ -95,3 +95,11 @@ hand-off for whoever updates `docs/sources.md` and `ROADMAP.md`; neither was edi
 - The Short V-Bar hit header form (derived).
 - That uncovered pixels are zero; that a first stream with a sequence number other than 0 is an error in practice.
 - One-entry RLEX palettes.
+
+## Figures read (2026-12-02, second pass; finding D7)
+
+Figure 4 of MS-RDPEGFX (3.3.8.1.2) and the 2.2.4.1.1.x bit text were read from `D:\reference\msos\zips\windows.zip`, member `[MS-RDPEGFX].pdf` (v20260511); the openspecs tool still had only the placeholder. Behaviour did not change.
+
+- **Alpha and output order: settled.** Figure 4: read the flags; with the glyph-index flag read `glyphIndex`; a glyph hit copies the pixels from glyph storage to the output and finishes; otherwise read the composite header, decompress the residual layer, then the bands layer, then the subcodec layer, each only when its byte count is above zero, then "Set alpha channel in output bitmap to fully opaque (0xFF)", then, when the glyph-index flag is set, copy the decoded bitmap into the glyph slot. That is the order of `decode` and its `A = 0xFF`. The pixel octets are B, G, R in the V-Bar and subcodec text ("blue in the first byte"), and RDPGFX_COLOR32 is B, G, R, XA (2.2.1.3), so the B, G, R, 0xFF output is the 32bpp wire form of surface formats 0x20 and 0x21; `bgra_to_rgba` stays a convenience.
+- **One-entry RLEX palette: still open, but no observable difference.** The width formula is `floor(log2(paletteCount - 1)) + 1`, undefined for one entry; the worked example computes 4 bits for 14 entries by that formula. `stopIndex` is "maximum 7 bits" (0x7F entries gives 7) and `suiteDepth` "maximum 8 bits", which only a zero-bit stop index can reach, so the likely reading is zero bits for one entry. Both readings accept only the octet 0x00 for a one-entry palette (stop 0, depth 0) and reject every other octet (zero bits: depth above stop; one bit: stop 1 beyond the palette), so the code keeps one bit.
+- **Test vectors:** 4.1.1.x are already verbatim where the page prints the bytes; the figures supply none further (Figures 10 to 13 are glyph pixel layouts with no bytes).

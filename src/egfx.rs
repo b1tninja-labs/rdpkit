@@ -21,8 +21,10 @@
 //!   [`Pdu::decode_segmented`] handle unencoded segments and return [`Error::Unsupported`] for a
 //!   `PACKET_COMPRESSED` one; [`SegmentedData::into_bytes_with`] and [`Pdu::decode_segmented_with`]
 //!   take a caller-held [`Rdp8Decompressor`] and decompress it.
-//! * The `timestamp` of the start-frame PDU is kept as the raw `u32`: the bit positions of the
-//!   hours/minutes/seconds/milliseconds fields are not stated unambiguously by the bitmask diagram.
+//! * The `timestamp` of the start-frame PDU is kept as the raw `u32`; [`FrameTime`] splits it. The
+//!   bitmask diagram of 2.2.2.11 lists milliseconds, seconds, minutes, hours from bit 0 at the
+//!   left, and the diagram of 2.2.1.3 (`RDPGFX_COLOR32`) puts the first octet on the wire at
+//!   bit 0, so bit 0 is the least significant bit of the little-endian `u32`.
 
 use alloc::vec::Vec;
 
@@ -110,6 +112,43 @@ pub struct Rect16 {
     pub right: u16,
     /// `bottom` (not included).
     pub bottom: u16,
+}
+
+/// The `timestamp` of `RDPGFX_START_FRAME_PDU` (2.2.2.11) split into its fields: milliseconds in
+/// bits 0 to 9, seconds in 10 to 15, minutes in 16 to 21, hours in 22 to 31 of the `u32`
+/// (diagram order, bit 0 least significant).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameTime {
+    /// 0 to 999.
+    pub milliseconds: u16,
+    /// 0 to 59.
+    pub seconds: u8,
+    /// 0 to 59.
+    pub minutes: u8,
+    /// 0 to 23.
+    pub hours: u16,
+}
+
+impl FrameTime {
+    /// Split a raw timestamp. No range is enforced; zero means "no timestamp available".
+    #[must_use]
+    pub fn from_raw(raw: u32) -> Self {
+        Self {
+            milliseconds: (raw & 0x3FF) as u16,
+            seconds: ((raw >> 10) & 0x3F) as u8,
+            minutes: ((raw >> 16) & 0x3F) as u8,
+            hours: (raw >> 22) as u16,
+        }
+    }
+
+    /// Pack the fields; each is masked to its width.
+    #[must_use]
+    pub fn to_raw(self) -> u32 {
+        u32::from(self.milliseconds & 0x3FF)
+            | u32::from(self.seconds & 0x3F) << 10
+            | u32::from(self.minutes & 0x3F) << 16
+            | u32::from(self.hours & 0x3FF) << 22
+    }
 }
 
 /// `RDPGFX_COLOR32` (2.2.1.3), stored in wire order B, G, R, XA.

@@ -778,6 +778,17 @@ fn ycocg_to_rgb(luma: i32, co: i32, cg: i32) -> [u8; 3] {
     [b, g, r]
 }
 
+/// Undo colour loss reduction (MS-RDPEGDI 3.1.9.1.4): the stored octet is the 9-bit two's
+/// complement chroma value (3.1.9.1.2) moved toward zero with zeros in the high-order bits, so
+/// the value comes back by shifting left by `cll` and reading the low nine bits as a signed
+/// number. Reading the octet as a signed 8-bit value first is wrong for negative chroma at a
+/// level of 2 or more; the `NSCodec` worked example (MS-RDPNSC 4, same section) needs the 9-bit
+/// reading.
+fn recover_chroma(stored: u8, cll: u32) -> i32 {
+    let nine = (i32::from(stored) << cll) & 0x1FF;
+    if nine >= 0x100 { nine - 0x200 } else { nine }
+}
+
 fn clamp_u8(v: i32) -> u8 {
     u8::try_from(v.clamp(0, 255)).unwrap_or(u8::MAX)
 }
@@ -850,8 +861,8 @@ fn planar_decompress(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>
                 } else {
                     at
                 };
-                let co = i32::from(i8::from_le_bytes([planes[base + 1][chroma]])) << cll;
-                let cg = i32::from(i8::from_le_bytes([planes[base + 2][chroma]])) << cll;
+                let co = recover_chroma(planes[base + 1][chroma], cll);
+                let cg = recover_chroma(planes[base + 2][chroma], cll);
                 ycocg_to_rgb(i32::from(planes[base][at]), co, cg)
             };
             out[at * 4..at * 4 + 4].copy_from_slice(&[blue, green, red, alpha_value]);

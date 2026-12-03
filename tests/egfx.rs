@@ -890,3 +890,18 @@ fn decode_all_walks_concatenated_pdus_and_reports_the_bad_one() {
     v.push(0);
     assert_eq!(Pdu::decode_all(&v), Err(Error::Truncated));
 }
+
+#[test]
+fn frame_timestamp_fields_follow_the_diagram_order() {
+    // DERIVED: no dump exists. 2.2.2.11 lists milliseconds, seconds, minutes, hours from bit 0;
+    // 13:45:30.250 is 250 | 30 << 10 | 45 << 16 | 13 << 22.
+    let t = rdpkit::egfx::FrameTime {
+        milliseconds: 250,
+        seconds: 30,
+        minutes: 45,
+        hours: 13,
+    };
+    assert_eq!(t.to_raw(), 0xFA | 0x1E << 10 | 0x2D << 16 | 0x0D << 22);
+    assert_eq!(rdpkit::egfx::FrameTime::from_raw(t.to_raw()), t);
+    assert_eq!(t.to_raw().to_le_bytes(), [0xFA, 0x78, 0x6D, 0x03]);
+}
