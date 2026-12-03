@@ -223,3 +223,69 @@ that the one-octet run had already polled. `drive_with` therefore leaves the pac
 compared across splits, and `sent` is still compared for every run that does not fail. The new bounds
 (`MAX_UNKNOWN_CHANNELS`, the 16,383-octet user-data limit checked before `protect`) and the caller-error cases are pinned
 in `tests/session_flow.rs` (`f5_*`, `f7_*`), not here.
+
+## Third wave (2026-12-02): rfx decode, bulk, touch tracking, typed licensing, PER, Kerberos, CredSSP, session
+
+Everything added since the second wave. The harness gained `sweep_seeds` (seeds supplied by the caller, for
+fixtures built by an encoder or copied from a data file); `sweep_budget` calls it.
+
+| Test | Targets | Cases | Slowest |
+| --- | --- | --- | --- |
+| `sweep_rfx_decode` | `parse_messages` then `decode_tileset` and `decode_tile` with the quantisation indices and the tile coordinates forged (`u16::MAX`, 0 to 3, 255); `decode_tile`/`decode_tileset` over a `TileSet` built from the input (quantisation tables, entropy mode, indices, coordinates and the three components all taken from the bytes); `rlgr_decode` for both modes at output sizes 0, 1, 2, 3, 63, 4095, 4096, 4097, 65,536; `decode_subbands` at factors 6 and 15 | 711,711 | 55 ms |
+| `sweep_bulk_mppc` | `MppcDecompressor` (both kinds) with the flags from the first octet on a long-lived history; every combination of the three flag bits on a fresh one; a stream written by an MPPC encoder from the input as a recipe (literals, copies in every offset class and length class, forged distances, runs that fill the history); `Rdp6Decompressor` in both bit orders. Invariants: the offset never passes the history, equals the output length on success and is restored on failure (the RDP 6.0 cache too) | 33,586 | 44 ms |
+| `sweep_bulk_chains` | RDP 6.0 packets written by a Huffman encoder from a recipe (both bit orders, forged distances, empty cache slots, length codes 28 to 31, a missing end of stream); `Rdp61Level1Decompressor::decompress_packet` over level-1 packets with forged match tables, with and without the level-2 stage (the level-1 packet carried as MPPC literals under `L1_INNER_COMPRESSION`); every combination of the level-1 flags over the input | 36,104 | 30 ms |
+| `bulk_history_wrap_and_forged_back_references` | 400 packets per kind with `PACKET_AT_FRONT` restarts, until more than one history length was written | fixed | |
+| `sweep_touch_tracker` | `Pdu::decode`, then every frame through a touch and a pen `ContactTracker`: a refused frame leaves the tracker equal to its clone | 20,649 | 40 us |
+| `touch_contact_tracker_random_frame_sequences_agree_with_an_independent_model` | 40 seeds x 400 frames over ids 0, 1, 2, 3, 128, 255, the twelve flag values (eight allowed, four not), positions at `i32::MIN` and `i32::MAX`, touch and pen frames, `reset`. An oracle written from the edge list of MS-RDPEI 3.1.1.1 gives the result, error values included; after each frame `state` of all 256 ids and `active_count` are compared; a refused frame (all or nothing) changes nothing | 16,000 frames | |
+| `touch_contact_tracker_every_flag_value_in_every_state` | flags 0 to 0x7f and four wide values in each of the three states | fixed | |
+| `sweep_license_typed` | `LicensePdu::decode`, `message()`, `from_message` (the re-encoding must read back as the same message), and the input as a body under each of ten message types; seeds are the seven MS-RDPELE dumps (`tests/data/rdpele_4_*.hex`, `include_str!`) | 1,618,505 | 39 ms |
+| `license_examples_every_prefix_and_every_octet_value` | every prefix and all 256 values at each of the first 200 octets of every dump | 400,000+ | |
+| `sweep_gcc_per` | the PER reader through request and response decoders; seeds are written by a PER writer in the test (12 requests with every optional component: two passwords, three privilege sets, two descriptions; 3 responses with tag lengths 1, 2, 4), and a target that puts the mutated bytes behind a correct outer length | 640,825 | 28 ms |
+| `gcc_per_every_octet_value_at_every_position` / `gcc_per_every_length_determinant_forged` | all 256 values at each of the first 120 octets (every presence bit, every count and bit-length determinant); 22 determinant values in one- and two-octet form at each position | 200,000+ / 15,000+ | |
+| `sweep_kerberos_more_errors_names_and_ap_options` | `KrbError::classify`, `kerb_error_data`, `kerb_ext_error`, `skew_retry_time` (also with the input as the e-data of each error code), `KerbErrorData`/`KerbExtError` round trips, `names_eq` (reflexive, symmetric, transitive, case-blind) and `principals_eq`, `ap_options_authorization_data` into an `Authenticator` round trip | 229,369 | 54 ms |
+| `sweep_kerberos_more_tgs_rep_usage9_trial` | `process_tgs_rep_probing_usage9` with an RC4 subkey (the outcome must be `Opened`), an AES subkey and no subkey (the outcome must be `NotApplicable`) over TGS-REPs sealed under each reading of usage 9 | 52,294 | 21 ms |
+| `sweep_kerberos_more_gss_unwrap` | `GssContext::unwrap`, `unwrap_sealed`, `verify_mic` over wrap tokens of all three `WrapStyle`s, sealed and plain, and a MIC; `EC` and `RRC` forged to ten values each. A failed call must leave the sequence number alone (a genuine token still opens afterwards), a successful one must consume it (the same token is then a replay) | 44,027 | 38 ms |
+| `sweep_credssp_kerberos_v6`, `_v5`, `_v2` | a `CredSsp` client with `with_kerberos` (AES-256 with both subkeys, AES-128 with none, AES-256 with the acceptor subkey only) fed the two genuine server messages mutated, as the first reply and as the second; an acceptor in the test produces them and the unmutated flow must complete. After a refusal the client never recovers and refuses the genuine message | 113,529 | 86 ms |
+| `sweep_fastpath_input_encrypted` | `InputPdu::decode` in both FIPS modes with the header count (0 to 15) and both security flags rewritten on every case; decode and `pdu_length` agree, an encrypted PDU never reads its events and never claims more than 15, and decode(encode(x)) equals x | 38,179 | 30 ms |
+| `security_rsa_blob_and_certificate_extreme_lengths` | `RsaPublicKey::from_blob` for `bitlen` 0 to 4200 in steps of 8 and 12 extremes up to `u32::MAX`, `keylen` and `datalen` exact, off by one, 0 and `u32::MAX`, four exponents, three paddings; an accepted key goes through `public_op` on operands of five sizes; degenerate moduli; `ProprietaryCertificate::parse` with both length fields at twelve extremes against five signature sizes | about 12,000 blobs | |
+| `sweep_session_skip_channel_join` | the full session sweep over a stream whose Connect Response agrees to skip the channel joins (no Channel Join Confirm follows the Attach User Confirm), the client having offered it | 15,608 | 63 ms |
+| `session_skip_channel_join_negotiation_matrix` | the four pairings of client offer and server agreement, whole and in pieces of 1, 3 and 17 octets: only a client that offered and a server that agreed skip; a server that agrees to what was not offered fails the session | fixed | |
+| `session_multitransport_response_and_random_wiping_in_every_state` | every prefix (whole packets) of the plain, skip and Standard Security streams: `send_multitransport_response` (three request ids and both results: one packet queued on success, none on refusal, refused after failure), `provide_client_random_wiping` twice (the array is zero after every call, successful or not), and a multitransport request answered once active | fixed | |
+
+The whole file takes about 100 s in debug on this machine with other builds running (the second wave measured 46 s);
+`license_typed` (1.6 million cases over the dumps of up to 1.5 KB each) and the three CredSSP-over-Kerberos sweeps
+(an AES exchange per case) are the largest shares. About 33 s in release.
+
+### Findings of the third wave
+
+No panic, hang or unbounded allocation in a decoder reached from the wire by random bytes or by mutation of a
+seed. Three kinds of finding, all in `rfx`, found by building the input instead of mutating:
+
+1. **Overflow in the RemoteFX inverse transform, reachable from the wire** (debug builds panic, release builds wrap;
+   `src/rfx.rs` `idwt_1d`, `attempt to add with overflow`). `decode_subbands` yields `i16` coefficients shifted left
+   by the quantisation factor less one; `inverse_dwt` adds them in `i32` without a bound. Planes of `i16::MAX` shifted
+   by 12 or more overflow; a tile whose three components are RLGR1 streams of 4,096 coefficients of magnitude 16,896
+   (the largest the Golomb-Rice prefix limit allows; the test writes the stream with `rlgr1_stream`) overflows at
+   quantisation factor 11, and random magnitudes overflow at 14 and 15. Factors up to 10 hold. `parse_message` checks
+   the block lengths and the 6 to 15 range and nothing about the entropy-coded octets, so such a tile reaches
+   `decode_tile` (a message carrying one was not built end to end). Random bytes and mutations of the real tiles never
+   reached it; only a constructed stream does. Tests (debug only, `#[should_panic]`, to be flipped when fixed):
+   `defect_rfx_decode_tile_of_a_hostile_stream_overflows_in_the_inverse_dwt` (minimal input: the pattern 0 stream at
+   factor 11), `defect_rfx_inverse_dwt_overflows_on_planes_the_wire_can_make` (every sample `i16::MAX << 13`). The
+   passing counterparts, `rfx_inverse_dwt_survives_wire_planes_up_to_shift_11` and
+   `rfx_decode_tile_hostile_coefficients_at_low_quantisation_and_largest_coordinates`, hold the ground that works.
+2. **`decode_subbands` with a `Quant` outside 6 to 15** (public fields; `Quant::parse` is the only guard): factor 0 is
+   a `u32` underflow, factors of 33 and more shift an `i32` by 32 or more (`defect_rfx_decode_subbands_quant_factor_zero_overflows`,
+   `defect_rfx_decode_subbands_quant_factor_above_32_overflows_the_shift`). Not reachable from the wire. Hardening:
+   validate in `decode_subbands`/`decode_tile_subbands` or make the fields private.
+3. **`Authenticator::encode` writes a `cusec` of a million or more** that `decode` refuses (`Microseconds range`).
+   No panic; `kerberos_authenticator_encodes_a_cusec_it_cannot_decode` pins it (flip it when the encoder checks).
+
+Checked and holding: `ycbcr_to_xrgb` at every combination of seven extreme samples; `rlgr_decode` at nine output
+sizes; the tile coordinates `u16::MAX` (`x = y = 4,194,240`); quantisation indices out of range; MPPC and RDP 6.0
+histories (offset bounded, restored on error, wrap through `PACKET_AT_FRONT`); the RDP 6.1 level-2 chain; the
+tracker against its oracle; the sequence number untouched by a failed `GssContext::unwrap` under all three rotation
+styles; the usage 9 trial's outcome; the typed licensing round trip.
+
+Release mode: the four `defect_*` tests exist in debug only (`#[cfg(debug_assertions)]`), because a release build
+wraps instead of panicking; the other 87 pass in release (13 s for the file's tests, 31 s with the build).
