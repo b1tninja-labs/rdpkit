@@ -17,6 +17,8 @@ Status:
 | [ok] | Class 0 X.224 Connection Confirm fixed part (rung 1) | X.224 13.4; MS-RDPBCGR 2.2.1.2; `src/x224.rs` | `x224::connection_confirm_round_trips` |
 | [ok] | `RDP_NEG_RSP` and `RDP_NEG_FAILURE` in the Connection Confirm; correlation info in the Request, tied to its flag (rung 1) | MS-RDPBCGR 2.2.1.1.2, 2.2.1.2.1, 2.2.1.2.2; `src/x224.rs` | `x224::negotiation_response_and_failure_round_trip`; `x224::correlation_info_round_trips_and_must_match_its_flag` |
 | [ok] | MCS Connect-Initial and Connect-Response, BER, with TPKT and the X.224 Data TPDU; the GCC `userData` is opaque; no other MCS PDU (rung 1) | T.125 clause 7 (in part); X.690 8.1-8.4; MS-RDPBCGR 2.2.1.3, 2.2.1.4, 4.1.3, 4.1.4; `src/mcs.rs`; `docs/notes/mcs.md` | `mcs::connect_initial_and_response_round_trip` |
+| [ok] | GCC Conference Create Request/Response wrapper (fixed octet pattern plus PER length, not general PER) and the client core, security, network and server core, security, network user-data blocks; other block types opaque (rung 1) | MS-RDPBCGR 2.2.1.3.1-2.2.1.3.4.1, 2.2.1.4, 2.2.1.4.2-2.2.1.4.4, 4.1.3, 4.1.4; T.124 Part 3 (in part); `src/gcc.rs`; `docs/notes/gcc.md` | `gcc::request_dump_round_trips_byte_exact`; `gcc::response_dump_decodes` |
+| [ok] | Share control and share data headers; Demand Active, Confirm Active, slow-path input, Synchronize, Control, Font List and Font Map PDUs; compression refused (rung 1) | MS-RDPBCGR 2.2.8.1.1.1.1, 2.2.8.1.1.1.2, 2.2.1.13.1, 2.2.1.13.2, 2.2.1.14-2.2.1.22 (in part), 4.1.12-4.1.22 (in part); `src/share.rs`; `docs/notes/share.md` | `share::data_pdu_dumps_decode_and_reencode_exactly`; `share::share_control_header_byte_order_and_version_bits` |
 | [open] | CredSSP negotiation (rung 1); the exchange belongs to a layer above the core | MS-CSSP; MS-NLMP; MS-KILE; MS-SPNG | `credssp::negotiate_with_ntlm_against_recorded_server` |
 | [ok] | Capability set list framing, opaque unknown sets, and typed General, Bitmap, Order, Input, Virtual Channel sets; not the Demand/Confirm Active PDU bodies (rung 1) | MS-RDPBCGR 2.2.1.13.1.1, 2.2.7.1.1-2.2.7.1.3, 2.2.7.1.6, 2.2.7.1.10, 4.1.12; `src/caps.rs`; `docs/notes/caps.md` | `caps::capability_sets_round_trip` |
 | [open] | No credential in a log or an exception message (rung 1) | this document | `credssp::no_credential_in_logs_or_exceptions` |
@@ -66,6 +68,16 @@ A section number appears in an Anchor only after it was read; a document name wi
 - There is no slow-path input dump in section 4, so the slow-path bytes rest on the field tables alone.
 - Typed capability sets other than Virtual Channel must be exactly their layout length; no real peer was checked.
 - Fast-path mouse header flags that the specification says MUST be zero are rejected on decode.
+
+- The 4.1.4 dump gives the GCC `connectPDU` length as 42, but the content is 279 octets; the decoder ignores it, the
+  encoder writes the true length, so the response does not round-trip byte for byte. The `nodeID` base of 1001 comes
+  from the dump annotation, not from T.124.
+- `uncompressedLength` is counted two ways in the share data dumps (body plus 4 in client dumps, the whole PDU in
+  server dumps, uninitialised in the Font List dump); it is not checked on decode.
+- The Confirm Active and Demand Active dumps do not round-trip byte for byte, because the typed capability sets drop
+  non-zero padding the specification says to ignore.
+- Client Core data past `deviceScaleFactor` is refused as `Unsupported`, so a newer client's block is not silently cut.
+- The Client Info PDU and the security headers are not built; neither is T.124 PER beyond the dumps' fixed pattern.
 
 ## Follow-ups
 
