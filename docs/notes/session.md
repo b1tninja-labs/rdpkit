@@ -154,7 +154,7 @@ Provider Ultimatum PDU layout, 3.2.5.9 beyond the fast-path reassembly the `fast
 
 ## Left out
 
-FIPS (Triple DES) and X.509 chains for Standard RDP Security, licensing replies (MS-RDPELE), Persistent
+X.509 chains for Standard RDP Security, licensing replies (MS-RDPELE), Persistent
 Key List, automatic auto-detect and heartbeat handling, Disconnect Provider Ultimatum, compressed PDUs, `VCChunkSize`
 negotiation and the Hyper-V socket transport itself. (Skipping the Channel Join exchange was left out here and is built
 since 2026-12-02, see below.)
@@ -222,6 +222,15 @@ the one the tests assume.
 
 ## Standard RDP Security (2026-12-02)
 
+FIPS (method 0x10, level 4) was added later the same day: the same sequence runs with Triple DES in CBC mode, the 16-octet FIPS security
+header (2.2.8.1.1.2.3) on every encrypted PDU, and `fipsInformation` plus `dataSignature` on fast-path PDUs in both directions (the events
+are padded to 8 octets before encryption, so the size check of `send_fast_path_input` counts the padding). The readings the text does
+not settle (padding octet, `padlen` of aligned data, IV restart per packet, the first `EncryptionCount`) are listed in
+`docs/notes/security.md`. Tests: `session_flow::fips_session_uses_the_fips_header_form_on_every_encrypted_pdu`,
+`fips_session_rejects_replay_stripped_flag_and_the_wrong_header_form`, the `(0x10, 4)` case of
+`standard_security_runs_the_whole_sequence_for_every_method_and_split` and the FIPS part of `standard_security_negotiation_is_checked`.
+The test server is again built from this crate's own primitives, so these tests show that the two ends agree, not that a Windows server does.
+
 The session now runs the non-FIPS Standard RDP Security client side when the server selects `PROTOCOL_RDP` and a method and
 level. The peer in the tests is built from this crate's own primitives (see "Provenance" below), so it shows that the
 session and `security.rs` agree, not that a Windows server agrees.
@@ -242,7 +251,7 @@ What the session does:
 - **Connect Response.** The Server Security Data is checked (`setup_security`): both zero is no encryption; one zero and the
   other not is refused (5.3.2); level 4 only with FIPS, and level 3 only with 128-bit (the 5.3.6 table); the method must be among
   the `encryptionMethods` the Connect Initial's Client Security Data offered (checked when that block decodes); FIPS (0x10) is
-  `Unsupported("FIPS (Triple DES) encryption")`; the proprietary certificate must parse (X.509 chains are `Unsupported` through
+  accepted at level 4 only and is not subject to `allow_weak_keys` (Triple DES, 168-bit keys); the proprietary certificate must parse (X.509 chains are `Unsupported` through
   `ProprietaryCertificate::parse`) and its signature must verify with the Terminal Services key. With TLS or CredSSP selected a
   non-zero method or level is refused (2.2.1.4.3: MUST be none under Enhanced RDP Security). The level-table and
   "method offered" checks are this crate's reading of 5.3.2 and 5.3.6, not a MUST for the client.

@@ -519,9 +519,9 @@ fn mcs_pdus_match_the_dumps() {
 /// Was `standard_security_is_refused`, which fed method 2 and level 2 with a placeholder
 /// certificate and expected `Unsupported("Standard RDP Security")`. The session now runs Standard
 /// RDP Security (`session_flow::standard_security_*`), so what is refused here is a server whose
-/// certificate does not parse (the placeholder) and the FIPS method, which stays unsupported.
+/// certificate does not parse (the placeholder), for the 128-bit method and for FIPS alike.
 #[test]
-fn standard_security_needs_a_usable_certificate_and_a_non_fips_method() {
+fn standard_security_needs_a_usable_certificate() {
     let mut s = Session::new(config()).unwrap();
     s.feed(&CONNECTION_CONFIRM).unwrap();
     // 128-bit method, client compatible level; the placeholder certificate is 8 octets of 0xa5.
@@ -533,7 +533,7 @@ fn standard_security_needs_a_usable_certificate_and_a_non_fips_method() {
     let mut s = Session::new(config()).unwrap();
     s.feed(&CONNECTION_CONFIRM).unwrap();
     let err = s.feed(&connect_response(0x10, 4)).unwrap_err();
-    assert_eq!(err, Error::Unsupported("FIPS (Triple DES) encryption"));
+    assert_eq!(err, Error::Invalid("certificate version"));
     assert_eq!(s.state(), State::Failed);
 }
 

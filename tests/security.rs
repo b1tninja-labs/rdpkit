@@ -25,9 +25,10 @@ use rdpkit::info::{
     SecurityHeader,
 };
 use rdpkit::security::{
-    EncryptionMethod, ProprietaryCertificate, Role, RsaPrivateKey, RsaPublicKey, SaltedCountMode,
-    SecurityContext, certificate_signing_block, derive_fips_keys, derive_session_keys,
-    expand_fips_key, fips_signature, hmac_sha1, mac_signature, sha1, terminal_services_signing_key,
+    Des, EncryptionMethod, ProprietaryCertificate, Role, RsaPrivateKey, RsaPublicKey,
+    SaltedCountMode, SecurityContext, TripleDes, certificate_signing_block, derive_fips_keys,
+    derive_session_keys, expand_fips_key, fips_signature, hmac_sha1, mac_signature, sha1,
+    terminal_services_signing_key,
 };
 
 fn hex(s: &str) -> Vec<u8> {
@@ -181,10 +182,13 @@ fn fips_keys_are_symmetric_and_the_signature_is_an_hmac_prefix() {
         &[b"data".as_slice(), &7u32.to_le_bytes()].concat(),
     );
     assert_eq!(sig, full[..8]);
-    // derive_session_keys is the non-FIPS derivation; the context refuses FIPS.
+    // derive_session_keys is the non-FIPS derivation; the FIPS context is built from
+    // derive_fips_keys.
     assert_eq!(
-        SecurityContext::new(Role::Client, EncryptionMethod::Fips, &[1; 32], &[2; 32]).unwrap_err(),
-        Error::Unsupported("FIPS (Triple DES) encryption")
+        SecurityContext::new(Role::Client, EncryptionMethod::Fips, &[1; 32], &[2; 32])
+            .unwrap()
+            .method(),
+        EncryptionMethod::Fips
     );
     assert!(derive_session_keys(EncryptionMethod::Fips, &[1; 32], &[2; 32]).is_err());
 }
@@ -974,9 +978,20 @@ fn f2_salted_count_mode_cumulative_and_salted_only() {
     );
 }
 
+/// The FIPS packet path of 5.3.6.2 on top of Triple DES. The X.509 chain half of the old stub is
+/// the separate `Unsupported("X.509 certificate chain")` test above.
 #[test]
-#[ignore = "not implemented: Triple DES and the FIPS packet path (no DES source read; padding rule not stated); X.509 chains"]
-fn fips_triple_des_packet_path() {}
+fn fips_triple_des_packet_path() {
+    let (mut c, mut s) = fips_pair();
+    let w = c
+        .protect(SEC_INFO_PKT, b"through 3DES-CBC and HMAC-SHA1")
+        .unwrap();
+    assert_eq!(&w[4..6], &[0x10, 0]);
+    assert_eq!(
+        s.unprotect(&w).unwrap().1,
+        b"through 3DES-CBC and HMAC-SHA1"
+    );
+}
 
 /// (modulus, exponent, input, expected) little-endian hex, from an independent Python `pow`.
 const PRIV_VECTORS: &[(&str, &str, &str, &str)] = &[
@@ -1288,4 +1303,561 @@ fn dw_version_t_bit_is_kept() {
     let mut c = hex(SERVER_CERT);
     c[3] |= 0x80;
     assert!(ProprietaryCertificate::parse(&c).unwrap().temporary);
+}
+
+// ---------------------------------------------------------------------------------------------
+// DES, Triple DES and the FIPS packet path (MS-RDPBCGR 5.3.6.2)
+// ---------------------------------------------------------------------------------------------
+//
+// SPEC vectors: the four tables below are Tables A.1 to A.4 of NIST SP 800-20 (the Triple DES
+// known-answer tests, "Tables A.1 through A.4 were used with single DES. They will work with the
+// triple DES Validation Modes that are backwards compatible with their single counterparts",
+// Appendix A), extracted by a script from the document text and not edited. The DES tables in
+// `src/security.rs` were extracted from FIPS 46-3 the same way. DERIVED: the FIPS packet tests
+// recompute the expected octets from `derive_fips_keys`, `fips_signature` and `TripleDes`; they
+// pin the structure of 5.3.6.2, not a published dump, because the specification has none for the
+// FIPS packet path.
+
+/// SP 800-20 Table A.1: (plaintext, ciphertext) with KEY1 = KEY2 = KEY3 = 01 01 01 01 01 01 01 01.
+const KAT_A1: &[(&str, &str)] = &[
+    ("8000000000000000", "95f8a5e5dd31d900"),
+    ("4000000000000000", "dd7f121ca5015619"),
+    ("2000000000000000", "2e8653104f3834ea"),
+    ("1000000000000000", "4bd388ff6cd81d4f"),
+    ("0800000000000000", "20b9e767b2fb1456"),
+    ("0400000000000000", "55579380d77138ef"),
+    ("0200000000000000", "6cc5defaaf04512f"),
+    ("0100000000000000", "0d9f279ba5d87260"),
+    ("0080000000000000", "d9031b0271bd5a0a"),
+    ("0040000000000000", "424250b37c3dd951"),
+    ("0020000000000000", "b8061b7ecd9a21e5"),
+    ("0010000000000000", "f15d0f286b65bd28"),
+    ("0008000000000000", "add0cc8d6e5deba1"),
+    ("0004000000000000", "e6d5f82752ad63d1"),
+    ("0002000000000000", "ecbfe3bd3f591a5e"),
+    ("0001000000000000", "f356834379d165cd"),
+    ("0000800000000000", "2b9f982f20037fa9"),
+    ("0000400000000000", "889de068a16f0be6"),
+    ("0000200000000000", "e19e275d846a1298"),
+    ("0000100000000000", "329a8ed523d71aec"),
+    ("0000080000000000", "e7fce22557d23c97"),
+    ("0000040000000000", "12a9f5817ff2d65d"),
+    ("0000020000000000", "a484c3ad38dc9c19"),
+    ("0000010000000000", "fbe00a8a1ef8ad72"),
+    ("0000008000000000", "750d079407521363"),
+    ("0000004000000000", "64feed9c724c2faf"),
+    ("0000002000000000", "f02b263b328e2b60"),
+    ("0000001000000000", "9d64555a9a10b852"),
+    ("0000000800000000", "d106ff0bed5255d7"),
+    ("0000000400000000", "e1652c6b138c64a5"),
+    ("0000000200000000", "e428581186ec8f46"),
+    ("0000000100000000", "aeb5f5ede22d1a36"),
+    ("0000000080000000", "e943d7568aec0c5c"),
+    ("0000000040000000", "df98c8276f54b04b"),
+    ("0000000020000000", "b160e4680f6c696f"),
+    ("0000000010000000", "fa0752b07d9c4ab8"),
+    ("0000000008000000", "ca3a2b036dbc8502"),
+    ("0000000004000000", "5e0905517bb59bcf"),
+    ("0000000002000000", "814eeb3b91d90726"),
+    ("0000000001000000", "4d49db1532919c9f"),
+    ("0000000000800000", "25eb5fc3f8cf0621"),
+    ("0000000000400000", "ab6a20c0620d1c6f"),
+    ("0000000000200000", "79e90dbc98f92cca"),
+    ("0000000000100000", "866ecedd8072bb0e"),
+    ("0000000000080000", "8b54536f2f3e64a8"),
+    ("0000000000040000", "ea51d3975595b86b"),
+    ("0000000000020000", "caffc6ac4542de31"),
+    ("0000000000010000", "8dd45a2ddf90796c"),
+    ("0000000000008000", "1029d55e880ec2d0"),
+    ("0000000000004000", "5d86cb23639dbea9"),
+    ("0000000000002000", "1d1ca853ae7c0c5f"),
+    ("0000000000001000", "ce332329248f3228"),
+    ("0000000000000800", "8405d1abe24fb942"),
+    ("0000000000000400", "e643d78090ca4207"),
+    ("0000000000000200", "48221b9937748a23"),
+    ("0000000000000100", "dd7c0bbd61fafd54"),
+    ("0000000000000080", "2fbc291a570db5c4"),
+    ("0000000000000040", "e07c30d7e4e26e12"),
+    ("0000000000000020", "0953e2258e8e90a1"),
+    ("0000000000000010", "5b711bc4ceebf2ee"),
+    ("0000000000000008", "cc083f1e6d9e85f6"),
+    ("0000000000000004", "d2fd8867d50d2dfe"),
+    ("0000000000000002", "06e7ea22ce92708f"),
+    ("0000000000000001", "166b40b44aba4bd6"),
+];
+
+/// SP 800-20 Table A.2: (key, ciphertext) of the all-zero plaintext.
+const KAT_A2: &[(&str, &str)] = &[
+    ("8001010101010101", "95a8d72813daa94d"),
+    ("4001010101010101", "0eec1487dd8c26d5"),
+    ("2001010101010101", "7ad16ffb79c45926"),
+    ("1001010101010101", "d3746294ca6a6cf3"),
+    ("0801010101010101", "809f5f873c1fd761"),
+    ("0401010101010101", "c02faffec989d1fc"),
+    ("0201010101010101", "4615aa1d33e72f10"),
+    ("0180010101010101", "2055123350c00858"),
+    ("0140010101010101", "df3b99d6577397c8"),
+    ("0120010101010101", "31fe17369b5288c9"),
+    ("0110010101010101", "dfdd3cc64dae1642"),
+    ("0108010101010101", "178c83ce2b399d94"),
+    ("0104010101010101", "50f636324a9b7f80"),
+    ("0102010101010101", "a8468ee3bc18f06d"),
+    ("0101800101010101", "a2dc9e92fd3cde92"),
+    ("0101400101010101", "cac09f797d031287"),
+    ("0101200101010101", "90ba680b22aeb525"),
+    ("0101100101010101", "ce7a24f350e280b6"),
+    ("0101080101010101", "882bff0aa01a0b87"),
+    ("0101040101010101", "25610288924511c2"),
+    ("0101020101010101", "c71516c29c75d170"),
+    ("0101018001010101", "5199c29a52c9f059"),
+    ("0101014001010101", "c22f0a294a71f29f"),
+    ("0101012001010101", "ee371483714c02ea"),
+    ("0101011001010101", "a81fbd448f9e522f"),
+    ("0101010801010101", "4f644c92e192dfed"),
+    ("0101010401010101", "1afa9a66a6df92ae"),
+    ("0101010201010101", "b3c1cc715cb879d8"),
+    ("0101010180010101", "19d032e64ab0bd8b"),
+    ("0101010140010101", "3cfaa7a7dc8720dc"),
+    ("0101010120010101", "b7265f7f447ac6f3"),
+    ("0101010110010101", "9db73b3c0d163f54"),
+    ("0101010108010101", "8181b65babf4a975"),
+    ("0101010104010101", "93c9b64042eaa240"),
+    ("0101010102010101", "5570530829705592"),
+    ("0101010101800101", "8638809e878787a0"),
+    ("0101010101400101", "41b9a79af79ac208"),
+    ("0101010101200101", "7a9be42f2009a892"),
+    ("0101010101100101", "29038d56ba6d2745"),
+    ("0101010101080101", "5495c6abf1e5df51"),
+    ("0101010101040101", "ae13dbd561488933"),
+    ("0101010101020101", "024d1ffa8904e389"),
+    ("0101010101018001", "d1399712f99bf02e"),
+    ("0101010101014001", "14c1d7c1cffec79e"),
+    ("0101010101012001", "1de5279dae3bed6f"),
+    ("0101010101011001", "e941a33f85501303"),
+    ("0101010101010801", "da99dbbc9a03f379"),
+    ("0101010101010401", "b7fc92f91d8e92e9"),
+    ("0101010101010201", "ae8e5caa3ca04e85"),
+    ("0101010101010180", "9cc62df43b6eed74"),
+    ("0101010101010140", "d863dbb5c59a91a0"),
+    ("0101010101010120", "a1ab2190545b91d7"),
+    ("0101010101010110", "0875041e64c570f7"),
+    ("0101010101010108", "5a594528bebef1cc"),
+    ("0101010101010104", "fcdb3291de21f0c0"),
+    ("0101010101010102", "869efd7f9f265a09"),
+];
+
+/// SP 800-20 Table A.3: (key, ciphertext) of the all-zero plaintext.
+const KAT_A3: &[(&str, &str)] = &[
+    ("1046913489980131", "88d55e54f54c97b4"),
+    ("1007103489988020", "0c0cc00c83ea48fd"),
+    ("10071034c8980120", "83bc8ef3a6570183"),
+    ("1046103489988020", "df725dcad94ea2e9"),
+    ("1086911519190101", "e652b53b550be8b0"),
+    ("1086911519580101", "af527120c485cbb0"),
+    ("5107b01519580101", "0f04ce393db926d5"),
+    ("1007b01519190101", "c9f00ffc74079067"),
+    ("3107915498080101", "7cfd82a593252b4e"),
+    ("3107919498080101", "cb49a2f9e91363e3"),
+    ("10079115b9080140", "00b588be70d23f56"),
+    ("3107911598080140", "406a9a6ab43399ae"),
+    ("1007d01589980101", "6cb773611dca9ada"),
+    ("9107911589980101", "67fd21c17dbb5d70"),
+    ("9107d01589190101", "9592cb4110430787"),
+    ("1007d01598980120", "a6b7ff68a318ddd3"),
+    ("1007940498190101", "4d102196c914ca16"),
+    ("0107910491190401", "2dfa9f4573594965"),
+    ("0107910491190101", "b46604816c0e0774"),
+    ("0107940491190401", "6e7e6221a4f34e87"),
+    ("19079210981a0101", "aa85e74643233199"),
+    ("1007911998190801", "2e5a19db4d1962d6"),
+    ("10079119981a0801", "23a866a809d30894"),
+    ("1007921098190101", "d812d961f017d320"),
+    ("100791159819010b", "055605816e58608f"),
+    ("1004801598190101", "abd88e8b1b7716f1"),
+    ("1004801598190102", "537ac95be69da1e1"),
+    ("1004801598190108", "aed0f6ae3c25cdd8"),
+    ("1002911598100104", "b3e35a5ee53e7b8d"),
+    ("1002911598190104", "61c79c71921a2ef8"),
+    ("1002911598100201", "e2f5728f0995013c"),
+    ("1002911698100101", "1aeac39a61f0a464"),
+];
+
+/// SP 800-20 Table A.4: (key, plaintext, ciphertext).
+const KAT_A4: &[(&str, &str, &str)] = &[
+    ("7ca110454a1a6e57", "01a1d6d039776742", "690f5b0d9a26939b"),
+    ("0131d9619dc1376e", "5cd54ca83def57da", "7a389d10354bd271"),
+    ("07a1133e4a0b2686", "0248d43806f67172", "868ebb51cab4599a"),
+    ("3849674c2602319e", "51454b582ddf440a", "7178876e01f19b2a"),
+    ("04b915ba43feb5b6", "42fd443059577fa2", "af37fb421f8c4095"),
+    ("0113b970fd34f2ce", "059b5e0851cf143a", "86a560f10ec6d85b"),
+    ("0170f175468fb5e6", "0756d8e0774761d2", "0cd3da020021dc09"),
+    ("43297fad38e373fe", "762514b829bf486a", "ea676b2cb7db2b7a"),
+    ("07a7137045da2a16", "3bdd119049372802", "dfd64a815caf1a0f"),
+    ("04689104c2fd3b2f", "26955f6835af609a", "5c513c9c4886c088"),
+    ("37d06bb516cb7546", "164d5e404f275232", "0a2aeeae3ff4ab77"),
+    ("1f08260d1ac2465e", "6b056e18759f5cca", "ef1bf03e5dfa575a"),
+    ("584023641aba6176", "004bd6ef09176062", "88bf0db6d70dee56"),
+    ("025816164629b007", "480d39006ee762f2", "a1f9915541020b56"),
+    ("49793ebc79b3258f", "437540c8698f3cfa", "6fbf1cafcffd0556"),
+    ("4fb05e1515ab73a7", "072d43a077075292", "2f22e49bab7ca1ac"),
+    ("49e95d6d4ca229bf", "02fe55778117f12a", "5a6b612cc26cce4a"),
+    ("018310dc409b26d6", "1d9d5c5018f728c2", "5f4c038ed12b2e41"),
+    ("1c587f1c13924fef", "305532286d6f295a", "63fac0d034d9f793"),
+];
+
+fn h8(s: &str) -> [u8; 8] {
+    hex(s).try_into().unwrap()
+}
+
+fn tdea_key(k: [u8; 8]) -> [u8; 24] {
+    let mut out = [0u8; 24];
+    for part in out.chunks_exact_mut(8) {
+        part.copy_from_slice(&k);
+    }
+    out
+}
+
+#[test]
+fn des_matches_the_sp_800_20_variable_plaintext_table() {
+    assert_eq!(KAT_A1.len(), 64);
+    let key = h8("0101010101010101");
+    let (des, tdea) = (Des::new(&key), TripleDes::new(&tdea_key(key)));
+    for (i, (p, c)) in KAT_A1.iter().enumerate() {
+        let (p, c) = (h8(p), h8(c));
+        assert_eq!(tdea.encrypt_block(p), c, "A.1 round {i}");
+        assert_eq!(des.encrypt_block(p), c, "A.1 round {i} single DES");
+        assert_eq!(tdea.decrypt_block(c), p, "A.1 round {i} decrypt");
+        assert_eq!(des.decrypt_block(c), p, "A.1 round {i} single DES decrypt");
+    }
+}
+
+#[test]
+fn des_matches_the_sp_800_20_variable_key_and_permutation_tables() {
+    assert_eq!((KAT_A2.len(), KAT_A3.len()), (56, 32));
+    for (name, table) in [("A.2", KAT_A2), ("A.3", KAT_A3)] {
+        for (i, (k, c)) in table.iter().enumerate() {
+            let (k, c) = (h8(k), h8(c));
+            let tdea = TripleDes::new(&tdea_key(k));
+            assert_eq!(tdea.encrypt_block([0; 8]), c, "{name} round {i}");
+            assert_eq!(
+                Des::new(&k).encrypt_block([0; 8]),
+                c,
+                "{name} round {i} single"
+            );
+            assert_eq!(tdea.decrypt_block(c), [0; 8], "{name} round {i} decrypt");
+        }
+    }
+}
+
+#[test]
+fn des_matches_the_sp_800_20_substitution_table_test() {
+    assert_eq!(KAT_A4.len(), 19);
+    for (i, (k, p, c)) in KAT_A4.iter().enumerate() {
+        let (k, p, c) = (h8(k), h8(p), h8(c));
+        assert_eq!(
+            TripleDes::new(&tdea_key(k)).encrypt_block(p),
+            c,
+            "A.4 row {i}"
+        );
+        assert_eq!(Des::new(&k).decrypt_block(c), p, "A.4 row {i} decrypt");
+    }
+}
+
+#[test]
+fn des_ignores_the_parity_bits() {
+    // The eighth bit of every octet is a parity bit that PC-1 drops (FIPS 46-3, Appendix 1).
+    let k = h8("133457799bbcdff1");
+    let flipped = k.map(|b| b ^ 1);
+    assert_eq!(
+        Des::new(&k).encrypt_block(h8("0123456789abcdef")),
+        Des::new(&flipped).encrypt_block(h8("0123456789abcdef"))
+    );
+}
+
+#[test]
+fn tdea_with_distinct_keys_follows_the_ede_definition() {
+    // FIPS 46-3: O = E_K3(D_K2(E_K1(I))). Independent consequences of that definition, checked
+    // against single DES: K1 = K2 collapses to E_K3, K2 = K3 collapses to E_K1.
+    let (a, b, c) = (
+        h8("0123456789abcdef"),
+        h8("fedcba9876543210"),
+        h8("89abcdef01234567"),
+    );
+    let join = |x: [u8; 8], y: [u8; 8], z: [u8; 8]| [x, y, z].concat().try_into().unwrap();
+    let p = h8("4e6f772069732074");
+    assert_eq!(
+        TripleDes::new(&join(a, a, c)).encrypt_block(p),
+        Des::new(&c).encrypt_block(p)
+    );
+    assert_eq!(
+        TripleDes::new(&join(a, b, b)).encrypt_block(p),
+        Des::new(&a).encrypt_block(p)
+    );
+    let t = TripleDes::new(&join(a, b, c));
+    let by_parts =
+        Des::new(&c).encrypt_block(Des::new(&b).decrypt_block(Des::new(&a).encrypt_block(p)));
+    assert_eq!(t.encrypt_block(p), by_parts);
+    assert_ne!(by_parts, p);
+    assert_eq!(t.decrypt_block(by_parts), p);
+}
+
+#[test]
+fn tcbc_follows_the_sp_800_20_iv_reading_and_chains() {
+    // Table A.1's heading column reads "PLAINTEXT or IV (depending on mode)": in CBC mode the
+    // zero plaintext under that IV gives the same ciphertext (the IV is XORed into the block).
+    let key = tdea_key(h8("0101010101010101"));
+    let t = TripleDes::new(&key);
+    for (iv, c) in KAT_A1 {
+        assert_eq!(t.cbc_encrypt(h8(iv), &[0; 8]).unwrap(), h8(c));
+    }
+    // Chaining: block two is E(P2 xor C1), with distinct keys.
+    let k: [u8; 24] = (0..24u8)
+        .map(|i| i.wrapping_mul(37).wrapping_add(5))
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    let t = TripleDes::new(&k);
+    let iv = h8("1234567890abcdef");
+    let data: Vec<u8> = (0..24u8).collect();
+    let ct = t.cbc_encrypt(iv, &data).unwrap();
+    let mut prev = iv;
+    for (i, chunk) in data.chunks(8).enumerate() {
+        let mut b = [0u8; 8];
+        for j in 0..8 {
+            b[j] = chunk[j] ^ prev[j];
+        }
+        prev = t.encrypt_block(b);
+        assert_eq!(&ct[i * 8..i * 8 + 8], &prev, "block {i}");
+    }
+    assert_eq!(t.cbc_decrypt(iv, &ct).unwrap(), data);
+    assert_eq!(
+        t.cbc_encrypt(iv, &[0; 7]).unwrap_err(),
+        Error::Invalid("Triple DES CBC input is not a multiple of 8")
+    );
+    assert!(t.cbc_decrypt(iv, &[0; 9]).is_err());
+    assert_eq!(t.cbc_encrypt(iv, &[]).unwrap(), Vec::<u8>::new());
+}
+
+fn fips_pair() -> (SecurityContext, SecurityContext) {
+    let (cr, sr) = (arr32(CLIENT_RANDOM), arr32(SERVER_RANDOM));
+    (
+        SecurityContext::new(Role::Client, EncryptionMethod::Fips, &cr, &sr).unwrap(),
+        SecurityContext::new(Role::Server, EncryptionMethod::Fips, &cr, &sr).unwrap(),
+    )
+}
+
+/// The octets 5.3.6.2 prescribes for the first packet of a direction, built from the pieces: the
+/// signature over the unpadded data and the count, zero padding to 8, TDEA-CBC under the fixed IV.
+fn expected_fips_packet(
+    key: &[u8; 24],
+    hmac: &[u8; 20],
+    flags: u16,
+    data: &[u8],
+    count: u32,
+) -> Vec<u8> {
+    let pad = (8 - data.len() % 8) % 8;
+    let mut padded = data.to_vec();
+    padded.resize(data.len() + pad, 0);
+    let cipher = TripleDes::new(key)
+        .cbc_encrypt([0x12, 0x34, 0x56, 0x78, 0x90, 0xAB, 0xCD, 0xEF], &padded)
+        .unwrap();
+    let mut out = Vec::new();
+    out.extend_from_slice(&(flags | SEC_ENCRYPT).to_le_bytes());
+    out.extend_from_slice(&[0, 0, 0x10, 0, 1, pad as u8]);
+    out.extend_from_slice(&fips_signature(hmac, data, count));
+    out.extend_from_slice(&cipher);
+    out
+}
+
+#[test]
+fn fips_packets_have_the_5_3_6_2_layout() {
+    let (cr, sr) = (arr32(CLIENT_RANDOM), arr32(SERVER_RANDOM));
+    let keys = derive_fips_keys(&cr, &sr);
+    let (mut client, mut server) = fips_pair();
+    assert_eq!(client.method(), EncryptionMethod::Fips);
+    for n in 0..=17usize {
+        let data: Vec<u8> = (0..n as u8).map(|i| i ^ 0x5a).collect();
+        let wire = client.protect(SEC_INFO_PKT, &data).unwrap();
+        // The client's packet number n (EncryptionCount n) under the client-to-server key.
+        assert_eq!(
+            wire,
+            expected_fips_packet(
+                &keys.client_to_server,
+                &keys.hmac,
+                SEC_INFO_PKT,
+                &data,
+                n as u32
+            ),
+            "length {n}"
+        );
+        // length 0x0010, version 1, padlen = octets to the next multiple of 8 (0 when aligned).
+        assert_eq!(&wire[4..6], &[0x10, 0]);
+        assert_eq!(wire[6], 1);
+        assert_eq!(usize::from(wire[7]), (8 - n % 8) % 8);
+        assert_eq!(wire.len(), 16 + n.div_ceil(8) * 8);
+        let (h, plain) = server.unprotect(&wire).unwrap();
+        assert_eq!(plain, data);
+        assert_eq!(h.flags, SEC_INFO_PKT | SEC_ENCRYPT);
+        assert!(matches!(h.mac, Mac::Fips { version: 1, .. }));
+    }
+}
+
+#[test]
+fn fips_round_trips_both_ways_and_the_directions_use_their_own_keys() {
+    let (cr, sr) = (arr32(CLIENT_RANDOM), arr32(SERVER_RANDOM));
+    let keys = derive_fips_keys(&cr, &sr);
+    let (mut client, mut server) = fips_pair();
+    for i in 0..5u8 {
+        let up = vec![i; 11 + usize::from(i)];
+        let down = vec![i.wrapping_mul(3); 8 * usize::from(i)];
+        let w = client.protect(0, &up).unwrap();
+        assert_eq!(server.unprotect(&w).unwrap().1, up);
+        let w = server.protect(0, &down).unwrap();
+        assert_eq!(
+            w,
+            expected_fips_packet(&keys.server_to_client, &keys.hmac, 0, &down, u32::from(i))
+        );
+        assert_eq!(client.unprotect(&w).unwrap().1, down);
+    }
+    // A packet fed back to its own sender is refused (other direction's key).
+    let w = client.protect(0, b"loop").unwrap();
+    assert!(client.unprotect(&w).is_err());
+}
+
+#[test]
+fn fips_same_payload_gives_the_same_cipher_and_a_new_signature() {
+    // The IV is configured "prior to performing an encryption or decryption operation" (5.3.6.2):
+    // read here as per packet, so equal payloads give equal ciphertext and only the count, which
+    // enters the signature, tells the packets apart. Unverified against a real peer.
+    let (mut client, _) = fips_pair();
+    let a = client.protect(0, b"same payload!!!!").unwrap();
+    let b = client.protect(0, b"same payload!!!!").unwrap();
+    assert_eq!(a[16..], b[16..]);
+    assert_ne!(a[8..16], b[8..16]);
+}
+
+#[test]
+fn fips_tampering_replay_and_reordering_are_refused() {
+    let data = b"some FIPS protected payload".to_vec();
+    let (mut c, mut s) = fips_pair();
+    let good = c.protect(SEC_INFO_PKT, &data).unwrap();
+    // Every octet after the flags either breaks the packet or is outside the MAC by design:
+    // `flagsHi` and `version` are not covered (the text says SHOULD for the version).
+    for i in 4..good.len() {
+        if i == 6 {
+            continue;
+        }
+        let mut bad = good.clone();
+        bad[i] ^= 0x01;
+        assert!(s.unprotect(&bad).is_err(), "octet {i}");
+    }
+    // The refused packets changed nothing: the genuine one still verifies, once.
+    assert_eq!(s.unprotect(&good).unwrap().1, data);
+    assert_eq!(
+        s.unprotect(&good).unwrap_err(),
+        Error::Invalid("MAC signature")
+    );
+    // padlen that is out of range or longer than the data
+    let next = c.protect(0, b"x").unwrap();
+    for pad in [8u8, 9, 255] {
+        let mut bad = next.clone();
+        bad[7] = pad;
+        assert_eq!(
+            s.unprotect(&bad).unwrap_err(),
+            Error::Invalid("FIPS padlen")
+        );
+    }
+    // length field other than 0x0010
+    let mut bad = next.clone();
+    bad[4] = 0x0c;
+    assert_eq!(
+        s.unprotect(&bad).unwrap_err(),
+        Error::Invalid("FIPS security header length")
+    );
+    // ciphertext that is not a whole number of blocks, and a truncated header
+    let mut bad = next.clone();
+    bad.push(0);
+    assert!(s.unprotect(&bad).is_err());
+    assert_eq!(s.unprotect(&next[..10]).unwrap_err(), Error::Truncated);
+    // reordering: packet three before packet two fails, and then two and three still work
+    let two = c.protect(0, b"two").unwrap();
+    let three = c.protect(0, b"three").unwrap();
+    assert!(s.unprotect(&three).is_err());
+    assert_eq!(s.unprotect(&next).unwrap().1, b"x");
+    assert_eq!(s.unprotect(&two).unwrap().1, b"two");
+    assert_eq!(s.unprotect(&three).unwrap().1, b"three");
+}
+
+#[test]
+fn fips_wrong_keys_and_stripped_encryption_flag_are_refused() {
+    use rdpkit::security::EncryptionPolicy;
+    let (mut c, mut s) = fips_pair();
+    let w = c.protect(SEC_INFO_PKT, b"client info").unwrap();
+    let mut stripped = w.clone();
+    stripped[0] &= !SEC_ENCRYPT.to_le_bytes()[0];
+    assert!(
+        s.unprotect_expecting(&stripped, EncryptionPolicy::Required)
+            .is_err()
+    );
+    let mut other = SecurityContext::new(
+        Role::Server,
+        EncryptionMethod::Fips,
+        &[9; 32],
+        &arr32(SERVER_RANDOM),
+    )
+    .unwrap();
+    assert!(other.unprotect(&w).is_err());
+    assert_eq!(s.unprotect(&w).unwrap().1, b"client info");
+}
+
+#[test]
+fn fips_does_not_update_its_keys_after_4096_packets() {
+    // 5.3.7: no key update under FIPS. Packet 4097 still matches the first-key construction.
+    let (cr, sr) = (arr32(CLIENT_RANDOM), arr32(SERVER_RANDOM));
+    let keys = derive_fips_keys(&cr, &sr);
+    let (mut c, mut s) = fips_pair();
+    for _ in 0..4096 {
+        let w = c.protect(0, b"k").unwrap();
+        s.unprotect(&w).unwrap();
+    }
+    let w = c.protect(0, b"after").unwrap();
+    assert_eq!(
+        w,
+        expected_fips_packet(&keys.client_to_server, &keys.hmac, 0, b"after", 4096)
+    );
+    assert_eq!(s.unprotect(&w).unwrap().1, b"after");
+}
+
+#[test]
+fn fips_key_material_is_redacted_in_debug_output() {
+    let (cr, sr) = (arr32(CLIENT_RANDOM), arr32(SERVER_RANDOM));
+    let keys = derive_fips_keys(&cr, &sr);
+    let (client, _) = fips_pair();
+    let tdea = TripleDes::new(&keys.client_to_server);
+    let des = Des::new(&h8("0123456789abcdef"));
+    let shown = [
+        format!("{client:?}"),
+        format!("{client:#?}"),
+        format!("{tdea:?}"),
+        format!("{tdea:#?}"),
+        format!("{des:?}"),
+    ];
+    let secrets = [
+        to_hex(&keys.client_to_server),
+        to_hex(&keys.server_to_client),
+        to_hex(&keys.hmac),
+        to_hex(&keys.client_to_server[..8]),
+        "0123456789abcdef".to_string(),
+    ];
+    for text in &shown {
+        for secret in &secrets {
+            assert!(!text.contains(secret.as_str()), "{text} leaks {secret}");
+        }
+        assert!(text.contains("redacted"), "{text}");
+    }
+    // Errors carry fixed text only.
+    let e = format!("{:?}", tdea.cbc_encrypt([0; 8], &[1; 5]).unwrap_err());
+    for secret in &secrets {
+        assert!(!e.contains(secret.as_str()));
+    }
 }

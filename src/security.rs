@@ -6,11 +6,12 @@
 //! The module is sans-I/O and holds no random number generator: the caller supplies the 32-octet
 //! client random. Nothing here encrypts the Enhanced RDP Security (TLS, `CredSSP`) paths.
 //!
-//! **FIPS (3DES-CBC) is not implemented.** No DES table could be read from a source available to
-//! this crate, and the tables are not written from memory. [`SecurityContext::new`] refuses
-//! [`EncryptionMethod::Fips`] with [`Error::Unsupported`]. The pieces that could be checked
-//! against the specification text are present: [`derive_fips_keys`], [`expand_fips_key`],
-//! [`hmac_sha1`] and [`fips_signature`].
+//! **FIPS (3DES-CBC)** is built: [`Des`] and [`TripleDes`] (tables extracted from FIPS 46-3 and
+//! checked against the SP 800-20 known-answer tests), the key derivation ([`derive_fips_keys`],
+//! [`expand_fips_key`]), the signature ([`fips_signature`]) and the packet path of MS-RDPBCGR
+//! 5.3.6.2 behind [`SecurityContext::new`] with [`EncryptionMethod::Fips`]. What the text leaves
+//! open (the padding octet, `padlen` of a block-aligned payload, the first `EncryptionCount`,
+//! whether the IV restarts per packet) is listed in `docs/notes/security.md` as unverified.
 //!
 //! Key material never appears in `Debug` output or in an [`Error`]; it is overwritten on drop
 //! (best effort: temporaries inside the hash computations are not). The big-integer arithmetic has
@@ -27,6 +28,7 @@ use core::fmt;
 use crate::Error;
 use crate::credssp::Wiped;
 use crate::credssp::crypto::{Rc4, md5};
+use crate::fastpath::TSFIPS_VERSION1;
 use crate::info::{HeaderForm, Mac, SEC_ENCRYPT, SEC_SECURE_CHECKSUM, SecurityHeader};
 use crate::redirect::SEC_REDIRECTION_PKT;
 
@@ -1016,6 +1018,276 @@ pub fn derive_fips_keys(client_random: &[u8; 32], server_random: &[u8; 32]) -> F
 }
 
 // ---------------------------------------------------------------------------------------------
+// DES and Triple DES (FIPS 46-3; SP 800-20 for the known-answer tests)
+// ---------------------------------------------------------------------------------------------
+//
+// The tables below were extracted by a script from the text of FIPS 46-3 (`pdftotext -raw` of the
+// archived publication under `D:\reference\nist\corpus`), checked for shape by the script (IP, IP-1,
+// P and PC-1 are permutations, every row of every S-box holds 0..15, IP-1 is the inverse of IP) and
+// then by the SP 800-20 known-answer tests in `tests/security.rs`. Bit 1 of a block is the most
+// significant bit of its first octet (FIPS 46-3 footnote 1). The extraction script is not part of
+// the repository.
+
+const IP: [u8; 64] = [
+    58, 50, 42, 34, 26, 18, 10, 2, 60, 52, 44, 36, 28, 20, 12, 4, 62, 54, 46, 38, 30, 22, 14, 6,
+    64, 56, 48, 40, 32, 24, 16, 8, 57, 49, 41, 33, 25, 17, 9, 1, 59, 51, 43, 35, 27, 19, 11, 3, 61,
+    53, 45, 37, 29, 21, 13, 5, 63, 55, 47, 39, 31, 23, 15, 7,
+];
+const FP: [u8; 64] = [
+    40, 8, 48, 16, 56, 24, 64, 32, 39, 7, 47, 15, 55, 23, 63, 31, 38, 6, 46, 14, 54, 22, 62, 30,
+    37, 5, 45, 13, 53, 21, 61, 29, 36, 4, 44, 12, 52, 20, 60, 28, 35, 3, 43, 11, 51, 19, 59, 27,
+    34, 2, 42, 10, 50, 18, 58, 26, 33, 1, 41, 9, 49, 17, 57, 25,
+];
+const E: [u8; 48] = [
+    32, 1, 2, 3, 4, 5, 4, 5, 6, 7, 8, 9, 8, 9, 10, 11, 12, 13, 12, 13, 14, 15, 16, 17, 16, 17, 18,
+    19, 20, 21, 20, 21, 22, 23, 24, 25, 24, 25, 26, 27, 28, 29, 28, 29, 30, 31, 32, 1,
+];
+const P: [u8; 32] = [
+    16, 7, 20, 21, 29, 12, 28, 17, 1, 15, 23, 26, 5, 18, 31, 10, 2, 8, 24, 14, 32, 27, 3, 9, 19,
+    13, 30, 6, 22, 11, 4, 25,
+];
+const PC1: [u8; 56] = [
+    57, 49, 41, 33, 25, 17, 9, 1, 58, 50, 42, 34, 26, 18, 10, 2, 59, 51, 43, 35, 27, 19, 11, 3, 60,
+    52, 44, 36, 63, 55, 47, 39, 31, 23, 15, 7, 62, 54, 46, 38, 30, 22, 14, 6, 61, 53, 45, 37, 29,
+    21, 13, 5, 28, 20, 12, 4,
+];
+const PC2: [u8; 48] = [
+    14, 17, 11, 24, 1, 5, 3, 28, 15, 6, 21, 10, 23, 19, 12, 4, 26, 8, 16, 7, 27, 20, 13, 2, 41, 52,
+    31, 37, 47, 55, 30, 40, 51, 45, 33, 48, 44, 49, 39, 56, 34, 53, 46, 42, 50, 36, 29, 32,
+];
+const SHIFTS: [u8; 16] = [1, 1, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2, 1];
+const SBOX: [[u8; 64]; 8] = [
+    [
+        14, 4, 13, 1, 2, 15, 11, 8, 3, 10, 6, 12, 5, 9, 0, 7, 0, 15, 7, 4, 14, 2, 13, 1, 10, 6, 12,
+        11, 9, 5, 3, 8, 4, 1, 14, 8, 13, 6, 2, 11, 15, 12, 9, 7, 3, 10, 5, 0, 15, 12, 8, 2, 4, 9,
+        1, 7, 5, 11, 3, 14, 10, 0, 6, 13,
+    ],
+    [
+        15, 1, 8, 14, 6, 11, 3, 4, 9, 7, 2, 13, 12, 0, 5, 10, 3, 13, 4, 7, 15, 2, 8, 14, 12, 0, 1,
+        10, 6, 9, 11, 5, 0, 14, 7, 11, 10, 4, 13, 1, 5, 8, 12, 6, 9, 3, 2, 15, 13, 8, 10, 1, 3, 15,
+        4, 2, 11, 6, 7, 12, 0, 5, 14, 9,
+    ],
+    [
+        10, 0, 9, 14, 6, 3, 15, 5, 1, 13, 12, 7, 11, 4, 2, 8, 13, 7, 0, 9, 3, 4, 6, 10, 2, 8, 5,
+        14, 12, 11, 15, 1, 13, 6, 4, 9, 8, 15, 3, 0, 11, 1, 2, 12, 5, 10, 14, 7, 1, 10, 13, 0, 6,
+        9, 8, 7, 4, 15, 14, 3, 11, 5, 2, 12,
+    ],
+    [
+        7, 13, 14, 3, 0, 6, 9, 10, 1, 2, 8, 5, 11, 12, 4, 15, 13, 8, 11, 5, 6, 15, 0, 3, 4, 7, 2,
+        12, 1, 10, 14, 9, 10, 6, 9, 0, 12, 11, 7, 13, 15, 1, 3, 14, 5, 2, 8, 4, 3, 15, 0, 6, 10, 1,
+        13, 8, 9, 4, 5, 11, 12, 7, 2, 14,
+    ],
+    [
+        2, 12, 4, 1, 7, 10, 11, 6, 8, 5, 3, 15, 13, 0, 14, 9, 14, 11, 2, 12, 4, 7, 13, 1, 5, 0, 15,
+        10, 3, 9, 8, 6, 4, 2, 1, 11, 10, 13, 7, 8, 15, 9, 12, 5, 6, 3, 0, 14, 11, 8, 12, 7, 1, 14,
+        2, 13, 6, 15, 0, 9, 10, 4, 5, 3,
+    ],
+    [
+        12, 1, 10, 15, 9, 2, 6, 8, 0, 13, 3, 4, 14, 7, 5, 11, 10, 15, 4, 2, 7, 12, 9, 5, 6, 1, 13,
+        14, 0, 11, 3, 8, 9, 14, 15, 5, 2, 8, 12, 3, 7, 0, 4, 10, 1, 13, 11, 6, 4, 3, 2, 12, 9, 5,
+        15, 10, 11, 14, 1, 7, 6, 0, 8, 13,
+    ],
+    [
+        4, 11, 2, 14, 15, 0, 8, 13, 3, 12, 9, 7, 5, 10, 6, 1, 13, 0, 11, 7, 4, 9, 1, 10, 14, 3, 5,
+        12, 2, 15, 8, 6, 1, 4, 11, 13, 12, 3, 7, 14, 10, 15, 6, 8, 0, 5, 9, 2, 6, 11, 13, 8, 1, 4,
+        10, 7, 9, 5, 0, 15, 14, 2, 3, 12,
+    ],
+    [
+        13, 2, 8, 4, 6, 15, 11, 1, 10, 9, 3, 14, 5, 0, 12, 7, 1, 15, 13, 8, 10, 3, 7, 4, 12, 5, 6,
+        11, 0, 14, 9, 2, 7, 11, 4, 1, 9, 12, 14, 2, 0, 6, 10, 13, 15, 3, 5, 8, 2, 1, 14, 7, 4, 10,
+        8, 13, 15, 12, 9, 0, 3, 5, 6, 11,
+    ],
+];
+
+/// Selects `table.len()` bits of the `in_bits`-bit value `v`: output bit `i` (counted from the left)
+/// is input bit `table[i]` (counted from the left, starting at 1).
+fn permute(v: u64, in_bits: u32, table: &[u8]) -> u64 {
+    let mut out = 0u64;
+    for &t in table {
+        out = (out << 1) | ((v >> (in_bits - u32::from(t))) & 1);
+    }
+    out
+}
+
+/// The cipher function f(R, K) of FIPS 46-3 (6) and (7).
+#[allow(clippy::cast_possible_truncation)] // a 32-entry permutation yields 32 bits
+fn des_f(r: u32, k: u64) -> u32 {
+    let x = permute(u64::from(r), 32, &E) ^ k;
+    let mut s = 0u32;
+    for (i, sbox) in SBOX.iter().enumerate() {
+        let six = ((x >> (42 - 6 * i)) & 0x3f) as usize;
+        let row = ((six >> 4) & 2) | (six & 1);
+        let col = (six >> 1) & 0xf;
+        s = (s << 4) | u32::from(sbox[row * 16 + col]);
+    }
+    // `permute` returns 32 significant bits for a 32-entry table.
+    permute(u64::from(s), 32, &P) as u32
+}
+
+/// Single DES with a precomputed key schedule. Parity bits of the key are ignored (PC-1 drops
+/// them). The schedule is overwritten on drop and `Debug` is redacted.
+pub struct Des {
+    subkeys: [u64; 16],
+}
+
+impl fmt::Debug for Des {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Des(<redacted>)")
+    }
+}
+
+impl Drop for Des {
+    fn drop(&mut self) {
+        self.subkeys.fill(0);
+        core::hint::black_box(&self.subkeys);
+    }
+}
+
+impl Des {
+    /// Runs the key schedule (PC-1, the left-shift schedule, PC-2) on a 64-bit key.
+    #[must_use]
+    pub fn new(key: &[u8; 8]) -> Self {
+        let cd = permute(u64::from_be_bytes(*key), 64, &PC1);
+        let mask = (1u64 << 28) - 1;
+        let (mut c, mut d) = ((cd >> 28) & mask, cd & mask);
+        let mut subkeys = [0u64; 16];
+        for (n, sk) in subkeys.iter_mut().enumerate() {
+            let s = u32::from(SHIFTS[n]);
+            c = ((c << s) | (c >> (28 - s))) & mask;
+            d = ((d << s) | (d >> (28 - s))) & mask;
+            *sk = permute((c << 28) | d, 56, &PC2);
+        }
+        Self { subkeys }
+    }
+
+    #[allow(clippy::cast_possible_truncation)] // the halves of a 64-bit value
+    fn crypt(&self, block: [u8; 8], decrypt: bool) -> [u8; 8] {
+        let v = permute(u64::from_be_bytes(block), 64, &IP);
+        let (mut l, mut r) = ((v >> 32) as u32, v as u32);
+        for n in 0..16 {
+            let k = self.subkeys[if decrypt { 15 - n } else { n }];
+            (l, r) = (r, l ^ des_f(r, k));
+        }
+        // The preoutput is R16 L16.
+        let pre = (u64::from(r) << 32) | u64::from(l);
+        permute(pre, 64, &FP).to_be_bytes()
+    }
+
+    /// Encrypts one 8-octet block.
+    #[must_use]
+    pub fn encrypt_block(&self, block: [u8; 8]) -> [u8; 8] {
+        self.crypt(block, false)
+    }
+
+    /// Decrypts one 8-octet block.
+    #[must_use]
+    pub fn decrypt_block(&self, block: [u8; 8]) -> [u8; 8] {
+        self.crypt(block, true)
+    }
+}
+
+/// Triple DES in the EDE form of FIPS 46-3 (TDEA): `O = E_K3(D_K2(E_K1(I)))`, with three keys
+/// (keying option 1). `Debug` is redacted and the schedules are overwritten on drop.
+#[derive(Debug)]
+pub struct TripleDes {
+    k1: Des,
+    k2: Des,
+    k3: Des,
+}
+
+impl TripleDes {
+    /// `key` is K1, K2 and K3 in that order, 8 octets each. Parity bits are ignored.
+    #[must_use]
+    pub fn new(key: &[u8; 24]) -> Self {
+        let part = |i: usize| -> [u8; 8] {
+            let mut k = [0u8; 8];
+            k.copy_from_slice(&key[i * 8..i * 8 + 8]);
+            k
+        };
+        Self {
+            k1: Des::new(&part(0)),
+            k2: Des::new(&part(1)),
+            k3: Des::new(&part(2)),
+        }
+    }
+
+    /// The TDEA encryption operation on one block.
+    #[must_use]
+    pub fn encrypt_block(&self, block: [u8; 8]) -> [u8; 8] {
+        self.k3
+            .encrypt_block(self.k2.decrypt_block(self.k1.encrypt_block(block)))
+    }
+
+    /// The TDEA decryption operation on one block: `O = D_K1(E_K2(D_K3(I)))`.
+    #[must_use]
+    pub fn decrypt_block(&self, block: [u8; 8]) -> [u8; 8] {
+        self.k1
+            .decrypt_block(self.k2.encrypt_block(self.k3.decrypt_block(block)))
+    }
+
+    /// TCBC encryption: each plaintext block is exclusive-ored with the previous ciphertext block (the IV
+    /// for the first) before the TDEA operation. `data` must be a multiple of 8 octets.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] when `data` is not a multiple of 8 octets.
+    pub fn cbc_encrypt(&self, iv: [u8; 8], data: &[u8]) -> Result<Vec<u8>, Error> {
+        if data.len() % 8 != 0 {
+            return Err(Error::Invalid(
+                "Triple DES CBC input is not a multiple of 8",
+            ));
+        }
+        let mut prev = iv;
+        let mut out = Vec::with_capacity(data.len());
+        for chunk in data.chunks_exact(8) {
+            let mut b = [0u8; 8];
+            for (i, o) in b.iter_mut().enumerate() {
+                *o = chunk[i] ^ prev[i];
+            }
+            prev = self.encrypt_block(b);
+            out.extend_from_slice(&prev);
+        }
+        Ok(out)
+    }
+
+    /// TCBC decryption; the inverse of [`TripleDes::cbc_encrypt`].
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] when `data` is not a multiple of 8 octets.
+    pub fn cbc_decrypt(&self, iv: [u8; 8], data: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::with_capacity(data.len());
+        self.cbc_decrypt_into(iv, data, &mut out)?;
+        Ok(out)
+    }
+
+    /// As [`TripleDes::cbc_decrypt`], appending to `out` (the packet path passes a buffer that is
+    /// overwritten when dropped).
+    fn cbc_decrypt_into(&self, iv: [u8; 8], data: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
+        if data.len() % 8 != 0 {
+            return Err(Error::Invalid(
+                "Triple DES CBC input is not a multiple of 8",
+            ));
+        }
+        let mut prev = iv;
+        for chunk in data.chunks_exact(8) {
+            let mut c = [0u8; 8];
+            c.copy_from_slice(chunk);
+            let mut p = self.decrypt_block(c);
+            for (i, o) in p.iter_mut().enumerate() {
+                *o ^= prev[i];
+            }
+            out.extend_from_slice(&p);
+            wipe(&mut p);
+            prev = c;
+        }
+        Ok(())
+    }
+}
+
+/// The Triple DES initial vector of MS-RDPBCGR 5.3.6.2, configured before every encryption or
+/// decryption operation.
+pub const FIPS_IV: [u8; 8] = [0x12, 0x34, 0x56, 0x78, 0x90, 0xAB, 0xCD, 0xEF];
+
+// ---------------------------------------------------------------------------------------------
 // The security context (5.3.6.1, 5.3.7.1)
 // ---------------------------------------------------------------------------------------------
 
@@ -1094,7 +1366,8 @@ impl Stream {
         if salted {
             self.salted_total = self.salted_total.wrapping_add(1);
         }
-        if self.used >= KEY_UPDATE_INTERVAL {
+        // 5.3.7: no key update under FIPS.
+        if self.used >= KEY_UPDATE_INTERVAL && method != EncryptionMethod::Fips {
             self.update(method);
         }
     }
@@ -1127,6 +1400,21 @@ pub struct SecurityContext {
     /// Received packets must carry `SEC_SECURE_CHECKSUM` exactly when `salted` is set.
     strict_mac_form: bool,
     count_mode: SaltedCountMode,
+    /// The Triple DES state when the method is FIPS; `None` otherwise.
+    fips: Option<FipsState>,
+}
+
+/// Triple DES schedules and the HMAC key of a FIPS session.
+struct FipsState {
+    send: TripleDes,
+    recv: TripleDes,
+    hmac: [u8; 20],
+}
+
+impl Drop for FipsState {
+    fn drop(&mut self) {
+        wipe(&mut self.hmac);
+    }
 }
 
 /// Whether a received PDU must have been encrypted (`SEC_ENCRYPT`) for
@@ -1196,10 +1484,11 @@ impl Drop for SecurityContext {
 }
 
 impl SecurityContext {
-    /// Derives the keys (5.3.5.1) and starts both RC4 streams.
+    /// Derives the keys (5.3.5.1) and starts both RC4 streams; for [`EncryptionMethod::Fips`] it
+    /// derives the Triple DES keys and the HMAC key (5.3.5.2) instead.
     ///
     /// # Errors
-    /// [`Error::Unsupported`] for [`EncryptionMethod::Fips`] (3DES is not built).
+    /// None is returned for any method today; the `Result` is kept for compatibility.
     pub fn new(
         role: Role,
         method: EncryptionMethod,
@@ -1207,7 +1496,26 @@ impl SecurityContext {
         server_random: &[u8; 32],
     ) -> Result<Self, Error> {
         if method == EncryptionMethod::Fips {
-            return Err(Error::Unsupported("FIPS (Triple DES) encryption"));
+            let keys = derive_fips_keys(client_random, server_random);
+            let (send, recv) = match role {
+                Role::Client => (&keys.client_to_server, &keys.server_to_client),
+                Role::Server => (&keys.server_to_client, &keys.client_to_server),
+            };
+            return Ok(Self {
+                method,
+                mac_key: Vec::new(),
+                // The streams carry only the packet counters under FIPS.
+                send: Stream::new(&[0]),
+                recv: Stream::new(&[0]),
+                salted: false,
+                strict_mac_form: false,
+                count_mode: SaltedCountMode::Cumulative,
+                fips: Some(FipsState {
+                    send: TripleDes::new(send),
+                    recv: TripleDes::new(recv),
+                    hmac: keys.hmac,
+                }),
+            });
         }
         let mut keys = derive_session_keys(method, client_random, server_random)?;
         let (send, recv) = match role {
@@ -1230,6 +1538,7 @@ impl SecurityContext {
             salted: false,
             strict_mac_form: false,
             count_mode: SaltedCountMode::Cumulative,
+            fips: None,
         };
         wipe(&mut send);
         wipe(&mut recv);
@@ -1287,6 +1596,9 @@ impl SecurityContext {
     /// # Errors
     /// [`Error::TooLong`] when `payload` does not fit a 32-bit length.
     pub fn protect(&mut self, flags: u16, payload: &[u8]) -> Result<Vec<u8>, Error> {
+        if self.fips.is_some() {
+            return self.protect_fips(flags, payload);
+        }
         let mut flags = flags | SEC_ENCRYPT;
         if self.salted {
             flags |= SEC_SECURE_CHECKSUM;
@@ -1305,6 +1617,76 @@ impl SecurityContext {
         header.encode_into(&mut out);
         out.extend_from_slice(&cipher);
         Ok(out)
+    }
+
+    /// The FIPS form of [`SecurityContext::protect`] (5.3.6.2): the signature is
+    /// `First64Bits(HMAC-SHA1(HMACKey, Data + EncryptionCount))` over the unpadded data, the data is
+    /// padded with zero octets to a multiple of 8 (nothing when it already is one, so `padlen` is
+    /// 0; the specification does not say, so this reading is unverified) and encrypted with
+    /// Triple DES in CBC mode under the fixed IV, restarted for every packet.
+    /// `EncryptionCount` is the number of packets sent before this one.
+    fn protect_fips(&mut self, flags: u16, payload: &[u8]) -> Result<Vec<u8>, Error> {
+        let Some(f) = self.fips.as_ref() else {
+            return Err(Error::Invalid("no FIPS state"));
+        };
+        let flags = flags | SEC_ENCRYPT;
+        let sig = fips_signature(&f.hmac, payload, self.send.total);
+        let pad = (8 - payload.len() % 8) % 8;
+        let mut padded = Wiped::with_capacity(payload.len() + pad);
+        padded.extend_from_slice(payload);
+        padded.resize(payload.len() + pad, 0);
+        let cipher = f.send.cbc_encrypt(FIPS_IV, &padded)?;
+        self.send.advance(self.method, false);
+        let header = SecurityHeader {
+            flags,
+            flags_hi: 0,
+            mac: Mac::Fips {
+                version: TSFIPS_VERSION1,
+                pad_len: u8::try_from(pad).map_err(|_| Error::TooLong("padlen"))?,
+                data_signature: sig,
+            },
+        };
+        let mut out = Vec::with_capacity(16 + cipher.len());
+        header.encode_into(&mut out);
+        out.extend_from_slice(&cipher);
+        Ok(out)
+    }
+
+    /// The FIPS form of [`SecurityContext::unprotect_expecting`] for a packet that is encrypted.
+    /// `version` is not checked (the text says SHOULD); `padlen` must be at most 7 and not longer
+    /// than the data, the ciphertext a multiple of 8. A packet that fails any check, or whose
+    /// signature does not match, changes nothing in the context, so a forged or replayed packet
+    /// does not cost the connection its count.
+    fn unprotect_fips(&mut self, data: &[u8]) -> Result<(SecurityHeader, Vec<u8>), Error> {
+        let Some(f) = self.fips.as_ref() else {
+            return Err(Error::Invalid("no FIPS state"));
+        };
+        let (header, rest) = SecurityHeader::decode(data, HeaderForm::Fips)?;
+        let Mac::Fips {
+            pad_len,
+            data_signature,
+            ..
+        } = header.mac
+        else {
+            return Err(Error::Invalid("security header form"));
+        };
+        let pad = usize::from(pad_len);
+        if pad > 7 || pad > rest.len() {
+            return Err(Error::Invalid("FIPS padlen"));
+        }
+        let mut plain = Wiped::with_capacity(rest.len());
+        f.recv.cbc_decrypt_into(FIPS_IV, rest, &mut plain)?;
+        plain.truncate(rest.len() - pad);
+        let expect = fips_signature(&f.hmac, &plain, self.recv.total);
+        let diff = expect
+            .iter()
+            .zip(data_signature.iter())
+            .fold(0u8, |a, (x, y)| a | (x ^ y));
+        if diff != 0 {
+            return Err(Error::Invalid("MAC signature"));
+        }
+        self.recv.advance(self.method, false);
+        Ok((header, core::mem::take(&mut *plain)))
     }
 
     /// Reads the security header of `data` and, when `SEC_ENCRYPT` is set, decrypts the rest and
@@ -1362,6 +1744,9 @@ impl SecurityContext {
             }
             let (h, rest) = SecurityHeader::decode(data, HeaderForm::Basic)?;
             return Ok((h, rest.to_vec()));
+        }
+        if self.fips.is_some() {
+            return self.unprotect_fips(data);
         }
         let (header, rest) = SecurityHeader::decode(data, HeaderForm::NonFips)?;
         let Mac::NonFips(sig) = header.mac else {

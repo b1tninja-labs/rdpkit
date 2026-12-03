@@ -21,7 +21,8 @@ use rdpkit::channel;
 use rdpkit::display::parse_bitmap_update;
 use rdpkit::dvc::{self, CapsRequest, DvcPdu};
 use rdpkit::fastpath::{
-    Fragmentation, InputPdu as FastInputPdu, OutputPdu, Security, Update, UpdateCode, fragment,
+    FipsInfo, Fragmentation, InputPdu as FastInputPdu, OutputPdu, Security, Update, UpdateCode,
+    fragment,
 };
 use rdpkit::gcc::{
     CS_MCS_MSGCHANNEL, ClientBlock, ConferenceCreateRequest, ConferenceCreateResponse,
@@ -1219,6 +1220,8 @@ struct Srv {
     count_mode: SaltedCountMode,
     got: Vec<Got>,
     errors: Vec<Error>,
+    /// `(version, padlen)` of every fast-path input PDU that carried `fipsInformation`.
+    fast_fips: Vec<(u8, u8)>,
 }
 
 impl Srv {
@@ -1234,6 +1237,7 @@ impl Srv {
             count_mode: SaltedCountMode::Cumulative,
             got: Vec::new(),
             errors: Vec::new(),
+            fast_fips: Vec::new(),
         }
     }
 
@@ -1344,7 +1348,8 @@ impl Srv {
     }
 
     fn on_fast_input(&mut self, p: &[u8]) {
-        let (pdu, _) = FastInputPdu::decode(p, false).unwrap();
+        let fips = self.method == 0x10;
+        let (pdu, _) = FastInputPdu::decode(p, fips).unwrap();
         let sig = pdu
             .security
             .signature
@@ -1354,10 +1359,21 @@ impl Srv {
             flags |= SEC_SECURE_CHECKSUM;
         }
         let mut wire = Vec::new();
+        let mac = if let Some(f) = pdu.security.fips {
+            self.fast_fips.push((f.version, f.pad_len));
+            Mac::Fips {
+                version: f.version,
+                pad_len: f.pad_len,
+                data_signature: sig,
+            }
+        } else {
+            assert!(!fips, "FIPS session without fipsInformation");
+            Mac::NonFips(sig)
+        };
         SecurityHeader {
             flags,
             flags_hi: 0,
-            mac: Mac::NonFips(sig),
+            mac,
         }
         .encode_into(&mut wire);
         wire.extend_from_slice(&pdu.events);
@@ -1391,14 +1407,25 @@ impl Srv {
             .unwrap();
         }
         let wire = self.ctx.as_mut().unwrap().protect(0, &updates).unwrap();
-        let (h, cipher) = SecurityHeader::decode(&wire, HeaderForm::NonFips).unwrap();
-        let Mac::NonFips(signature) = h.mac else {
-            panic!()
+        let form = if self.method == 0x10 {
+            HeaderForm::Fips
+        } else {
+            HeaderForm::NonFips
+        };
+        let (h, cipher) = SecurityHeader::decode(&wire, form).unwrap();
+        let (fips, signature) = match h.mac {
+            Mac::NonFips(signature) => (None, signature),
+            Mac::Fips {
+                version,
+                pad_len,
+                data_signature,
+            } => (Some(FipsInfo { version, pad_len }), data_signature),
+            Mac::None => panic!(),
         };
         OutputPdu {
             security: Security {
                 secure_checksum: h.flags & SEC_SECURE_CHECKSUM != 0,
-                fips: None,
+                fips,
                 signature: Some(signature),
             },
             updates: cipher.to_vec(),
@@ -1519,8 +1546,8 @@ const SPLITS: [&[usize]; 3] = [&[usize::MAX], &[1], &[7, 3, 200]];
 /// directions on the slow path, the static channels, the message channel and the fast path.
 #[test]
 fn standard_security_runs_the_whole_sequence_for_every_method_and_split() {
-    // (method, level): 128-bit high, 128/56/40-bit client compatible, 128/40-bit low.
-    let cases = [(2, 3), (2, 2), (8, 2), (1, 2), (2, 1), (1, 1)];
+    // (method, level): 128-bit high, 128/56/40-bit client compatible, 128/40-bit low, FIPS.
+    let cases = [(2, 3), (2, 2), (8, 2), (1, 2), (2, 1), (1, 1), (0x10, 4)];
     for (method, level) in cases {
         for cuts in SPLITS {
             for encrypted_license in [false, true] {
@@ -1777,9 +1804,26 @@ fn standard_security_negotiation_is_checked() {
     let (r, st) = feed_response(2, 3, certificate(true), policy);
     assert_eq!(r, Err(Error::Invalid("proprietary certificate signature")));
     assert_eq!(st, State::Failed);
-    // FIPS is a clear Unsupported.
-    let (r, _) = feed_response(0x10, 4, ok.clone(), policy);
-    assert_eq!(r, Err(Error::Unsupported("FIPS (Triple DES) encryption")));
+    // FIPS runs at level 4 and only there (5.3.6 pairs level 4 with FIPS).
+    assert_eq!(
+        feed_response(0x10, 4, ok.clone(), policy),
+        (Ok(()), State::AwaitAttachUserConfirm)
+    );
+    for level in [1, 2, 3, 5] {
+        let (r, st) = feed_response(0x10, level, ok.clone(), policy);
+        assert_eq!(
+            r,
+            Err(Error::Invalid("encryption level does not fit the method")),
+            "FIPS at level {level}"
+        );
+        assert_eq!(st, State::Failed);
+    }
+    // FIPS is a strong method: the weak-key refusal does not apply to it.
+    let strong_only = SecurityPolicy {
+        allow_weak_keys: false,
+        ..policy
+    };
+    assert_eq!(feed_response(0x10, 4, ok.clone(), strong_only).0, Ok(()));
     // Method and level must agree (5.3.2), level 4 is FIPS only, level 3 is 128-bit only (5.3.6).
     for (m, l) in [
         (2, 0),
@@ -2731,4 +2775,131 @@ fn f2_the_session_applies_the_salted_count_mode() {
         "modes differ: the server must refuse"
     );
     assert_eq!(h.s.state(), State::Finalizing);
+}
+
+/// FIPS (method 0x10, level 4) on the wire: every encrypted PDU carries the 16-octet FIPS header
+/// (length 0x0010, version 1, padlen), the fast-path PDUs carry `fipsInformation`, and a packet
+/// the peer altered fails the session rather than being read.
+#[test]
+fn fips_session_uses_the_fips_header_form_on_every_encrypted_pdu() {
+    let mut h = Harness::new(0x10, 4, &[usize::MAX]);
+    h.srv.encrypted_license = true;
+    h.pump().unwrap();
+    assert_eq!(h.s.state(), State::Active);
+    assert!(h.srv.errors.is_empty(), "{:?}", h.srv.errors);
+    // Client PDUs after the Security Exchange: the Client Info and the share PDUs under the FIPS
+    // header (flags, flagsHi, length 0x0010, version 1, padlen, 8 octets of signature).
+    let exchange_at = h
+        .sent
+        .iter()
+        .position(|p| {
+            matches!(McsPdu::decode(&p[7..]), Ok(McsPdu::SendData { user_data, .. })
+                if user_data[0] & 1 == 1)
+        })
+        .unwrap();
+    let mut seen = 0;
+    for p in &h.sent[exchange_at + 1..] {
+        let Ok(McsPdu::SendData { user_data, .. }) = McsPdu::decode(&p[7..]) else {
+            continue;
+        };
+        assert_eq!(&user_data[4..6], &[0x10, 0], "length 0x0010");
+        assert_eq!(user_data[6], 1, "TSFIPS_VERSION1");
+        assert!(user_data[7] < 8, "padlen");
+        assert_eq!((user_data.len() - 16) % 8, 0, "whole cipher blocks");
+        assert_eq!(
+            u16::from_le_bytes([user_data[0], user_data[1]]) & SEC_ENCRYPT,
+            SEC_ENCRYPT
+        );
+        seen += 1;
+    }
+    assert!(seen >= 6, "{seen}");
+    let Event::EncryptionEstablished { method, level } = h
+        .events
+        .iter()
+        .find(|e| matches!(e, Event::EncryptionEstablished { .. }))
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!((*method, *level), (EncryptionMethod::Fips, 4));
+
+    // Fast-path input carries `fipsInformation` with version 1 and a padlen that makes the events
+    // a whole number of blocks; one event is 7 octets, two are 13.
+    for n in 1..=3 {
+        let input: Vec<FastPathEvent> = (0..n)
+            .map(|i| {
+                FastPathEvent::Mouse(PointerEvent {
+                    flags: PTRFLAGS_MOVE,
+                    x: 0x10 + i,
+                    y: 0x20,
+                })
+            })
+            .collect();
+        h.s.send_fast_path_input(&input).unwrap();
+        h.pump().unwrap();
+        assert!(h.srv.errors.is_empty(), "{:?}", h.srv.errors);
+        let Some(Got::FastInput { events, .. }) = h.srv.got.last() else {
+            panic!()
+        };
+        assert_eq!(*events, input);
+    }
+    assert_eq!(h.srv.fast_fips.len(), 3);
+    assert!(h.srv.fast_fips.iter().all(|(v, p)| *v == 1 && *p < 8));
+
+    // Server fast-path output (FIPS form) and an encrypted slow-path PDU arrive; a corrupted one
+    // fails the session.
+    let ptr = h.srv.fast_pointer(true);
+    let slow = h.srv.pointer_slow();
+    h.deliver(&[ptr, slow]).unwrap();
+    let position = Event::Pointer(PointerUpdate::Position(Point {
+        x: 0x0102,
+        y: 0x0304,
+    }));
+    assert_eq!(
+        h.take_events().iter().filter(|e| **e == position).count(),
+        2
+    );
+    let mut bad = h.srv.fast_pointer(true);
+    let last = bad.len() - 1;
+    bad[last] ^= 1;
+    assert!(h.deliver(&[bad]).is_err());
+    assert_eq!(h.s.state(), State::Failed);
+}
+
+/// The FIPS session refuses what the non-FIPS one does: a replayed server packet, a packet whose
+/// encryption flag was stripped, and a server PDU sent in the non-FIPS header form.
+#[test]
+fn fips_session_rejects_replay_stripped_flag_and_the_wrong_header_form() {
+    let fresh = || {
+        let mut h = Harness::new(0x10, 4, &[usize::MAX]);
+        h.pump().unwrap();
+        assert_eq!(h.s.state(), State::Active);
+        h
+    };
+    let ptr = |h: &mut Harness| h.srv.pointer_slow();
+    // replay
+    let mut h = fresh();
+    let p = ptr(&mut h);
+    h.deliver(std::slice::from_ref(&p)).unwrap();
+    assert!(h.deliver(&[p]).is_err());
+    assert_eq!(h.s.state(), State::Failed);
+    // stripped SEC_ENCRYPT at an encryption level that requires it
+    let mut h = fresh();
+    let mut p = ptr(&mut h);
+    p[indication(IO, &[]).len()] &= !SEC_ENCRYPT.to_le_bytes()[0];
+    assert!(h.deliver(&[p]).is_err());
+    assert_eq!(h.s.state(), State::Failed);
+    // a 12-octet non-FIPS header is not a FIPS packet
+    let mut h = fresh();
+    let mut ctx = SecurityContext::new(
+        Role::Server,
+        EncryptionMethod::Bit128,
+        &client_random(),
+        &server_random(),
+    )
+    .unwrap();
+    let body = data_pdu(PDUTYPE2_POINTER, vec![0; 8]);
+    let wire = ctx.protect(0, &body).unwrap();
+    assert!(h.deliver(&[indication(IO, &wire)]).is_err());
+    assert_eq!(h.s.state(), State::Failed);
 }

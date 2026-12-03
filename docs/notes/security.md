@@ -18,11 +18,13 @@ Read on 2026-12-02 through `openspecs_read` (MS-RDPBCGR) and `rfc_read` / `rfc_g
 | 5.4 (Enhanced RDP Security) | not read | Out of scope: TLS and CredSSP carry their own protection |
 | 4.1.4, 4.1.9, 4.1.10, 4.8, 4.9 | read | See Vectors |
 | RFC 3174 (5, 7.2, 7.3), RFC 2202 (3), RFC 6229 (2) | read | SHA-1 constants and test vectors, HMAC-SHA1 vectors, RC4 vector |
-| DES / Triple DES tables | **not available** | `nist_*` returned errors and no FIPS 46 or SP 800-67 exists under `D:\reference`; nothing was written from memory |
+| FIPS 46-3 (IP, IP-1, E, P, S1 to S8, PC-1, PC-2, shift schedule, TDEA definition), SP 800-20 Tables A.1 to A.4 | read | Tables extracted by script from `D:\reference\nist\corpus` (see "Triple DES and the FIPS packet path"); SP 800-67 was not read |
 
 ## Triple DES search (2026-12-02, second attempt)
 
-FIPS stays blocked. Searched:
+Superseded the same day: FIPS 46-3 and SP 800-20 became available and the work is below. What the second attempt found, kept as history:
+
+FIPS stayed blocked then. Searched:
 
 - `nist_search` and `nist_info` (FIPS 46-3): both returned `Error executing tool`.
 - `D:\reference\nist\corpus`: holds FIPS 140-3, 180-4, 186-5, 197, 198-1, 199-205, SP 800-38A and many other SP 800
@@ -37,22 +39,68 @@ FIPS stays blocked. Searched:
 Nothing was implemented and nothing was typed from memory. To unblock: fetch FIPS 46-3 (or SP 800-67 and SP 800-20)
 into `D:\reference\nist\corpus`, or repair the `nist_*` tools.
 
+## Triple DES and the FIPS packet path (2026-12-02, third attempt)
+
+**Route.** The `nist_*` MCP tools of the session were stale: `nist_search` returned `Error executing tool` even with its
+schema loaded. The documents were read from `D:\reference\nist\corpus`, where `fips46.txt`, `fips46-1` to `fips46-3`, `sp800-20.txt`,
+`sp800-67` and `sp800-67r1`/`r2` now exist (`.pdf` and `.txt`). Cited here by the document and section: FIPS 46-3 "Enciphering" (IP, IP-1),
+"The Cipher Function f" (E, S1, P), Appendix 1 (S1 to S8, P, PC-1, PC-2, the left-shift table), the TDEA section
+(`O = EK3(DK2(EK1(I)))`), and SP 800-20 Appendix A Tables A.1 to A.4.
+
+**Extraction.** The `.txt` of FIPS 46-3 has columns that its layout mode interleaves (an S-box row broken in the
+middle, `07` for `0 7`), so the tables were taken from `pdftotext -raw fips46-3.pdf`, which prints each row on one line. A script
+(kept in the scratch directory, not in the repository) parsed each table and checked its shape before emitting the Rust
+constants: IP, IP-1, P and PC-1 are permutations of their ranges, PC-2 has 48 distinct entries, every row of every S-box is a
+permutation of 0 to 15, and IP-1 is the inverse of IP. Nothing was typed. The shape checks are not a proof; the known-answer
+tests are: all 171 vectors of SP 800-20 A.1 (64, variable plaintext), A.2 (56, variable key), A.3 (32, permutation operation) and
+A.4 (19, substitution table) pass on both single DES and TDEA with K1 = K2 = K3 (the document says "Tables A.1 through A.4 were
+used with single DES. They will work with the triple DES Validation Modes that are backwards compatible"), and decryption
+inverts them. A broken S-box entry makes four of those tests fail and a broken padlen rule two packet tests (done once, then
+reverted). The A.4 table is single-DES style (key, plaintext, ciphertext per row) and is checked as TDEA encrypt and single-DES
+decrypt. SP 800-20's other tables (A.5 to A.12, the interleaved and pipelined modes, the Monte Carlo test) are not used. TCBC is
+checked against A.1's heading "PLAINTEXT or IV (depending on mode)": a zero plaintext under the IV of a row gives that row's
+ciphertext. Chaining beyond one block is checked against `encrypt_block` composed by hand, not against a published vector.
+
+**The packet path (5.3.6.2).** Built: signature `First64Bits(HMAC-SHA1(HMACKey, Data + EncryptionCount))`, padding, Triple DES in CBC
+under the fixed IV `12 34 56 78 90 AB CD EF`, the 16-octet FIPS header (`length` 0x0010, `version` 1, `padlen`, signature), with the
+keys of 5.3.5.2. No key update (5.3.7). The specification has no FIPS dump, so the packet tests recompute the expected octets from
+the pieces (`derive_fips_keys`, `fips_signature`, `TripleDes`) and pin the structure, not a published vector. Readings where the text is
+silent, **all unverified against a real peer**:
+
+- The padding octet is zero, and a payload that is already a multiple of 8 gets no padding (`padlen` 0). The text says only that
+  the data "is padded to be a multiple of the block size" and that `padlen` counts the bytes appended.
+- The IV is configured "prior to performing an encryption or decryption operation", read as: restarted for every packet, so equal
+  payloads give equal ciphertext and only the count tells packets apart. Chaining across packets is the alternative reading.
+- `EncryptionCount` is the number of packets already sent (or received) in that direction, so the first packet has 0, as for the
+  salted non-FIPS MAC; every packet counts. The `SaltedCountMode` choice does not apply under FIPS.
+- The signature is over the unpadded data. `SEC_SECURE_CHECKSUM` is not set by `protect` under FIPS (the header has no use for it).
+- On receipt `version` is not checked (the text says SHOULD), `padlen` above 7 or above the data length is refused, and the
+  ciphertext must be a whole number of blocks. A packet that fails any check, including the signature, changes nothing in the context
+  (the count does not advance), unlike the non-FIPS path where the RC4 stream has already moved.
+- FIPS pairs with level 4 only in the session (5.3.6 pairs level 4 with FIPS; a FIPS method at another level is refused as this
+  crate's reading).
+- Fast path: the header carries `fipsInformation` (`length`, `version`, `padlen`) and `dataSignature`; the events are padded to a
+  multiple of 8 and encrypted as in the slow path, the optional `numEvents` octet stays in the clear. 2.2.8.1.2.1 (as cited by `fastpath.rs`) fixes the
+  header fields; that the MAC and padding are those of 5.3.6.2 is the reading. The redirection PDU under FIPS is read in the FIPS
+  header form.
+
 ## What is built
 
 RSA public/private raw operation (Montgomery, 32-bit limbs, 512 to 2048-bit moduli), `RsaPublicKey::from_blob`,
 `ProprietaryCertificate::parse` and `verify_signature`, `encrypt_client_random` / `decrypt_client_random`,
 `SecurityExchange` construction, SHA-1, HMAC-SHA1, `derive_session_keys`, `SecurityContext`
 (`protect` / `unprotect`, RC4, plain and salted MAC, key update every 4,096 packets), `derive_fips_keys`,
-`expand_fips_key`, `fips_signature`. MD5 and RC4 are reused from `credssp::crypto`.
+`expand_fips_key`, `fips_signature`, `Des`, `TripleDes` (with CBC) and the FIPS packet path in `SecurityContext`. MD5 and RC4 are
+reused from `credssp::crypto`.
 
 ## Not built
 
-- Triple DES and the whole FIPS packet path (`SecurityContext::new` returns `Unsupported` for method 0x10). The
-  FIPS key derivation, the expansion and the signature exist because the specification text fixes them.
+- Triple DES keying options 2 and 3 as separate types (a 24-octet key with repeated parts gives them), and any DES mode other than CBC.
+  DES here is bitwise and table driven: it is not constant time and is meant for this protocol's packets only.
 - X.509 certificate chains (`CERT_CHAIN_VERSION_2`), signing a certificate (the TS private key is not held; the
   signing block is built by `certificate_signing_block`).
-- Fast-path framing of encrypted packets (the fast-path module owns the header; the MAC and RC4 here apply
-  unchanged, but the fast-path variant of the header was not read for this work).
+- Fast-path framing of encrypted packets is done by the session (`session.rs`), which lifts the MAC out of the security header into the
+  fast-path header, in the non-FIPS and the FIPS form.
 - A random number generator; the caller supplies the client random.
 - Hardened (blinded, CRT) big-integer arithmetic; see the third review round below.
 

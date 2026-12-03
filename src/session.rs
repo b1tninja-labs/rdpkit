@@ -32,7 +32,9 @@
 //! The Connect Initial is sent with the `serverSelectedProtocol` the server returned (2.2.1.3.2).
 //! The server's finalization PDUs must arrive in the order of 1.3.1.1.
 //!
-//! Standard RDP Security (MS-RDPBCGR 5.3, non-FIPS) is driven when the server selects
+//! Standard RDP Security (MS-RDPBCGR 5.3, including FIPS: method 0x10 at level 4, Triple DES in CBC
+//! mode, the 16-octet FIPS security header on every encrypted PDU and `fipsInformation` on fast-path
+//! PDUs) is driven when the server selects
 //! `PROTOCOL_RDP` and an encryption method and level: the proprietary certificate of the Server
 //! Security Data is parsed and its signature verified, the caller supplies the 32-octet client
 //! random ([`Session::provide_client_random`]; the session calls no random number generator), the
@@ -43,8 +45,7 @@
 //! encrypted. [`SecurityPolicy`] says whether a server that selects no encryption is accepted.
 //! `docs/notes/session.md` lists what was read and what is a decision.
 //!
-//! Out of scope, stated as such: FIPS (method 0x10, [`Error::Unsupported`]), X.509 certificate
-//! chains, the Persistent Key List, answering auto-detect, heartbeat, multitransport and licensing
+//! Out of scope, stated as such: X.509 certificate chains, the Persistent Key List, answering auto-detect, heartbeat, multitransport and licensing
 //! requests (surfaced as events), compressed Data PDUs and compressed fast-path updates (refused,
 //! [`Error::Unsupported`]).
 
@@ -58,8 +59,9 @@ use crate::channel::Reassembler as ChannelReassembler;
 use crate::display::{UPDATETYPE_BITMAP, UPDATETYPE_PALETTE, parse_bitmap_update};
 use crate::dvc::{DvcPdu, DvcReassembler, Sender as DvcSender};
 use crate::fastpath::{
-    DEFAULT_MAX_REASSEMBLED, InputPdu as FastInputPdu, OutputPdu, Reassembler as FastReassembler,
-    Security as FastSecurity, UpdateCode, bitmap_rects, parse_updates as parse_fast_updates,
+    DEFAULT_MAX_REASSEMBLED, FipsInfo, InputPdu as FastInputPdu, OutputPdu,
+    Reassembler as FastReassembler, Security as FastSecurity, TSFIPS_VERSION1, UpdateCode,
+    bitmap_rects, parse_updates as parse_fast_updates,
 };
 use crate::gcc::{
     ClientBlock, ConferenceCreateRequest, ConferenceCreateResponse, ServerBlock,
@@ -132,6 +134,8 @@ pub const MAX_UNKNOWN_CHANNELS: usize = 16;
 const MAX_USER_DATA: usize = 16383;
 /// Octets of the non-FIPS security header: flags, `flagsHi` and the 8-octet MAC.
 const NON_FIPS_HEADER_LEN: usize = 12;
+/// Octets of the FIPS security header (2.2.8.1.1.2.3).
+const FIPS_HEADER_LEN: usize = 16;
 /// Octets of the Basic security header: flags and `flagsHi`.
 const BASIC_HEADER_LEN: usize = 4;
 /// `UserId` is carried as the value minus 1001 (T.125 `UserId`, dump 4.1.7).
@@ -550,7 +554,8 @@ pub struct SecurityPolicy {
     /// `PROTOCOL_RDP`. The session then fails with [`Error::Invalid`] at the Connect Response. It
     /// has no effect when TLS or `CredSSP` was selected: those carry their own protection.
     pub require_encryption: bool,
-    /// Accept the 40-bit and 56-bit methods. When `false` only 128-bit is accepted.
+    /// Accept the 40-bit and 56-bit methods. When `false` only 128-bit (and FIPS, whose Triple DES
+    /// keys are 168 bits) is accepted.
     pub allow_weak_keys: bool,
     /// Refuse a Connection Confirm whose `selectedProtocol` is a protocol the Connection Request did
     /// not ask for. `PROTOCOL_RDP` is always accepted by this check (3.2.5.3.2 lets the client
@@ -1207,7 +1212,7 @@ impl Session {
     }
 
     /// Queue `payload` on `channel_id` behind the security header the encryption in force calls
-    /// for: with Standard RDP Security a non-FIPS header carrying `flags | SEC_ENCRYPT` and the MAC,
+    /// for: with Standard RDP Security a non-FIPS (or, for FIPS, 16-octet FIPS) header carrying `flags | SEC_ENCRYPT` and the MAC,
     /// the payload encrypted; without encryption a Basic header when `flags` is non-zero and no
     /// header otherwise. Use it for a Client Info PDU the caller builds itself
     /// (`SEC_INFO_PKT`, with [`InfoPacket::encode`]) or any other PDU the session does not send.
@@ -1345,10 +1350,21 @@ impl Session {
             // Count and size are checked before the RC4 stream moves: a PDU that cannot be
             // encoded must not cost the connection its keystream. The ciphertext is as long as
             // the plaintext, so a dry encode with a placeholder signature has the final length.
+            // Under FIPS the ciphertext is the plaintext padded to a multiple of 8 octets.
+            let fips = self
+                .sec
+                .as_ref()
+                .is_some_and(|c| c.method() == EncryptionMethod::Fips);
             let mut dry = pdu.clone();
+            if fips {
+                dry.events.resize(dry.events.len().div_ceil(8) * 8, 0);
+            }
             dry.security = FastSecurity {
                 secure_checksum: false,
-                fips: None,
+                fips: fips.then_some(FipsInfo {
+                    version: TSFIPS_VERSION1,
+                    pad_len: 0,
+                }),
                 signature: Some([0; 8]),
             };
             dry.encode()?;
@@ -1358,14 +1374,27 @@ impl Session {
             // events are protected as a slow-path payload would be and the MAC lifted out of the
             // header; the optional `numEvents` octet stays in the clear (see the notes).
             let wire = ctx.protect(0, &pdu.events)?;
-            let (header, cipher) = SecurityHeader::decode(&wire, HeaderForm::NonFips)?;
-            let Mac::NonFips(signature) = header.mac else {
-                self.abort();
-                return Err(Error::Invalid("security header form"));
+            let form = if ctx.method() == EncryptionMethod::Fips {
+                HeaderForm::Fips
+            } else {
+                HeaderForm::NonFips
+            };
+            let (header, cipher) = SecurityHeader::decode(&wire, form)?;
+            let (fips, signature) = match header.mac {
+                Mac::NonFips(signature) => (None, signature),
+                Mac::Fips {
+                    version,
+                    pad_len,
+                    data_signature,
+                } => (Some(FipsInfo { version, pad_len }), data_signature),
+                Mac::None => {
+                    self.abort();
+                    return Err(Error::Invalid("security header form"));
+                }
             };
             pdu.security = FastSecurity {
                 secure_checksum: header.flags & SEC_SECURE_CHECKSUM != 0,
-                fips: None,
+                fips,
                 signature: Some(signature),
             };
             pdu.events = cipher.to_vec();
@@ -1602,7 +1631,7 @@ impl Session {
     /// Read the Server Security Data (2.2.1.4.3, 5.3.2). With `PROTOCOL_RDP` and method and
     /// level both non-zero Standard RDP Security runs: the pair must agree (5.3.2: level zero if
     /// and only if method zero; 5.3.6 pairs level 4 with FIPS and level 3 with 128-bit), the method
-    /// must be one the client offered, FIPS is [`Error::Unsupported`], and the proprietary
+    /// must be one the client offered, FIPS (method 0x10) runs at level 4 only, and the proprietary
     /// certificate must parse and carry a valid Terminal Services signature (5.3.3.1.3). With TLS or
     /// `CredSSP` selected both must be zero (2.2.1.4.3).
     ///
@@ -1635,10 +1664,8 @@ impl Session {
         }
         let method = EncryptionMethod::from_u32(method_raw)
             .ok_or(Error::Invalid("unknown encryption method"))?;
-        if method == EncryptionMethod::Fips {
-            return Err(Error::Unsupported("FIPS (Triple DES) encryption"));
-        }
-        if level >= LEVEL_FIPS {
+        // 5.3.6 pairs level 4 with FIPS: the FIPS method runs at level 4 only and level 4 needs it.
+        if (method == EncryptionMethod::Fips) != (level == LEVEL_FIPS) || level > LEVEL_FIPS {
             return Err(Error::Invalid("encryption level does not fit the method"));
         }
         if level == LEVEL_HIGH && method != EncryptionMethod::Bit128 {
@@ -1647,7 +1674,9 @@ impl Session {
         if self.offered_methods.is_some_and(|m| m & method_raw == 0) {
             return Err(Error::Invalid("encryption method the client did not offer"));
         }
-        if !self.policy.allow_weak_keys && method != EncryptionMethod::Bit128 {
+        if !self.policy.allow_weak_keys
+            && !matches!(method, EncryptionMethod::Bit128 | EncryptionMethod::Fips)
+        {
             return Err(Error::Invalid("weak key strength refused by the policy"));
         }
         let Some(s) = block else {
@@ -2258,8 +2287,34 @@ impl Session {
     // ---- fast-path output -------------------------------------------------------------------
 
     fn on_fast_path(&mut self, frame: &[u8]) -> Result<(), Error> {
-        let (pdu, _) = OutputPdu::decode(frame, false)?;
+        let fips = self
+            .sec
+            .as_ref()
+            .is_some_and(|c| c.method() == EncryptionMethod::Fips);
+        let (pdu, _) = OutputPdu::decode(frame, fips)?;
         let plain = match (self.sec.as_mut(), pdu.security.signature) {
+            (Some(ctx), Some(signature)) if fips => {
+                // 2.2.9.1.2.1: the same MAC and padding as the slow-path FIPS header, carried in
+                // `fipsInformation` and `dataSignature`; rebuilt into the header the slow path reads.
+                let info = pdu
+                    .security
+                    .fips
+                    .ok_or(Error::Invalid("fast-path FIPS information"))?;
+                let mut wire = Vec::with_capacity(FIPS_HEADER_LEN + pdu.updates.len());
+                SecurityHeader {
+                    flags: SEC_ENCRYPT,
+                    flags_hi: 0,
+                    mac: Mac::Fips {
+                        version: info.version,
+                        pad_len: info.pad_len,
+                        data_signature: signature,
+                    },
+                }
+                .encode_into(&mut wire);
+                wire.extend_from_slice(&pdu.updates);
+                ctx.unprotect_expecting(&wire, EncryptionPolicy::Required)?
+                    .1
+            }
             (Some(ctx), Some(signature)) => {
                 // 2.2.9.1.2: `dataSignature` is the MAC of 5.3.6 over the decrypted updates. The
                 // slow-path routine is reused by rebuilding the header it reads.
@@ -2393,7 +2448,7 @@ impl Session {
     }
 
     /// Wrap `payload` for the client-to-server direction: encrypted and signed behind a non-FIPS
-    /// header under Standard RDP Security, a Basic header when `flags` is non-zero without it, the
+    /// (or FIPS) header under Standard RDP Security, a Basic header when `flags` is non-zero without it, the
     /// bare payload otherwise.
     fn queue_protected(
         &mut self,
@@ -2403,8 +2458,13 @@ impl Session {
     ) -> Result<(), Error> {
         // Everything that can refuse the packet is checked before `protect` moves the RC4 stream
         // and the MAC counter: a caller error must not cost the connection its keystream.
-        let overhead = if self.sec.is_some() {
-            NON_FIPS_HEADER_LEN
+        let overhead = if let Some(ctx) = self.sec.as_ref() {
+            if ctx.method() == EncryptionMethod::Fips {
+                // The FIPS header, and up to 7 octets of padding.
+                FIPS_HEADER_LEN + 7
+            } else {
+                NON_FIPS_HEADER_LEN
+            }
         } else if flags != 0 {
             BASIC_HEADER_LEN
         } else {
