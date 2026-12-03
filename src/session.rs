@@ -16,24 +16,60 @@
 //! Only the Send Data PDUs and the four connection-time MCS PDUs above are PER-encoded here
 //! ([`McsPdu`]); the layouts come from the section 4 dumps and T.125 clause 7, see the notes.
 //!
+//! Beyond the basic connection sequence the session drives, with `docs/notes/session.md` saying
+//! what was read and what is a decision: the Client Info PDU (credentials from the caller through
+//! [`Session::set_client_info`], redacted in `Debug`), the licensing exchange as events (the
+//! `STATUS_VALID_CLIENT` alert ends it), a typed Demand Active and a Confirm Active built from a
+//! caller-supplied or [`default_capabilities`] list, typed slow-path and fast-path updates
+//! (orders through a session-held [`crate::orders::OrderDecoder`], bitmap, palette, pointer,
+//! surface commands, Set Error Info, Save Session Info and the other Data PDUs), static channel
+//! reassembly, dynamic channel PDUs on `drdynvc`, Server Redirection, Server Heartbeat,
+//! Deactivate All with the re-exchange, and client input (slow path and fast path).
+//!
 //! Out of scope, stated as such: Standard RDP Security (a server that selects an encryption
-//! method or level is refused), the Client Info PDU and the licensing exchange (the caller
-//! sends the first with [`Session::send_channel_data`] and receives the second as
-//! [`Event::GlobalChannelData`]), the optional Persistent Key List and auto-detection PDUs,
-//! fast-path output, and credentials of any kind.
+//! method or level is refused), the Persistent Key List, answering auto-detect, heartbeat,
+//! multitransport and licensing requests (surfaced as events), compressed Data PDUs and
+//! compressed fast-path updates (refused, [`Error::Unsupported`]).
 
 use alloc::collections::VecDeque;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::Error;
-use crate::caps::CapabilitySet;
-use crate::gcc::{ConferenceCreateResponse, ServerBlock};
-use crate::input::InputPduData;
+use crate::caps::{CapabilitySet, INPUT_FLAG_FASTPATH_INPUT, INPUT_FLAG_FASTPATH_INPUT2};
+use crate::channel::Reassembler as ChannelReassembler;
+use crate::display::{UPDATETYPE_BITMAP, UPDATETYPE_PALETTE, parse_bitmap_update};
+use crate::dvc::{DvcPdu, DvcReassembler, Sender as DvcSender};
+use crate::fastpath::{
+    DEFAULT_MAX_REASSEMBLED, InputPdu as FastInputPdu, OutputPdu, Reassembler as FastReassembler,
+    UpdateCode, bitmap_rects,
+};
+use crate::gcc::{ClientBlock, ConferenceCreateRequest, ConferenceCreateResponse, ServerBlock};
+use crate::info::{
+    AF_INET, ClientInfoPdu, ExtendedInfo, HeaderForm, INFO_DISABLECTRLALTDEL,
+    INFO_ENABLEWINDOWSKEY, INFO_LOGONNOTIFY, INFO_MOUSE, INFO_UNICODE, InfoPacket, LicenseDataPdu,
+    LicensePdu, Password, SEC_ENCRYPT, SEC_INFO_PKT, SEC_LICENSE_PKT, STATUS_VALID_CLIENT,
+    SecurityHeader,
+};
+use crate::input::{FastPathEvent, InputPduData};
 use crate::mcs::{ConnectInitial, ConnectResponse, McsResult};
+use crate::orders::{Order, OrderDecoder, UPDATETYPE_ORDERS};
+use crate::redirect::{
+    AutoDetectRequest, AutoDetectResponse, EnhancedServerRedirection, HeartbeatPdu,
+    InitiateMultitransportRequest, SEC_AUTODETECT_REQ, SEC_AUTODETECT_RSP, SEC_HEARTBEAT,
+    SEC_REDIRECTION_PKT, SEC_TRANSPORT_REQ, ServerRedirectionPacket,
+};
 use crate::share::{
-    ConfirmActive, Control, ControlAction, DataBody, DataPdu, FontEntries,
-    PDUTYPE_DEACTIVATEALLPDU, SERVER_CHANNEL_ID, STREAM_LOW, ShareControlHeader, SharePdu,
-    Synchronize,
+    ConfirmActive, Control, ControlAction, DataBody, DataPdu, DemandActive, FontEntries,
+    PDUTYPE_DEACTIVATEALLPDU, PDUTYPE_SERVER_REDIR_PKT, SERVER_CHANNEL_ID, STREAM_LOW,
+    ShareControlHeader, SharePdu, Synchronize,
+};
+use crate::update::{
+    AutoReconnectStatus, ErrorInfo, MonitorLayout, PDUTYPE2_ARC_STATUS, PDUTYPE2_MONITOR_LAYOUT,
+    PDUTYPE2_PLAY_SOUND, PDUTYPE2_POINTER, PDUTYPE2_SAVE_SESSION_INFO, PDUTYPE2_SET_ERROR_INFO,
+    PDUTYPE2_SET_KEYBOARD_IME_STATUS, PDUTYPE2_SET_KEYBOARD_INDICATORS, PDUTYPE2_UPDATE, PlaySound,
+    PointerUpdate, SaveSessionInfo, SetKeyboardImeStatus, SetKeyboardIndicators, SurfaceCommand,
+    SynchronizeUpdate, UPDATETYPE_SYNCHRONIZE,
 };
 use crate::x224::{ConnectionConfirm, ConnectionRequest, NegData, TPKT_HEADER_LEN};
 
@@ -405,17 +441,145 @@ fn packet(payload: &[u8]) -> Result<Vec<u8>, Error> {
 // The session
 // ---------------------------------------------------------------------------------------------
 
-/// What the caller supplies up front. Nothing here is a credential.
+/// The largest static or dynamic channel message the session reassembles.
+const MAX_CHANNEL_MESSAGE: usize = 4 * 1024 * 1024;
+/// The chunk size used for static channel traffic the session sends: `CHANNEL_CHUNK_LENGTH`.
+/// The server's `VCChunkSize` is not read back (see the notes).
+const SEND_CHUNK: usize = crate::channel::CHANNEL_CHUNK_LENGTH;
+/// The `ChannelName` of the dynamic virtual channel transport, padded with NULs.
+const DRDYNVC: [u8; 8] = *b"drdynvc\0";
+
+/// What the caller supplies up front. Nothing here is a credential; credentials arrive through
+/// [`Session::set_client_info`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     /// The X.224 Connection Request to send first.
     pub connection_request: ConnectionRequest,
     /// The MCS Connect Initial, its `user_data` already a GCC Conference Create Request.
     pub connect_initial: ConnectInitial,
-    /// The capability sets to answer a Demand Active with.
+    /// The capability sets to answer a Demand Active with. Empty means
+    /// [`default_capabilities`] for a 1024x768 desktop.
     pub capabilities: Vec<CapabilitySet>,
     /// The `sourceDescriptor` of the Confirm Active.
     pub source_descriptor: Vec<u8>,
+}
+
+/// A capability list for a Confirm Active, with the values the MS-RDPBCGR 4.1.13 annotated
+/// Confirm Active shows for each set it contains (General, Bitmap, Order with no order support,
+/// Pointer, Input, Virtual Channel, Share, Color Cache, Sound, Font, Brush, Control, Window
+/// Activation). The Input set additionally advertises `INPUT_FLAG_FASTPATH_INPUT2` and the
+/// General set carries `FASTPATH_OUTPUT_SUPPORTED` (bit 0 of the dump's `extraFlags`), so the
+/// server may use fast-path both ways. No bitmap cache sets are included, which is only sound
+/// because no order support is advertised: unverified against a server.
+#[must_use]
+pub fn default_capabilities(desktop_width: u16, desktop_height: u16) -> Vec<CapabilitySet> {
+    use crate::caps::{
+        Bitmap, Brush, ColorCache, Control as ControlCaps, Font, General,
+        INPUT_FLAG_FASTPATH_INPUT2, INPUT_FLAG_MOUSEX, INPUT_FLAG_SCANCODES, INPUT_FLAG_UNICODE,
+        Input, ORDER_SUPPORT_LEN, Order, Pointer, Share as ShareCaps, Sound, VirtualChannel,
+        WindowActivation,
+    };
+    alloc::vec![
+        CapabilitySet::General(General {
+            os_major_type: 1,
+            os_minor_type: 3,
+            protocol_version: 0x0200,
+            extra_flags: 0x041d,
+            refresh_rect_support: 0,
+            suppress_output_support: 0,
+        }),
+        CapabilitySet::Bitmap(Bitmap {
+            preferred_bits_per_pixel: 24,
+            receive_1_bit_per_pixel: 1,
+            receive_4_bits_per_pixel: 1,
+            receive_8_bits_per_pixel: 1,
+            desktop_width,
+            desktop_height,
+            desktop_resize_flag: 1,
+            bitmap_compression_flag: 1,
+            high_color_flags: 0,
+            drawing_flags: 0,
+            multiple_rectangle_support: 1,
+        }),
+        CapabilitySet::Order(Order {
+            desktop_save_x_granularity: 1,
+            desktop_save_y_granularity: 20,
+            maximum_order_level: 1,
+            number_fonts: 0,
+            order_flags: 0x002a,
+            order_support: [0; ORDER_SUPPORT_LEN],
+            order_support_ex_flags: 0,
+            desktop_save_size: 0,
+            text_ansi_code_page: 0,
+        }),
+        CapabilitySet::Pointer(Pointer {
+            color_pointer_flag: 1,
+            color_pointer_cache_size: 20,
+            pointer_cache_size: Some(21),
+        }),
+        CapabilitySet::Input(Input {
+            input_flags: INPUT_FLAG_SCANCODES
+                | INPUT_FLAG_MOUSEX
+                | INPUT_FLAG_UNICODE
+                | INPUT_FLAG_FASTPATH_INPUT2,
+            keyboard_layout: 0x0409,
+            keyboard_type: 4,
+            keyboard_sub_type: 0,
+            keyboard_function_key: 12,
+            ime_file_name: [0; crate::caps::IME_FILE_NAME_LEN],
+        }),
+        CapabilitySet::VirtualChannel(VirtualChannel {
+            flags: 0,
+            vc_chunk_size: None,
+        }),
+        CapabilitySet::Share(ShareCaps { node_id: 0 }),
+        CapabilitySet::ColorCache(ColorCache {
+            color_table_cache_size: 6,
+        }),
+        CapabilitySet::Sound(Sound { sound_flags: 1 }),
+        CapabilitySet::Font(Font {
+            font_support_flags: Some(1),
+        }),
+        CapabilitySet::Brush(Brush {
+            brush_support_level: 1,
+        }),
+        CapabilitySet::Control(ControlCaps {
+            control_flags: 0,
+            remote_detach_flag: 0,
+            control_interest: 2,
+            detach_interest: 2,
+        }),
+        CapabilitySet::WindowActivation(WindowActivation {
+            help_key_flag: 0,
+            help_key_index_flag: 0,
+            help_extended_key_flag: 0,
+            window_manager_key_flag: 0,
+        }),
+    ]
+}
+
+/// A Client Info packet for `user_name`, `domain` and `password`, with `INFO_UNICODE`,
+/// `INFO_MOUSE`, `INFO_DISABLECTRLALTDEL`, `INFO_LOGONNOTIFY` and `INFO_ENABLEWINDOWSKEY`, the
+/// en-US language identifier (0x0409) as `CodePage`, no shell or working directory and an
+/// empty IPv4 client address and directory. Those choices are this crate's, not the
+/// specification's; edit the returned fields to change them. The password is redacted from
+/// `Debug`.
+#[must_use]
+pub fn client_info(domain: &str, user_name: &str, password: Password) -> InfoPacket {
+    InfoPacket {
+        code_page: 0x0409,
+        flags: INFO_UNICODE
+            | INFO_MOUSE
+            | INFO_DISABLECTRLALTDEL
+            | INFO_LOGONNOTIFY
+            | INFO_ENABLEWINDOWSKEY,
+        domain: domain.into(),
+        user_name: user_name.into(),
+        password,
+        alternate_shell: String::new(),
+        working_dir: String::new(),
+        extra: Some(ExtendedInfo::new(AF_INET, "", "")),
+    }
 }
 
 /// Where the session is in the connection sequence.
@@ -432,8 +596,9 @@ pub enum State {
     AwaitAttachUserConfirm,
     /// Channel Join Requests go out one at a time; waiting for the confirm of the current one.
     JoiningChannels,
-    /// All channels joined. The Security Exchange, Client Info and licensing steps are not
-    /// driven (unverified, see the notes); a Demand Active ends this state.
+    /// All channels joined. The Client Info PDU goes out (when set with
+    /// [`Session::set_client_info`]), licensing runs, and a Demand Active ends this state. Also
+    /// the state after a Deactivate All.
     AwaitDemandActive,
     /// Confirm Active and the client finalization PDUs sent, waiting for the server's.
     Finalizing,
@@ -472,14 +637,32 @@ pub enum Event {
     },
     /// Every channel is joined; the session now waits for the Demand Active.
     ChannelsConnected,
-    /// Send Data on the I/O channel before the Demand Active that is not a Demand Active:
-    /// licensing or security-header traffic the session does not interpret.
+    /// The Client Info PDU was queued for sending (the credentials are not repeated here).
+    ClientInfoSent,
+    /// A licensing PDU other than the `STATUS_VALID_CLIENT` alert. The caller answers with
+    /// [`Session::send_license_pdu`] and the MS-RDPELE logic, which this crate does not hold.
+    License(LicensePdu),
+    /// The server's `ERROR_ALERT` with `STATUS_VALID_CLIENT`: licensing is over.
+    LicensingComplete,
+    /// Send Data on the I/O channel before the Demand Active that is neither a Demand Active nor
+    /// a licensing, redirection, heartbeat, auto-detect or multitransport PDU the session
+    /// understands (including anything that does not decode as one).
     GlobalChannelData(Vec<u8>),
-    /// Send Data on a channel other than the I/O channel (a static virtual channel).
+    /// A whole message of a static virtual channel (chunks reassembled), other than `drdynvc`.
     ChannelData {
         /// The channel ID.
         channel_id: u16,
-        /// The `userData` octets.
+        /// The reassembled message.
+        data: Vec<u8>,
+    },
+    /// A dynamic virtual channel PDU from the server that is not a data PDU (capabilities,
+    /// create, close, soft sync).
+    Dvc(DvcPdu),
+    /// A whole dynamic channel message, reassembled from Data First and Data PDUs.
+    DvcMessage {
+        /// The dynamic channel ID.
+        channel_id: u32,
+        /// The message.
         data: Vec<u8>,
     },
     /// A Demand Active arrived and the Confirm Active and finalization PDUs were queued.
@@ -487,15 +670,64 @@ pub enum Event {
         /// The `shareID`.
         share_id: u32,
     },
-    /// Any share PDU received from the Demand Active on.
+    /// The server's capability sets from the Demand Active, typed, and its `sessionId`.
+    ServerCapabilities {
+        /// `capabilitySets`.
+        capabilities: Vec<CapabilitySet>,
+        /// `sessionId`.
+        session_id: u32,
+    },
+    /// A share PDU received from the Demand Active on that has no typed event of its own (the
+    /// finalization PDUs, unknown Data PDU types).
     Share(SharePdu),
-    /// The Deactivate All PDU arrived; the session waits for a new Demand Active.
+    /// Drawing orders, slow path or fast path, decoded with the session's stateful decoder.
+    Orders(Vec<Order>),
+    /// A Bitmap Update (`TS_UPDATE_BITMAP_DATA` from `updateType`), validated; walk it with
+    /// [`crate::display::parse_bitmap_update`] or apply it with
+    /// [`crate::display::Framebuffer::apply_bitmap_update`].
+    Bitmap(Vec<u8>),
+    /// A Palette Update body (from `updateType`), for
+    /// [`crate::display::Framebuffer::apply_palette_update`].
+    Palette(Vec<u8>),
+    /// The Synchronize update.
+    SynchronizeUpdate,
+    /// A pointer update.
+    Pointer(PointerUpdate),
+    /// Fast-path Surface Commands.
+    SurfaceCommands(Vec<SurfaceCommand>),
+    /// Set Error Info: why the server is about to disconnect.
+    ErrorInfo(ErrorInfo),
+    /// Save Session Info (logon notification).
+    SessionInfo(SaveSessionInfo),
+    /// Set Keyboard Indicators.
+    KeyboardIndicators(SetKeyboardIndicators),
+    /// Set Keyboard IME Status.
+    KeyboardImeStatus(SetKeyboardImeStatus),
+    /// Play Sound.
+    PlaySound(PlaySound),
+    /// Monitor Layout.
+    MonitorLayout(MonitorLayout),
+    /// Auto-Reconnect Status.
+    AutoReconnectStatus(AutoReconnectStatus),
+    /// A Server Redirection PDU, standard or enhanced form. The session does not reconnect: the
+    /// caller drops this connection and starts a new one with the packet's fields.
+    Redirect(ServerRedirectionPacket),
+    /// A Server Heartbeat PDU.
+    Heartbeat(HeartbeatPdu),
+    /// An Auto-Detect Request. The session does not answer it; see
+    /// [`Session::send_autodetect_response`].
+    AutoDetect(AutoDetectRequest),
+    /// An Initiate Multitransport Request. Not answered by the session.
+    Multitransport(InitiateMultitransportRequest),
+    /// The Deactivate All PDU arrived; the session waits for a new Demand Active and repeats
+    /// the capability exchange and finalization (MS-RDPBCGR 1.3.1.3).
     DeactivateAll,
     /// The connection is finalized.
     Active,
 }
 
 /// The client connection state machine.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug)]
 pub struct Session {
     config: Config,
@@ -511,6 +743,15 @@ pub struct Session {
     seen_sync: bool,
     seen_coop: bool,
     seen_granted: bool,
+    client_info: Option<InfoPacket>,
+    info_sent: bool,
+    requested_channels: Vec<[u8; 8]>,
+    static_channels: Vec<(u16, [u8; 8])>,
+    chan_rx: Vec<(u16, ChannelReassembler)>,
+    dvc_rx: Vec<(u32, DvcReassembler)>,
+    orders: OrderDecoder,
+    fast_rx: FastReassembler,
+    server_fastpath_input: bool,
 }
 
 impl Session {
@@ -521,6 +762,21 @@ impl Session {
     pub fn new(config: Config) -> Result<Self, Error> {
         let mut tx = VecDeque::new();
         tx.push_back(config.connection_request.encode()?);
+        // The requested channel names, to find `drdynvc` among the server's channel IDs. A
+        // Connect Initial whose GCC data does not decode just means no names are known.
+        let requested_channels = ConferenceCreateRequest::decode(&config.connect_initial.user_data)
+            .map(|r| {
+                r.blocks
+                    .into_iter()
+                    .filter_map(|b| match b {
+                        ClientBlock::Network(n) => Some(n.channels),
+                        _ => None,
+                    })
+                    .flatten()
+                    .map(|c| c.name)
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(Self {
             config,
             state: State::AwaitConnectionConfirm,
@@ -535,6 +791,15 @@ impl Session {
             seen_sync: false,
             seen_coop: false,
             seen_granted: false,
+            client_info: None,
+            info_sent: false,
+            requested_channels,
+            static_channels: Vec::new(),
+            chan_rx: Vec::new(),
+            dvc_rx: Vec::new(),
+            orders: OrderDecoder::new(),
+            fast_rx: FastReassembler::new(DEFAULT_MAX_REASSEMBLED),
+            server_fastpath_input: false,
         })
     }
 
@@ -544,7 +809,7 @@ impl Session {
         self.state
     }
 
-    /// The next packet to send (one whole TPKT), if any.
+    /// The next packet to send (one whole TPKT or fast-path PDU), if any.
     pub fn poll_transmit(&mut self) -> Option<Vec<u8>> {
         self.tx.pop_front()
     }
@@ -552,6 +817,23 @@ impl Session {
     /// The next event, if any.
     pub fn poll_event(&mut self) -> Option<Event> {
         self.events.pop_front()
+    }
+
+    /// Supply the credentials and settings of the Client Info PDU. It is sent, with a Basic
+    /// security header carrying `SEC_INFO_PKT` and no encryption, as soon as every channel is
+    /// joined. Without this call the caller sends its own with [`Self::send_channel_data`].
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] once the channels are joined.
+    pub fn set_client_info(&mut self, info: InfoPacket) -> Result<(), Error> {
+        if matches!(
+            self.state,
+            State::AwaitDemandActive | State::Finalizing | State::Active | State::Failed
+        ) {
+            return Err(Error::Invalid("channels already joined"));
+        }
+        self.client_info = Some(info);
+        Ok(())
     }
 
     /// Tell the session that the TLS or `CredSSP` step the server selected is done; the
@@ -566,8 +848,8 @@ impl Session {
         self.send_connect_initial()
     }
 
-    /// Queue `data` as a Send Data Request on `channel_id` (for example the Client Info PDU on
-    /// the I/O channel, which the caller assembles).
+    /// Queue `data` as a Send Data Request on `channel_id` (for example a hand-built PDU on the
+    /// I/O channel). The octets are sent as given, unchunked.
     ///
     /// # Errors
     /// [`Error::Invalid`] before the channels are joined or after a failure.
@@ -581,6 +863,62 @@ impl Session {
         self.queue_send_data(channel_id, data)
     }
 
+    /// Queue a licensing PDU (a Basic security header with `SEC_LICENSE_PKT`, no encryption) on
+    /// the I/O channel. The content of the replies to a License Request is MS-RDPELE, which is
+    /// not read here, so the caller builds them.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] before the channels are joined; encoding errors.
+    pub fn send_license_pdu(&mut self, pdu: LicensePdu) -> Result<(), Error> {
+        let data = LicenseDataPdu {
+            header: SecurityHeader::basic(SEC_LICENSE_PKT),
+            pdu,
+        }
+        .encode()?;
+        self.send_channel_data(self.io_channel_id, data)
+    }
+
+    /// Queue an Auto-Detect Response (Basic security header with `SEC_AUTODETECT_RSP`) on the
+    /// I/O channel. The caller builds the response; see the notes for why it is not automatic.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] before the channels are joined.
+    pub fn send_autodetect_response(&mut self, rsp: &AutoDetectResponse) -> Result<(), Error> {
+        let mut data = Vec::new();
+        SecurityHeader::basic(SEC_AUTODETECT_RSP).encode_into(&mut data);
+        data.extend_from_slice(&rsp.encode());
+        self.send_channel_data(self.io_channel_id, data)
+    }
+
+    /// Queue one message on a static virtual channel, chunked with the Channel PDU Header.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] before the channels are joined or for a channel that was not joined.
+    pub fn send_static_channel(&mut self, channel_id: u16, message: &[u8]) -> Result<(), Error> {
+        if !self.static_channels.iter().any(|(id, _)| *id == channel_id) {
+            return Err(Error::Invalid("not a joined static channel"));
+        }
+        for chunk in crate::channel::encode_chunks(message, SEND_CHUNK)? {
+            self.send_channel_data(channel_id, chunk)?;
+        }
+        Ok(())
+    }
+
+    /// Queue a client-to-server dynamic channel PDU on the `drdynvc` static channel.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] when no `drdynvc` channel was requested and granted; encoding errors.
+    pub fn send_dvc(&mut self, pdu: &DvcPdu) -> Result<(), Error> {
+        let id = self
+            .static_channels
+            .iter()
+            .find(|(_, n)| *n == DRDYNVC)
+            .map(|(id, _)| *id)
+            .ok_or(Error::Invalid("no drdynvc channel"))?;
+        let bytes = pdu.encode()?;
+        self.send_static_channel(id, &bytes)
+    }
+
     /// Queue a slow-path input PDU.
     ///
     /// # Errors
@@ -590,6 +928,25 @@ impl Session {
             return Err(Error::Invalid("capabilities not confirmed"));
         }
         self.queue_data_pdu(DataBody::Input(input))
+    }
+
+    /// Queue a Fast-Path Input Event PDU (unencrypted, one PDU for all `events`, at most 255).
+    /// Allowed only when the server's Input capability set advertised `INPUT_FLAG_FASTPATH_INPUT`
+    /// or `INPUT_FLAG_FASTPATH_INPUT2`; use [`Self::send_input`] otherwise.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] before the Demand Active was seen or when the server did not advertise
+    /// fast-path input; encoding errors.
+    pub fn send_fast_path_input(&mut self, events: &[FastPathEvent]) -> Result<(), Error> {
+        if !matches!(self.state, State::Finalizing | State::Active) {
+            return Err(Error::Invalid("capabilities not confirmed"));
+        }
+        if !self.server_fastpath_input {
+            return Err(Error::Invalid("server did not advertise fast-path input"));
+        }
+        self.tx
+            .push_back(FastInputPdu::from_events(events)?.encode()?);
+        Ok(())
     }
 
     /// Consume received octets. Any split of the stream is accepted.
@@ -607,18 +964,36 @@ impl Session {
         }
         self.rx.extend_from_slice(bytes);
         loop {
-            if self.rx.len() < TPKT_HEADER_LEN {
+            let Some(&first) = self.rx.first() else {
                 return Ok(());
-            }
-            let total = match crate::x224::decode_tpkt_header(&self.rx) {
-                Ok(t) => t,
-                Err(e) => return self.fail(e),
+            };
+            let fast = first.trailing_zeros() >= 2
+                && matches!(self.state, State::Finalizing | State::Active);
+            let total = if fast {
+                match crate::fastpath::pdu_length(&self.rx) {
+                    Ok(t) => t,
+                    Err(Error::Truncated) => return Ok(()),
+                    Err(e) => return self.fail(e),
+                }
+            } else {
+                if self.rx.len() < TPKT_HEADER_LEN {
+                    return Ok(());
+                }
+                match crate::x224::decode_tpkt_header(&self.rx) {
+                    Ok(t) => t,
+                    Err(e) => return self.fail(e),
+                }
             };
             if self.rx.len() < total {
                 return Ok(());
             }
             let frame: Vec<u8> = self.rx.drain(..total).collect();
-            if let Err(e) = self.on_frame(&frame) {
+            let result = if fast {
+                self.on_fast_path(&frame)
+            } else {
+                self.on_frame(&frame)
+            };
+            if let Err(e) = result {
                 return self.fail(e);
             }
             if self.state == State::AwaitSecurityUpgrade && !self.rx.is_empty() {
@@ -692,6 +1067,12 @@ impl Session {
         }
         let net = net.ok_or(Error::Invalid("no server network data"))?;
         self.io_channel_id = net.mcs_channel_id;
+        self.static_channels = net
+            .channel_ids
+            .iter()
+            .zip(&self.requested_channels)
+            .map(|(id, name)| (*id, *name))
+            .collect();
         self.events.push_back(Event::BasicSettingsExchanged {
             io_channel_id: net.mcs_channel_id,
             static_channel_ids: net.channel_ids.clone(),
@@ -753,7 +1134,7 @@ impl Session {
                 } else {
                     self.state = State::AwaitDemandActive;
                     self.events.push_back(Event::ChannelsConnected);
-                    Ok(())
+                    self.send_client_info()
                 }
             }
             (
@@ -766,13 +1147,9 @@ impl Session {
                 },
             ) => {
                 if channel_id == self.io_channel_id {
-                    self.on_share(user_data)
+                    self.on_io_data(user_data)
                 } else {
-                    self.events.push_back(Event::ChannelData {
-                        channel_id,
-                        data: user_data,
-                    });
-                    Ok(())
+                    self.on_static_channel(channel_id, &user_data)
                 }
             }
             _ => Err(Error::Invalid("MCS PDU not expected in this state")),
@@ -791,14 +1168,156 @@ impl Session {
         Ok(())
     }
 
+    fn send_client_info(&mut self) -> Result<(), Error> {
+        if self.info_sent {
+            return Ok(());
+        }
+        let Some(info) = self.client_info.clone() else {
+            return Ok(());
+        };
+        let data = ClientInfoPdu {
+            header: SecurityHeader::basic(SEC_INFO_PKT),
+            info,
+        }
+        .encode()?;
+        self.queue_send_data(self.io_channel_id, data)?;
+        self.info_sent = true;
+        self.events.push_back(Event::ClientInfoSent);
+        Ok(())
+    }
+
+    // ---- static and dynamic channels --------------------------------------------------------
+
+    fn on_static_channel(&mut self, channel_id: u16, chunk: &[u8]) -> Result<(), Error> {
+        let at = if let Some(i) = self.chan_rx.iter().position(|(id, _)| *id == channel_id) {
+            i
+        } else {
+            self.chan_rx
+                .push((channel_id, ChannelReassembler::new(MAX_CHANNEL_MESSAGE)));
+            self.chan_rx.len() - 1
+        };
+        let Some(message) = self.chan_rx[at].1.push(chunk)? else {
+            return Ok(());
+        };
+        let is_dvc = self
+            .static_channels
+            .iter()
+            .any(|(id, name)| *id == channel_id && *name == DRDYNVC);
+        if is_dvc {
+            self.on_dvc(&message)
+        } else {
+            self.events.push_back(Event::ChannelData {
+                channel_id,
+                data: message,
+            });
+            Ok(())
+        }
+    }
+
+    fn on_dvc(&mut self, message: &[u8]) -> Result<(), Error> {
+        let pdu = DvcPdu::decode(message, DvcSender::Server)?;
+        let channel_id = match &pdu {
+            DvcPdu::DataFirst { channel_id, .. } | DvcPdu::Data { channel_id, .. } => *channel_id,
+            DvcPdu::Close { channel_id } => {
+                self.dvc_rx.retain(|(id, _)| id != channel_id);
+                self.events.push_back(Event::Dvc(pdu));
+                return Ok(());
+            }
+            _ => {
+                self.events.push_back(Event::Dvc(pdu));
+                return Ok(());
+            }
+        };
+        let at = if let Some(i) = self.dvc_rx.iter().position(|(id, _)| *id == channel_id) {
+            i
+        } else {
+            self.dvc_rx.push((
+                channel_id,
+                DvcReassembler::new(channel_id, MAX_CHANNEL_MESSAGE),
+            ));
+            self.dvc_rx.len() - 1
+        };
+        if let Some(data) = self.dvc_rx[at].1.push(&pdu)? {
+            self.events
+                .push_back(Event::DvcMessage { channel_id, data });
+        }
+        Ok(())
+    }
+
+    // ---- the I/O channel --------------------------------------------------------------------
+
+    /// A share PDU starts with `totalLength`, which equals the length of the user data; every
+    /// other PDU on the I/O channel starts with a security header whose first two octets are
+    /// flags. The test is this crate's way of telling them apart when no encryption is in use
+    /// (2.2.1.13.1 says the Demand Active has no security header then); it is not a rule the
+    /// specification states.
+    fn is_share_pdu(data: &[u8]) -> bool {
+        data.len() >= 2 && usize::from(u16::from_le_bytes([data[0], data[1]])) == data.len()
+    }
+
+    fn on_io_data(&mut self, data: Vec<u8>) -> Result<(), Error> {
+        if Self::is_share_pdu(&data) {
+            self.on_share(data)
+        } else {
+            self.on_security_pdu(data);
+            Ok(())
+        }
+    }
+
+    fn on_security_pdu(&mut self, data: Vec<u8>) {
+        let Ok((header, rest)) = SecurityHeader::decode(&data, HeaderForm::Basic) else {
+            self.events.push_back(Event::GlobalChannelData(data));
+            return;
+        };
+        let flags = header.flags;
+        let rest = rest.to_vec();
+        if flags & SEC_ENCRYPT != 0 {
+            self.events.push_back(Event::GlobalChannelData(data));
+            return;
+        }
+        let event = if flags & SEC_LICENSE_PKT != 0 {
+            match LicensePdu::decode(&rest) {
+                Ok((pdu, [])) => Some(Self::license_event(pdu)),
+                _ => None,
+            }
+        } else if flags & SEC_REDIRECTION_PKT != 0 {
+            ServerRedirectionPacket::decode(&rest)
+                .ok()
+                .map(Event::Redirect)
+        } else if flags & SEC_HEARTBEAT != 0 {
+            HeartbeatPdu::decode(&rest).ok().map(Event::Heartbeat)
+        } else if flags & SEC_AUTODETECT_REQ != 0 {
+            AutoDetectRequest::decode(&rest).ok().map(Event::AutoDetect)
+        } else if flags & SEC_TRANSPORT_REQ != 0 {
+            InitiateMultitransportRequest::decode(&rest)
+                .ok()
+                .map(Event::Multitransport)
+        } else {
+            None
+        };
+        self.events
+            .push_back(event.unwrap_or(Event::GlobalChannelData(data)));
+    }
+
+    fn license_event(pdu: LicensePdu) -> Event {
+        let valid = pdu
+            .error_message()
+            .is_ok_and(|m| m.error_code == STATUS_VALID_CLIENT);
+        if valid {
+            Event::LicensingComplete
+        } else {
+            Event::License(pdu)
+        }
+    }
+
     fn on_share(&mut self, data: Vec<u8>) -> Result<(), Error> {
         if self.state == State::AwaitDemandActive {
             if let Ok(SharePdu::DemandActive(d)) = SharePdu::decode(&data) {
-                self.share_id = d.share_id;
-                self.events.push_back(Event::DemandActive {
-                    share_id: d.share_id,
-                });
-                return self.confirm_and_finalize();
+                return self.on_demand_active(d);
+            }
+            if let Ok(r) = EnhancedServerRedirection::decode(&data) {
+                self.events.push_back(Event::Redirect(r.packet));
+                return Ok(());
             }
             self.events.push_back(Event::GlobalChannelData(data));
             return Ok(());
@@ -810,21 +1329,145 @@ impl Session {
             self.seen_sync = false;
             self.seen_coop = false;
             self.seen_granted = false;
+            self.server_fastpath_input = false;
+            self.fast_rx = FastReassembler::new(DEFAULT_MAX_REASSEMBLED);
+            return Ok(());
+        }
+        if header.pdu_type == PDUTYPE_SERVER_REDIR_PKT {
+            let r = EnhancedServerRedirection::decode(&data)?;
+            self.events.push_back(Event::Redirect(r.packet));
             return Ok(());
         }
         let pdu = SharePdu::decode(&data)?;
         let finalizing = self.state == State::Finalizing;
-        if finalizing {
-            if let SharePdu::Data(d) = &pdu {
-                self.track_finalization(&d.body)?;
+        match pdu {
+            SharePdu::Data(d) => {
+                if finalizing {
+                    self.track_finalization(&d.body)?;
+                }
+                self.on_data_pdu(d)?;
             }
+            SharePdu::DemandActive(_) if self.state == State::Active => {
+                // A Demand Active without a preceding Deactivate All: refuse rather than guess.
+                return Err(Error::Invalid("Demand Active without Deactivate All"));
+            }
+            other => self.events.push_back(Event::Share(other)),
         }
-        self.events.push_back(Event::Share(pdu));
         if finalizing && self.state == State::Active {
             self.events.push_back(Event::Active);
         }
         Ok(())
     }
+
+    fn on_demand_active(&mut self, d: DemandActive) -> Result<(), Error> {
+        self.share_id = d.share_id;
+        self.server_fastpath_input = d.capabilities.iter().any(|c| match c {
+            CapabilitySet::Input(i) => {
+                i.input_flags & (INPUT_FLAG_FASTPATH_INPUT | INPUT_FLAG_FASTPATH_INPUT2) != 0
+            }
+            _ => false,
+        });
+        self.events.push_back(Event::DemandActive {
+            share_id: d.share_id,
+        });
+        self.events.push_back(Event::ServerCapabilities {
+            capabilities: d.capabilities,
+            session_id: d.session_id,
+        });
+        self.confirm_and_finalize()
+    }
+
+    fn on_data_pdu(&mut self, d: DataPdu) -> Result<(), Error> {
+        let event = match &d.body {
+            DataBody::Other { pdu_type2, data } => self.typed_data(*pdu_type2, data)?,
+            _ => None,
+        };
+        self.events
+            .push_back(event.unwrap_or(Event::Share(SharePdu::Data(d))));
+        Ok(())
+    }
+
+    fn typed_data(&mut self, pdu_type2: u8, body: &[u8]) -> Result<Option<Event>, Error> {
+        Ok(Some(match pdu_type2 {
+            PDUTYPE2_UPDATE => return self.slow_update(body),
+            PDUTYPE2_POINTER => Event::Pointer(PointerUpdate::decode(body)?),
+            PDUTYPE2_SET_ERROR_INFO => Event::ErrorInfo(ErrorInfo::decode(body)?),
+            PDUTYPE2_SAVE_SESSION_INFO => Event::SessionInfo(SaveSessionInfo::decode(body)?),
+            PDUTYPE2_SET_KEYBOARD_INDICATORS => {
+                Event::KeyboardIndicators(SetKeyboardIndicators::decode(body)?)
+            }
+            PDUTYPE2_SET_KEYBOARD_IME_STATUS => {
+                Event::KeyboardImeStatus(SetKeyboardImeStatus::decode(body)?)
+            }
+            PDUTYPE2_PLAY_SOUND => Event::PlaySound(PlaySound::decode(body)?),
+            PDUTYPE2_MONITOR_LAYOUT => Event::MonitorLayout(MonitorLayout::decode(body)?),
+            PDUTYPE2_ARC_STATUS => Event::AutoReconnectStatus(AutoReconnectStatus::decode(body)?),
+            _ => return Ok(None),
+        }))
+    }
+
+    fn slow_update(&mut self, data: &[u8]) -> Result<Option<Event>, Error> {
+        let update_type = match data {
+            [a, b, ..] => u16::from_le_bytes([*a, *b]),
+            _ => return Err(Error::Truncated),
+        };
+        Ok(Some(match update_type {
+            UPDATETYPE_ORDERS => Event::Orders(self.orders.decode_slow_path_update(data)?),
+            UPDATETYPE_BITMAP => {
+                parse_bitmap_update(data)?;
+                Event::Bitmap(data.to_vec())
+            }
+            UPDATETYPE_PALETTE => Event::Palette(data.to_vec()),
+            UPDATETYPE_SYNCHRONIZE => {
+                SynchronizeUpdate::decode(data)?;
+                Event::SynchronizeUpdate
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    // ---- fast-path output -------------------------------------------------------------------
+
+    fn on_fast_path(&mut self, frame: &[u8]) -> Result<(), Error> {
+        let (pdu, _) = OutputPdu::decode(frame, false)?;
+        for u in pdu.parse_updates()? {
+            if let Some(done) = self.fast_rx.push(&u)? {
+                self.on_fast_update(done.code, done.data)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn on_fast_update(&mut self, code: UpdateCode, data: Vec<u8>) -> Result<(), Error> {
+        let event = match code {
+            UpdateCode::Orders => Event::Orders(self.orders.decode_fast_path_update(&data)?),
+            UpdateCode::Bitmap => {
+                bitmap_rects(code, &data)?;
+                Event::Bitmap(data)
+            }
+            UpdateCode::Palette => Event::Palette(data),
+            UpdateCode::Synchronize => {
+                SynchronizeUpdate::decode_fastpath(&data)?;
+                Event::SynchronizeUpdate
+            }
+            UpdateCode::SurfaceCommands => {
+                Event::SurfaceCommands(SurfaceCommand::decode_all(&data)?)
+            }
+            UpdateCode::PointerHidden
+            | UpdateCode::PointerDefault
+            | UpdateCode::PointerPosition
+            | UpdateCode::ColorPointer
+            | UpdateCode::CachedPointer
+            | UpdateCode::NewPointer
+            | UpdateCode::LargePointer => {
+                Event::Pointer(PointerUpdate::decode_fastpath(code.value(), &data)?)
+            }
+        };
+        self.events.push_back(event);
+        Ok(())
+    }
+
+    // ---- finalization -----------------------------------------------------------------------
 
     fn track_finalization(&mut self, body: &DataBody) -> Result<(), Error> {
         match body {
@@ -846,12 +1489,17 @@ impl Session {
     }
 
     fn confirm_and_finalize(&mut self) -> Result<(), Error> {
+        let capabilities = if self.config.capabilities.is_empty() {
+            default_capabilities(1024, 768)
+        } else {
+            self.config.capabilities.clone()
+        };
         let confirm = ConfirmActive {
             pdu_source: self.user_id,
             share_id: self.share_id,
             originator_id: SERVER_CHANNEL_ID,
             source_descriptor: self.config.source_descriptor.clone(),
-            capabilities: self.config.capabilities.clone(),
+            capabilities,
         };
         self.queue_send_data(self.io_channel_id, confirm.encode()?)?;
         self.queue_data_pdu(DataBody::Synchronize(Synchronize {

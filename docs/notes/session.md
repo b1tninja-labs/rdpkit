@@ -47,7 +47,7 @@ octet by octet; a wrong bit position fails it.
 
 - `Session::feed` accepts any split. TPKT framing is by the 4-octet header (version 3, length including header).
   Octets are buffered until a whole TPKT is present, so a packet cut anywhere and several packets in one read both work.
-  Fast-path output (first octet other than 3) is a failure, not skipped.
+  Fast-path output (first octet with the low two bits zero) is framed by `fastpath::pdu_length` from `Finalizing` on; before that any first octet other than 3 is a failure.
 - Output is one `Vec<u8>` per TPKT from `poll_transmit`, so the replies do not depend on how the input was cut.
 - A failed session stays failed: the first error is returned, later calls return `Invalid("session failed")`.
 - `selectedProtocol` other than 0 (TLS, CredSSP) pauses in `State::AwaitSecurityUpgrade`; the caller runs the handshake
@@ -62,7 +62,7 @@ octet by octet; a wrong bit position fails it.
   does not decode as a Demand Active in that state is handed out as `Event::GlobalChannelData`. This is a guess: a
   licensing PDU starts with a security header, a Demand Active (with encryption none) with a share control header, and
   the session tries the share decode first. Not verified against a server.
-- The caller builds and sends the Client Info PDU itself with `send_channel_data`; the session does not know its layout.
+- The Client Info PDU is sent by the session when the caller supplied credentials with `set_client_info` (see "Driver additions"); otherwise the caller still sends its own with `send_channel_data`.
 - On a Demand Active the session queues Confirm Active (source `pdu_source` is the user channel, `originatorID`
   0x03EA, capabilities and descriptor from `Config`), then Synchronize (target 0x03EA), Control Cooperate, Control
   Request Control (both with zero `grantId` and `controlId`), Font List with the default values, all on the I/O channel
@@ -91,9 +91,69 @@ octet by octet; a wrong bit position fails it.
   Font Map the Font List.
 - Newer clients batch the Channel Join Requests (1.3.1.1); a server that expects a batch is not affected by waiting.
 
+## Driver additions (2026-12-02)
+
+Read through `openspecs_read`: MS-RDPBCGR 1.3.1.3 (Deactivate All implies a drop or a capability re-exchange, which
+re-runs Capability Exchange and Connection Finalization), 3.2.5.5.1 (after Deactivate All the client MUST disable its
+graphics and input handlers and be ready for a re-exchange or a disconnect, possibly an MCS Disconnect Provider
+Ultimatum first), 2.2.1.12.1.3 (error codes, `STATUS_VALID_CLIENT` is sent by the server, state transitions), 2.2.8.1.2
+(fast-path input is advertised in the Input capability set; read in part), 2.2.7.1.1 and 2.2.7.2.9 (`FASTPATH_OUTPUT_SUPPORTED`
+is the advertiser's bit). Everything else rests on the typed modules, which cite their own sections.
+
+What the session now does:
+
+- **Client Info.** `set_client_info(InfoPacket)` (before the channels are joined); the PDU goes out right after the last
+  Channel Join Confirm, as `SEC_INFO_PKT` under a Basic header, no encryption (`Event::ClientInfoSent`). `client_info()`
+  builds a packet with this crate's defaults (listed in its doc). The password is a `Password`, redacted in `Debug`, and
+  no event repeats it. The test asserts the password text appears in no `Debug` output of the events or the session.
+- **Licensing.** On the I/O channel a PDU that is not a share PDU is read as a Basic security header plus a licensing
+  packet. `ERROR_ALERT` with `STATUS_VALID_CLIENT` gives `Event::LicensingComplete`; every other licensing message gives
+  `Event::License(LicensePdu)` and the caller answers with `send_license_pdu`. MS-RDPELE was not read, so no reply is
+  generated. Nothing requires licensing to precede the Demand Active, and a non-valid error code is not treated as fatal.
+  Anything that does not decode (the old `LICENSING_LIKE` test packet is one) stays `Event::GlobalChannelData`.
+- **Share PDU or security header?** With no encryption both start the user data. The session calls it a share PDU when
+  its first `u16` equals the length of the user data (`totalLength`), otherwise it reads a security header. This is a
+  decision, not a rule the specification states; it would misread a security header whose flags equal the data length.
+- **Capabilities.** `Config.capabilities` empty means `default_capabilities(1024, 768)`: General, Bitmap, Order with no
+  order support, Pointer, Input, Virtual Channel, Share, Color Cache, Sound, Font, Brush, Control, Window Activation,
+  with values from the 4.1.13 dump (Input also gets `INPUT_FLAG_FASTPATH_INPUT2`). Whether a server accepts a list
+  without bitmap cache sets is unverified. The Demand Active is typed (`Event::ServerCapabilities`); the Confirm Active
+  does not adapt to it (desktop size and the like are the caller's list).
+- **Updates.** From `Finalizing` on: slow-path Data PDUs `UPDATE` (orders, bitmap, palette, synchronize), `POINTER`, Set
+  Error Info, Save Session Info, keyboard indicators and IME status, Play Sound, Monitor Layout and Auto-Reconnect Status
+  become typed events; any other `pduType2` stays `Event::Share`. Fast-path output goes through `fastpath::Reassembler`
+  and the same typed events (plus Surface Commands). One `OrderDecoder` serves both paths; it is not reset on
+  reactivation (unverified whether it should be). Bitmap data is validated with `parse_bitmap_update` and handed out as
+  the raw body for `Framebuffer::apply_bitmap_update`.
+- **Compression.** `share::ShareDataHeader::decode` refuses a compressed Data PDU and the fast-path reassembler refuses
+  compressed updates, so a connection that negotiated compression fails with `Unsupported`; wiring `bulk` in is open.
+- **Redirection.** The enhanced form (share control type 0xA) and the standard form (`SEC_REDIRECTION_PKT` security
+  header) become `Event::Redirect`; the secrets inside are redacted in `Debug`. The session does not reconnect.
+- **Heartbeat, auto-detect, multitransport.** Surfaced as events. No reply is automatic: the auto-detect reply rules
+  (which request types, what to echo) were not read in this pass. `send_autodetect_response` queues a caller-built one.
+- **Static and dynamic channels.** Static channel chunks are reassembled per channel (`channel::Reassembler`, 4 MiB cap);
+  `Event::ChannelData` is now a whole message (it was a raw chunk). The `drdynvc` channel ID is found by matching the
+  server's channel ID order to the names in the Connect Initial's GCC data. `drdynvc` messages are `DvcPdu::decode`d as
+  server PDUs: non-data PDUs become `Event::Dvc`, data PDUs are reassembled into `Event::DvcMessage`. Nothing is answered
+  automatically (the caller sends the Caps Response and Create Response with `send_dvc`). Sending always chunks at
+  1600 octets; the server's `VCChunkSize` is not read back.
+- **Deactivation-Reactivation.** Deactivate All gives `Event::DeactivateAll` and the state returns to `AwaitDemandActive`;
+  the next Demand Active re-runs Confirm Active and finalization, ending in a second `Event::Active`. A Demand Active
+  while `Active` without a Deactivate All fails the session. The optional MCS Disconnect Provider Ultimatum that may
+  follow Deactivate All is not decoded (`McsPdu` refuses the choice), so it fails the session.
+- **Input.** `send_fast_path_input` is allowed only when the server's Input set carried `INPUT_FLAG_FASTPATH_INPUT` or
+  `INPUT_FLAG_FASTPATH_INPUT2` (2.2.7.1.6 read only through its search snippet); otherwise use `send_input`.
+
+Tests: `tests/session_flow.rs`. The stream is assembled from spec dumps and derived PDUs (listed in the file header),
+not captured from a server. It runs from the Connection Confirm through licensing, activation, typed slow-path and
+fast-path updates, redirection, static and dynamic channels and a full reactivation, fed whole, one octet at a time and in
+other cuts with identical events and replies.
+
+Unread: MS-RDPELE, MS-RDPBCGR 2.2.14 and 3.2.5 auto-detect handling, 2.2.1.17 (Persistent Key List), the MCS Disconnect
+Provider Ultimatum PDU layout, 3.2.5.9 beyond the fast-path reassembly the `fastpath` module cites.
+
 ## Left out
 
-Standard RDP Security (Security Exchange, key derivation, encrypted headers), the Client Info PDU, licensing, auto-detect,
-multitransport bootstrapping, Monitor Layout, Persistent Key List, Server Redirection, fast-path output and input,
-virtual channel PDU framing and every Data PDU past the Font Map except as opaque `Event::Share`.
-The Hyper-V socket transport itself.
+Standard RDP Security (Security Exchange, key derivation, encrypted headers), licensing replies (MS-RDPELE), Persistent
+Key List, automatic auto-detect and heartbeat handling, Disconnect Provider Ultimatum, compressed PDUs, `VCChunkSize`
+negotiation and the Hyper-V socket transport itself.
