@@ -15,8 +15,7 @@
 //! Decoded: `Uncompressed`, `ClearCodec` ([`crate::clearcodec`]), `RemoteFX` ([`crate::rfx`]),
 //! planar ([`crate::planar`], rows bottom-up as on the Bitmap Update path) and
 //! `RemoteFX` Progressive ([`crate::progressive`]) for tiles the existing decoder turns into pixels.
-//! Everything else (alpha, `AVC420`, `AVC444`, `AVC444v2`, a
-//! Reduce-Extrapolate progressive tile, an unlisted codec id) produces an
+//! Everything else (alpha, `AVC420`, `AVC444`, `AVC444v2`, an unlisted codec id) produces an
 //! [`Event::Unsupported`], leaves the surface untouched and marks the frame as not fully decoded.
 //! Scaled output mappings are applied (nearest neighbour); window mappings are recorded
 //! ([`EgfxClient::window_mappings`]). A persistent cache can be offered and imported
