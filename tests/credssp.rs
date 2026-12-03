@@ -1383,3 +1383,7 @@ fn credssp_spnego_wrapped_ntlm_exchange() {
     let t = TsRequest::decode(&bare.start().unwrap()).unwrap();
     NegotiateMessage::decode(&t.nego_tokens.unwrap()[0]).unwrap();
 }
+
+#[test]
+#[ignore = "not implemented: Kerberos, SPNEGO server side and fallback, a CredSSP server side"]
+fn kerberos_and_credssp_server_side() {}

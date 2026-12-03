@@ -343,11 +343,12 @@ fn check_req_flags(f: &[u8]) -> Result<(), Error> {
     if bits.is_empty() && unused != 0 {
         return Err(Error::Invalid("reqFlags"));
     }
-    if let Some(last) = bits.last()
-        && unused > 0
-        && last & ((1u8 << unused) - 1) != 0
-    {
-        return Err(Error::Invalid("reqFlags padding bits"));
+    if unused > 0 {
+        if let Some(last) = bits.last() {
+            if last & ((1u8 << unused) - 1) != 0 {
+                return Err(Error::Invalid("reqFlags padding bits"));
+            }
+        }
     }
     Ok(())
 }

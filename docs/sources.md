@@ -38,6 +38,8 @@ because the running `itu_*` server did not list them.
 
 MS-RDPEGDI drawing orders (`docs/notes/orders.md`): the 22 primary order pages and their 4.1 dumps, the common types, the secondary and alternate-secondary headers and pages, 3.2, and the examples 4.2.1 to 4.2.6, 4.3.1, 4.3.2. Not read: the ROP2, ROP3 and FillMode pages, the compressed colour brush, 4.2.7, 4.3.3 to 4.3.11, 4.4 to 4.6, MS-RDPERP and MS-RDPEDC orders.
 
+MS-SPNG 2.2.1, 2.2.2, 3.1.5.1, 3.1.5.5, 3.2.5.1, 3.3.5.1, 1.3.3, 4, RFC 4178 4.2 and 5, RFC 2743 3.1 (`docs/notes/spnego.md`; RFC 4178 Appendix A not read). MS-RDPEGDI 2.2.2.4.1, 3.1.8.1.x, 3.1.8.2.x, 4.7 and MS-RDPBCGR 3.1.8.1 to 3.1.8.3 for bulk compression (`docs/notes/bulk.md`; MS-RDPBCGR 3.1.8.4 is figures only). MS-RDPRFX 4.2.4.3 intermediate-band dumps compared for the inverse DWT (`docs/notes/rfx.md`).
+
 ## Not found
 
 - **No official document of the Enhanced Session transport.** The catalogue's Hyper-V entries were listed by the
