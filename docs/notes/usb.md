@@ -18,9 +18,11 @@ section pages show "last updated" 2019 to 2024).
 | MS-RDPEUSB 3.1.5.1, 3.3.5.1.2, 3.3.5.5.2 | read | Only pointers back to the message sections and to MS-RDPEXPS 3.1.5.1 |
 | MS-RDPEUSB 4.1.1 to 4.1.5 | read | The dumps used as decode and round-trip vectors |
 | MS-RDPEXPS 2.2.2 (interface query/release) | not read | Referenced by 2.2.1 and 2.2.2 |
-| MS-RDPEUSB 2.2.6.1, 2.2.6.5, 2.2.6.6, 2.2.6.9, 2.2.8 | not read | Cancel, query device text (and response), retract device, retract reasons: **not built** |
-| MS-RDPEUSB 2.2.9.2 to 2.2.9.16, 2.2.10.2 to 2.2.10.5 | not read | Every `TS_URB` and `TS_URB_RESULT` body: kept as opaque octets |
-| MS-RDPEUSB 2.2.12, 2.2.13 | not read | IO control code values and their buffers (the code in 4.1.2 is only echoed) |
+| MS-RDPEUSB 2.2.6.1, 2.2.6.5, 2.2.6.6, 2.2.6.9, 2.2.8 | read | Cancel request, query device text and its response, retract device, `USB_RETRACT_REASON` (one value); function ids 0x100, 0x104, 0x107 from 2.2.1 |
+| MS-RDPEUSB 2.2.9.1.2, 2.2.9.1.3, 2.2.9.2 to 2.2.9.16 | read | Every `TS_URB` body and the interface and pipe structures |
+| MS-RDPEUSB 2.2.10.1.2, 2.2.10.1.3, 2.2.10.2 to 2.2.10.5 | read | Every `TS_URB_RESULT` body and the interface and pipe result structures |
+| MS-RDPEUSB 2.2.12, 2.2.12.1 to 2.2.12.7, 2.2.13, 2.2.13.1 | read | IO control codes: only `IOCTL_TSUSBGD_IOCTL_USBDI_QUERY_BUS_TIME` (0x00224000) has a numeric value in this document |
+| MS-RDPEUSB 3.3.5.3.5, 3.3.5.3.9, 2.2.4.2, 2.2.3.2 | read | Re-read to settle the open points below |
 | MS-RDPEUSB 3.2, 3.3 behaviour sections (other than those above), 1.x, 5 | not read | No state machine, no sequencing rules enforced |
 | MS-DTYP 2.3.4.2 (GUID string) | not read | `ContainerId` is kept as raw UTF-16 units; its format is not validated |
 
@@ -29,7 +31,10 @@ section pages show "last updated" 2019 to 2024).
 `SharedHeader` (encode, decode with or without FunctionId), `CapabilityRequest`/`CapabilityResponse`, `ChannelCreated`,
 `AddVirtualChannel`, `AddDevice` with `UsbDeviceCapabilities`, `RegisterRequestCallback`, `IoControl` (both function ids),
 `TransferRequest` (in and out), `IoControlCompletion`, `UrbCompletion` (with and without data), and header-only readers
-`TsUrbHeader` and `TsUrbResultHeader`. Payloads are the reassembled DVC bytes; channel framing is another module.
+`TsUrbHeader` and `TsUrbResultHeader`. Added: `CancelRequest`, `QueryDeviceText`, `QueryDeviceTextResponse`,
+`RetractDevice`, the typed `TsUrb`/`TsUrbBody` (15 bodies plus `Unknown`) and `TsUrbResult`/`TsUrbResultBody`, and
+`is_query_bus_time`/`parse_bus_time_output`. `TransferRequest::ts_urb` and `UrbCompletion::ts_urb_result` stay opaque
+`Vec<u8>` so existing callers are unchanged; decode them with `TsUrb::decode*` and `TsUrbResult::decode`. Payloads are the reassembled DVC bytes; channel framing is another module.
 
 ## Decisions and open points
 
@@ -51,3 +56,46 @@ section pages show "last updated" 2019 to 2024).
 - Decoders reject trailing octets; `CHANNEL_CREATED` versions and capabilities are not forced to their MUST values.
 - Interface ids are dynamic (device interface from `ADD_DEVICE`, completion interface from `REGISTER_REQUEST_CALLBACK`);
   a session layer that tracks them and the `QI_RSP`/`IFACE_RELEASE` lifetimes is not built.
+
+## Typed URB bodies: decisions and open points
+
+- MS-RDPEUSB gives no URB function numbers (they are driver-kit values; not read). The only one the document shows is
+  0x0009 in the 4.1.4 dump, labelled bulk or interrupt transfer. So `TsUrb::decode(buf, kind)` takes the body kind from
+  the caller, and `TsUrb::decode_by_function` maps 0x0009 only; everything else becomes `TsUrbBody::Unknown`.
+  Likewise `TsUrbResult::decode` takes a `TsUrbResultKind` (the result header carries no function).
+- `Size` must equal the buffer length on decode (the 4.1.4 and 4.1.5 dumps agree) and is computed on encode.
+  Padding is written as zero and ignored on decode, so a padded dump re-encodes with zero padding (the 4.1.5 `09 00`
+  filler is not preserved; the test says so).
+- `Recipient` in `TS_URB_OS_FEATURE_DESCRIPTOR_REQUEST` is the low 5 bits of the octet: 2.2.9.15 says the high 3 bits are
+  ignored on conversion, which fixes the order. The body is 8 octets (5 octets of fields, 3 of padding).
+- `USBD_ISO_PACKET_DESCRIPTOR` is not defined in MS-RDPEUSB (driver kit), so `IsoPacket` is opaque octets to the end
+  of the structure and `NumberOfPackets` is not cross-checked. Unverified, left open.
+- `TS_USBD_INTERFACE_INFORMATION(_RESULT).Length` is "the size in bytes of the structure"; whether it includes the pipes
+  is not stated. It is carried as sent, not checked; parsing is driven by `NumberOfPipes`. Unverified.
+- Counts (`NumInterfaces`, `NumberOfPipes`, `cch*`) are never used to pre-allocate: each element is read against the
+  remaining buffer, so a huge count fails with `Truncated`.
+- `TS_URB_SELECT_CONFIGURATION`: the descriptor is present iff `ConfigurationDescriptorIsValid` is non-zero and runs to
+  the end of the structure; a zero flag with trailing octets is rejected.
+- The numeric values of the 2.2.12 codes (reset port, port status, hub count, cycle port, hub name, bus info,
+  controller name) are not in this document; only the buffer rules are, and those are not enforced. Ignored test stub
+  `usb::driver_kit_defined_values` records this.
+- `NoAck` rules in 2.2.9.1.1 (only with a non-zero jitter buffer and the isochronous function, never on a transfer in)
+  are not enforced.
+
+## Earlier inconsistencies, re-read
+
+- ADD_DEVICE strings: 2.2.4.2 says each `cch*` is "the number of Unicode characters in the field", strings are
+  null-terminated (multi-sz for hardware and compatibility ids) and a zero count means no buffer. The existing layout
+  (count of UTF-16 units, then the units) is consistent with that text; settled as far as the text goes. It does not say
+  whether the count includes the terminator; the code takes the count as the unit count of the buffer.
+- Response headers: 2.2.1 says FunctionId is absent from "response packets" and defines `STREAM_ID_STUB` as the response
+  mask. `QUERY_DEVICE_TEXT_RSP` (mask STUB) therefore has the 8-octet header, which `QueryDeviceTextResponse` uses. The
+  completions (mask PROXY, 4.1.3 and 4.1.5 dumps) carry a FunctionId. Reading the rule as "absent iff mask is STUB"
+  fits every dump, but the capability response (mask NONE, 2.2.3.2) is not covered by it: 2.2.3.2 shows only `Header`,
+  and 2.2.1 lists no function id for it. Still unverified; the 8-octet form is kept.
+- 3.3.5.3.5 says the `RequestId` in `QUERY_DEVICE_TEXT_RSP` must match the request's, but neither message has a
+  `RequestId` field (2.2.6.5, 2.2.6.6); the pairing is `InterfaceId` plus `MessageId` (2.2.6.6, 2.2.1). Editorial slip.
+- 2.2.10.3 says "TS_URB_SELECT_CONFIGURATION_RESULT structure is sent via URB_COMPLETION_NO_DATA" where it means the
+  select-interface result. Editorial.
+- 2.2.10.5 describes `NumberOfPackets` as the number of `URB_ISOCH_TRANSFER` following the field; read as the number of
+  iso packet descriptors.
