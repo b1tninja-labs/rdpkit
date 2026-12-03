@@ -148,6 +148,42 @@ fn example_2_suite_segment_decodes_to_the_listed_colours() {
     assert_eq!(px(&out, 15, 14, 0), [0xdb, 0x90, 0x3a, 0xFF]);
 }
 
+/// DERIVED. A subcodec rectangle of `w` by 1 carrying the RLEX body `rlex`.
+fn rlex_stream(w: u16, rlex: &[u8]) -> Vec<u8> {
+    let mut sub = vec![0, 0, 0, 0];
+    sub.extend_from_slice(&w.to_le_bytes());
+    sub.extend_from_slice(&[1, 0]);
+    sub.extend_from_slice(&u32::try_from(rlex.len()).unwrap().to_le_bytes());
+    sub.push(0x02);
+    sub.extend_from_slice(rlex);
+    stream(0, 0, &[], &[], &sub)
+}
+
+#[test]
+fn one_entry_rlex_palette_accepts_only_the_zero_segment_octet() {
+    // 2.2.4.1.1.3.1.1 gives the stopIndex width as floor(log2(paletteCount - 1)) + 1, undefined for
+    // one entry. The largest index is 0, which needs no bits, and suiteDepth (maximum 8 bits) then
+    // spans the octet. With a stop index of 0 the only suite that fits is depth 0, so 0x00 is the one
+    // valid octet whichever width a peer means; the decoder takes zero bits. A one-bit stop index
+    // accepts the same set, so this test pins the observable behaviour, not the width.
+    let mut rlex = vec![0x01, 0x10, 0x20, 0x30]; // one (B, G, R) entry
+    rlex.extend_from_slice(&[0x00, 0x02]); // stop 0, depth 0, run 2, then the suite's one pixel
+    let out = ClearCodec::new()
+        .decode(&rlex_stream(3, &rlex), 3, 1)
+        .unwrap();
+    for x in 0..3 {
+        assert_eq!(px(&out, 3, x, 0), [0x10, 0x20, 0x30, 0xFF], "x={x}");
+    }
+    for octet in 1..=255u8 {
+        let bad = [0x01, 0x10, 0x20, 0x30, octet, 0x02];
+        assert_eq!(
+            ClearCodec::new().decode(&rlex_stream(3, &bad), 3, 1),
+            Err(Error::Invalid("RLEX stopIndex or suiteDepth")),
+            "octet {octet:#04x}"
+        );
+    }
+}
+
 // ---- 4.1.1.3: residual plus V-Bar hits, 64 x 24 ----
 
 const EXAMPLE_3: [u8; 167] = [

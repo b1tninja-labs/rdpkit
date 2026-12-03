@@ -61,6 +61,8 @@ X.509 and screen limits, 2026-12-02: RFC 5280 4.2.1.12, 6.1.1 and 7.1 (a bounded
   client would open. Microsoft's Hyper-V sockets documentation describes the mechanism in general and was not read for
   this project. Treat everything about reaching the guest without `mstsc` as open.
 
+D7 decisions, 2026-12-03 (read through `openspecs_read`): MS-RDPEGDI 2.2.2.5.1, 3.1.9.1.2 (the B/R swap MUST), 3.1.9.2, 3.1.9.2.1, 3.1.9.4; MS-RDPBCGR 2.2.9.1.1.3.1.2.2 (only uncompressed data is stated bottom-up) and 2.2.7.1.2 (DRAW_ALLOW_DYNAMIC_COLOR_FIDELITY); MS-RDPNSC 3.1.5.2, 3.1.8.4, 4; MS-RDPEGFX 2.2.4.1.1.3.1.1 and 2.2.4.1.1.3.1.1.2 (stop-index width). Effects recorded in `docs/notes/display.md`, `nscodec.md` and `clearcodec.md`. The planar row direction is not stated by any of them.
+
 ## Unverified
 
 - The WebAuthn channel's name, and which commands exist in revision 3.0 (reported by one vendor blog).

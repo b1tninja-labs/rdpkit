@@ -152,6 +152,11 @@ A section number appears in an Anchor only after it was read; a document name wi
 - NSCodec: the specification's text for chroma recovery ("shift left by ColorLossLevel") only gives the worked example's
   result when the shifted value is read as 9-bit two's complement and halved; the example, not the text, is the evidence
   (`nscodec.md`). The planar codec assumes a bottom-up stream and a floor on the inverse-matrix halves (`display.md`).
+  Decided 2026-12-03 (review D7, `display.md`, `nscodec.md`, `clearcodec.md`): the B/R swap follows the MS-RDPEGDI
+  3.1.9.1.2 MUST wherever the inverse transform runs (NSCodec always, planar when CLL is above zero); a one-entry RLEX
+  palette has a zero-bit stop index, with no observable difference. Live-peer questions that no specification text can
+  settle: the row direction of a planar rectangle (Bitmap Update and RDPGFX surface command), whether a 32 bpp source
+  needs the swap, and the NSCodec output row direction.
 - CredSSP: MS-CSSP's prose orders the binding-hash inputs differently from its pseudo-code (the code follows the
   pseudo-code), and the NLMP 4.2.2.4 and 4.2.3.4 vectors only reproduce with keys the text does not name
   (`credssp.md`). By default the client sends bare NTLM tokens; `CredSsp::with_spnego` wraps them in SPNEGO and `CredSsp::with_kerberos` runs the Kerberos mechanism (`spnego.md`, `kerberos.md`); neither exchange has met a real peer.

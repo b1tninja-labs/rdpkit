@@ -442,6 +442,46 @@ fn planar_uncompressed_argb_planes() {
 }
 
 #[test]
+fn planar_stream_row_zero_is_the_bottom_row_of_the_rectangle() {
+    // Decision D7a (docs/notes/display.md): the planar stream is bottom-up like the rest of
+    // TS_BITMAP_DATA. The specification does not say so for planar data; this pins the choice in
+    // absolute framebuffer coordinates, with four distinct pixels so neither a vertical nor a
+    // horizontal flip, nor a transpose, passes. Header 0x20: CLL 0, no alpha plane, RLE 0.
+    let s = [
+        0x20, // FormatHeader
+        0x01, 0x02, 0x03, 0x04, // red: stream rows [1 2] [3 4]
+        0x10, 0x20, 0x30, 0x40, // green
+        0xA0, 0xB0, 0xC0, 0xD0, // blue
+        0x00, // pad
+    ];
+    let mut fb = Framebuffer::new(2, 2, 32).unwrap();
+    fb.apply_bitmap_update(&update(&[planar(2, 2, &s)]))
+        .unwrap();
+    // Stream row 0 (red 1, 2) is the bottom row on screen.
+    assert_eq!(fb.pixel(0, 1), Some(0xFF01_10A0));
+    assert_eq!(fb.pixel(1, 1), Some(0xFF02_20B0));
+    assert_eq!(fb.pixel(0, 0), Some(0xFF03_30C0));
+    assert_eq!(fb.pixel(1, 0), Some(0xFF04_40D0));
+}
+
+#[test]
+fn planar_red_and_blue_swap_only_on_the_ycocg_path() {
+    // Decision D7b: MS-RDPEGDI 3.1.9.1.2 says a client MUST swap B and R "after applying the
+    // inverse transformation", which only the CLL > 0 (AYCoCg) path performs. Header 0x20: CLL 0,
+    // R 0x11, G 0x22, B 0x33 reach the pixel as they are. Header 0x21: CLL 1, Y 100, Co stored 20
+    // (40 after the shift), Cg 0 give R 120, G 100, B 80 before the swap, so the pixel is
+    // R 80, G 100, B 120; without the swap it would be 0xFF78_6450.
+    let mut fb = Framebuffer::new(1, 1, 32).unwrap();
+    fb.apply_bitmap_update(&update(&[planar(1, 1, &[0x20, 0x11, 0x22, 0x33, 0x00])]))
+        .unwrap();
+    assert_eq!(fb.pixel(0, 0), Some(0xFF11_2233));
+    let mut fb = Framebuffer::new(1, 1, 32).unwrap();
+    fb.apply_bitmap_update(&update(&[planar(1, 1, &[0x21, 100, 20, 0, 0x00])]))
+        .unwrap();
+    assert_eq!(fb.pixel(0, 0), Some(0xFF50_6478));
+}
+
+#[test]
 fn planar_rle_planes_use_the_spec_vector() {
     // DERIVED around the SPEC 3.1.9.2.3 plane: header 0x30 (CLL 0, RLE 1, NA 1: no alpha plane),
     // red is the spec's 19-octet plane, green is 0x10 and blue 0x20 everywhere (first row one

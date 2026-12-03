@@ -34,6 +34,10 @@ Read through `openspecs_read` on 2026-12-02. No specification text is held here;
 - **Test status.** `decodes_spec_example` is a real specification vector (section 4). The remaining tests are DERIVED by hand from the layouts and the colour steps. The example is a subsampled image with colour loss level 3 and RLE on every plane; it does not exercise the 32-bit run length, an uncompressed plane, an absent alpha plane or odd dimensions, which the derived tests cover.
 - **Not built:** the encoder, the capability set structure, the Extended Bitmap Data wrapper, any surface or cache handling.
 
+## Decision on the B/R swap (2026-12-03, finding D7)
+
+Re-read MS-RDPEGDI 3.1.9.1.2, MS-RDPNSC 3.1.8.4 and section 4. The swap is applied to every NSCodec stream: MS-RDPEGDI says client decoders MUST swap B and R after the inverse transformation, and Figure 6 of MS-RDPNSC has no path that skips the transformation (the stream header carries only a colour loss level, a subsampling flag and four plane lengths). The worked example's output `ff 3f 0f ff` is the swapped result read as R, G, B, A (computed R 15, G 63, B 255 before the swap), so the verbatim vector `decodes_spec_example` pins the octets, and `colour_conversion_order_and_swap` pins that the first octet is the computed blue with Co non-zero. Both fail when the swap is removed (checked once by emitting `red, green, blue`, then reverted). Whether a peer ever sends a stream whose source needed no swap is not stated: live-peer question, behaviour follows the MUST. The row direction of the output is also unstated by MS-RDPNSC (`nscodec::decode` returns top-down) and the Set Surface Bits text carries no bottom-up statement either, so that stays unverified.
+
 ## Figures read (2026-12-02, second pass; finding D7)
 
 The openspecs tool still returned `[image: ...]` for Figures 1 to 6; they were read from `D:\reference\msos\zips\windows.zip`, member `[MS-RDPNSC].pdf` (v20240423), images extracted with pypdf and viewed, text with `pdftotext -layout`. MS-RDPEGDI Figures 14 and 17 are recorded in `display.md`. Behaviour did not change.

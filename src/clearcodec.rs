@@ -489,12 +489,11 @@ impl ClearCodec {
             return Err(Error::Invalid("RLEX paletteCount"));
         }
         let palette = c.take(count * 3)?;
-        // floor(log2(paletteCount - 1)) + 1; a one-entry palette is taken as one bit (unverified).
-        let stop_bits = if count <= 1 {
-            1
-        } else {
-            (count - 1).ilog2() + 1
-        };
+        // floor(log2(paletteCount - 1)) + 1 is the number of bits that hold the largest index,
+        // `paletteCount - 1`. For one entry that index is 0, which needs no bits (the formula's
+        // logarithm of zero is undefined); suiteDepth then takes all eight (its stated maximum).
+        // Either width accepts only the segment octet 0x00 for a one-entry palette.
+        let stop_bits = usize::BITS - (count - 1).leading_zeros();
         let mut out = Vec::with_capacity(area * 3);
         let put = |out: &mut Vec<u8>, idx: usize, n: usize| -> Result<(), Error> {
             if out.len() / 3 + n > area {

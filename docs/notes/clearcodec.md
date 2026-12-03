@@ -75,7 +75,7 @@ hand-off for whoever updates `docs/sources.md` and `ROADMAP.md`; neither was edi
   omitted from the page, so the test's payload is derived.
 - 2.2.4.1.1.3.1.1.2 describes `suiteDepth` as the count of indexes in the suite, while the examples show depth + 1 pixels.
 - 2.2.4.1.1.3.1.1 gives the stop-index width as `floor(log2(paletteCount - 1)) + 1`, which is undefined for a palette of
-  one entry; the decoder uses one bit there (unverified), and refuses a count of zero.
+  one entry; the decoder uses zero bits there (decided 2026-12-03, below), and refuses a count of zero.
 - 4.2.1.1.3 (example 3) and 4.2.1.1.4 are consistent with the sample code; 4.2.1.1.1's decoded-bit lines match too.
 
 ## Not built
@@ -94,12 +94,16 @@ hand-off for whoever updates `docs/sources.md` and `ROADMAP.md`; neither was edi
 - Output pixel order and alpha for the ClearCodec result (B, G, R, 0xFF) as the consumer wants it.
 - The Short V-Bar hit header form (derived).
 - That uncovered pixels are zero; that a first stream with a sequence number other than 0 is an error in practice.
-- One-entry RLEX palettes.
+- One-entry RLEX palettes: decided as zero bits, no observable difference (see the 2026-12-03 decision).
+
+## Decision on the one-entry RLEX palette (2026-12-03, finding D7)
+
+Decided: a palette of one entry has a zero-bit stop index, and the suite depth takes all eight bits. 2.2.4.1.1.3.1.1 gives floor(log2(paletteCount - 1)) + 1, which for counts of 2 and more is the number of bits that hold the largest index, `paletteCount - 1` (2 gives 1, 3 gives 2, 5 gives 3, 0x7F gives 7, the stated maximum of 7). For one entry the largest index is 0, which needs no bits, and 2.2.4.1.1.3.1.1.2 allows a suiteDepth of up to 8 bits, reachable only with a zero-bit stop index. The code computes `usize::BITS - (paletteCount - 1).leading_zeros()`, which agrees with the formula for every count of 2 and more. There is no wire-observable difference from the earlier one-bit reading: either width accepts only the segment octet 0x00 (stop 0, depth 0) and rejects every other octet. `one_entry_rlex_palette_accepts_only_the_zero_segment_octet` pins that behaviour and cannot fail on the width alone (checked: forcing one bit leaves it green), so the width is not a live-peer question for output.
 
 ## Figures read (2026-12-02, second pass; finding D7)
 
 Figure 4 of MS-RDPEGFX (3.3.8.1.2) and the 2.2.4.1.1.x bit text were read from `D:\reference\msos\zips\windows.zip`, member `[MS-RDPEGFX].pdf` (v20260511); the openspecs tool still had only the placeholder. Behaviour did not change.
 
 - **Alpha and output order: settled.** Figure 4: read the flags; with the glyph-index flag read `glyphIndex`; a glyph hit copies the pixels from glyph storage to the output and finishes; otherwise read the composite header, decompress the residual layer, then the bands layer, then the subcodec layer, each only when its byte count is above zero, then "Set alpha channel in output bitmap to fully opaque (0xFF)", then, when the glyph-index flag is set, copy the decoded bitmap into the glyph slot. That is the order of `decode` and its `A = 0xFF`. The pixel octets are B, G, R in the V-Bar and subcodec text ("blue in the first byte"), and RDPGFX_COLOR32 is B, G, R, XA (2.2.1.3), so the B, G, R, 0xFF output is the 32bpp wire form of surface formats 0x20 and 0x21; `bgra_to_rgba` stays a convenience.
-- **One-entry RLEX palette: still open, but no observable difference.** The width formula is `floor(log2(paletteCount - 1)) + 1`, undefined for one entry; the worked example computes 4 bits for 14 entries by that formula. `stopIndex` is "maximum 7 bits" (0x7F entries gives 7) and `suiteDepth` "maximum 8 bits", which only a zero-bit stop index can reach, so the likely reading is zero bits for one entry. Both readings accept only the octet 0x00 for a one-entry palette (stop 0, depth 0) and reject every other octet (zero bits: depth above stop; one bit: stop 1 beyond the palette), so the code keeps one bit.
+- **One-entry RLEX palette: still open, but no observable difference (decided as zero bits on 2026-12-03, see below).** The width formula is `floor(log2(paletteCount - 1)) + 1`, undefined for one entry; the worked example computes 4 bits for 14 entries by that formula. `stopIndex` is "maximum 7 bits" (0x7F entries gives 7) and `suiteDepth` "maximum 8 bits", which only a zero-bit stop index can reach, so the likely reading is zero bits for one entry. Both readings accept only the octet 0x00 for a one-entry palette (stop 0, depth 0) and reject every other octet (zero bits: depth above stop; one bit: stop 1 beyond the palette), so the code keeps one bit.
 - **Test vectors:** 4.1.1.x are already verbatim where the page prints the bytes; the figures supply none further (Figures 10 to 13 are glyph pixel layouts with no bytes).
