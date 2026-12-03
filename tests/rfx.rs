@@ -618,3 +618,7 @@ fn tiles_data_size_must_match_the_tiles() {
     m[18] ^= 1;
     assert!(matches!(parse_message(&m), Err(Error::Invalid(_))));
 }
+
+#[test]
+#[ignore = "not implemented: inverse DWT and YCbCr to RGB; the equations are figures the specification tool does not return"]
+fn tileset_decodes_to_the_spec_pixels() {}
