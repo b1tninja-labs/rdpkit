@@ -168,6 +168,13 @@ A section number appears in an Anchor only after it was read; a document name wi
   (`robustness.md`).
 - Display control, touch and the clipboard file PDUs: section 4 of MS-RDPEDISP and MS-RDPEI has no PDU dumps, so
   their vectors are derived. MS-RDPEI's integer examples and MS-RDPECLIP's 4.3 to 4.5 dumps are the specification's.
+- The independent review of 2026-12-02 (`docs/notes/review-2026-12-02.md`) found no wrong field width, byte order or
+  constant in the connection, authentication, update and channel layers; its behavioural findings were fixed in the
+  modules (`session.rs` now patches `serverSelectedProtocol`, joins the message channel and orders finalization;
+  `clip.rs` ignores the four trailing octets Windows appends; `credssp.rs` gained an NTLM policy and a MIC default;
+  `orders.rs` accepts either index of a polygon or ellipse pair). Unresolved by the specifications: the WebAuthn HRESULT
+  width and byte order, the DVC ChannelId and CreationStatus byte order, the USB capability-response header form, and
+  the NTLM user-name case mapping.
 - The `Session` treats licensing and a Demand Active by trying the share decode first; the deactivate-reactivate
   sequence and Standard RDP Security were not read (`session.md`).
 
