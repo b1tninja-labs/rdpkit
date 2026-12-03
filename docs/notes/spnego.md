@@ -42,6 +42,15 @@ What was read, by reference. No specification text is held here.
 - The MS-SPNG 4 dump is a `NegTokenInit2` (server initiated); no client `NegTokenInit` dump exists.
 - MS-CSSP 2.2.1.1 does not say whether `negoTokens` under SPNEGO holds the first token framed. This crate frames the first (RFC 4178 4.2) and leaves the rest bare.
 
+## Review of 2026-12-02, finding C7 (Negotiate Late Fallback)
+
+Re-read: MS-SPNG 2.2.2, 3.1.5.1, 3.1.5.4, 3.3.5, 4, and the Late Fallback sentences of 3.1.1.
+
+- **Confirmed as a gap, not a defect in the path this crate uses.** What the text fixes: the extended `mechTypeList` that is the `mechListMIC` input "when Negotiate Late Fallback is supported by both parties" is built as initiator delimiter plus initiator `mechTypes`; then, from the acceptor's first `negTokenResp`, acceptor delimiter, acceptor `mechTypes` and `supportedMech`; then one delimiter plus new `supportedMech` per fallback (3.1.5.1 steps 1 to 3; delimiter OIDs and their DER are tabulated there). It is signalled by the acceptor's first `negTokenResp` carrying `mechTypes [4]` (2.2.2: "MUST be present only in the first negTokenResp ... when both parties support" it, `supportedMech` present and equal to its first entry) and by the OID 1.3.6.1.4.1.311.2.2.40 (3.1.5.4).
+- **What the text does not say**, which is why the extended MIC is not implemented: how the initiator announces support (whether its `NegTokenInit` `mechTypes` carries the Late Fallback OID, and where in the list), and whether the initiator delimiter and list in step 1 are built only after the acceptor's `mechTypes` arrives; the MS-SPNG 4 example is a `NegTokenInit2` with SPNEGOEX and NLMP and has no Late Fallback token, so no byte-exact vector exists to check any reading. The rule cannot be stated exactly, so by the task's own condition it is left open.
+- **Can the CredSSP client trigger it?** No. The client offers a one-element list (NTLM) and never offers the Late Fallback OID, so no acceptor has grounds to send `[4]`, and the `mechListMIC` input stays the plain DER `MechTypeList` (RFC 4178 5), as implemented. If a server sends `mechTypes [4]` regardless, `NegTokenResp::decode` fails closed (unknown field after `mechListMIC`) and the exchange fails; it is not ignored, because ignoring it would leave the client computing and verifying a MIC over a list the server did not use. Test: `c7_negtokenresp_with_late_fallback_mech_types_is_refused` (the same token without the field decodes, so the failure is the field).
+- Open: the initiator-side signalling; the extended list against a vector; interaction with the `request-mic` first reply (see Not built).
+
 ## Not built
 
 - Server side of SPNEGO and `NegTokenInit2` generation; Negotiate Late Fallback (extended mechList, `negTokenResp` `[4]`); Kerberos and SPNEGOEX (NEGOEXTS is carried as opaque `mechToken` in the vector only); `reqFlags` semantics; a client that falls back when the server picks another mechanism; the case where the server's first reply is `request-mic` and carries a MIC to verify (`request-mic` is accepted but a MIC in the first reply is not checked).

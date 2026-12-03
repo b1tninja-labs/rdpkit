@@ -22,6 +22,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::Error;
+use crate::credssp::Wiped;
 use crate::credssp::crypto::{Rc4, md5};
 use crate::info::{HeaderForm, Mac, SEC_ENCRYPT, SEC_SECURE_CHECKSUM, SecurityHeader};
 
@@ -32,8 +33,17 @@ fn wipe(buf: &mut [u8]) {
     core::hint::black_box(&*buf);
 }
 
-fn cat(parts: &[&[u8]]) -> Vec<u8> {
-    let mut v = Vec::with_capacity(parts.iter().map(|p| p.len()).sum());
+fn wipe_words(buf: &mut [u32]) {
+    for w in buf.iter_mut() {
+        *w = 0;
+    }
+    core::hint::black_box(&*buf);
+}
+
+/// Concatenation in a buffer that is overwritten when dropped: the parts are keys, key material
+/// or plaintext.
+fn cat(parts: &[&[u8]]) -> Wiped {
+    let mut v = Wiped::with_capacity(parts.iter().map(|p| p.len()).sum());
     for p in parts {
         v.extend_from_slice(p);
     }
@@ -49,7 +59,7 @@ fn cat(parts: &[&[u8]]) -> Vec<u8> {
 #[allow(clippy::many_single_char_names, clippy::unreadable_literal)]
 pub fn sha1(data: &[u8]) -> [u8; 20] {
     let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
-    let mut m = Vec::with_capacity(data.len() + 72);
+    let mut m = Wiped::with_capacity(data.len() + 72);
     m.extend_from_slice(data);
     m.push(0x80);
     while m.len() % 64 != 56 {
@@ -89,6 +99,7 @@ pub fn sha1(data: &[u8]) -> [u8; 20] {
         h[2] = h[2].wrapping_add(c);
         h[3] = h[3].wrapping_add(d);
         h[4] = h[4].wrapping_add(e);
+        wipe_words(&mut w);
     }
     let mut out = [0u8; 20];
     for (i, v) in h.iter().enumerate() {
@@ -106,11 +117,11 @@ pub fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
     } else {
         k[..key.len()].copy_from_slice(key);
     }
-    let mut inner = Vec::with_capacity(64 + data.len());
+    let mut inner = Wiped::with_capacity(64 + data.len());
     inner.extend(k.iter().map(|b| b ^ 0x36));
     inner.extend_from_slice(data);
     let inner_hash = sha1(&inner);
-    let mut outer = Vec::with_capacity(84);
+    let mut outer = Wiped::with_capacity(84);
     outer.extend(k.iter().map(|b| b ^ 0x5c));
     outer.extend_from_slice(&inner_hash);
     wipe(&mut k);
@@ -238,17 +249,26 @@ impl Montgomery {
         let s = self.n.len();
         let mut one = vec![0u32; s];
         one[0] = 1;
-        let bm = self.mul(base, &self.r2);
+        let mut bm = self.mul(base, &self.r2);
         let mut acc = self.mul(&one, &self.r2);
+        // Every intermediate holds a function of the secret operand (the client random under a
+        // public key, the plaintext under a private one): overwrite each one that is replaced.
         for byte in exp.iter().rev() {
             for bit in (0..8).rev() {
-                acc = self.mul(&acc, &acc);
+                let mut sq = self.mul(&acc, &acc);
+                wipe_words(&mut acc);
+                acc = sq;
                 if (byte >> bit) & 1 == 1 {
-                    acc = self.mul(&acc, &bm);
+                    sq = self.mul(&acc, &bm);
+                    wipe_words(&mut acc);
+                    acc = sq;
                 }
             }
         }
-        self.mul(&acc, &one)
+        let out = self.mul(&acc, &one);
+        wipe_words(&mut acc);
+        wipe_words(&mut bm);
+        out
     }
 }
 
@@ -265,12 +285,16 @@ fn mod_pow(modulus: &[u8], exp: &[u8], input: &[u8]) -> Result<Vec<u8>, Error> {
     }
     let s = modulus.len() / 4;
     let n = limbs_from_le(modulus, s);
-    let base = limbs_from_le(input, s);
+    let mut base = limbs_from_le(input, s);
     if limbs_ge(&base, &n) {
+        wipe_words(&mut base);
         return Err(Error::Invalid("RSA operand not below the modulus"));
     }
-    let r = Montgomery::new(n).pow(&base, exp);
-    Ok(limbs_to_le(&r, modulus.len()))
+    let mut r = Montgomery::new(n).pow(&base, exp);
+    let out = limbs_to_le(&r, modulus.len());
+    wipe_words(&mut base);
+    wipe_words(&mut r);
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -676,8 +700,8 @@ impl EncryptionMethod {
     fn reduce(self, key128: &[u8]) -> Vec<u8> {
         match self {
             Self::Bit128 => key128[..16].to_vec(),
-            Self::Bit56 => cat(&[&[0xD1], &key128[1..8]]),
-            _ => cat(&[&[0xD1, 0x26, 0x9E], &key128[3..8]]),
+            Self::Bit56 => cat(&[&[0xD1], &key128[1..8]]).into_vec(),
+            _ => cat(&[&[0xD1, 0x26, 0x9E], &key128[3..8]]).into_vec(),
         }
     }
 }
@@ -726,7 +750,10 @@ impl SessionKeys {
 
 /// `SaltedHash(S, I) = MD5(S + SHA(I + S + ClientRandom + ServerRandom))`.
 fn salted_hash(s: &[u8], i: &[u8], cr: &[u8; 32], sr: &[u8; 32]) -> [u8; 16] {
-    md5(&cat(&[s, &sha1(&cat(&[i, s, cr, sr]))]))
+    let mut inner = sha1(&cat(&[i, s, cr, sr]));
+    let out = md5(&cat(&[s, &inner]));
+    wipe(&mut inner);
+    out
 }
 
 /// Derives the initial session keys (5.3.5.1).
@@ -744,14 +771,18 @@ pub fn derive_session_keys(
         ));
     }
     let (cr, sr) = (client_random, server_random);
-    let mut pre = cat(&[&cr[..24], &sr[..24]]);
-    let mut master = Vec::with_capacity(48);
+    let pre = cat(&[&cr[..24], &sr[..24]]);
+    let mut master = Wiped::with_capacity(48);
     for i in [&[0x41u8][..], &[0x42; 2], &[0x43; 3]] {
-        master.extend_from_slice(&salted_hash(&pre, i, cr, sr));
+        let mut h = salted_hash(&pre, i, cr, sr);
+        master.extend_from_slice(&h);
+        wipe(&mut h);
     }
-    let mut blob = Vec::with_capacity(48);
+    let mut blob = Wiped::with_capacity(48);
     for i in [&[0x58u8][..], &[0x59; 2], &[0x5A; 3]] {
-        blob.extend_from_slice(&salted_hash(&master, i, cr, sr));
+        let mut h = salted_hash(&master, i, cr, sr);
+        blob.extend_from_slice(&h);
+        wipe(&mut h);
     }
     let final_hash = |k: &[u8]| md5(&cat(&[k, cr, sr]));
     let mut second = final_hash(&blob[16..32]);
@@ -761,9 +792,6 @@ pub fn derive_session_keys(
         client_to_server: method.reduce(&third),
         server_to_client: method.reduce(&second),
     };
-    wipe(&mut pre);
-    wipe(&mut master);
-    wipe(&mut blob);
     wipe(&mut second);
     wipe(&mut third);
     Ok(keys)
@@ -786,7 +814,7 @@ pub fn mac_signature(
 ) -> Result<[u8; 8], Error> {
     let len = u32::try_from(data.len()).map_err(|_| Error::TooLong("data to sign"))?;
     let count = encryption_count.map(u32::to_le_bytes);
-    let sha = sha1(&cat(&[
+    let mut sha = sha1(&cat(&[
         mac_key,
         &[0x36; 40],
         &len.to_le_bytes(),
@@ -794,6 +822,7 @@ pub fn mac_signature(
         count.as_ref().map_or(&[][..], |c| &c[..]),
     ]));
     let full = md5(&cat(&[mac_key, &[0x5c; 48], &sha]));
+    wipe(&mut sha);
     let mut out = [0u8; 8];
     out.copy_from_slice(&full[..8]);
     Ok(out)
@@ -933,14 +962,18 @@ impl Stream {
         let n = method.rc4_key_len();
         let init = &self.initial[..n];
         let cur = &self.current[..n];
-        let sha = sha1(&cat(&[init, &[0x36; 40], cur]));
-        let temp = md5(&cat(&[init, &[0x5c; 48], &sha]));
+        let mut sha = sha1(&cat(&[init, &[0x36; 40], cur]));
+        let mut temp = md5(&cat(&[init, &[0x5c; 48], &sha]));
         let new = if method == EncryptionMethod::Bit128 {
             Rc4::new(&temp).apply(&temp)
         } else {
-            let pre = Rc4::new(&temp[..8]).apply(&temp[..8]);
-            method.reduce(&pre)
+            let mut pre = Rc4::new(&temp[..8]).apply(&temp[..8]);
+            let reduced = method.reduce(&pre);
+            wipe(&mut pre);
+            reduced
         };
+        wipe(&mut sha);
+        wipe(&mut temp);
         self.rc4 = Rc4::new(&new);
         wipe(&mut self.current);
         self.current = new;
@@ -965,6 +998,56 @@ pub struct SecurityContext {
     send: Stream,
     recv: Stream,
     salted: bool,
+    /// Received packets must carry `SEC_SECURE_CHECKSUM` exactly when `salted` is set.
+    strict_mac_form: bool,
+}
+
+/// Whether a received PDU must have been encrypted (`SEC_ENCRYPT`) for
+/// [`SecurityContext::unprotect_expecting`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncryptionPolicy {
+    /// The PDU must carry `SEC_ENCRYPT`; a packet without it is refused with
+    /// [`Error::Invalid`] before anything is read from it.
+    Required,
+    /// The PDU may arrive without `SEC_ENCRYPT` (it then has a Basic header and is returned as is,
+    /// as [`SecurityContext::unprotect`] does).
+    Optional,
+}
+
+/// The kinds of PDU whose encryption MS-RDPBCGR settles, and what it says about each. Whether a
+/// kind that is not listed (message-channel PDUs for heartbeat, auto-detect and multitransport)
+/// must be encrypted is not stated in the pages read, so the caller chooses an
+/// [`EncryptionPolicy`] for it directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PduKind {
+    /// Client Info PDU (`SEC_INFO_PKT`): "MUST also be encrypted" under Standard RDP Security
+    /// (2.2.8.1.1.2.1).
+    ClientInfo,
+    /// Standard Security Server Redirection PDU (`SEC_REDIRECTION_PKT`): "the PDU is encrypted"
+    /// (2.2.8.1.1.2.1).
+    Redirection,
+    /// Client-to-server data: with encryption in force "all client-to-server traffic (except for
+    /// licensing PDUs which have optional encryption) will be encrypted" (5.3.6).
+    ClientData,
+    /// Server-to-client data. Encrypted only at Encryption Level Client Compatible (2) and above;
+    /// at Low (1) only client-to-server traffic is (5.3.6), and the level is not known to this
+    /// context, so the kind maps to [`EncryptionPolicy::Optional`]: pass
+    /// [`EncryptionPolicy::Required`] to [`SecurityContext::unprotect_expecting`] when the level is
+    /// 2 or more.
+    ServerData,
+    /// A licensing PDU (`SEC_LICENSE_PKT`): encryption is optional (5.3.6, 2.2.1.12).
+    Licensing,
+}
+
+impl PduKind {
+    /// The policy MS-RDPBCGR gives for this kind.
+    #[must_use]
+    pub const fn encryption(self) -> EncryptionPolicy {
+        match self {
+            Self::ClientInfo | Self::Redirection | Self::ClientData => EncryptionPolicy::Required,
+            Self::ServerData | Self::Licensing => EncryptionPolicy::Optional,
+        }
+    }
 }
 
 impl fmt::Debug for SecurityContext {
@@ -1018,6 +1101,7 @@ impl SecurityContext {
             send: Stream::new(&send),
             recv: Stream::new(&recv),
             salted: false,
+            strict_mac_form: false,
         };
         wipe(&mut send);
         wipe(&mut recv);
@@ -1026,9 +1110,20 @@ impl SecurityContext {
 
     /// Sets whether [`SecurityContext::protect`] uses the salted MAC and sets
     /// `SEC_SECURE_CHECKSUM` (the General Capability Set decides; 5.3.6.1.1). Received packets
-    /// follow their own flag.
+    /// follow their own flag unless [`SecurityContext::set_strict_mac_form`] is on.
     pub fn set_salted_mac(&mut self, salted: bool) {
         self.salted = salted;
+    }
+
+    /// Make the receiving side follow [`SecurityContext::set_salted_mac`] too: with this on, a
+    /// received packet whose `SEC_SECURE_CHECKSUM` bit differs from the configured salted-MAC
+    /// choice is refused with [`Error::Invalid`] before the RC4 stream or the packet counters
+    /// move, so the capability exchange (5.3.6.1.1: "dictated by capability flags in the General
+    /// Capability Set") cannot be bypassed by the per-packet flag. Off by default, since the
+    /// specification also calls the flag the indication of a salted MAC; whether every peer sets
+    /// the flag on every packet once the capability is agreed is unverified.
+    pub fn set_strict_mac_form(&mut self, strict: bool) {
+        self.strict_mac_form = strict;
     }
 
     /// The encryption method.
@@ -1064,16 +1159,46 @@ impl SecurityContext {
     }
 
     /// Reads the security header of `data` and, when `SEC_ENCRYPT` is set, decrypts the rest and
-    /// checks the MAC. A packet without `SEC_ENCRYPT` has a Basic header and is returned as is.
+    /// checks the MAC.
+    ///
+    /// **A packet without `SEC_ENCRYPT` is not authenticated.** It has a Basic header and its
+    /// payload is returned as is, with no MAC check and no error, because some PDUs are legitimately
+    /// sent in the clear (licensing PDUs, and all server-to-client traffic at Encryption Level
+    /// Low, MS-RDPBCGR 5.3.6). An attacker who can alter the stream can therefore strip `SEC_ENCRYPT`
+    /// from a PDU that should have been protected and substitute the payload. A caller must check
+    /// the returned header's flags, or use [`SecurityContext::unprotect_expecting`] to refuse a
+    /// clear packet for a PDU that has to be encrypted (see [`PduKind`]).
     ///
     /// # Errors
-    /// [`Error::Truncated`]; [`Error::Invalid`] when the MAC does not match.
+    /// [`Error::Truncated`]; [`Error::Invalid`] when the MAC does not match, or, with
+    /// [`SecurityContext::set_strict_mac_form`], when `SEC_SECURE_CHECKSUM` disagrees with the
+    /// configured salted-MAC choice.
     pub fn unprotect(&mut self, data: &[u8]) -> Result<(SecurityHeader, Vec<u8>), Error> {
+        self.unprotect_expecting(data, EncryptionPolicy::Optional)
+    }
+
+    /// [`SecurityContext::unprotect`] with the caller's expectation for this PDU: under
+    /// [`EncryptionPolicy::Required`] a packet without `SEC_ENCRYPT` is refused with
+    /// [`Error::Invalid`] (and nothing in the context changes), so stripping the flag cannot turn
+    /// a protected PDU into an unauthenticated one. [`PduKind::encryption`] gives the policy the
+    /// specification states for a kind of PDU.
+    ///
+    /// # Errors
+    /// As [`SecurityContext::unprotect`], and [`Error::Invalid`] for a clear packet when the
+    /// policy is [`EncryptionPolicy::Required`].
+    pub fn unprotect_expecting(
+        &mut self,
+        data: &[u8],
+        policy: EncryptionPolicy,
+    ) -> Result<(SecurityHeader, Vec<u8>), Error> {
         let flags = data
             .get(..2)
             .map(|b| u16::from_le_bytes([b[0], b[1]]))
             .ok_or(Error::Truncated)?;
         if flags & SEC_ENCRYPT == 0 {
+            if policy == EncryptionPolicy::Required {
+                return Err(Error::Invalid("PDU must be encrypted"));
+            }
             let (h, rest) = SecurityHeader::decode(data, HeaderForm::Basic)?;
             return Ok((h, rest.to_vec()));
         }
@@ -1081,7 +1206,10 @@ impl SecurityContext {
         let Mac::NonFips(sig) = header.mac else {
             return Err(Error::Invalid("security header form"));
         };
-        let plain = self.recv.rc4.apply(rest);
+        if self.strict_mac_form && (header.flags & SEC_SECURE_CHECKSUM != 0) != self.salted {
+            return Err(Error::Invalid("MAC form differs from the negotiated one"));
+        }
+        let mut plain = self.recv.rc4.apply(rest);
         let count = (header.flags & SEC_SECURE_CHECKSUM != 0).then_some(self.recv.total);
         let expect = mac_signature(&self.mac_key, &plain, count)?;
         self.recv.advance(self.method);
@@ -1090,6 +1218,7 @@ impl SecurityContext {
             .zip(sig.iter())
             .fold(0u8, |a, (x, y)| a | (x ^ y));
         if diff != 0 {
+            wipe(&mut plain);
             return Err(Error::Invalid("MAC signature"));
         }
         Ok((header, plain))

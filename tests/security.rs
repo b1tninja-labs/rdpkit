@@ -737,6 +737,91 @@ fn key_material_is_redacted_in_debug_output() {
     assert!(shown[4].contains("redacted"));
 }
 
+/// C6. A protected packet whose `SEC_ENCRYPT` bit an attacker cleared. `unprotect` returns it as a
+/// clear packet (its documented contract: no MAC, no error); `unprotect_expecting` with a PDU that
+/// must be encrypted refuses it, and the context does not move, so the genuine packet still works.
+#[test]
+fn c6_stripped_sec_encrypt_is_refused_when_encryption_is_required() {
+    use rdpkit::security::{EncryptionPolicy, PduKind};
+    let (mut client, mut server) = pair();
+    let genuine = client.protect(SEC_INFO_PKT, b"client info").unwrap();
+    let mut stripped = genuine.clone();
+    stripped[0] &= !SEC_ENCRYPT.to_le_bytes()[0];
+
+    // The documented contract: accepted as a clear packet, payload is whatever follows the header.
+    let (h, payload) = server.unprotect(&stripped).unwrap();
+    assert_eq!(h.flags & SEC_ENCRYPT, 0);
+    assert_ne!(payload, b"client info");
+
+    for kind in [
+        PduKind::ClientInfo,
+        PduKind::Redirection,
+        PduKind::ClientData,
+    ] {
+        assert_eq!(kind.encryption(), EncryptionPolicy::Required);
+        assert_eq!(
+            server
+                .unprotect_expecting(&stripped, kind.encryption())
+                .unwrap_err(),
+            Error::Invalid("PDU must be encrypted")
+        );
+    }
+    for kind in [PduKind::Licensing, PduKind::ServerData] {
+        assert_eq!(kind.encryption(), EncryptionPolicy::Optional);
+        server
+            .unprotect_expecting(&stripped, kind.encryption())
+            .unwrap();
+    }
+    // Refusals did not advance the RC4 stream: the real packet still decrypts.
+    let (_, plain) = server
+        .unprotect_expecting(&genuine, EncryptionPolicy::Required)
+        .unwrap();
+    assert_eq!(plain, b"client info");
+    // A short buffer is still Truncated, before any policy applies.
+    assert_eq!(
+        server
+            .unprotect_expecting(&[0x08], EncryptionPolicy::Required)
+            .unwrap_err(),
+        Error::Truncated
+    );
+}
+
+/// C6. `set_strict_mac_form`: the receiver follows its own salted-MAC choice, and a mismatching
+/// packet is refused before the stream moves.
+#[test]
+fn c6_strict_mac_form_follows_set_salted_mac() {
+    // Default: the packet's flag decides (unchanged).
+    let (mut client, mut server) = pair();
+    server.set_salted_mac(true);
+    let p = client.protect(0, b"plain").unwrap();
+    assert_eq!(server.unprotect(&p).unwrap().1, b"plain");
+
+    // Strict, receiver configured salted, packet plain: refused.
+    let (mut client, mut server) = pair();
+    server.set_salted_mac(true);
+    server.set_strict_mac_form(true);
+    let plain = client.protect(0, b"plain").unwrap();
+    assert_eq!(
+        server.unprotect(&plain).unwrap_err(),
+        Error::Invalid("MAC form differs from the negotiated one")
+    );
+    // The refusal changed nothing: with the form check off the same packet verifies.
+    server.set_strict_mac_form(false);
+    assert_eq!(server.unprotect(&plain).unwrap().1, b"plain");
+
+    // Strict, receiver configured plain, packet salted: refused; matching packets pass.
+    let (mut client, mut server) = pair();
+    server.set_strict_mac_form(true);
+    client.set_salted_mac(true);
+    let salted = client.protect(0, b"salted").unwrap();
+    assert!(server.unprotect(&salted).is_err());
+    client.set_salted_mac(false);
+    let (mut client, mut server) = pair();
+    server.set_strict_mac_form(true);
+    let ok = client.protect(0, b"ok").unwrap();
+    assert_eq!(server.unprotect(&ok).unwrap().1, b"ok");
+}
+
 #[test]
 #[ignore = "not implemented: Triple DES and the FIPS packet path (no DES source read; padding rule not stated); X.509 chains"]
 fn fips_triple_des_packet_path() {}

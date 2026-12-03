@@ -1384,6 +1384,336 @@ fn credssp_spnego_wrapped_ntlm_exchange() {
     NegotiateMessage::decode(&t.nego_tokens.unwrap()[0]).unwrap();
 }
 
+// ---- review 2026-12-02, findings C1 to C4 --------------------------------------------------------
+
+/// The MS-NLMP 4.2.4.3 challenge with `change` applied to it, re-encoded.
+fn challenge_with(change: impl FnOnce(&mut ChallengeMessage)) -> Vec<u8> {
+    let mut ch = ChallengeMessage::decode(&spec_challenge()).unwrap();
+    change(&mut ch);
+    ch.encode().unwrap()
+}
+
+fn auth_inputs_default_flags() -> AuthInputs {
+    let mut i = spec_inputs();
+    i.flags = None;
+    i
+}
+
+fn names(include_computer: bool, include_domain: bool, timestamp: bool) -> Vec<u8> {
+    let mut pairs = Vec::new();
+    if include_domain {
+        pairs.push(AvPair {
+            id: av::NB_DOMAIN_NAME,
+            value: b"D\0".to_vec(),
+        });
+    }
+    if include_computer {
+        pairs.push(AvPair {
+            id: av::NB_COMPUTER_NAME,
+            value: b"S\0".to_vec(),
+        });
+    }
+    if timestamp {
+        pairs.push(AvPair {
+            id: av::TIMESTAMP,
+            value: 0x01d9_0000_0000_0000u64.to_le_bytes().to_vec(),
+        });
+    }
+    encode_av_pairs(&pairs).unwrap()
+}
+
+/// The `AV_PAIR` list the client echoed inside an AUTHENTICATE's NTLMv2 response: 16 octets of
+/// `NTProofStr`, then the 28-octet `NTLMv2_CLIENT_CHALLENGE` header, then the list.
+fn echoed_pairs(auth: &AuthenticateMessage) -> Vec<AvPair> {
+    parse_av_pairs(&auth.nt_response[16 + 28..]).unwrap()
+}
+
+/// C1. The challenge of the review: sealing, signing, 128-bit, key exchange or extended session
+/// security cleared by the server. Before the fix every one of them was accepted without a word.
+#[test]
+fn c1_cleared_strength_flags_fail_when_the_policy_asks_for_it() {
+    use rdpkit::credssp::{NtlmPolicy, STRENGTH_FLAGS};
+    for f in [
+        flag::NEGOTIATE_SEAL,
+        flag::NEGOTIATE_SIGN,
+        flag::NEGOTIATE_128,
+        flag::NEGOTIATE_KEY_EXCH,
+        flag::NEGOTIATE_EXTENDED_SESSIONSECURITY,
+    ] {
+        assert_ne!(STRENGTH_FLAGS & f, 0);
+        let challenge = challenge_with(|c| c.flags &= !f);
+        // Default policy: the specification leaves "strong enough" to the client, so this still
+        // answers (the existing behaviour).
+        let mut lax = NtlmClient::new(spec_credentials(), "W", None);
+        lax.negotiate().unwrap();
+        assert!(
+            lax.authenticate(&challenge, &auth_inputs_default_flags())
+                .is_ok(),
+            "default policy, flag {f:#x}"
+        );
+        let only_strength = NtlmPolicy {
+            require_requested_strength: true,
+            ..NtlmPolicy::default()
+        };
+        let mut c = NtlmClient::new(spec_credentials(), "W", None).with_policy(only_strength);
+        c.negotiate().unwrap();
+        assert_eq!(
+            c.authenticate(&challenge, &auth_inputs_default_flags())
+                .unwrap_err(),
+            Error::Invalid("server cleared a requested NTLM security flag"),
+            "flag {f:#x}"
+        );
+        // `strict` also requires 128-bit keys, which is the check that fires for that flag.
+        let mut c =
+            NtlmClient::new(spec_credentials(), "W", None).with_policy(NtlmPolicy::strict());
+        c.negotiate().unwrap();
+        assert!(
+            c.authenticate(&challenge, &auth_inputs_default_flags())
+                .is_err(),
+            "strict, flag {f:#x}"
+        );
+    }
+    // The unmodified challenge passes the strict policy.
+    let mut c = NtlmClient::new(spec_credentials(), "W", None).with_policy(NtlmPolicy::strict());
+    c.negotiate().unwrap();
+    c.authenticate(&spec_challenge(), &auth_inputs_default_flags())
+        .unwrap();
+}
+
+/// C1, `ClientRequire128bitEncryption`: SEC_E_UNSUPPORTED_FUNCTION when 128-bit is not negotiated.
+#[test]
+fn c1_require_128bit_encryption() {
+    use rdpkit::credssp::NtlmPolicy;
+    let challenge = challenge_with(|c| c.flags &= !flag::NEGOTIATE_128);
+    let policy = NtlmPolicy {
+        require_128bit: true,
+        ..NtlmPolicy::default()
+    };
+    let mut c = NtlmClient::new(spec_credentials(), "W", None).with_policy(policy.clone());
+    assert!(matches!(
+        c.authenticate(&challenge, &auth_inputs_default_flags()),
+        Err(Error::Unsupported(_))
+    ));
+    // Present in the challenge but cleared by the caller's own flag override: not negotiated.
+    let mut inputs = auth_inputs_default_flags();
+    inputs.flags = Some(0xe288_8235 & !flag::NEGOTIATE_128);
+    let mut c = NtlmClient::new(spec_credentials(), "W", None).with_policy(policy.clone());
+    assert!(c.authenticate(&spec_challenge(), &inputs).is_err());
+    let mut c = NtlmClient::new(spec_credentials(), "W", None).with_policy(policy);
+    c.authenticate(&spec_challenge(), &auth_inputs_default_flags())
+        .unwrap();
+}
+
+/// C2. MS-NLMP 3.1.5.1.2: NTLM v2 with integrity or confidentiality and a CHALLENGE without both
+/// `MsvAvNbComputerName` and `MsvAvNbDomainName` is `STATUS_LOGON_FAILURE`.
+#[test]
+fn c2_netbios_names_are_required_with_signing_or_sealing() {
+    use rdpkit::credssp::NtlmPolicy;
+    for (computer, domain) in [(false, true), (true, false), (false, false)] {
+        let challenge = challenge_with(|c| c.target_info = names(computer, domain, false));
+        let mut client = NtlmClient::new(spec_credentials(), "W", None);
+        assert_eq!(
+            client
+                .authenticate(&challenge, &auth_inputs_default_flags())
+                .unwrap_err(),
+            Error::Invalid("NTLM target info lacks MsvAvNbComputerName or MsvAvNbDomainName"),
+            "computer {computer} domain {domain}"
+        );
+        // The switch for a peer known to omit them.
+        let relaxed = NtlmPolicy {
+            require_nb_names: false,
+            ..NtlmPolicy::default()
+        };
+        let mut client = NtlmClient::new(spec_credentials(), "W", None).with_policy(relaxed);
+        client
+            .authenticate(&challenge, &auth_inputs_default_flags())
+            .unwrap();
+        // Neither integrity nor confidentiality: the rule does not apply.
+        let no_session = challenge_with(|c| {
+            c.target_info = names(computer, domain, false);
+            c.flags &= !(flag::NEGOTIATE_SIGN | flag::NEGOTIATE_SEAL);
+        });
+        let mut client = NtlmClient::new(spec_credentials(), "W", None);
+        client
+            .authenticate(&no_session, &auth_inputs_default_flags())
+            .unwrap();
+    }
+    // Both present: accepted.
+    let ok = challenge_with(|c| c.target_info = names(true, true, false));
+    NtlmClient::new(spec_credentials(), "W", None)
+        .authenticate(&ok, &auth_inputs_default_flags())
+        .unwrap();
+}
+
+/// C3. With `MsvAvTimestamp` in the challenge the client SHOULD provide a MIC: it now does by
+/// default, without `AuthInputs::with_mic`. The MS-NLMP 4.2.4.3 example has no timestamp and no
+/// MIC and still reproduces; `MicPolicy::Explicit` restores the old behaviour for a timestamped
+/// challenge.
+#[test]
+fn c3_mic_defaults_on_when_the_challenge_has_a_timestamp() {
+    use rdpkit::credssp::{AV_FLAG_MIC_PROVIDED, MicPolicy, NtlmPolicy};
+    let challenge = challenge_with(|c| c.target_info = names(true, true, true));
+    let mut inputs = auth_inputs_default_flags();
+    assert!(!inputs.with_mic);
+
+    let mut client = NtlmClient::new(spec_credentials(), "W", None);
+    let negotiate = client.negotiate().unwrap();
+    let out = client.authenticate(&challenge, &inputs).unwrap();
+    let auth = AuthenticateMessage::decode(&out.message).unwrap();
+    let mic = auth.mic.expect("MIC by default with a timestamp");
+    let mut zeroed = out.message.clone();
+    zeroed[72..88].fill(0);
+    assert_eq!(
+        mic,
+        compute_mic(&out.exported_session_key, &negotiate, &challenge, &zeroed)
+    );
+    let flags = echoed_pairs(&auth)
+        .into_iter()
+        .find(|p| p.id == av::FLAGS)
+        .expect("MsvAvFlags")
+        .value;
+    assert_ne!(
+        u32::from_le_bytes(flags.try_into().unwrap()) & AV_FLAG_MIC_PROVIDED,
+        0
+    );
+    // Needs the NEGOTIATE for the MIC, like the explicit option.
+    assert_eq!(
+        NtlmClient::new(spec_credentials(), "W", None)
+            .authenticate(&challenge, &inputs)
+            .unwrap_err(),
+        Error::Invalid("MIC requested before negotiate")
+    );
+    // Explicit: no MIC unless the caller asks, as before.
+    let explicit = NtlmPolicy {
+        mic: MicPolicy::Explicit,
+        ..NtlmPolicy::default()
+    };
+    let mut client = NtlmClient::new(spec_credentials(), "W", None).with_policy(explicit);
+    let out = client.authenticate(&challenge, &inputs).unwrap();
+    assert!(
+        AuthenticateMessage::decode(&out.message)
+            .unwrap()
+            .mic
+            .is_none()
+    );
+    inputs.with_mic = true;
+    client.negotiate().unwrap();
+    let out = client.authenticate(&challenge, &inputs).unwrap();
+    assert!(
+        AuthenticateMessage::decode(&out.message)
+            .unwrap()
+            .mic
+            .is_some()
+    );
+    // No timestamp: no MIC by default (the 4.2.4.3 case).
+    let mut plain = NtlmClient::new(spec_credentials(), "W", None);
+    let out = plain
+        .authenticate(&spec_challenge(), &auth_inputs_default_flags())
+        .unwrap();
+    assert!(
+        AuthenticateMessage::decode(&out.message)
+            .unwrap()
+            .mic
+            .is_none()
+    );
+}
+
+/// C3. `MsvAvChannelBindings` and `MsvAvTargetName` (MS-NLMP 3.1.5.1.2, 3.1.1.2).
+#[test]
+fn c3_channel_binding_and_target_name_pairs() {
+    use rdpkit::credssp::{AV_FLAG_UNVERIFIED_TARGET_NAME, NtlmPolicy};
+    let challenge = challenge_with(|c| c.target_info = names(true, true, false));
+    let inputs = auth_inputs_default_flags();
+    let pairs_for = |policy: NtlmPolicy| {
+        let mut c = NtlmClient::new(spec_credentials(), "W", None).with_policy(policy);
+        let out = c.authenticate(&challenge, &inputs).unwrap();
+        echoed_pairs(&AuthenticateMessage::decode(&out.message).unwrap())
+    };
+    let find =
+        |pairs: &[AvPair], id: u16| pairs.iter().find(|p| p.id == id).map(|p| p.value.clone());
+    let server_pairs = parse_av_pairs(&names(true, true, false)).unwrap();
+
+    // Default: the server's list is echoed unchanged (every MS-NLMP 4.2.4 vector depends on it).
+    assert_eq!(pairs_for(NtlmPolicy::default()), server_pairs);
+
+    // A channel-binding token and an SPN supplied by the caller.
+    let pairs = pairs_for(NtlmPolicy {
+        channel_bindings: Some(b"tls-server-end-point:test".to_vec()),
+        target_name: Some("TERMSRV/host".into()),
+        unverified_target_name: true,
+        ..NtlmPolicy::default()
+    });
+    assert_eq!(
+        find(&pairs, av::CHANNEL_BINDINGS).unwrap(),
+        crypto::md5(b"tls-server-end-point:test").to_vec()
+    );
+    let spn: Vec<u8> = "TERMSRV/host"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    assert_eq!(find(&pairs, av::TARGET_NAME).unwrap(), spn);
+    let flags = u32::from_le_bytes(find(&pairs, av::FLAGS).unwrap().try_into().unwrap());
+    assert_eq!(flags, AV_FLAG_UNVERIFIED_TARGET_NAME);
+
+    // The SHOULD with nothing to say: Z(16) and an empty name.
+    let pairs = pairs_for(NtlmPolicy {
+        send_binding_pairs: true,
+        ..NtlmPolicy::default()
+    });
+    assert_eq!(find(&pairs, av::CHANNEL_BINDINGS).unwrap(), vec![0; 16]);
+    assert_eq!(find(&pairs, av::TARGET_NAME).unwrap(), Vec::<u8>::new());
+    assert!(find(&pairs, av::FLAGS).is_none());
+}
+
+/// `CredSsp` takes the policy: a strict one refuses a server that cleared key exchange.
+#[test]
+fn c1_credssp_takes_the_policy() {
+    use rdpkit::credssp::NtlmPolicy;
+    let key = fake_public_key();
+    let mut cs = CredSsp::new(cs_config(6, &key))
+        .unwrap()
+        .with_ntlm_policy(NtlmPolicy::strict());
+    cs.start().unwrap();
+    let mut t = TsRequest::new(6);
+    t.nego_tokens = Some(vec![challenge_with(|c| {
+        c.flags &= !flag::NEGOTIATE_KEY_EXCH;
+    })]);
+    assert!(cs.receive(&t.encode().unwrap()).is_err());
+    assert!(!cs.is_complete());
+}
+
+/// C4. `UpperCase(User)` is applied per UTF-16 code unit with the simple one-to-one mapping:
+/// `str::to_uppercase` turned `ß` into `SS` (and so changed the key), the code-unit mapping leaves
+/// it. The specification does not say which mapping is meant (open question,
+/// `docs/notes/credssp.md`); ASCII, the vectors' case, is the same under both.
+#[test]
+fn c4_user_name_is_upper_cased_per_utf16_code_unit() {
+    let expect = |user_upper: &str, domain: &str, password: &str| {
+        let pw: Vec<u8> = password.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let ident: Vec<u8> = format!("{user_upper}{domain}")
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        crypto::hmac_md5(&crypto::md4(&pw), &ident)
+    };
+    for (user, upper) in [
+        ("User", "USER"),
+        ("stra\u{df}e", "STRA\u{df}E"),
+        ("\u{e9}mile", "\u{c9}MILE"),
+        ("\u{3b1}\u{3b2}", "\u{391}\u{392}"),
+        // U+10428 is two code units; neither is mapped.
+        ("\u{10428}x", "\u{10428}X"),
+    ] {
+        let got = ntowf_v2(&Credentials::new("Dom", user, "Pass"));
+        assert_eq!(got.expose(), &expect(upper, "Dom", "Pass"), "{user:?}");
+    }
+    // The old mapping, for the record: it differs for the German sharp s.
+    assert_ne!(
+        ntowf_v2(&Credentials::new("Dom", "stra\u{df}e", "Pass")).expose(),
+        &expect("STRASSE", "Dom", "Pass")
+    );
+}
+
 #[test]
 #[ignore = "not implemented: Kerberos, SPNEGO server side and fallback, a CredSSP server side"]
 fn kerberos_and_credssp_server_side() {}

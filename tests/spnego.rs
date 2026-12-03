@@ -233,3 +233,38 @@ fn spnego_debug_shows_lengths_only() {
         assert!(!s.contains("90") && !s.contains("0x5a"), "{s}");
     }
 }
+
+/// C7. Negotiate Late Fallback (MS-SPNG 2.2.2, 3.1.5.1, 3.1.5.4) is announced by an acceptor's
+/// first `negTokenResp` carrying `mechTypes [4]`, "only ... when both parties support" it. This
+/// crate never offers the Late Fallback OID, so a server has no basis to use it; if one sends the
+/// field anyway the decoder fails closed (unknown field) rather than ignoring it, because the
+/// `mechListMIC` input would then be the extended list this crate does not build.
+#[test]
+fn c7_negtokenresp_with_late_fallback_mech_types_is_refused() {
+    let base = NegTokenResp {
+        neg_state: Some(NegState::AcceptIncomplete),
+        supported_mech: Some(OID_NTLM.to_vec()),
+        ..NegTokenResp::default()
+    }
+    .encode()
+    .unwrap();
+    // a1 L 30 L2 body, every length short-form.
+    assert_eq!((base[0], base[2]), (0xa1, 0x30));
+    let wrap = |body: &[u8]| {
+        let mut t = vec![0xa1, u8::try_from(body.len() + 2).unwrap(), 0x30];
+        t.push(u8::try_from(body.len()).unwrap());
+        t.extend_from_slice(body);
+        t
+    };
+    let plain = base[4..].to_vec();
+    let mut with_field = plain.clone();
+    let mut mech_types = vec![0x30, 0x0c, 0x06, 0x0a];
+    mech_types.extend_from_slice(OID_NTLM);
+    with_field.push(0xa4);
+    with_field.push(u8::try_from(mech_types.len()).unwrap());
+    with_field.extend_from_slice(&mech_types);
+    // The rebuilt token without the [4] field decodes (so the builder is sound); with it, not.
+    assert_eq!(wrap(&plain), base);
+    decode_negotiation_token(&wrap(&plain)).unwrap();
+    assert!(decode_negotiation_token(&wrap(&with_field)).is_err());
+}

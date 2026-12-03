@@ -48,6 +48,57 @@ fn wipe(buf: &mut [u8]) {
     core::hint::black_box(&*buf);
 }
 
+/// Overwrite a word array with zeros (same caveat as [`wipe`]).
+fn wipe_words(buf: &mut [u32]) {
+    for w in buf.iter_mut() {
+        *w = 0;
+    }
+    core::hint::black_box(&*buf);
+}
+
+/// A byte buffer that is overwritten when dropped: the home of clear-text secrets in
+/// temporaries (padded hash input, DER wrapping levels, MAC inputs). Dereferences to `Vec<u8>`.
+/// Best effort, as [`wipe`]: a `Vec` that grows leaves its old allocation behind, so callers size
+/// it up front.
+#[derive(Default)]
+pub(crate) struct Wiped(Vec<u8>);
+
+impl Wiped {
+    pub(crate) fn with_capacity(n: usize) -> Self {
+        Self(Vec::with_capacity(n))
+    }
+
+    /// The octets, no longer wiped by this wrapper: the caller now owns the secret.
+    pub(crate) fn into_vec(mut self) -> Vec<u8> {
+        core::mem::take(&mut self.0)
+    }
+}
+
+impl From<Vec<u8>> for Wiped {
+    fn from(v: Vec<u8>) -> Self {
+        Self(v)
+    }
+}
+
+impl core::ops::Deref for Wiped {
+    type Target = Vec<u8>;
+    fn deref(&self) -> &Vec<u8> {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for Wiped {
+    fn deref_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.0
+    }
+}
+
+impl Drop for Wiped {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
 /// What a caller supplies per connection (`ROADMAP.md` D3): domain, user and password. The
 /// password never appears in `Debug` or `Display` output and is overwritten on drop (best effort).
 #[derive(Clone)]
@@ -155,11 +206,13 @@ impl fmt::Debug for Len {
 
 /// MD4, MD5, HMAC-MD5, RC4, CRC-32 and SHA-256, as NTLM and `CredSSP` use them.
 pub mod crypto {
+    use super::{Wiped, wipe, wipe_words};
     use alloc::vec::Vec;
 
     /// Merkle-Damgard padding shared by MD4 and MD5 (both little-endian, 64-octet blocks).
-    fn pad(data: &[u8]) -> Vec<u8> {
-        let mut m = data.to_vec();
+    fn pad(data: &[u8]) -> Wiped {
+        let mut m = Wiped::with_capacity(data.len() + 72);
+        m.extend_from_slice(data);
         m.push(0x80);
         while m.len() % 64 != 56 {
             m.push(0);
@@ -193,7 +246,7 @@ pub mod crypto {
         const R3: [usize; 16] = [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15];
         let mut st = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
         for block in pad(data).chunks_exact(64) {
-            let x = words(block);
+            let mut x = words(block);
             let [mut a, mut b, mut c, mut d] = st;
             for i in 0..48 {
                 let (f, k, add, s) = match i / 16 {
@@ -219,6 +272,7 @@ pub mod crypto {
             for (s, v) in st.iter_mut().zip([a, b, c, d]) {
                 *s = s.wrapping_add(v);
             }
+            wipe_words(&mut x);
         }
         digest(st)
     }
@@ -302,7 +356,7 @@ pub mod crypto {
     pub fn md5(data: &[u8]) -> [u8; 16] {
         let mut st = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
         for block in pad(data).chunks_exact(64) {
-            let m = words(block);
+            let mut m = words(block);
             let [mut a, mut b, mut c, mut d] = st;
             for i in 0..64 {
                 let (f, g) = match i / 16 {
@@ -325,6 +379,7 @@ pub mod crypto {
             for (s, v) in st.iter_mut().zip([a, b, c, d]) {
                 *s = s.wrapping_add(v);
             }
+            wipe_words(&mut m);
         }
         digest(st)
     }
@@ -338,14 +393,16 @@ pub mod crypto {
         } else {
             k[..key.len()].copy_from_slice(key);
         }
-        let mut inner = Vec::with_capacity(64 + data.len());
+        let mut inner = Wiped::with_capacity(64 + data.len());
         inner.extend(k.iter().map(|b| b ^ 0x36));
         inner.extend_from_slice(data);
-        let inner = md5(&inner);
-        let mut outer = Vec::with_capacity(80);
+        let inner_hash = md5(&inner);
+        let mut outer = Wiped::with_capacity(80);
         outer.extend(k.iter().map(|b| b ^ 0x5c));
-        outer.extend_from_slice(&inner);
-        md5(&outer)
+        outer.extend_from_slice(&inner_hash);
+        let out = md5(&outer);
+        wipe(&mut k);
+        out
     }
 
     /// RC4 keystream applied to `data` (encryption and decryption are the same operation).
@@ -449,7 +506,8 @@ pub mod crypto {
             0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
             0x5be0cd19,
         ];
-        let mut m = data.to_vec();
+        let mut m = Wiped::with_capacity(data.len() + 72);
+        m.extend_from_slice(data);
         m.push(0x80);
         while m.len() % 64 != 56 {
             m.push(0);
@@ -489,6 +547,7 @@ pub mod crypto {
             for (x, y) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
                 *x = x.wrapping_add(y);
             }
+            wipe_words(&mut w);
         }
         let mut out = [0u8; 32];
         for (o, x) in out.chunks_exact_mut(4).zip(h) {
@@ -551,6 +610,12 @@ fn explicit(n: u8, inner: &[u8]) -> Result<Vec<u8>, Error> {
 
 fn octets(n: u8, data: &[u8]) -> Result<Vec<u8>, Error> {
     explicit(n, &tlv(TAG_OCTET_STRING, data)?)
+}
+
+/// [`octets`] for secret data: both wrapping levels are overwritten when dropped.
+fn octets_wiped(n: u8, data: &[u8]) -> Result<Wiped, Error> {
+    let inner = Wiped::from(tlv(TAG_OCTET_STRING, data)?);
+    Ok(Wiped::from(explicit(n, &inner)?))
 }
 
 /// Cursor over DER. Rejects indefinite and non-minimal lengths and truncated values.
@@ -869,8 +934,9 @@ impl TsCredentials {
     ///
     /// [`Error::TooLong`] when the body exceeds the DER length range.
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
-        let mut body = explicit(0, &integer(i64::from(self.cred_type))?)?;
-        body.extend_from_slice(&octets(1, &self.credentials)?);
+        let mut body = Wiped::with_capacity(self.credentials.len() + 32);
+        body.extend_from_slice(&explicit(0, &integer(i64::from(self.cred_type))?)?);
+        body.extend_from_slice(&octets_wiped(1, &self.credentials)?);
         tlv(TAG_SEQUENCE, &body)
     }
 
@@ -943,9 +1009,12 @@ impl TsPasswordCreds {
     ///
     /// [`Error::TooLong`] when a field exceeds the DER length range.
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
-        let mut body = octets(0, &self.domain_name)?;
+        let mut body = Wiped::with_capacity(
+            self.domain_name.len() + self.user_name.len() + self.password.len() + 36,
+        );
+        body.extend_from_slice(&octets(0, &self.domain_name)?);
         body.extend_from_slice(&octets(1, &self.user_name)?);
-        body.extend_from_slice(&octets(2, &self.password)?);
+        body.extend_from_slice(&octets_wiped(2, &self.password)?);
         tlv(TAG_SEQUENCE, &body)
     }
 
@@ -1229,10 +1298,16 @@ pub mod av {
     pub const FLAGS: u16 = 0x0006;
     /// `MsvAvTimestamp`.
     pub const TIMESTAMP: u16 = 0x0007;
+    /// `MsvAvTargetName`.
+    pub const TARGET_NAME: u16 = 0x0009;
+    /// `MsvAvChannelBindings`.
+    pub const CHANNEL_BINDINGS: u16 = 0x000a;
 }
 
 /// `MsvAvFlags` bit: the client supplies a MIC (MS-NLMP 2.2.2.1).
 pub const AV_FLAG_MIC_PROVIDED: u32 = 0x0000_0002;
+/// `MsvAvFlags` bit: the client's target SPN came from an untrusted source (MS-NLMP 2.2.2.1).
+pub const AV_FLAG_UNVERIFIED_TARGET_NAME: u32 = 0x0000_0004;
 
 /// One `AV_PAIR`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1552,16 +1627,44 @@ fn nt_av_flags(nt_response: &[u8]) -> Result<Option<u32>, Error> {
 // NTLM v2 computation
 // ---------------------------------------------------------------------------------------------
 
+/// Simple (one code unit to one code unit) uppercase of a UTF-16 code unit. A surrogate unit, and
+/// a unit whose uppercase is more than one character or outside the Basic Multilingual Plane
+/// (for example U+00DF), is left as it is.
+fn upper_unit(u: u16) -> u16 {
+    let Some(c) = char::from_u32(u32::from(u)) else {
+        return u;
+    };
+    let mut up = c.to_uppercase();
+    match (up.next(), up.next()) {
+        (Some(m), None) => u16::try_from(u32::from(m)).unwrap_or(u),
+        _ => u,
+    }
+}
+
+/// `UNICODE(Uppercase(User) + UserDom)` with the uppercase taken per UTF-16 code unit (see
+/// [`ntowf_v2`]).
+fn ntowf_v2_identity(user: &str, domain: &str) -> Vec<u8> {
+    user.encode_utf16()
+        .map(upper_unit)
+        .chain(domain.encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
 /// `NTOWFv2(Passwd, User, UserDom)` (MS-NLMP 3.3.2): `HMAC_MD5(MD4(UNICODE(Passwd)),
 /// UNICODE(Uppercase(User) + UserDom))`. Also `LMOWFv2`.
+///
+/// MS-NLMP 6 says only that `UpperCase(string)` "indicates the uppercase representation of
+/// string"; no page read in MS-NLMP or MS-DTYP states which mapping. This crate maps each UTF-16
+/// code unit by its simple one-to-one uppercase and leaves the rest alone, so `ß` stays `ß` (not
+/// `SS`) and a supplementary-plane letter is not mapped. That is a choice, not a reading: the
+/// question is open (`docs/notes/credssp.md`). ASCII user names, the only ones the
+/// specification's vectors use, are unaffected.
 #[must_use]
 pub fn ntowf_v2(c: &Credentials) -> SecretKey {
-    let mut pw = utf16le(c.expose_password());
+    let pw = Wiped::from(utf16le(c.expose_password()));
     let mut key = crypto::md4(&pw);
-    let mut ident = c.user().to_uppercase();
-    ident.push_str(c.domain());
-    let out = crypto::hmac_md5(&key, &utf16le(&ident));
-    wipe(&mut pw);
+    let out = crypto::hmac_md5(&key, &ntowf_v2_identity(c.user(), c.domain()));
     wipe(&mut key);
     SecretKey::new(out)
 }
@@ -1702,12 +1805,106 @@ impl fmt::Debug for AuthOutput {
     }
 }
 
+/// When [`NtlmClient::authenticate`] adds a MIC (MS-NLMP 3.1.5.1.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MicPolicy {
+    /// Add the MIC when [`AuthInputs::with_mic`] is set, and also when the challenge carries
+    /// `MsvAvTimestamp`, where the specification says the client SHOULD provide one. The default.
+    #[default]
+    Auto,
+    /// Add the MIC only when [`AuthInputs::with_mic`] is set. The MS-NLMP 4.2.4.3 example has no
+    /// MIC; reproducing it needs this.
+    Explicit,
+}
+
+/// Flags a client that asked for them in its NEGOTIATE must find again in the CHALLENGE under
+/// [`NtlmPolicy::require_requested_strength`]: sealing, signing, 128-bit keys, key exchange and
+/// extended session security.
+pub const STRENGTH_FLAGS: u32 = flag::NEGOTIATE_SEAL
+    | flag::NEGOTIATE_SIGN
+    | flag::NEGOTIATE_128
+    | flag::NEGOTIATE_KEY_EXCH
+    | flag::NEGOTIATE_EXTENDED_SESSIONSECURITY;
+
+/// The client authentication policy of MS-NLMP 3.1.5.1.2 ("the client MUST determine if the
+/// features selected by the server are strong enough for the client authentication policy") and
+/// the optional `AV_PAIR`s of the same section. The specification does not define the policy itself;
+/// the fields are this crate's way to express it.
+///
+/// What is always checked, with no switch: `NTLMSSP_NEGOTIATE_UNICODE` and
+/// `NTLMSSP_NEGOTIATE_TARGET_INFO` must be set in the CHALLENGE (this client builds no OEM or NTLM v1
+/// response; both are [`Error::Unsupported`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // independent policy switches, each named by the specification or the SHOULD it relaxes
+pub struct NtlmPolicy {
+    /// `ClientRequire128bitEncryption`: fail with [`Error::Unsupported`] unless
+    /// `NTLMSSP_NEGOTIATE_128` was negotiated (the specification's `SEC_E_UNSUPPORTED_FUNCTION`).
+    /// Default `false`.
+    pub require_128bit: bool,
+    /// Fail unless every flag of [`STRENGTH_FLAGS`] that the client set in its NEGOTIATE is still
+    /// set in the CHALLENGE, so a server (or a man in the middle) cannot quietly clear sealing,
+    /// 128-bit keys, key exchange or extended session security. Default `false`: the specification
+    /// leaves the policy to the client. [`CredSsp`] seals, so for it
+    /// [`NtlmPolicy::strict`] is the sensible setting.
+    pub require_requested_strength: bool,
+    /// MS-NLMP 3.1.5.1.2: with NTLM v2 and signing or sealing in force the CHALLENGE MUST carry
+    /// both `MsvAvNbComputerName` and `MsvAvNbDomainName`, else the client returns
+    /// `STATUS_LOGON_FAILURE` ([`Error::Invalid`] here). Default `true`; `false` only for a peer
+    /// known to omit them.
+    pub require_nb_names: bool,
+    /// Whether the MIC is added on its own. Default [`MicPolicy::Auto`].
+    pub mic: MicPolicy,
+    /// `ClientChannelBindingsUnhashed` (MS-NLMP 3.1.1.2): the octets of the `gss_channel_bindings`
+    /// structure (RFC 4121 4.1.1.2 hashes it with MD5, which this client does). When set, an
+    /// `MsvAvChannelBindings` pair holding that hash is sent. MS-CSSP says nothing about channel
+    /// bindings for the TLS certificate, so what to put here is the caller's decision.
+    pub channel_bindings: Option<Vec<u8>>,
+    /// `ClientSuppliedTargetName` (MS-NLMP 3.1.1.2), the service principal name. When set, an
+    /// `MsvAvTargetName` pair holds it as UTF-16LE.
+    pub target_name: Option<String>,
+    /// `UnverifiedTargetName`: set `MsvAvFlags` bit 0x4 when `target_name` is sent.
+    pub unverified_target_name: bool,
+    /// Send both pairs even without a value: `MsvAvChannelBindings` as 16 zero octets and
+    /// `MsvAvTargetName` empty, which is what the SHOULD of 3.1.5.1.2 describes. Default `false`
+    /// because the extra pairs change the `NTLMv2_RESPONSE` and so every vector of MS-NLMP 4.2.4.
+    pub send_binding_pairs: bool,
+}
+
+impl Default for NtlmPolicy {
+    fn default() -> Self {
+        Self {
+            require_128bit: false,
+            require_requested_strength: false,
+            require_nb_names: true,
+            mic: MicPolicy::Auto,
+            channel_bindings: None,
+            target_name: None,
+            unverified_target_name: false,
+            send_binding_pairs: false,
+        }
+    }
+}
+
+impl NtlmPolicy {
+    /// [`NtlmPolicy::default`] plus [`NtlmPolicy::require_128bit`] and
+    /// [`NtlmPolicy::require_requested_strength`].
+    #[must_use]
+    pub fn strict() -> Self {
+        Self {
+            require_128bit: true,
+            require_requested_strength: true,
+            ..Self::default()
+        }
+    }
+}
+
 /// NTLM v2 client: produces NEGOTIATE, then AUTHENTICATE from the server's CHALLENGE.
 pub struct NtlmClient {
     credentials: Credentials,
     workstation: String,
     version: Option<Version>,
     negotiate: Vec<u8>,
+    policy: NtlmPolicy,
 }
 
 impl fmt::Debug for NtlmClient {
@@ -1717,12 +1914,14 @@ impl fmt::Debug for NtlmClient {
             .field("workstation", &self.workstation)
             .field("version", &self.version)
             .field("negotiate", &Len(self.negotiate.len()))
+            .field("policy", &self.policy)
             .finish()
     }
 }
 
 impl NtlmClient {
-    /// A client for `credentials`, naming itself `workstation` (the `NetBIOS` machine name).
+    /// A client for `credentials`, naming itself `workstation` (the `NetBIOS` machine name), with
+    /// [`NtlmPolicy::default`].
     #[must_use]
     pub fn new(credentials: Credentials, workstation: &str, version: Option<Version>) -> Self {
         Self {
@@ -1730,7 +1929,21 @@ impl NtlmClient {
             workstation: workstation.into(),
             version,
             negotiate: Vec::new(),
+            policy: NtlmPolicy::default(),
         }
+    }
+
+    /// Replace the policy. Call before [`NtlmClient::authenticate`].
+    #[must_use]
+    pub fn with_policy(mut self, policy: NtlmPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// The policy in force.
+    #[must_use]
+    pub fn policy(&self) -> &NtlmPolicy {
+        &self.policy
     }
 
     /// Produce the `NEGOTIATE_MESSAGE` and remember it for the MIC.
@@ -1750,8 +1963,10 @@ impl NtlmClient {
     ///
     /// [`Error::Invalid`] or [`Error::Truncated`] for a malformed challenge or one whose target
     /// information is missing; [`Error::Unsupported`] for OEM-only character sets, NTLM v1 (no
-    /// target information) or anonymous credentials; [`Error::Invalid`] if `with_mic` is set
-    /// before [`NtlmClient::negotiate`] ran. None of the messages carry the password.
+    /// target information) or anonymous credentials; [`Error::Invalid`] if a MIC is due (see
+    /// [`MicPolicy`]) before [`NtlmClient::negotiate`] ran. The [`NtlmPolicy`] checks fail with
+    /// [`Error::Unsupported`] (`require_128bit`) or [`Error::Invalid`] (the other two). None of the
+    /// messages carry the password.
     pub fn authenticate(
         &mut self,
         challenge_msg: &[u8],
@@ -1764,32 +1979,16 @@ impl NtlmClient {
         if challenge.flags & flag::NEGOTIATE_TARGET_INFO == 0 {
             return Err(Error::Unsupported("NTLM without target information"));
         }
-        if inputs.with_mic && self.negotiate.is_empty() {
+        let timestamp = challenge.timestamp()?;
+        let with_mic =
+            inputs.with_mic || (self.policy.mic == MicPolicy::Auto && timestamp.is_some());
+        if with_mic && self.negotiate.is_empty() {
             return Err(Error::Invalid("MIC requested before negotiate"));
         }
-        let timestamp = challenge.timestamp()?;
+        let sent_flags = inputs.flags.unwrap_or(challenge.flags);
+        self.check_policy(challenge.flags, sent_flags, &challenge.target_info)?;
         let time = timestamp.unwrap_or(inputs.current_time);
-        let server_name = if inputs.with_mic {
-            let mut pairs = parse_av_pairs(&challenge.target_info)?;
-            if let Some(p) = pairs.iter_mut().find(|p| p.id == av::FLAGS) {
-                let cur: [u8; 4] = p
-                    .value
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| Error::Invalid("MsvAvFlags length"))?;
-                p.value = (u32::from_le_bytes(cur) | AV_FLAG_MIC_PROVIDED)
-                    .to_le_bytes()
-                    .to_vec();
-            } else {
-                pairs.push(AvPair {
-                    id: av::FLAGS,
-                    value: AV_FLAG_MIC_PROVIDED.to_le_bytes().to_vec(),
-                });
-            }
-            encode_av_pairs(&pairs)?
-        } else {
-            challenge.target_info.clone()
-        };
+        let server_name = self.client_target_info(&challenge.target_info, with_mic)?;
         let resp = compute_ntlmv2_response(
             &self.credentials,
             &challenge.server_challenge,
@@ -1810,7 +2009,7 @@ impl NtlmClient {
         } else {
             (SecretKey::new(*kx), Vec::new())
         };
-        let flags = inputs.flags.unwrap_or(challenge.flags);
+        let flags = sent_flags;
         let mut auth = AuthenticateMessage {
             lm_response: resp.lm_response.clone(),
             nt_response: resp.nt_response.clone(),
@@ -1820,10 +2019,10 @@ impl NtlmClient {
             encrypted_session_key: encrypted,
             flags,
             version: self.version,
-            mic: inputs.with_mic.then_some([0; 16]),
+            mic: with_mic.then_some([0; 16]),
         };
         let mut message = auth.encode()?;
-        if inputs.with_mic {
+        if with_mic {
             let mic = compute_mic(&exported, &self.negotiate, challenge_msg, &message);
             auth.mic = Some(mic);
             message = auth.encode()?;
@@ -1832,6 +2031,85 @@ impl NtlmClient {
             message,
             exported_session_key: exported,
         })
+    }
+
+    /// The flags the NEGOTIATE carried (or would carry, before [`NtlmClient::negotiate`] ran).
+    fn requested_flags(&self) -> u32 {
+        NegotiateMessage::decode(&self.negotiate).map_or(DEFAULT_CLIENT_FLAGS, |m| m.flags)
+    }
+
+    /// The checks of [`NtlmPolicy`] that need the CHALLENGE.
+    fn check_policy(
+        &self,
+        challenge_flags: u32,
+        sent_flags: u32,
+        target_info: &[u8],
+    ) -> Result<(), Error> {
+        let p = &self.policy;
+        if p.require_128bit && challenge_flags & sent_flags & flag::NEGOTIATE_128 == 0 {
+            return Err(Error::Unsupported("NTLM 128-bit encryption not negotiated"));
+        }
+        if p.require_requested_strength {
+            let requested = self.requested_flags() & STRENGTH_FLAGS;
+            if challenge_flags & requested != requested {
+                return Err(Error::Invalid(
+                    "server cleared a requested NTLM security flag",
+                ));
+            }
+        }
+        if p.require_nb_names && sent_flags & (flag::NEGOTIATE_SIGN | flag::NEGOTIATE_SEAL) != 0 {
+            let pairs = parse_av_pairs(target_info)?;
+            let has = |id| pairs.iter().any(|a| a.id == id);
+            if !(has(av::NB_COMPUTER_NAME) && has(av::NB_DOMAIN_NAME)) {
+                return Err(Error::Invalid(
+                    "NTLM target info lacks MsvAvNbComputerName or MsvAvNbDomainName",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The `AV_PAIR` list the client echoes in `NTLMv2_CLIENT_CHALLENGE`: the server's, plus
+    /// `MsvAvFlags` bits, `MsvAvChannelBindings` and `MsvAvTargetName` as the policy asks.
+    fn client_target_info(&self, target_info: &[u8], with_mic: bool) -> Result<Vec<u8>, Error> {
+        fn set(pairs: &mut Vec<AvPair>, id: u16, value: Vec<u8>) {
+            match pairs.iter_mut().find(|p| p.id == id) {
+                Some(p) => p.value = value,
+                None => pairs.push(AvPair { id, value }),
+            }
+        }
+        let p = &self.policy;
+        let send_cb = p.channel_bindings.is_some() || p.send_binding_pairs;
+        let send_tn = p.target_name.is_some() || p.send_binding_pairs;
+        let mut bits = if with_mic { AV_FLAG_MIC_PROVIDED } else { 0 };
+        if p.target_name.is_some() && p.unverified_target_name {
+            bits |= AV_FLAG_UNVERIFIED_TARGET_NAME;
+        }
+        if bits == 0 && !send_cb && !send_tn {
+            return Ok(target_info.to_vec());
+        }
+        let mut pairs = parse_av_pairs(target_info)?;
+        if bits != 0 {
+            let cur = match pairs.iter().find(|a| a.id == av::FLAGS) {
+                Some(a) => u32::from_le_bytes(
+                    a.value
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| Error::Invalid("MsvAvFlags length"))?,
+                ),
+                None => 0,
+            };
+            set(&mut pairs, av::FLAGS, (cur | bits).to_le_bytes().to_vec());
+        }
+        if send_cb {
+            let hash = p.channel_bindings.as_deref().map_or([0u8; 16], crypto::md5);
+            set(&mut pairs, av::CHANNEL_BINDINGS, hash.to_vec());
+        }
+        if send_tn {
+            let name = p.target_name.as_deref().map(utf16le).unwrap_or_default();
+            set(&mut pairs, av::TARGET_NAME, name);
+        }
+        encode_av_pairs(&pairs)
     }
 }
 
@@ -2004,7 +2282,7 @@ impl NtlmSession {
         let mut sig = [0u8; 16];
         sig[..4].copy_from_slice(&1u32.to_le_bytes());
         if self.flags & flag::NEGOTIATE_EXTENDED_SESSIONSECURITY != 0 {
-            let mut data = Vec::with_capacity(4 + msg.len());
+            let mut data = Wiped::with_capacity(4 + msg.len());
             data.extend_from_slice(&seq.to_le_bytes());
             data.extend_from_slice(msg);
             let key: &[u8] = self.sign[dir].as_ref().map_or(&[], SecretBytes::expose);
@@ -2310,6 +2588,17 @@ impl CredSsp {
         self
     }
 
+    /// Set the NTLM client policy (see [`NtlmPolicy`]; [`NtlmPolicy::strict`] refuses a server
+    /// that clears sealing, 128-bit keys, key exchange or extended session security). Call before
+    /// [`CredSsp::start`]; a later call has no effect on an exchange under way.
+    #[must_use]
+    pub fn with_ntlm_policy(mut self, policy: NtlmPolicy) -> Self {
+        if self.state == CsState::Start {
+            self.ntlm = self.ntlm.with_policy(policy);
+        }
+        self
+    }
+
     /// The first `TSRequest`: the NTLM NEGOTIATE in `negoTokens`.
     ///
     /// # Errors
@@ -2519,5 +2808,38 @@ impl CredSsp {
         next.auth_info = Some(sealed?);
         self.state = CsState::Done;
         next.encode()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The overwrite helpers zero what they are given. That a dropped [`Wiped`] runs them cannot be
+    /// observed from safe code (the allocation is gone), so the drop is covered by construction:
+    /// `Drop` calls `wipe` and nothing else.
+    #[test]
+    fn wipe_helpers_zero_their_buffers() {
+        let mut b = [0xa5u8; 37];
+        wipe(&mut b);
+        assert_eq!(b, [0u8; 37]);
+        let mut w = [0xdead_beefu32; 16];
+        wipe_words(&mut w);
+        assert_eq!(w, [0u32; 16]);
+        let mut v = Wiped::from(alloc::vec![1u8, 2, 3]);
+        v.push(4);
+        assert_eq!(v.into_vec(), alloc::vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn upper_unit_is_one_to_one() {
+        assert_eq!(upper_unit(u16::from(b'a')), u16::from(b'A'));
+        assert_eq!(
+            upper_unit(0x00df),
+            0x00df,
+            "sharp s has no one-unit uppercase"
+        );
+        assert_eq!(upper_unit(0xd801), 0xd801, "a surrogate stays");
+        assert_eq!(upper_unit(0x00e9), 0x00c9);
     }
 }
