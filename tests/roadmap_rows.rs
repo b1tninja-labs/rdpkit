@@ -25,11 +25,6 @@ const SHARED_TESTS: &[&str] = &[];
 
 /// Known mismatches, each `"<kind>: <subject>"`. Known mismatch, parent to fix.
 const KNOWN: &[&str] = &[
-    // Known mismatch, parent to fix: two rows (typed capability sets beyond the first five; capability set list
-    // framing) name the same test.
-    "shared test: caps::capability_sets_round_trip named by typed-capability-sets-beyond-the-first-0cefab and capability-set-list-framing-opaque-unkno-0eecd8",
-    // Known mismatch, parent to fix: the stub's reason does not begin `not implemented`.
-    "ignore reason: row usb-io-control-codes-and-urb-ee2efc: usb::driver_kit_defined_values does not begin `not implemented`",
     // Known mismatch, parent to fix: the stub's reason reads `transport outside the codec core...`.
     "ignore reason: row a-byte-stream-reaches-an-active-291fa0: transport::stream_reaches_active_session_over_hv_socket does not begin `not implemented`",
 ];

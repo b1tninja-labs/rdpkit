@@ -725,5 +725,5 @@ fn urb_result_bodies_round_trip() {
 }
 
 #[test]
-#[ignore = "unbuilt remainder: MS-RDPEUSB 2.2.12.1-2.2.12.7 give no numeric IO control code values (they come from the driver kit, not read), so only 2.2.13.1 is built; USBD_ISO_PACKET_DESCRIPTOR and the URB function numbers are driver-kit definitions, kept opaque"]
+#[ignore = "not implemented: MS-RDPEUSB 2.2.12.1-2.2.12.7 give no numeric IO control code values (they come from the driver kit, not read), so only 2.2.13.1 is built; USBD_ISO_PACKET_DESCRIPTOR and the URB function numbers are driver-kit definitions, kept opaque"]
 fn driver_kit_defined_values() {}
