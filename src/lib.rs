@@ -122,6 +122,7 @@ pub mod fastpath;
 pub mod gcc;
 pub mod info;
 pub mod input;
+pub mod kerberos;
 pub mod mcs;
 pub mod nscodec;
 pub mod orders;
