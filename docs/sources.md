@@ -44,6 +44,8 @@ Third round, 2026-12-02 (per-module tables in `docs/notes/`): `security.md` (MS-
 
 Review round, 2026-12-02: `docs/notes/review-2026-12-02.md` lists what four independent reviewers re-read (the specification text came from `D:eference\openspecs\sections.sqlite` where the `openspecs` tools answered "catalogued but not downloaded", and from the pinned T.123, T.125 and X.224 PDFs) and what could not be verified without a real peer. MS-RDPECLIP section 6 (the Windows trailing-octet footnotes) and MS-RDPEDYC section 6 (the uninitialised `Sp` field) were read in that round.
 
+Figures, 2026-12-02: the `openspecs` tools and `sections.sqlite` still return only `[image: caption]` placeholders for figures; the figures are the embedded images of the pinned PDFs in `D:\reference\msos\zips\windows.zip` (extracted with pypdf and read with `pdftotext -layout`). Read that way: MS-RDPEI 3.1.1.1 Figure 2 (the contact state machine, `src/touch.rs`), MS-RDPEGDI Figures 14 to 17 (planar chroma origin and the colour path), MS-RDPNSC Figures 3 to 6, MS-RDPEGFX 3.3.8.1.2 Figure 4. The "Figures read" sections of `docs/notes/{touch,display,nscodec,egfx,clearcodec,webauthn,dvc,usb,disp}.md` record what each showed.
+
 ## Not found
 
 - **No official document of the Enhanced Session transport.** The catalogue's Hyper-V entries were listed by the
