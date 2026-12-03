@@ -66,3 +66,7 @@ X.509 and screen limits, 2026-12-02: RFC 5280 4.2.1.12, 6.1.1 and 7.1 (a bounded
 - The WebAuthn channel's name, and which commands exist in revision 3.0 (reported by one vendor blog).
 - The management-service port and pre-connection blob (one personal blog).
 - Whether a custom client can open the guest's RDP service directly over a Hyper-V socket.
+
+## Second reading, 2026-12-03
+
+Independent re-read, tests in `tests/second_reader.rs`: MS-RDPEGFX 2.2.1.1 to 2.2.1.6, 2.2.2.1 to 2.2.2.23, 2.2.3.1 to 2.2.3.10, 2.2.5.1 to 2.2.5.3 and MS-RDPBCGR 2.2.1.3.6.1 (`openspecs_read`; `docs/notes/egfx.md`); RFC 4178 Appendix A and section 4, MS-SPNG 2.2.1 and 2.2.2 (`rfc_grep`, `openspecs_read`; `docs/notes/spnego.md`); RFC 4120 7.5.1 (`rfc_read`) and RFC 4121 2 (`rfc_grep`) for the key usage numbers. `rfc_read` failed on section refs and line ranges that session; `rfc_grep` and `rfc_read` of whole-document and 7.5.1 refs worked. No mismatch found.

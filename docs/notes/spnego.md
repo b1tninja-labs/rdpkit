@@ -70,3 +70,22 @@ The CredSSP client can offer Kerberos inside SPNEGO (`CredSsp::with_kerberos`; d
 ## Interop changes of 2026-12-02
 
 No change in `spnego.rs`; the OID acceptance is in `credssp.rs` (see `credssp.md`, `kerberos.md`). MS-SPNG 3.3.5: a later `supportedMech` is ignored, as the closing-token path already did.
+
+## Second reading (2026-12-03, independent reader)
+
+Read before the code: RFC 4178 Appendix A (the whole ASN.1 module, lines 862 to 923, through `rfc_grep` because `rfc_read` of section refs and line ranges failed in this session) and section 4 (EXPLICIT TAGS, DER); MS-SPNG 2.2.1 (`NegTokenInit2`, `NegHints`) and 2.2.2 (`negTokenResp` with `mechTypes [4]`).
+
+**Result: no mismatch.** `NegotiationToken` CHOICE `[0]` init and `[1]` resp, both EXPLICIT; `NegTokenInit` fields `mechTypes [0]`, `reqFlags [1]`, `mechToken [2]`, `mechListMIC [3]`; `NegTokenResp` fields `negState [0]` ENUMERATED 0 to 3, `supportedMech [1]`, `responseToken [2]`, `mechListMIC [3]`; `NegTokenInit2` `negHints [3]` and `mechListMIC [4]`; the late-fallback `mechTypes [4]` of the response, which the decoder refuses on purpose (C7). The three OID constants decode to 1.3.6.1.5.5.2, 1.3.6.1.4.1.311.2.2.10 and 1.2.840.113554.1.2.2 (compared as dotted arcs in the test, not as bytes).
+
+Appendix A closes the "RFC 4178 Appendix A (ASN.1 module): not read" row of the table at the top: the tagging is now read from the RFC itself, not only from the MS-SPNG dump. MS-CSSP was not re-read in this pass (the question whether `negoTokens` under SPNEGO is framed stays as noted above).
+
+**Tests** in `tests/second_reader.rs`: `spnego_negtokeninit_field_order_and_tags_match_rfc_4178_appendix_a`, `spnego_negtokenresp_field_order_and_tags_match_rfc_4178_appendix_a`, `spnego_negstate_values_match_rfc_4178_appendix_a`, `spnego_negtokeninit2_tags_match_ms_spng_2_2_1`, `spnego_oids_are_the_ones_the_specifications_print`; hand-assembled byte strings with every optional field present. Mutation: encoding `responseToken` as `[3]` failed the response table; reverted.
+
+Observations, not defects:
+
+- MS-SPNG 2.2.1 prints `mechTypes [0]` as OPTIONAL in `NegTokenInit2`; `decode_body` requires it. RFC 4178 makes it mandatory in `NegTokenInit`. Left as is: the only vector has it, and a token without it names no mechanism.
+- `ContextFlags` is `BIT STRING (SIZE (32))` with named bits; DER drops trailing zero bits of a named bit string, so one to five contents octets are accepted. Unchanged.
+
+## Key usage numbers (second reading, 2026-12-03)
+
+RFC 4120 7.5.1 (read) lists 1 PA-ENC-TIMESTAMP, 3 AS-REP encrypted part under the client key, 6 PA-TGS-REQ authenticator checksum, 7 the authenticator, 8 TGS-REP encrypted part under the session key, 9 under the authenticator subkey, 11 AP-REQ authenticator, 12 AP-REP encrypted part; RFC 4121 2 (read through `rfc_grep`) gives 22 acceptor seal, 23 acceptor sign, 24 initiator seal, 25 initiator sign. `kerberos::usage` matches on all twelve. `kerberos_key_usage_numbers_match_rfc_4120_7_5_1_and_rfc_4121_2` writes the table out literally; mutating the usage 9 constant failed it; reverted. Not covered: 2, 4, 5, 10, 13 to 15 and 19, which this crate does not use.
