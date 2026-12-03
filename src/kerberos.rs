@@ -117,6 +117,30 @@ impl Drop for Scratch {
     }
 }
 
+/// The encoded fields of a message that may hold a key; each is wiped when dropped.
+struct Wiping(Vec<Vec<u8>>);
+
+impl Drop for Wiping {
+    fn drop(&mut self) {
+        for p in &mut self.0 {
+            wipe(p);
+        }
+    }
+}
+
+impl core::ops::Deref for Wiping {
+    type Target = Vec<Vec<u8>>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for Wiping {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Crypto
 // ---------------------------------------------------------------------------------------------
@@ -445,7 +469,14 @@ pub mod crypto {
                 }
             }
             out.extend_from_slice(&t);
+            super::wipe(&mut u);
+            super::wipe(&mut t);
+            super::wipe(&mut msg);
             block += 1;
+        }
+        // The last block may overshoot `len`: do not leave the surplus key material behind.
+        if out.len() > len {
+            super::wipe(&mut out[len..]);
         }
         out.truncate(len);
         out
@@ -632,6 +663,90 @@ impl EncType {
     }
 }
 
+/// Which RC4-HMAC message type `T` key usage 9 (TGS-REP encrypted part under the authenticator
+/// subkey) maps to. The sources disagree, so the choice is the caller's.
+///
+/// RFC 4757 section 3 item 9 labels this case `T=8`; verified erratum 2562 of RFC 4757 corrects
+/// the label to `T=9`. MS-KILE (3.1.5.9) only adds key usages 16 and 17 and says nothing that
+/// settles it, so [`Rc4Usage9::Rfc4757Text`] stays the default. Only RC4-HMAC keys are affected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Rc4Usage9 {
+    /// `T=8`, as the RFC 4757 text reads (the default).
+    #[default]
+    Rfc4757Text,
+    /// `T=9`, as erratum 2562 corrects the text.
+    Erratum2562,
+}
+
+/// Decrypted octets: wiped when dropped, and never shown by `Debug`.
+///
+/// Derefs to `&[u8]`; [`Plaintext::into_vec`] hands the octets over, after which the caller is
+/// responsible for wiping them.
+pub struct Plaintext(Vec<u8>);
+
+impl Plaintext {
+    /// Take the octets out. The returned vector is not wiped on drop.
+    #[must_use]
+    pub fn into_vec(mut self) -> Vec<u8> {
+        core::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for Plaintext {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
+impl core::ops::Deref for Plaintext {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl AsRef<[u8]> for Plaintext {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Plaintext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Plaintext(<redacted {} octets>)", self.0.len())
+    }
+}
+
+impl PartialEq for Plaintext {
+    fn eq(&self, other: &Self) -> bool {
+        ct_eq(&self.0, &other.0)
+    }
+}
+
+impl PartialEq<[u8]> for Plaintext {
+    fn eq(&self, other: &[u8]) -> bool {
+        ct_eq(&self.0, other)
+    }
+}
+
+impl PartialEq<&[u8]> for Plaintext {
+    fn eq(&self, other: &&[u8]) -> bool {
+        ct_eq(&self.0, other)
+    }
+}
+
+impl<const N: usize> PartialEq<&[u8; N]> for Plaintext {
+    fn eq(&self, other: &&[u8; N]) -> bool {
+        ct_eq(&self.0, *other)
+    }
+}
+
+impl PartialEq<Vec<u8>> for Plaintext {
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        ct_eq(&self.0, other)
+    }
+}
+
 /// A protocol key with its encryption type (`EncryptionKey`, RFC 4120 5.2.9). The octets never
 /// appear in `Debug`; they are wiped on drop.
 #[derive(Clone)]
@@ -639,13 +754,25 @@ pub struct EncryptionKey {
     /// `keytype`: an `etype` number.
     pub keytype: i32,
     value: Vec<u8>,
+    rc4_usage9: Rc4Usage9,
 }
 
 impl EncryptionKey {
     /// A key from its octets. Nothing is checked until the key is used.
     #[must_use]
     pub fn new(keytype: i32, value: Vec<u8>) -> Self {
-        Self { keytype, value }
+        Self {
+            keytype,
+            value,
+            rc4_usage9: Rc4Usage9::default(),
+        }
+    }
+
+    /// Choose the RC4-HMAC message type for key usage 9; see [`Rc4Usage9`].
+    #[must_use]
+    pub fn with_rc4_usage9(mut self, policy: Rc4Usage9) -> Self {
+        self.rc4_usage9 = policy;
+        self
     }
 
     /// The key octets. Do not log them.
@@ -702,7 +829,7 @@ impl EncryptionKey {
                 Ok(out)
             }
             EncType::Rc4Hmac => {
-                let k1 = Scratch(rc4_usage_key(&self.value, usage).to_vec());
+                let k1 = Scratch(rc4_usage_key(&self.value, usage, self.rc4_usage9).to_vec());
                 let checksum = hmac_md5(&k1.0, &msg.0);
                 let k3 = Scratch(hmac_md5(&k1.0, &checksum).to_vec());
                 let mut out = checksum.to_vec();
@@ -712,13 +839,14 @@ impl EncryptionKey {
         }
     }
 
-    /// `decrypt`: verify the integrity check, then return the plaintext without the confounder.
+    /// `decrypt`: verify the integrity check, then return the plaintext without the confounder,
+    /// in a wrapper that wipes it on drop ([`Plaintext::into_vec`] opts out).
     ///
     /// # Errors
     ///
     /// [`Error::Invalid`] if the input is too short or the check fails (the message does not say
     /// which, and nothing derived from the key is in it).
-    pub fn decrypt(&self, usage: u32, cipher: &[u8]) -> Result<Vec<u8>, Error> {
+    pub fn decrypt(&self, usage: u32, cipher: &[u8]) -> Result<Plaintext, Error> {
         let t = self.enc_type()?;
         if cipher.len() > MAX_MESSAGE + 64 {
             return Err(Error::TooLong("ciphertext"));
@@ -734,20 +862,20 @@ impl EncryptionKey {
                 if !ct_eq(&crypto::hmac_sha1_96(&keys.ki.0, &plain.0), mac) {
                     return Err(Error::Invalid("integrity check"));
                 }
-                Ok(plain.0[16..].to_vec())
+                Ok(Plaintext(plain.0[16..].to_vec()))
             }
             EncType::Rc4Hmac => {
                 if cipher.len() < 24 {
                     return Err(Error::Invalid("ciphertext length"));
                 }
                 let (checksum, body) = cipher.split_at(16);
-                let k1 = Scratch(rc4_usage_key(&self.value, usage).to_vec());
+                let k1 = Scratch(rc4_usage_key(&self.value, usage, self.rc4_usage9).to_vec());
                 let k3 = Scratch(hmac_md5(&k1.0, checksum).to_vec());
                 let plain = Scratch(rc4(&k3.0, body));
                 if !ct_eq(&hmac_md5(&k1.0, &plain.0), checksum) {
                     return Err(Error::Invalid("integrity check"));
                 }
-                Ok(plain.0[8..].to_vec())
+                Ok(Plaintext(plain.0[8..].to_vec()))
             }
         }
     }
@@ -766,7 +894,7 @@ impl EncryptionKey {
             }
             EncType::Rc4Hmac => {
                 let ksign = Scratch(hmac_md5(&self.value, b"signaturekey\0").to_vec());
-                let mut m = rc4_usage(usage).to_le_bytes().to_vec();
+                let mut m = rc4_usage(usage, self.rc4_usage9).to_le_bytes().to_vec();
                 m.extend_from_slice(data);
                 Ok(hmac_md5(&ksign.0, &md5(&m)).to_vec())
             }
@@ -787,17 +915,17 @@ impl EncryptionKey {
     }
 }
 
-/// RFC 4757 3 lists the message type `T` for each use; AS-REP (3) and TGS-REP under a subkey (9)
-/// both map to 8.
-fn rc4_usage(usage: u32) -> u32 {
-    match usage {
-        3 | 9 => 8,
-        u => u,
+/// RFC 4757 3 lists the message type `T` for each use; AS-REP (3) maps to 8, and TGS-REP under a
+/// subkey (9) maps to 8 or 9 by `policy` (see [`Rc4Usage9`]).
+fn rc4_usage(usage: u32, policy: Rc4Usage9) -> u32 {
+    match (usage, policy) {
+        (3, _) | (9, Rc4Usage9::Rfc4757Text) => 8,
+        (u, _) => u,
     }
 }
 
-fn rc4_usage_key(key: &[u8], usage: u32) -> [u8; 16] {
-    hmac_md5(key, &rc4_usage(usage).to_le_bytes())
+fn rc4_usage_key(key: &[u8], usage: u32, policy: Rc4Usage9) -> [u8; 16] {
+    hmac_md5(key, &rc4_usage(usage, policy).to_le_bytes())
 }
 
 impl Drop for EncryptionKey {
@@ -930,7 +1058,8 @@ fn der_string(s: &str) -> Result<Vec<u8>, Error> {
 }
 
 fn der_seq(parts: &[Vec<u8>]) -> Result<Vec<u8>, Error> {
-    tlv(TAG_SEQUENCE, &parts.concat())
+    let body = Scratch(parts.concat());
+    tlv(TAG_SEQUENCE, &body.0)
 }
 
 fn field(n: u8, inner: &[u8]) -> Result<Vec<u8>, Error> {
@@ -950,11 +1079,12 @@ fn der_seq_of<T>(
     if items.len() > MAX_ELEMENTS {
         return Err(Error::TooLong("SEQUENCE OF"));
     }
-    let mut body = Vec::new();
+    let mut body = Scratch(Vec::new());
     for i in items {
-        body.extend_from_slice(&enc(i)?);
+        let e = Scratch(enc(i)?);
+        body.0.extend_from_slice(&e.0);
     }
-    tlv(TAG_SEQUENCE, &body)
+    tlv(TAG_SEQUENCE, &body.0)
 }
 
 /// An optional field: appended only when present.
@@ -964,7 +1094,8 @@ fn push_opt(
     v: Option<Result<Vec<u8>, Error>>,
 ) -> Result<(), Error> {
     if let Some(v) = v {
-        parts.push(field(n, &v?)?);
+        let v = Scratch(v?);
+        parts.push(field(n, &v.0)?);
     }
     Ok(())
 }
@@ -1096,7 +1227,11 @@ fn flags(inner: &[u8]) -> Result<u32, Error> {
             return Err(Error::Invalid("KerberosFlags padding"));
         }
     }
-    // RFC 4120 5.2.8: at least 32 bits are sent, but a lenient reader may take fewer.
+    // RFC 4120 5.2.8: `BIT STRING (SIZE (32..MAX))`. The RFC lets a lenient reader accept fewer
+    // bits as zero; this decoder does not.
+    if bits.len() * 8 - usize::from(unused) < 32 {
+        return Err(Error::Invalid("KerberosFlags shorter than 32 bits"));
+    }
     let mut v = 0u32;
     for i in 0..4 {
         v = (v << 8) | u32::from(bits.get(i).copied().unwrap_or(0));
@@ -1364,10 +1499,13 @@ impl EncryptedData {
 
 impl EncryptionKey {
     fn der(&self) -> Result<Vec<u8>, Error> {
-        der_seq(&[
+        // Every intermediate buffer below holds the key octets and is wiped when it goes.
+        let octets = Scratch(der_octets(&self.value)?);
+        let parts = Wiping(vec![
             field(0, &der_int(i64::from(self.keytype))?)?,
-            field(1, &der_octets(&self.value)?)?,
-        ])
+            field(1, &octets.0)?,
+        ]);
+        der_seq(&parts)
     }
 
     fn parse(inner: &[u8]) -> Result<Self, Error> {
@@ -1712,7 +1850,9 @@ impl KdcReqBody {
                 }
                 Ok(v)
             })
-            .transpose()?;
+            .transpose()?
+            // RFC 4120 5.1.3: an empty optional SEQUENCE OF is the same as an omitted one.
+            .filter(|v| !v.is_empty());
         f.finish(11)?;
         Ok(Self {
             kdc_options,
@@ -1943,8 +2083,9 @@ impl EncKdcRepPart {
             Exchange::As => app(25),
             Exchange::Tgs => app(26),
         };
-        let mut p = vec![
-            field(0, &self.key.der()?)?,
+        let key_der = Scratch(self.key.der()?);
+        let mut p = Wiping(vec![
+            field(0, &key_der.0)?,
             field(
                 1,
                 &der_seq_of(&self.last_req, |e| {
@@ -1955,7 +2096,7 @@ impl EncKdcRepPart {
                 })?,
             )?,
             field(2, &der_int(i64::from(self.nonce))?)?,
-        ];
+        ]);
         push_opt(&mut p, 3, self.key_expiration.map(KerberosTime::der))?;
         p.push(field(4, &der_flags(self.flags)?)?);
         p.push(field(5, &self.authtime.der()?)?);
@@ -1969,7 +2110,8 @@ impl EncKdcRepPart {
             11,
             self.caddr.as_ref().map(|a| der_seq_of(a, HostAddress::der)),
         )?;
-        tlv(tag, &der_seq(&p)?)
+        let body = Scratch(der_seq(&p)?);
+        tlv(tag, &body.0)
     }
 
     /// Decode. Some KDCs tag an AS-REP part as `EncTGSRepPart`; both tags are accepted and
@@ -2183,7 +2325,7 @@ impl EtypeInfoEntry {
     }
 
     fn parse_list(buf: &[u8], info2: bool) -> Result<Vec<Self>, Error> {
-        seq_of(
+        let list = seq_of(
             buf,
             |b| {
                 let mut f = Fields::new(one(b, TAG_SEQUENCE, "ETYPE-INFO")?);
@@ -2209,7 +2351,12 @@ impl EtypeInfoEntry {
                 })
             },
             TAG_SEQUENCE,
-        )
+        )?;
+        // ETYPE-INFO2 is `SEQUENCE SIZE (1..MAX) OF` (RFC 4120 5.2.7.5); ETYPE-INFO has no bound.
+        if info2 && list.is_empty() {
+            return Err(Error::Invalid("empty ETYPE-INFO2"));
+        }
+        Ok(list)
     }
 }
 
@@ -2355,11 +2502,11 @@ impl Authenticator {
     ///
     /// [`Error::TooLong`] when a field exceeds this module's bounds.
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
-        let mut p = vec![
+        let mut p = Wiping(vec![
             field(0, &der_int(5)?)?,
             field(1, &der_string(&self.crealm)?)?,
             field(2, &self.cname.der()?)?,
-        ];
+        ]);
         push_opt(&mut p, 3, self.cksum.as_ref().map(Checksum::der))?;
         p.push(field(4, &der_int(i64::from(self.cusec))?)?);
         p.push(field(5, &self.ctime.der()?)?);
@@ -2372,7 +2519,8 @@ impl Authenticator {
                 .as_ref()
                 .map(|a| der_seq_of(a, AuthorizationDatum::der)),
         )?;
-        tlv(app(2), &der_seq(&p)?)
+        let body = Scratch(der_seq(&p)?);
+        tlv(app(2), &body.0)
     }
 
     /// Decode.
@@ -2474,13 +2622,14 @@ impl EncApRepPart {
     ///
     /// [`Error::TooLong`] when a field exceeds this module's bounds.
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
-        let mut p = vec![
+        let mut p = Wiping(vec![
             field(0, &self.ctime.der()?)?,
             field(1, &der_int(i64::from(self.cusec))?)?,
-        ];
+        ]);
         push_opt(&mut p, 2, self.subkey.as_ref().map(EncryptionKey::der))?;
         push_opt(&mut p, 3, self.seq_number.map(|s| der_int(i64::from(s))))?;
-        tlv(app(27), &der_seq(&p)?)
+        let body = Scratch(der_seq(&p)?);
+        tlv(app(27), &body.0)
     }
 
     /// Decode.
@@ -2801,10 +2950,21 @@ impl AsClient {
         if !self.params.etypes.contains(&etype) {
             return Err(Error::Invalid("encryption type not requested"));
         }
+        // RFC 4120 3.1.5: crealm and cname must be what was requested. With the `canonicalize`
+        // option the KDC may change client and server names (RFC 6806 4), so only then are
+        // they not compared.
+        let canonical = self.params.kdc_options & flag::CANONICALIZE != 0;
+        if !canonical && (rep.crealm != self.params.realm || rep.cname != self.params.cname) {
+            return Err(Error::Invalid("reply client name differs from the request"));
+        }
         let reply_hints = etype_info_from(&rep.padata)?;
         let (salt, s2k) = self.salt_for(etype, &reply_hints);
         let key = self.secret.key_for(etype, &salt, s2k.as_deref())?;
         let grant = open_kdc_rep(&rep, &key, usage::AS_REP_ENC_PART, self.params.nonce)?;
+        // ... and so are sname and srealm.
+        if !canonical && (grant.srealm != self.params.realm || grant.sname != self.params.sname) {
+            return Err(Error::Invalid("reply server name differs from the request"));
+        }
         Ok(Reply::Granted(grant))
     }
 }
@@ -2825,12 +2985,18 @@ fn open_kdc_rep(
     key_usage: u32,
     nonce: u32,
 ) -> Result<TicketGrant, Error> {
-    let plain = Scratch(key.decrypt(key_usage, &rep.enc_part.cipher)?);
+    let plain = key.decrypt(key_usage, &rep.enc_part.cipher)?;
     let part = EncKdcRepPart::decode(&plain.0)?;
     if part.nonce != nonce {
         return Err(Error::Invalid("nonce"));
     }
     part.key.enc_type()?;
+    // The cleartext ticket names must agree with the authenticated copy in the encrypted part.
+    if rep.ticket.realm != part.srealm || rep.ticket.sname != part.sname {
+        return Err(Error::Invalid(
+            "ticket names differ from the encrypted part",
+        ));
+    }
     Ok(TicketGrant {
         ticket: rep.ticket.clone(),
         session_key: part.key,
@@ -2947,7 +3113,12 @@ pub fn build_tgs_req(
 }
 
 /// Check and open a TGS-REP (RFC 4120 3.3.4): decrypt with `subkey` (key usage 9) if the request
-/// carried one, else with the TGT session key (usage 8); the nonce must match.
+/// carried one, else with the TGT session key (usage 8); the nonce must match, `crealm` and
+/// `cname` must be those of `tgt` (RFC 6806 4: names MUST NOT be changed in a TGS response), and
+/// the ticket's `realm` and `sname` must equal the encrypted part's.
+///
+/// The server name is not compared here, since the request is not an argument: the caller checks
+/// `srealm` and `sname` of the result, or uses [`process_tgs_rep_for`].
 ///
 /// # Errors
 ///
@@ -2965,6 +3136,9 @@ pub fn process_tgs_rep(
     if rep.exchange != Exchange::Tgs {
         return Err(Error::Invalid("not a TGS-REP"));
     }
+    if rep.crealm != tgt.crealm || rep.cname != tgt.cname {
+        return Err(Error::Invalid("reply client name differs from the TGT"));
+    }
     let (key, key_usage) = match subkey {
         Some(k) => (k, usage::TGS_REP_ENC_PART_SUBKEY),
         None => (&tgt.session_key, usage::TGS_REP_ENC_PART_SESSION),
@@ -2973,6 +3147,27 @@ pub fn process_tgs_rep(
         return Err(Error::Invalid("encryption type"));
     }
     Ok(Reply::Granted(open_kdc_rep(&rep, key, key_usage, nonce)?))
+}
+
+/// [`process_tgs_rep`] with the request's own parameters: the nonce and subkey come from `p`,
+/// and unless `p.kdc_options` has `canonicalize` set (a KDC may then answer with a referral,
+/// RFC 6806 9) the reply's `srealm` and `sname` must be `p.realm` and `p.sname`.
+///
+/// # Errors
+///
+/// As [`process_tgs_rep`], and [`Error::Invalid`] for a different server name.
+pub fn process_tgs_rep_for(
+    buf: &[u8],
+    tgt: &TicketGrant,
+    p: &TgsParams,
+) -> Result<Reply<TicketGrant>, Error> {
+    let reply = process_tgs_rep(buf, tgt, p.subkey.as_ref(), p.nonce)?;
+    if let Reply::Granted(g) = &reply {
+        if p.kdc_options & flag::CANONICALIZE == 0 && (g.srealm != p.realm || g.sname != p.sname) {
+            return Err(Error::Invalid("reply server name differs from the request"));
+        }
+    }
+    Ok(reply)
 }
 
 /// GSS-API context flags for the authenticator checksum, RFC 4121 4.1.1.1.
@@ -2989,6 +3184,12 @@ pub mod gss_flag {
     pub const CONF: u32 = 16;
     /// `GSS_C_INTEG_FLAG`.
     pub const INTEG: u32 = 32;
+    /// `GSS_C_IDENTIFY_FLAG` (0x2000): the server may identify the client but not impersonate it
+    /// (RFC 4757 7.1).
+    pub const IDENTIFY: u32 = 0x2000;
+    /// `GSS_C_EXTENDED_ERROR_FLAG` (0x4000): the client wants extended error information
+    /// (RFC 4757 7.1).
+    pub const EXTENDED_ERROR: u32 = 0x4000;
 }
 
 /// Inputs of an AP-REQ.
@@ -3109,7 +3310,7 @@ pub fn process_ap_rep(
     if rep.enc_part.etype != session_key.keytype {
         return Err(Error::Invalid("encryption type"));
     }
-    let plain = Scratch(session_key.decrypt(usage::AP_REP_ENC_PART, &rep.enc_part.cipher)?);
+    let plain = session_key.decrypt(usage::AP_REP_ENC_PART, &rep.enc_part.cipher)?;
     let part = EncApRepPart::decode(&plain.0)?;
     if part.ctime != ctime || part.cusec != cusec {
         return Err(Error::Invalid("mutual authentication"));
@@ -3357,7 +3558,13 @@ impl GssContext {
         if data.len() > MAX_MESSAGE {
             return Err(Error::TooLong("message"));
         }
-        let seq = self.next_send()?;
+        if seal && confounder.len() != 16 {
+            return Err(Error::Invalid("confounder length"));
+        }
+        let seq = self.send_seq;
+        let next = seq
+            .checked_add(1)
+            .ok_or(Error::Invalid("sequence number"))?;
         let mut hdr = vec![0x05, 0x04, self.flags(seal), 0xff, 0, 0, 0, 0];
         hdr.extend_from_slice(&seq.to_be_bytes());
         if seal {
@@ -3367,15 +3574,18 @@ impl GssContext {
                 .key
                 .encrypt(self.usage(true, true), confounder, &plain.0)?;
             hdr.extend_from_slice(&cipher);
+            self.send_seq = next;
             Ok(hdr)
         } else {
             let mut input = data.to_vec();
             input.extend_from_slice(&hdr);
-            let mac = self.key.checksum(self.usage(true, false), &input)?;
+            // RFC 4121 2: the Wrap usage values apply even without confidentiality.
+            let mac = self.key.checksum(self.usage(true, true), &input)?;
             // EC carries the checksum length when not sealing.
             hdr[4..6].copy_from_slice(&u16::try_from(mac.len()).unwrap_or(0).to_be_bytes());
             hdr.extend_from_slice(data);
             hdr.extend_from_slice(&mac);
+            self.send_seq = next;
             Ok(hdr)
         }
     }
@@ -3410,7 +3620,7 @@ impl GssContext {
         unrotated.extend_from_slice(&body[r..]);
         unrotated.extend_from_slice(&body[..r]);
         let data = if sealed {
-            let plain = Scratch(self.key.decrypt(self.usage(false, true), &unrotated)?);
+            let plain = self.key.decrypt(self.usage(false, true), &unrotated)?;
             if plain.0.len() < 16 + ec {
                 return Err(Error::Invalid("Wrap token length"));
             }
@@ -3431,7 +3641,7 @@ impl GssContext {
             input.extend_from_slice(&[0, 0, 0, 0]);
             input.extend_from_slice(&hdr[8..]);
             self.key
-                .verify_checksum(self.usage(false, false), &input, mac)?;
+                .verify_checksum(self.usage(false, true), &input, mac)?;
             data.to_vec()
         };
         self.check_recv(seq_of_header(hdr))?;

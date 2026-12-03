@@ -22,10 +22,11 @@ use rdpkit::kerberos::{
     ClientSecret, ETYPE_AES128_CTS_HMAC_SHA1_96, ETYPE_AES256_CTS_HMAC_SHA1_96, ETYPE_RC4_HMAC,
     EncApRepPart, EncKdcRepPart, EncType, EncryptedData, EncryptionKey, EtypeInfoEntry, Exchange,
     GssContext, HostAddress, KDC_ERR_PREAUTH_REQUIRED, KdcRep, KdcReq, KdcReqBody, KerberosTime,
-    KrbError, LastReqEntry, OID_MS_KERBEROS_V5, PA_ENC_TIMESTAMP, PA_ETYPE_INFO2, PaData,
-    PaEncTsEnc, PrincipalName, Reply, TOK_AP_REP, TOK_AP_REQ, TgsParams, Ticket, TicketGrant,
-    build_ap_req, build_tgs_req, crypto, decode_method_data, default_salt, flag, gss_flag,
-    gss_frame, gss_unframe, name_type, process_ap_rep, process_tgs_rep, string_to_key, usage,
+    KrbError, LastReqEntry, OID_MS_KERBEROS_V5, PA_ENC_TIMESTAMP, PA_ETYPE_INFO, PA_ETYPE_INFO2,
+    PaData, PaEncTsEnc, PrincipalName, Rc4Usage9, Reply, TOK_AP_REP, TOK_AP_REQ, TgsParams, Ticket,
+    TicketGrant, build_ap_req, build_tgs_req, crypto, decode_method_data, default_salt, flag,
+    gss_flag, gss_frame, gss_unframe, name_type, process_ap_rep, process_tgs_rep,
+    process_tgs_rep_for, string_to_key, usage,
 };
 
 fn hex(s: &str) -> Vec<u8> {
@@ -398,7 +399,8 @@ fn kerberos_decrypt_rejects_tampering_wrong_key_wrong_usage() {
         assert!(key.decrypt(3, &c).is_err());
         assert!(key.encrypt(2, &[0u8; 3], b"x").is_err(), "short confounder");
     }
-    // RC4-HMAC maps usages 3 and 9 to the same message type (RFC 4757 3): interchangeable.
+    // RC4-HMAC maps usages 3 and 9 to the same message type under the default policy (RFC 4757 3
+    // text): interchangeable.
     let rc4 = key_of(ETYPE_RC4_HMAC, 5);
     let c = rc4
         .encrypt(3, &conf_for(ETYPE_RC4_HMAC, 1), b"abc")
@@ -1580,7 +1582,8 @@ impl Acceptor {
             ap.ticket.enc_part.etype,
             kdc.service_key
                 .decrypt(2, &ap.ticket.enc_part.cipher)
-                .unwrap(),
+                .unwrap()
+                .into_vec(),
         );
         let auth = Authenticator::decode(
             &session
@@ -2032,7 +2035,7 @@ fn kerberos_gss_key_usages_are_the_numbers_of_rfc4121_2() {
         let plain = key.decrypt(seal_usage, &w[16..]).unwrap();
         assert_eq!(&plain[..6], b"pinned");
         assert_eq!(&plain[6..], &w[..16]);
-        // MIC and unsealed Wrap: checksum usages 25 (initiator) and 23 (acceptor).
+        // MIC: checksum usages 25 (initiator) and 23 (acceptor).
         let mic = ctx.get_mic(b"pinned").unwrap();
         let mut input = b"pinned".to_vec();
         input.extend_from_slice(&mic[..16]);
@@ -2042,7 +2045,222 @@ fn kerberos_gss_key_usages_are_the_numbers_of_rfc4121_2() {
         input.extend_from_slice(&clear[..4]);
         input.extend_from_slice(&[0; 4]);
         input.extend_from_slice(&clear[8..16]);
-        key.verify_checksum(sign_usage, &input, &clear[clear.len() - 12..])
+        // RFC 4121 2: an unsealed Wrap token uses the Wrap (seal) usage, 24 or 22, not the MIC one.
+        key.verify_checksum(seal_usage, &input, &clear[clear.len() - 12..])
             .unwrap();
+        assert!(
+            key.verify_checksum(sign_usage, &input, &clear[clear.len() - 12..])
+                .is_err()
+        );
     }
+}
+
+#[test]
+fn kerberos_gss_wrap_failure_does_not_consume_a_sequence_number() {
+    let (mut ini, mut acc) = contexts(18);
+    assert!(ini.wrap(b"x", true, &[0; 5]).is_err());
+    // The peer still expects sequence 0.
+    let w = ini.wrap(b"x", true, &conf_for(18, 2)).unwrap();
+    assert_eq!(acc.unwrap(&w).unwrap(), b"x");
+}
+
+#[test]
+fn kerberos_rc4_usage9_policy_text_versus_erratum_2562() {
+    // RFC 4757 3 item 9 reads T=8; verified erratum 2562 says T=9. Default is the text.
+    let conf = conf_for(ETYPE_RC4_HMAC, 1);
+    let text = key_of(ETYPE_RC4_HMAC, 5);
+    let errata = key_of(ETYPE_RC4_HMAC, 5).with_rc4_usage9(Rc4Usage9::Erratum2562);
+    let c9 = text.encrypt(9, &conf, b"abc").unwrap();
+    assert_eq!(c9, text.encrypt(8, &conf, b"abc").unwrap());
+    // Under the erratum, usage 9 is its own message type and differs from 8 and 3.
+    let e9 = errata.encrypt(9, &conf, b"abc").unwrap();
+    assert_ne!(e9, c9);
+    assert_eq!(errata.decrypt(9, &e9).unwrap(), b"abc");
+    assert!(errata.decrypt(8, &e9).is_err());
+    assert_eq!(
+        errata.encrypt(8, &conf, b"abc").unwrap(),
+        text.encrypt(8, &conf, b"abc").unwrap()
+    );
+    // AS-REP (3) still maps to 8 under both policies.
+    assert_eq!(
+        errata.encrypt(3, &conf, b"abc").unwrap(),
+        text.encrypt(8, &conf, b"abc").unwrap()
+    );
+    // Checksums use the same message type.
+    assert_ne!(
+        text.checksum(9, b"d").unwrap(),
+        errata.checksum(9, b"d").unwrap()
+    );
+    // AES is unaffected.
+    let aes = key_of(ETYPE_AES128_CTS_HMAC_SHA1_96, 5).with_rc4_usage9(Rc4Usage9::Erratum2562);
+    let c = aes.encrypt(9, &conf_for(17, 1), b"abc").unwrap();
+    assert_eq!(key_of(17, 5).decrypt(9, &c).unwrap(), b"abc");
+}
+
+#[test]
+fn kerberos_decoders_enforce_size_constraints_of_rfc4120() {
+    // KerberosFlags is BIT STRING (SIZE (32..MAX)) (RFC 4120 5.2.8): AP-REQ ap-options with 32
+    // bits decodes; 16 bits and 0 bits do not.
+    let good = hex(APREQ_HEX);
+    assert!(ApReq::decode(&good).is_ok());
+    let field = hex("a2 07 03 05 00 20 00 00 00");
+    let at = good.windows(field.len()).position(|w| w == field).unwrap();
+    let with = |new: &[u8]| {
+        let cut = field.len() - new.len();
+        let mut m = good[..at].to_vec();
+        m.extend_from_slice(new);
+        m.extend_from_slice(&good[at + field.len()..]);
+        m[2] -= u8::try_from(cut).unwrap();
+        m[5] -= u8::try_from(cut).unwrap();
+        m
+    };
+    assert!(ApReq::decode(&with(&field)).is_ok(), "harness: same field");
+    assert!(ApReq::decode(&with(&hex("a2 05 03 03 00 20 00"))).is_err());
+    assert!(ApReq::decode(&with(&hex("a2 03 03 01 00"))).is_err());
+    // 33 bits (unused = 7, five octets) is allowed.
+    let long = hex("a2 08 03 06 07 20 00 00 00 80");
+    let mut m = with(&field);
+    m.splice(at..at + field.len(), long.iter().copied());
+    m[2] += 1;
+    m[5] += 1;
+    assert!(ApReq::decode(&m).is_ok());
+
+    // ETYPE-INFO2 is SEQUENCE SIZE (1..MAX): empty is an error; ETYPE-INFO has no bound.
+    let pa = |t: i32| {
+        [PaData {
+            padata_type: t,
+            padata_value: hex("30 00"),
+        }]
+    };
+    assert!(rdpkit::kerberos::etype_info_from(&pa(PA_ETYPE_INFO2)).is_err());
+    assert_eq!(
+        rdpkit::kerberos::etype_info_from(&pa(PA_ETYPE_INFO)).unwrap(),
+        vec![]
+    );
+
+    // An empty optional additional-tickets is the same as an omitted one (RFC 4120 5.1.3).
+    let mut req = hex(ASREQ_HEX);
+    req.extend_from_slice(&hex("ab 02 30 00"));
+    // Fix the enclosing lengths: [APPLICATION 10] (81 87), SEQUENCE (81 84), [4] (78), SEQUENCE (76).
+    let bump = |m: &mut Vec<u8>, from: &[u8], to: &[u8]| {
+        *m = patch(m, from, to);
+    };
+    bump(
+        &mut req,
+        &hex("6a 81 87 30 81 84"),
+        &hex("6a 81 8b 30 81 88"),
+    );
+    bump(&mut req, &hex("a4 78 30 76"), &hex("a4 7c 30 7a"));
+    // The new field sits after the last field of the body, so splice it inside the body.
+    let n = req.len();
+    let tail = req.split_off(n - 4);
+    let at = req.len();
+    req.splice(at..at, tail);
+    let decoded = KdcReq::decode(&req).unwrap();
+    assert_eq!(decoded.req_body.additional_tickets, None);
+}
+
+#[test]
+fn kerberos_as_rep_names_must_match_the_request() {
+    let kdc = Kdc::new(ETYPE_AES256_CTS_HMAC_SHA1_96);
+    let mut params = AsParams::for_tgt("alice", REALM, t("20260601220000Z"), 0x0bad_cafe);
+    params.kdc_options = flag::FORWARDABLE | flag::RENEWABLE_OK; // no canonicalize
+    let start = |p: &AsParams| {
+        let mut c = AsClient::new(p.clone(), ClientSecret::password(PASSWORD)).unwrap();
+        c.process_error(&kdc.preauth_required()).unwrap();
+        c
+    };
+    let c = start(&params);
+    let req = c.build_as_req_preauth(t(NOW), 5, &conf_for(18, 3)).unwrap();
+    let good = kdc.answer_as(&req);
+    assert!(matches!(
+        c.process_as_rep(&good).unwrap(),
+        Reply::Granted(_)
+    ));
+    // The names of the reply are re-encoded unencrypted fields: damage each in turn.
+    let rep = KdcRep::decode(&good).unwrap();
+    let reencode = |f: &dyn Fn(&mut KdcRep)| {
+        let mut r = rep.clone();
+        f(&mut r);
+        r.encode().unwrap()
+    };
+    let bad_cname = reencode(&|r| r.cname = PrincipalName::new(name_type::PRINCIPAL, &["mallory"]));
+    assert!(c.process_as_rep(&bad_cname).is_err());
+    let bad_crealm = reencode(&|r| r.crealm = "OTHER.EXAMPLE".into());
+    assert!(c.process_as_rep(&bad_crealm).is_err());
+    // The ticket's names must equal the authenticated ones in the encrypted part.
+    let bad_ticket = reencode(&|r| r.ticket.sname = PrincipalName::krbtgt("OTHER.EXAMPLE"));
+    assert_eq!(
+        c.process_as_rep(&bad_ticket),
+        Err(Error::Invalid(
+            "ticket names differ from the encrypted part"
+        ))
+    );
+    let bad_ticket_realm = reencode(&|r| r.ticket.realm = "OTHER.EXAMPLE".into());
+    assert!(c.process_as_rep(&bad_ticket_realm).is_err());
+    // A client that asked for another server does not accept this reply.
+    let mut other = params.clone();
+    other.sname = PrincipalName::new(name_type::SRV_INST, &["krbtgt", "OTHER.EXAMPLE"]);
+    assert_eq!(
+        start(&other).process_as_rep(&good),
+        Err(Error::Invalid("reply server name differs from the request"))
+    );
+    // With canonicalize (RFC 6806 4) the KDC may change the client name.
+    let mut canon = params.clone();
+    canon.kdc_options |= flag::CANONICALIZE;
+    assert!(matches!(
+        start(&canon).process_as_rep(&bad_cname).unwrap(),
+        Reply::Granted(_)
+    ));
+}
+
+#[test]
+fn kerberos_tgs_rep_names_are_checked() {
+    let kdc = Kdc::new(ETYPE_AES256_CTS_HMAC_SHA1_96);
+    let tgt = run_as(&kdc, vec![18]);
+    let mut p = tgs_params(&kdc, None);
+    p.etypes = vec![18];
+    p.kdc_options = flag::FORWARDABLE; // no canonicalize
+    let rep = kdc.answer_tgs(&build_tgs_req(&tgt, &p, &conf_for(18, 8)).unwrap(), false);
+    assert!(process_tgs_rep(&rep, &tgt, None, p.nonce).is_ok());
+    assert!(process_tgs_rep_for(&rep, &tgt, &p).is_ok());
+    let parsed = KdcRep::decode(&rep).unwrap();
+    let reencode = |f: &dyn Fn(&mut KdcRep)| {
+        let mut r = parsed.clone();
+        f(&mut r);
+        r.encode().unwrap()
+    };
+    let bad_cname = reencode(&|r| r.cname = PrincipalName::new(name_type::PRINCIPAL, &["bob"]));
+    assert!(process_tgs_rep(&bad_cname, &tgt, None, p.nonce).is_err());
+    let bad_crealm = reencode(&|r| r.crealm = "OTHER.EXAMPLE".into());
+    assert!(process_tgs_rep(&bad_crealm, &tgt, None, p.nonce).is_err());
+    let bad_ticket = reencode(&|r| r.ticket.sname = PrincipalName::new(1, &["x"]));
+    assert!(process_tgs_rep(&bad_ticket, &tgt, None, p.nonce).is_err());
+    // The request-aware entry point also checks the server name; canonicalize lifts that.
+    let mut asked_other = p.clone();
+    asked_other.sname = PrincipalName::new(name_type::SRV_HST, &["host", "other.example.com"]);
+    assert_eq!(
+        process_tgs_rep_for(&rep, &tgt, &asked_other),
+        Err(Error::Invalid("reply server name differs from the request"))
+    );
+    asked_other.kdc_options |= flag::CANONICALIZE;
+    assert!(process_tgs_rep_for(&rep, &tgt, &asked_other).is_ok());
+}
+
+#[test]
+fn kerberos_plaintext_wrapper_is_redacted_and_opens_with_into_vec() {
+    let key = key_of(18, 3);
+    let c = key.encrypt(7, &conf_for(18, 1), b"top secret").unwrap();
+    let p = key.decrypt(7, &c).unwrap();
+    assert_eq!(&p[..], b"top secret");
+    assert_eq!(p, b"top secret");
+    let shown = format!("{p:?}");
+    assert!(
+        !shown.contains("top") && shown.contains("redacted"),
+        "{shown}"
+    );
+    assert_eq!(p.into_vec(), b"top secret");
+    // RFC 4757 7.1 context flags.
+    assert_eq!(gss_flag::IDENTIFY, 0x2000);
+    assert_eq!(gss_flag::EXTENDED_ERROR, 0x4000);
 }

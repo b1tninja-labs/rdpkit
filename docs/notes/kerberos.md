@@ -9,7 +9,7 @@ into `CredSsp`. What was read, by reference. No specification text is held here.
 | --- | --- | --- |
 | RFC 4120 Appendix A | read | the whole ASN.1 module: every message and field tag used by `src/kerberos.rs`. `PA-DATA` fields are `[1]`/`[2]`; `KDC-REQ` fields start at `[1]`; `KRB-PRIV` has no `[2]` (not built) |
 | RFC 4120 4, 5.2.3, 5.2.7.4, 5.2.7.5, 5.2.8, 6.2, 7.5.1, 7.5.2, 7.5.9 | read | default salt is realm plus name components, no separators; `KerberosTime` is `YYYYMMDDHHMMSSZ` only; `ETYPE-INFO2` before `ETYPE-INFO`; `KerberosFlags` at least 32 bits, a reader may take fewer; name types; key usages 1 to 15; pa-data types; error codes |
-| RFC 4120 3.1 to 3.3, 5.2.7.2, 5.3 to 5.5.2 | not read (message semantics taken from the ASN.1 comments and the key-usage list) | the AS, TGS and AP flows follow the usual exchange as this crate's author understands it; checks made: nonce, etype requested, integrity, mutual-authentication time. Not checked: ticket lifetimes, clock skew, `sname` of the reply against the request, `crealm` canonicalisation |
+| RFC 4120 3.1 to 3.3, 5.2.7.2, 5.3 to 5.5.2 | not read (message semantics taken from the ASN.1 comments and the key-usage list) | the AS, TGS and AP flows follow the usual exchange as this crate's author understands it; checks made: nonce, etype requested, integrity, mutual-authentication time. Also checked now: AS-REP `crealm`/`cname`/`sname`/`srealm` against the request (skipped when the request sets `canonicalize`, RFC 6806 4, read from the local mirror), TGS-REP `crealm`/`cname` against the TGT, the ticket's `realm`/`sname` against the encrypted part (RFC 4120 3.1.5 and 3.3.4 read from the local RFC mirror). `process_tgs_rep_for` also checks the server name against `TgsParams`. Not checked: ticket lifetimes, clock skew |
 | RFC 3961 5.1, 5.2, 5.3, 5.4, A.1 | read | `DK`/`DR` by repeated one-block encryption, `n-fold` description (the text is elided in the tool output; the algorithm was written from the A.1 vectors and the description), simplified profile `encrypt`, `get_mic`, `Kc`/`Ke`/`Ki` constants `usage | 0x99/0xAA/0x55`, 64/56/168/192-fold vectors |
 | RFC 3961 other sections (3, 4, 6, A.2 onward) | not read | |
 | RFC 3962 3 to 7, Appendix A, Appendix B | read (through `format='html'`; `rfc_read` in text form failed in this session) | PBKDF2-HMAC-SHA1 then `DK(tkey, "kerberos")`, default 4096 iterations, parameter is 4 octets big-endian, 0 means 2^32; CTS layout; 96-bit HMAC; `m` is 1; etypes 17 and 18, checksum types 15 and 16; all string-to-key and CTS vectors |
@@ -91,12 +91,30 @@ GSS authenticator checksum. AES decryption is verified only by the CTS vectors (
 
 ## Inconsistencies and ambiguities
 
-- RFC 4757 3 lists message type `T` for each use; AS-REP (RFC 4120 usage 3) and TGS-REP under a subkey (usage 9) both
-  map to 8. The code maps 3 and 9 to 8 and leaves every other number alone. The table has no entry for the RFC 4121
-  usages 22 to 25 (RC4 GSS tokens are not built) and says nothing about usage 23 or 24 (`T` for "data signed in GSS
-  MIC" is 15 and for wrap is 13 in the list, but those tokens belong to RFC 4757 7, unread).
+- RFC 4757 3 lists message type `T` for each use; AS-REP (RFC 4120 usage 3) maps to 8. For TGS-REP under an
+  authenticator subkey (usage 9) the RFC text says `T=8` but verified erratum 2562 (errata.rfc-editor.org/rfc4757,
+  read 2026-12-02) corrects it to `T=9`. MS-KILE 3.1.5.9 only adds usages 16 and 17 and does not settle it, so the
+  sources conflict and the choice is a policy, `Rc4Usage9`, set per key with `EncryptionKey::with_rc4_usage9`. The
+  default is the RFC text (`T=8`); `Erratum2562` selects `T=9`. Which one a given KDC expects is unverified here;
+  tests pin both. The table has no entry for the RFC 4121 usages 22 to 25 (RC4 GSS tokens are not built).
+- RFC 4121 2: the Wrap usage values (24 initiator, 22 acceptor) are used for every Wrap token, "even if the Wrap token
+  does not provide for confidentiality". Only MIC tokens use 25 and 23. Before 2026-12-02 an unsealed Wrap used the MIC
+  values; that was wrong on the wire, and `kerberos_gss_key_usages_are_the_numbers_of_rfc4121_2` (which had pinned the
+  wrong reading) now asserts 24/22 and that 25/23 fail.
+- Decoding strictness follows RFC 4120: `KerberosFlags` is `BIT STRING (SIZE (32..MAX))` and shorter strings are
+  rejected here (5.2.8 lets a lenient reader accept them); `ETYPE-INFO2` is `SIZE (1..MAX)` so an empty one is an
+  error; an empty `additional-tickets` is read as omitted (5.1.3: SHOULD accept). An empty `padata` is still rejected
+  although 5.1.3 says SHOULD accept; kept as before. `PrincipalName.name-string` has no size bound in the ASN.1 and
+  an empty one is accepted. `KerberosString` is `GeneralString (IA5String)`, but 5.2.1 lets an implementation accept
+  other characters; this decoder takes any well-formed UTF-8 (Windows sends it) and the encoder emits whatever the
+  caller gives it.
+- `GssContext::wrap` validates the confounder before it takes a sequence number, so a failed call does not desynchronise
+  the peer. `EncryptionKey::decrypt` returns `Plaintext`, which wipes on drop (`into_vec` opts out); DER temporaries
+  holding a key, and the PBKDF2 intermediates, are wiped too.
+- `gss_flag::IDENTIFY` (0x2000) and `EXTENDED_ERROR` (0x4000) are defined in RFC 4757 7.1 (read); `GSS_C_DCE_STYLE`
+  (0x1000) is there as well and is not added.
 - The ENCRYPT pseudo-code in RFC 4757 5 computes the checksum over `edata` (confounder and data); the DECRYPT code over
-  `concat(Confounder, Data)`. The code does the latter in both directions. The eight verified errata could not be read.
+  `concat(Confounder, Data)`. The code does the latter in both directions. The verified errata of RFC 4757 were read on 2026-12-02 (1372 salt 13 for WRAP, 1646, 1674, 1675, 2628, 1647, 1651 concern section 7 and 5 pseudo-code; 2562 is the usage 9 point above); 2628 agrees with the code here.
 - RFC 3962 5 leaves the padding of an input shorter than one block unspecified; Kerberos always has a 16-octet
   confounder, so `cts_encrypt` refuses shorter input instead of choosing a padding.
 - RFC 4121 4.2.4 allows a filler in sealed Wrap tokens; this crate sends none (EC 0) and accepts any EC on receipt.
@@ -118,7 +136,7 @@ GSS authenticator checksum. AES decryption is verified only by the CTS vectors (
 - RFC 4757 section 7 GSS tokens, so no MIC or Wrap over an RC4-HMAC session key; DES and 3DES types (1, 2, 3, 16);
   the SHA-2 AES types of RFC 8009; export-grade RC4 (type 24).
 - Delegation (`KRB-CRED`, `GSS_C_DELEG_FLAG` is refused), `KRB-SAFE`, `KRB-PRIV`, `EncTicketPart` (a client cannot open a
-  ticket), referrals and canonicalisation checks, renew, validate, user-to-user, S4U, PKINIT, FAST armor, KDC proxying
+  ticket), referral handling, renew, validate, user-to-user, S4U, PKINIT, FAST armor, KDC proxying
   (MS-KKDCP), `PA-PAC-REQUEST` and PAC parsing, `PA-FOR-USER`, KDC discovery, retry and `KDC_ERR_RESPONSE_TOO_BIG` handling,
   clock-skew correction from `KRB_AP_ERR_SKEW`.
 - Replay caches and ticket lifetime checks on the client side. The acceptor side exists only in the test.
