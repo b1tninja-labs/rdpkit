@@ -27,6 +27,7 @@ pub mod orders;
 pub mod provenance;
 pub mod redirect;
 pub mod rfx;
+pub mod security;
 pub mod session;
 pub mod share;
 pub mod spnego;
