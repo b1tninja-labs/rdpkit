@@ -43,6 +43,35 @@ surface to output, solid fill, surface to surface, surface to cache, cache to su
 Uncompressed, ClearCodec and RemoteFX (CAVIDEO). Pointer updates (position, hidden, default, colour, new, large,
 cached) into a store of RGBA shapes.
 
+## The driver route (2026-12-03)
+
+`Screen::apply_egfx_client(&EgfxClient)` makes an EGFX session paint the same canvas and dirty rectangle as the Bitmap
+Update path. The driver (`src/egfx_client.rs`) is the decoder: it keeps the surfaces, the cache and the progressive tile
+state, and copies the mapped surfaces to its output buffer at each end-frame. The screen only copies that buffer.
+
+- **Size.** The canvas is replaced by a cleared one when the output size differs (a `ResetGraphics` to a new size), all of
+  it dirty, and the whole output is copied. A same-size reset is a whole-output damage rectangle, so it also repaints the
+  whole canvas: pixels drawn by another route before the call are overwritten, which is right when EGFX is the only
+  source and wrong if it is mixed with Bitmap Updates *over the same area* (the test draws the bitmap update after the
+  call). Nothing in MS-RDPEGFX 3.3.5.14 says what the unmapped output holds; the driver clears it (`egfx-client.md`).
+- **Damage.** Each rectangle of `take_damage` (clipped to the output) is extracted and drawn with alpha forced opaque and
+  marked dirty; when the damage list covers at least the whole output the output is copied once. The list is taken after
+  a resize, and left in the driver when the call fails (`Error::Unsupported` for an output above the canvas bounds).
+- **Counts.** `Screen::count_egfx_events(&[egfx_client::Event])` adds `EgfxAvc` for AVC420/444/444v2, `EgfxPlanarOrAlpha`
+  for the alpha codec and `EgfxProgressive` for a progressive tile the driver could not turn into pixels. Planar and
+  progressive content the driver paints is not counted, so a `Capture` of such a session is complete. The caller passes
+  the events it took from the driver; the screen does not take them itself, so the caller's own use of them is not
+  disturbed.
+- **The own route is unchanged.** `apply_egfx_message` and `on_event` still decode the channel with the screen's own
+  surfaces and still count Wire To Surface 2, planar and alpha as unsupported; `tests/screen.rs` keeps those assertions
+  (`egfx_wire_to_surface_uncompressed_and_unsupported_codecs` and the robustness sweep). Use one route per session: a screen fed by
+  both has two surface stores. The row for decoding progressive on the own route stays open (`ROADMAP.md`, "RemoteFX
+  Progressive through the pipeline").
+- **Verification.** Nothing new from the specification: the copy is plain. Tests: `client_route::*` in `tests/screen.rs`
+  (same canvas and same dirty rectangle as the own route for a fill, a surface copy and two mappings; shared canvas with a
+  Bitmap Update; resize; progressive clipped on the canvas and not counted; AVC and alpha counted). Mutations caught: no
+  resize, no dirty mark, always-whole damage, alpha not forced.
+
 ## Not rendered, and how it is reported
 
 `Screen::unsupported()` lists `(Unsupported, count)`; `unrendered_orders()` is the sum of the drawing-order kinds.

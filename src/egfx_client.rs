@@ -1704,14 +1704,23 @@ impl EgfxDriver {
                 return;
             }
         };
+        let clip = progressive_clip(data);
         let tile_px = to_u64(rfx::TILE_COEFFS);
         let mut dirty = None;
         let mut refused = false;
         let mut skipped = false;
         for t in &applied {
-            if !self.charge(tile_px) {
+            let x = i64::from(t.x_idx) * to_i64(rfx::TILE_SIZE);
+            let y = i64::from(t.y_idx) * to_i64(rfx::TILE_SIZE);
+            let keep = tile_mask(x, y, &clip);
+            // One unit per pixel, and one per row of every rectangle that touches the tile.
+            let cost = tile_px.saturating_add(to_u64(keep.rows));
+            if !self.charge(cost) {
                 refused = true;
                 break;
+            }
+            if !keep.any {
+                continue;
             }
             let Some(state) = self
                 .contexts
@@ -1729,13 +1738,9 @@ impl EgfxDriver {
                 let [_, r, g, b] = v.to_be_bytes();
                 px.extend_from_slice(&[b, g, r, 0xFF]);
             }
-            let x = i64::from(t.x_idx) * to_i64(rfx::TILE_SIZE);
-            let y = i64::from(t.y_idx) * to_i64(rfx::TILE_SIZE);
             if let Some(s) = self.surfaces.get_mut(&id) {
-                dirty = merge(
-                    dirty,
-                    s.blit(x, y, rfx::TILE_SIZE, rfx::TILE_SIZE, &px, true),
-                );
+                let drawn = blit_masked(s, x, y, rfx::TILE_SIZE, &px, &keep.mask);
+                dirty = merge(dirty, drawn.and_then(|a| keep.within(a, x, y)));
             }
         }
         self.touch(id, dirty);
@@ -1743,7 +1748,7 @@ impl EgfxDriver {
             self.unsupported(
                 id,
                 Some(CodecId::CaProgressive),
-                "progressive Reduce-Extrapolate tile",
+                "progressive tile with a zero quantization factor",
             );
         }
         if refused {
@@ -1960,6 +1965,89 @@ fn blit_scaled(
         }
     }
     Some(a)
+}
+
+/// The rectangles of every region that lies between a frame begin and a frame end of a progressive
+/// stream (2.2.4.2.1.5: a region outside them is ignored). Regions of one frame share tiles, so the
+/// clip of a tile is the union over the whole stream, not its own region's rectangles. A stream that
+/// does not parse has none (the decoder refused it before this runs).
+fn progressive_clip(data: &[u8]) -> Vec<rfx::Rect> {
+    let Ok(blocks) = progressive::parse_blocks(data) else {
+        return Vec::new();
+    };
+    let mut in_frame = false;
+    let mut rects = Vec::new();
+    for b in &blocks {
+        match b {
+            progressive::Block::FrameBegin { .. } => in_frame = true,
+            progressive::Block::FrameEnd => in_frame = false,
+            progressive::Block::Region(r) if in_frame => rects.extend_from_slice(&r.rects),
+            _ => {}
+        }
+    }
+    rects
+}
+
+/// Which pixels of the tile at `(x, y)` lie inside `clip`, row-major, and what finding out cost.
+struct TileMask {
+    mask: Vec<bool>,
+    /// Whether any pixel is kept.
+    any: bool,
+    /// Rows written, for the work budget: a rectangle costs one unit per row it covers in the tile.
+    rows: usize,
+    /// The bounding box of the kept pixels, tile-relative, right and bottom exclusive.
+    bounds: Option<(usize, usize, usize, usize)>,
+}
+
+impl TileMask {
+    /// `drawn` (the clipped tile area at `(x, y)`) cut down to the kept pixels' bounding box.
+    fn within(&self, drawn: Area, x: i64, y: i64) -> Option<Area> {
+        let (l, t, r, b) = self.bounds?;
+        let (x, y) = (usize::try_from(x).ok()?, usize::try_from(y).ok()?);
+        let a = Area {
+            left: drawn.left.max(x + l),
+            top: drawn.top.max(y + t),
+            right: drawn.right.min(x + r),
+            bottom: drawn.bottom.min(y + b),
+        };
+        (a.left < a.right && a.top < a.bottom).then_some(a)
+    }
+}
+
+fn tile_mask(x: i64, y: i64, clip: &[rfx::Rect]) -> TileMask {
+    let side = rfx::TILE_SIZE;
+    let mut m = TileMask {
+        mask: vec![false; side * side],
+        any: false,
+        rows: 0,
+        bounds: None,
+    };
+    for r in clip {
+        let left = i64::from(r.x).max(x) - x;
+        let right = (i64::from(r.x) + i64::from(r.width)).min(x + to_i64(side)) - x;
+        let top = i64::from(r.y).max(y) - y;
+        let bottom = (i64::from(r.y) + i64::from(r.height)).min(y + to_i64(side)) - y;
+        if left >= right || top >= bottom {
+            continue;
+        }
+        let (Ok(l), Ok(rr), Ok(t), Ok(b)) = (
+            usize::try_from(left),
+            usize::try_from(right),
+            usize::try_from(top),
+            usize::try_from(bottom),
+        ) else {
+            continue;
+        };
+        for row in t..b {
+            m.mask[row * side + l..row * side + rr].fill(true);
+        }
+        m.rows += b - t;
+        m.any = true;
+        m.bounds = Some(m.bounds.map_or((l, t, rr, b), |(l0, t0, r0, b0)| {
+            (l0.min(l), t0.min(t), r0.max(rr), b0.max(b))
+        }));
+    }
+    m
 }
 
 /// As [`Bitmap::blit`] with RGB only, writing the pixels whose `keep` flag is set.

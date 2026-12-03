@@ -1083,11 +1083,320 @@ fn planar_wire_to_surface_paints_the_surface() {
     assert_eq!(pixel(&r, 1, 4, 4), [0, 0, 0, 0xFF]);
 }
 
+// ---- RemoteFX Progressive through the pipeline ----
+//
+// The streams are built by hand from the field tables of MS-RDPEGFX 2.2.4.2.1 (DERIVED; the
+// specification has no wire dump of a progressive stream). The zero-coefficient tile is the neutral
+// grey, the one pixel value `tests/progressive.rs` pins; the tests below check where the driver puts
+// it and what it keeps per context, not what a peer's pixels would be (that stays a live-peer question,
+// `docs/notes/progressive.md`).
+
+fn pblock(ty: u16, body: &[u8]) -> Vec<u8> {
+    let mut v = ty.to_le_bytes().to_vec();
+    v.extend_from_slice(&u32::try_from(body.len() + 6).unwrap().to_le_bytes());
+    v.extend_from_slice(body);
+    v
+}
+
+fn pframe_begin() -> Vec<u8> {
+    let mut b = 0u32.to_le_bytes().to_vec();
+    b.extend_from_slice(&1u16.to_le_bytes());
+    pblock(0xCCC1, &b)
+}
+
+fn pframe_end() -> Vec<u8> {
+    pblock(0xCCC2, &[])
+}
+
+fn plen(d: &[u8]) -> [u8; 2] {
+    u16::try_from(d.len()).unwrap().to_le_bytes()
+}
+
+fn ptile_head(x: u16, y: u16) -> Vec<u8> {
+    let mut v = vec![0, 0, 0];
+    v.extend_from_slice(&x.to_le_bytes());
+    v.extend_from_slice(&y.to_le_bytes());
+    v
+}
+
+/// A first-pass tile of zero coefficients at progressive quality index `quality`.
+fn ptile_first(x: u16, y: u16, quality: u8) -> Vec<u8> {
+    let d = [0u8; 64];
+    let mut b = ptile_head(x, y);
+    b.push(0);
+    b.push(quality);
+    for _ in 0..3 {
+        b.extend_from_slice(&plen(&d));
+    }
+    b.extend_from_slice(&[0, 0]);
+    for _ in 0..3 {
+        b.extend_from_slice(&d);
+    }
+    pblock(0xCCC6, &b)
+}
+
+/// An upgrade tile: zero SRL data and 24 octets of raw bits (3 bits for each of 64 LL elements) per component.
+fn ptile_upgrade(x: u16, y: u16, quality: u8) -> Vec<u8> {
+    let srl = [0u8; 64];
+    let raw = [0xB6u8, 0xDB, 0x6D].repeat(8);
+    let mut b = ptile_head(x, y);
+    b.push(quality);
+    for _ in 0..3 {
+        b.extend_from_slice(&plen(&srl));
+        b.extend_from_slice(&plen(&raw));
+    }
+    for _ in 0..3 {
+        b.extend_from_slice(&srl);
+        b.extend_from_slice(&raw);
+    }
+    pblock(0xCCC7, &b)
+}
+
+/// A region with one quantisation table, progressive tables for bit position 3 and 0, and `tiles`.
+fn pregion(rects: &[[u16; 4]], tiles: &[Vec<u8>]) -> Vec<u8> {
+    let mut b = vec![0x40];
+    b.extend_from_slice(&u16::try_from(rects.len()).unwrap().to_le_bytes());
+    b.extend_from_slice(&[1, 2, 0]);
+    b.extend_from_slice(&u16::try_from(tiles.len()).unwrap().to_le_bytes());
+    let tb: Vec<u8> = tiles.concat();
+    b.extend_from_slice(&u32::try_from(tb.len()).unwrap().to_le_bytes());
+    for r in rects {
+        for v in r {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    b.extend_from_slice(&[0x66; 5]);
+    for (q, n) in [(10u8, 3u8), (100, 0)] {
+        b.push(q);
+        b.extend_from_slice(&[n | (n << 4); 15]);
+    }
+    b.extend_from_slice(&tb);
+    pblock(0xCCC4, &b)
+}
+
+/// A stream with one frame holding `regions`.
+fn pstream(regions: &[Vec<u8>]) -> Vec<u8> {
+    let mut s = pframe_begin();
+    for r in regions {
+        s.extend_from_slice(r);
+    }
+    s.extend(pframe_end());
+    s
+}
+
+fn wire2(surface: u16, ctx: u32, stream: Vec<u8>) -> Pdu {
+    Pdu::WireToSurface2 {
+        surface_id: surface,
+        codec_context_id: ctx,
+        pixel_format: PixelFormat::Xrgb8888,
+        bitmap_data: stream,
+    }
+}
+
+fn blue_fill(surface: u16, w: u16, h: u16) -> Pdu {
+    Pdu::SolidFill {
+        surface_id: surface,
+        fill_pixel: Color32 {
+            b: 0xFF,
+            g: 0,
+            r: 0,
+            xa: 0xFF,
+        },
+        rects: vec![rect(0, 0, w, h)],
+    }
+}
+
+const GREY: [u8; 4] = [0x80, 0x80, 0x80, 0xFF];
+const BLUE: [u8; 4] = [0xFF, 0, 0, 0xFF];
+
 #[test]
-#[ignore = "not implemented: RemoteFX Progressive tiles painted through the driver and checked against pixels; the tile-to-pixel path is unverified (docs/notes/progressive.md)"]
+fn progressive_tiles_are_painted_only_inside_the_region_rectangles() {
+    let mut r = ready(config());
+    r.serve_pdus(&[create(1, 128, 64), blue_fill(1, 128, 64)]);
+    let _ = r.client.take_events();
+    // Tile (0, 0) is coded for 64 x 64 pixels but the region is the rectangle x 10..30, y 5..20: the
+    // tile "carries compressed information for pixels outside of the region" (2.2.4.2.1.5) and those
+    // must not reach the surface. Tile (1, 0) lies wholly outside every rectangle.
+    let stream = pstream(&[pregion(
+        &[[10, 5, 20, 15]],
+        &[ptile_first(0, 0, 255), ptile_first(1, 0, 255)],
+    )]);
+    r.serve_pdus(&[wire2(1, 1, stream)]);
+    for (x, y, want) in [
+        (10, 5, GREY),
+        (29, 19, GREY),
+        (20, 10, GREY),
+        (9, 5, BLUE),
+        (10, 4, BLUE),
+        (30, 10, BLUE),
+        (29, 20, BLUE),
+        (0, 0, BLUE),
+        (63, 63, BLUE),
+        (64, 5, BLUE),
+        (70, 10, BLUE),
+    ] {
+        assert_eq!(pixel(&r, 1, x, y), want, "({x}, {y})");
+    }
+    assert!(
+        !r.client
+            .take_events()
+            .iter()
+            .any(|e| matches!(e, Event::Dropped(_) | Event::Unsupported { .. }))
+    );
+}
+
+#[test]
+fn a_tile_listed_once_serves_the_rectangles_of_every_region_of_the_frame() {
+    let mut r = ready(config());
+    r.serve_pdus(&[create(1, 128, 64), blue_fill(1, 128, 64)]);
+    // Regions of one frame share tiles that are not repeated (2.2.4.2.1.5): region B has no tile of
+    // its own and its rectangle is drawn from the tile region A carries.
+    let stream = pstream(&[
+        pregion(&[[0, 0, 4, 4]], &[ptile_first(0, 0, 255)]),
+        pregion(&[[40, 40, 4, 4]], &[]),
+    ]);
+    r.serve_pdus(&[wire2(1, 1, stream)]);
+    assert_eq!(pixel(&r, 1, 1, 1), GREY);
+    assert_eq!(pixel(&r, 1, 41, 41), GREY, "region B");
+    assert_eq!(pixel(&r, 1, 20, 20), BLUE, "between the rectangles");
+}
+
+#[test]
+fn progressive_painting_reaches_the_output_through_the_damage_list() {
+    let mut r = ready(config());
+    r.serve_pdus(&[
+        create(1, 64, 64),
+        Pdu::MapSurfaceToOutput {
+            surface_id: 1,
+            output_origin_x: 0,
+            output_origin_y: 0,
+        },
+        blue_fill(1, 64, 64),
+        Pdu::StartFrame {
+            timestamp: 0,
+            frame_id: 1,
+        },
+        Pdu::EndFrame { frame_id: 1 },
+    ]);
+    let _ = r.client.take_damage();
+    r.serve_pdus(&[
+        Pdu::StartFrame {
+            timestamp: 0,
+            frame_id: 2,
+        },
+        wire2(
+            1,
+            1,
+            pstream(&[pregion(&[[8, 8, 16, 16]], &[ptile_first(0, 0, 255)])]),
+        ),
+        Pdu::EndFrame { frame_id: 2 },
+    ]);
+    assert_eq!(out_pixel(&r, 8, 8), GREY);
+    assert_eq!(out_pixel(&r, 7, 8), BLUE);
+    let damage = r.client.take_damage();
+    assert_eq!(
+        damage,
+        vec![OutputRect {
+            left: 8,
+            top: 8,
+            right: 24,
+            bottom: 24
+        }]
+    );
+}
+
+/// The progressive tile state exists per (surface, codec context) and is gone with the context.
+/// An upgrade needs the tile's first pass (3.3.8.2.1 of the decoder), so a refused upgrade is the
+/// observable form of "no state".
+#[test]
+fn tile_state_lives_per_surface_and_context_and_goes_with_them() {
+    let first = pstream(&[pregion(&[[0, 0, 64, 64]], &[ptile_first(0, 0, 0)])]);
+    let upgrade = pstream(&[pregion(&[[0, 0, 64, 64]], &[ptile_upgrade(0, 0, 1)])]);
+    let refused = |r: &mut Rig| {
+        r.client
+            .take_events()
+            .contains(&Event::Dropped("progressive stream"))
+    };
+    let mut r = ready(config());
+    r.serve_pdus(&[create(1, 64, 64), create(2, 64, 64)]);
+    let _ = r.client.take_events();
+
+    r.serve_pdus(&[wire2(1, 1, first.clone()), wire2(1, 1, upgrade.clone())]);
+    assert!(
+        !refused(&mut r),
+        "an upgrade after its first pass is applied"
+    );
+
+    // Another context of the same surface and the same context of another surface start empty.
+    r.serve_pdus(&[wire2(1, 2, upgrade.clone())]);
+    assert!(refused(&mut r), "context 2 of surface 1 has no tile");
+    r.serve_pdus(&[wire2(2, 1, upgrade.clone())]);
+    assert!(refused(&mut r), "context 1 of surface 2 has no tile");
+
+    // DeleteEncodingContext drops that context only.
+    r.serve_pdus(&[wire2(2, 1, first.clone()), wire2(1, 1, first.clone())]);
+    r.serve_pdus(&[Pdu::DeleteEncodingContext {
+        surface_id: 1,
+        codec_context_id: 1,
+    }]);
+    r.serve_pdus(&[wire2(2, 1, upgrade.clone())]);
+    assert!(!refused(&mut r), "the other surface's context is untouched");
+    r.serve_pdus(&[wire2(1, 1, upgrade.clone())]);
+    assert!(refused(&mut r), "the deleted context is gone");
+
+    // Deleting the surface drops its contexts, and a new surface of that id does not inherit them.
+    r.serve_pdus(&[wire2(1, 1, first.clone())]);
+    r.serve_pdus(&[Pdu::DeleteSurface { surface_id: 1 }, create(1, 64, 64)]);
+    let _ = r.client.take_events();
+    r.serve_pdus(&[wire2(1, 1, upgrade.clone())]);
+    assert!(refused(&mut r), "a re-created surface has no tile state");
+
+    // Re-creating a surface without deleting it also starts clean.
+    r.serve_pdus(&[wire2(1, 1, first.clone()), create(1, 64, 64)]);
+    let _ = r.client.take_events();
+    r.serve_pdus(&[wire2(1, 1, upgrade)]);
+    assert!(refused(&mut r), "a replaced surface has no tile state");
+}
+
+#[test]
+fn progressive_work_and_contexts_are_bounded() {
+    // Two full tiles cost more than the budget of one message: the first is painted, the second refused,
+    // and the frame is reported as incomplete.
+    let limits = EgfxLimits {
+        max_work_pixels: 5000,
+        max_codec_contexts: 1,
+        ..EgfxLimits::default()
+    };
+    let mut r = ready(config().with_limits(limits));
+    r.serve_pdus(&[create(1, 128, 64)]);
+    let _ = r.client.take_events();
+    let stream = pstream(&[pregion(
+        &[[0, 0, 128, 64]],
+        &[ptile_first(0, 0, 255), ptile_first(1, 0, 255)],
+    )]);
+    r.serve_pdus(&[wire2(1, 1, stream.clone())]);
+    assert_eq!(pixel(&r, 1, 10, 10), GREY);
+    assert_eq!(pixel(&r, 1, 70, 10), [0, 0, 0, 0xFF]);
+    assert!(
+        r.client
+            .take_events()
+            .contains(&Event::Dropped("work budget"))
+    );
+
+    // A second context is above the cap of one.
+    r.serve_pdus(&[wire2(1, 2, stream)]);
+    assert!(
+        r.client
+            .take_events()
+            .contains(&Event::Dropped("too many codec contexts"))
+    );
+}
+
+#[test]
+#[ignore = "not implemented: progressive tile pixel values through the driver compared with a stream a live peer produced; the tile-to-pixel path is unverified (docs/notes/progressive.md)"]
 fn progressive_wire_to_surface_2_paints_the_surface() {
     unimplemented!(
-        "feed the 4.1.2 frames through WIRE_TO_SURFACE_PDU_2 once tile pixels are verified"
+        "feed a peer-produced progressive stream through WIRE_TO_SURFACE_PDU_2 and compare the pixels"
     );
 }
 

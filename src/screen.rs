@@ -33,10 +33,18 @@
 //!
 //! Drawing orders are decoded by [`crate::orders`] and **not rendered here**: each primary order,
 //! offscreen and switch-surface order, nine-grid and GDI+ order is counted (see
-//! [`Screen::unrendered_orders`]). So are progressive, AVC, planar and alpha EGFX codecs, a Set
-//! Surface Bits payload whose codec is neither of the two configured ids, and the rest listed in
-//! [`Unsupported`]. A [`Capture`] carries those counters so a consumer knows the picture may be
-//! incomplete.
+//! [`Screen::unrendered_orders`]). So are progressive, AVC, planar and alpha EGFX codecs on the
+//! screen's own graphics pipeline route, a Set Surface Bits payload whose codec is neither of the
+//! two configured ids, and the rest listed in [`Unsupported`]. A [`Capture`] carries those counters
+//! so a consumer knows the picture may be incomplete.
+//!
+//! # The driver route
+//!
+//! A session that runs an [`EgfxClient`] gets planar and `RemoteFX` Progressive content decoded by the
+//! driver. [`Screen::apply_egfx_client`] copies the driver's output buffer and damage onto the same
+//! canvas and dirty rectangle the Bitmap Update path uses, and [`Screen::count_egfx_events`] counts
+//! what the driver reported it did not draw (AVC, alpha, a progressive tile it could not convert), so
+//! nothing the driver paints is counted as unrendered.
 
 // Coordinates and colour channels are short names by convention.
 #![allow(clippy::many_single_char_names)]
@@ -52,6 +60,7 @@ use crate::clearcodec::ClearCodec;
 use crate::display::{BitmapRect, Framebuffer, parse_bitmap_update};
 use crate::dvc::DvcPdu;
 use crate::egfx::{self, CodecId, Pdu};
+use crate::egfx_client::{self, EgfxClient};
 use crate::orders::Order;
 use crate::provenance::{Pixels, Provenance, Screenshot};
 use crate::session::Event;
@@ -1118,6 +1127,117 @@ impl Screen {
     pub fn apply_egfx(&mut self, pdu: &Pdu) -> Result<(), Error> {
         self.reset_work();
         self.apply_egfx_pdu(pdu)
+    }
+
+    /// Paint what an [`EgfxClient`] has put in its graphics output buffer onto the canvas, so an
+    /// EGFX session and the Bitmap Update path share one canvas, one dirty rectangle
+    /// ([`Screen::dirty`]) and one snapshot.
+    ///
+    /// The driver is the decoder (it keeps the surfaces, the cache and the progressive tile state);
+    /// the screen only copies. The canvas is resized to the output buffer when the sizes differ
+    /// (a `ResetGraphics`: the canvas is replaced by the output, all of it dirty). Otherwise the
+    /// rectangles of [`EgfxClient::take_damage`] are copied, clipped to the output, and each is
+    /// marked dirty. Alpha is dropped, as everywhere on the canvas. Call it after the channel's
+    /// messages were delivered to the driver, as often as a picture is wanted; with no output yet
+    /// (no `ResetGraphics`) it does nothing.
+    ///
+    /// Use one EGFX route per session: this one, or [`Screen::apply_egfx_message`] and
+    /// [`Screen::on_event`], which decode the channel themselves with their own surfaces. Both
+    /// draw on the same canvas, but their surfaces and caches are separate.
+    ///
+    /// What the driver could not draw is in its events: pass them to
+    /// [`Screen::count_egfx_events`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] when the output buffer is above this screen's canvas bounds. The
+    /// damage list is then left in the driver.
+    pub fn apply_egfx_client(&mut self, client: &EgfxClient) -> Result<(), Error> {
+        let Some((w, h)) = client.with_output(|o| (o.width, o.height)) else {
+            return Ok(());
+        };
+        let (Ok(w16), Ok(h16)) = (u16::try_from(w), u16::try_from(h)) else {
+            return Err(Error::Unsupported("graphics output above MAX_DIMENSION"));
+        };
+        let (wu, hu) = (usize::from(w16), usize::from(h16));
+        let resized = self.size() != Some((wu, hu));
+        if resized {
+            self.set_desktop_size(w16, h16)?;
+        }
+        let damage = client.take_damage();
+        let area: u64 = damage
+            .iter()
+            .map(|r| {
+                u64::from(r.right.min(w).saturating_sub(r.left))
+                    * u64::from(r.bottom.min(h).saturating_sub(r.top))
+            })
+            .fold(0, u64::saturating_add);
+        let everything = Rect {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+        let rects: Vec<Rect> = if resized || area >= u64::from(w) * u64::from(h) {
+            vec![everything]
+        } else {
+            damage
+                .iter()
+                .map(|r| Rect {
+                    left: r.left,
+                    top: r.top,
+                    right: r.right,
+                    bottom: r.bottom,
+                })
+                .collect()
+        };
+        let Some(canvas) = self.canvas.as_mut() else {
+            return Ok(());
+        };
+        let dirty = client
+            .with_output(|o| {
+                let mut dirty = None;
+                for r in &rects {
+                    let (l, t) = (r.left.min(w), r.top.min(h));
+                    let (rr, b) = (r.right.min(w), r.bottom.min(h));
+                    if l >= rr || t >= b {
+                        continue;
+                    }
+                    let (l, t, rr, b) = (l as usize, t as usize, rr as usize, b as usize);
+                    let mut px = Vec::with_capacity((rr - l) * (b - t) * 4);
+                    for y in t..b {
+                        px.extend_from_slice(&o.bgra[(y * wu + l) * 4..(y * wu + rr) * 4]);
+                    }
+                    dirty = merge(
+                        dirty,
+                        canvas.blit(to_i64(l), to_i64(t), rr - l, b - t, &px, false),
+                    );
+                }
+                dirty
+            })
+            .flatten();
+        self.mark(dirty);
+        Ok(())
+    }
+
+    /// Count what an [`EgfxClient`] reported it did not draw, so a [`Capture`] says so: AVC
+    /// payloads as [`Unsupported::EgfxAvc`], the alpha codec as [`Unsupported::EgfxPlanarOrAlpha`]
+    /// and a progressive tile that could not be turned into pixels as
+    /// [`Unsupported::EgfxProgressive`]. Planar and progressive content the driver paints is not
+    /// counted. Other events are ignored.
+    pub fn count_egfx_events(&mut self, events: &[egfx_client::Event]) {
+        for e in events {
+            let egfx_client::Event::Unsupported { codec, .. } = e else {
+                continue;
+            };
+            let kind = match codec {
+                Some(CodecId::Avc420 | CodecId::Avc444 | CodecId::Avc444V2) => Unsupported::EgfxAvc,
+                Some(CodecId::Alpha) => Unsupported::EgfxPlanarOrAlpha,
+                Some(CodecId::CaProgressive) => Unsupported::EgfxProgressive,
+                _ => continue,
+            };
+            self.count(kind);
+        }
     }
 
     #[allow(clippy::too_many_lines)]

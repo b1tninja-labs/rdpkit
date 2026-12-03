@@ -1245,3 +1245,333 @@ fn default_codec_ids_agree_with_the_capability_profile() {
         vec![(Unsupported::SurfaceBitsUnknownCodec, 1)]
     );
 }
+
+// ---- An EgfxClient's output as the screen's picture ----
+//
+// The driver decodes; `Screen::apply_egfx_client` copies its output buffer and damage onto the canvas.
+// Everything here is DERIVED (no recorded session); the progressive stream is built from the field
+// tables of MS-RDPEGFX 2.2.4.2.1 and its zero-coefficient tile is the neutral grey of
+// `tests/progressive.rs`, so the checks are about where pixels land, not what a peer's pixels are.
+
+mod client_route {
+    use super::{egfx_msg, fill, r16, screen};
+    use rdpkit::dvc_manager::DvcHandler;
+    use rdpkit::egfx::{
+        self, CAPS_FLAG_AVC_DISABLED, CapSet, CodecId, Pdu, PixelFormat, WireToSurface1,
+    };
+    use rdpkit::egfx_client::{EgfxClient, EgfxConfig};
+    use rdpkit::provenance::Provenance;
+    use rdpkit::screen::{Rect, Screen, Unsupported};
+
+    /// A driver with the channel open and the confirmation accepted, and the handler to feed it.
+    fn session() -> (EgfxClient, Box<dyn DvcHandler>) {
+        let client = EgfxClient::new(EgfxConfig::new(vec![CapSet::V10(0)]).unwrap());
+        let mut handler = client.handler();
+        assert!(handler.open(5, 0));
+        let _ = client.take_outgoing();
+        let _ = handler.message(
+            5,
+            &egfx_msg(&[Pdu::CapsConfirm {
+                caps_set: CapSet::V10(CAPS_FLAG_AVC_DISABLED),
+            }]),
+        );
+        assert!(!client.is_failed());
+        (client, handler)
+    }
+
+    fn feed(handler: &mut Box<dyn DvcHandler>, pdus: &[Pdu]) {
+        let _ = handler.message(5, &egfx_msg(pdus));
+    }
+
+    fn create(id: u16, w: u16, h: u16) -> Pdu {
+        Pdu::CreateSurface {
+            surface_id: id,
+            width: w,
+            height: h,
+            pixel_format: PixelFormat::Xrgb8888,
+        }
+    }
+
+    fn map(id: u16, x: u32, y: u32) -> Pdu {
+        Pdu::MapSurfaceToOutput {
+            surface_id: id,
+            output_origin_x: x,
+            output_origin_y: y,
+        }
+    }
+
+    fn reset(w: u32, h: u32) -> Pdu {
+        Pdu::ResetGraphics {
+            width: w,
+            height: h,
+            monitors: vec![],
+        }
+    }
+
+    fn frame(id: u32, mut pdus: Vec<Pdu>) -> Vec<Pdu> {
+        pdus.insert(
+            0,
+            Pdu::StartFrame {
+                timestamp: 0,
+                frame_id: id,
+            },
+        );
+        pdus.push(Pdu::EndFrame { frame_id: id });
+        pdus
+    }
+
+    fn px(s: &Screen, x: usize, y: usize) -> [u8; 4] {
+        super::px(s, x, y)
+    }
+
+    #[test]
+    fn the_client_route_paints_the_same_canvas_and_dirty_rectangle_as_the_screens_own_route() {
+        // The same server messages through the screen's own EGFX store and through a driver.
+        let setup = [
+            reset(16, 16),
+            create(1, 8, 8),
+            map(1, 4, 2),
+            create(2, 4, 4),
+            map(2, 0, 12),
+        ];
+        let draw = [
+            fill(1, 10, 20, 30, vec![r16(1, 1, 3, 3)]),
+            Pdu::SurfaceToSurface {
+                surface_id_src: 1,
+                surface_id_dest: 2,
+                rect_src: r16(1, 1, 3, 3),
+                dest_pts: vec![egfx::Point16 { x: 1, y: 1 }],
+            },
+            fill(2, 200, 100, 50, vec![r16(0, 0, 1, 4)]),
+        ];
+
+        let mut own = Screen::new();
+        own.apply_egfx_message(&egfx_msg(&setup)).unwrap();
+        own.take_dirty();
+        own.apply_egfx_message(&egfx_msg(&draw)).unwrap();
+
+        let (client, mut handler) = session();
+        let mut via = Screen::new();
+        feed(&mut handler, &frame(1, setup.to_vec()));
+        via.apply_egfx_client(&client).unwrap();
+        assert_eq!(via.size(), Some((16, 16)));
+        via.take_dirty();
+        feed(&mut handler, &frame(2, draw.to_vec()));
+        via.apply_egfx_client(&client).unwrap();
+
+        assert_eq!(via.bgra(), own.bgra());
+        assert_eq!(via.dirty(), own.dirty());
+        assert_eq!(
+            via.dirty(),
+            Some(Rect {
+                left: 0,
+                top: 3,
+                right: 7,
+                bottom: 16
+            })
+        );
+        assert_eq!(px(&via, 5, 3), [10, 20, 30, 255]);
+        assert_eq!(via.unsupported(), vec![]);
+    }
+
+    #[test]
+    fn the_client_route_shares_the_canvas_with_the_bitmap_update_path() {
+        let mut s = screen(16, 16);
+        let (client, mut handler) = session();
+        // The reset's damage is the whole output, so it is copied before anything is drawn by the other route.
+        feed(
+            &mut handler,
+            &frame(1, vec![reset(16, 16), create(1, 4, 4), map(1, 8, 8)]),
+        );
+        s.take_dirty();
+        s.apply_egfx_client(&client).unwrap();
+        s.take_dirty();
+        s.apply_bitmap_update(&super::update(&[(
+            0,
+            0,
+            2,
+            1,
+            32,
+            0,
+            vec![1, 2, 3, 0, 4, 5, 6, 0],
+        )]))
+        .unwrap();
+        feed(
+            &mut handler,
+            &frame(2, vec![fill(1, 9, 8, 7, vec![r16(0, 0, 2, 2)])]),
+        );
+        s.apply_egfx_client(&client).unwrap();
+        assert_eq!(px(&s, 0, 0), [1, 2, 3, 255], "Bitmap Update pixel kept");
+        assert_eq!(px(&s, 1, 0), [4, 5, 6, 255]);
+        assert_eq!(px(&s, 9, 9), [9, 8, 7, 255], "EGFX pixel");
+        assert_eq!(
+            s.dirty(),
+            Some(Rect {
+                left: 0,
+                top: 0,
+                right: 10,
+                bottom: 10
+            }),
+            "one dirty rectangle spans both routes"
+        );
+        // A second call with nothing new changes nothing.
+        s.take_dirty();
+        s.apply_egfx_client(&client).unwrap();
+        assert_eq!(s.dirty(), None);
+    }
+
+    #[test]
+    fn a_graphics_reset_to_a_new_size_replaces_the_canvas() {
+        let (client, mut handler) = session();
+        let mut s = Screen::new();
+        // With no output yet there is nothing to copy.
+        s.apply_egfx_client(&client).unwrap();
+        assert_eq!(s.size(), None);
+        feed(&mut handler, &frame(1, vec![reset(8, 8)]));
+        s.apply_egfx_client(&client).unwrap();
+        assert_eq!(s.size(), Some((8, 8)));
+        feed(&mut handler, &frame(2, vec![reset(12, 6)]));
+        s.take_dirty();
+        s.apply_egfx_client(&client).unwrap();
+        assert_eq!(s.size(), Some((12, 6)));
+        assert_eq!(
+            s.dirty(),
+            Some(Rect {
+                left: 0,
+                top: 0,
+                right: 12,
+                bottom: 6
+            })
+        );
+    }
+
+    // The progressive stream: one frame, one region with a rectangle, one zero-coefficient first-pass
+    // tile at full quality (no quantisation data is needed beyond one table).
+    fn block(ty: u16, body: &[u8]) -> Vec<u8> {
+        let mut v = ty.to_le_bytes().to_vec();
+        v.extend_from_slice(&u32::try_from(body.len() + 6).unwrap().to_le_bytes());
+        v.extend_from_slice(body);
+        v
+    }
+
+    fn progressive_stream(rect: [u16; 4]) -> Vec<u8> {
+        let d = [0u8; 64];
+        let len = u16::try_from(d.len()).unwrap().to_le_bytes();
+        let mut tile = vec![0, 0, 0, 0, 0, 0, 0, 0, 255];
+        for _ in 0..3 {
+            tile.extend_from_slice(&len);
+        }
+        tile.extend_from_slice(&[0, 0]);
+        for _ in 0..3 {
+            tile.extend_from_slice(&d);
+        }
+        let tile = block(0xCCC6, &tile);
+        let mut region = vec![0x40, 1, 0, 1, 0, 0, 1, 0];
+        region.extend_from_slice(&u32::try_from(tile.len()).unwrap().to_le_bytes());
+        for v in rect {
+            region.extend_from_slice(&v.to_le_bytes());
+        }
+        region.extend_from_slice(&[0x66; 5]);
+        region.extend_from_slice(&tile);
+        let mut begin = 0u32.to_le_bytes().to_vec();
+        begin.extend_from_slice(&1u16.to_le_bytes());
+        let mut s = block(0xCCC1, &begin);
+        s.extend(block(0xCCC4, &region));
+        s.extend(block(0xCCC2, &[]));
+        s
+    }
+
+    #[test]
+    fn progressive_content_reaches_the_canvas_clipped_and_is_not_counted_as_unrendered() {
+        let (client, mut handler) = session();
+        let mut s = Screen::new();
+        let blue = Pdu::SolidFill {
+            surface_id: 1,
+            fill_pixel: egfx::Color32 {
+                b: 255,
+                g: 0,
+                r: 0,
+                xa: 255,
+            },
+            rects: vec![r16(0, 0, 64, 64)],
+        };
+        let wire = Pdu::WireToSurface2 {
+            surface_id: 1,
+            codec_context_id: 1,
+            pixel_format: PixelFormat::Xrgb8888,
+            bitmap_data: progressive_stream([8, 8, 16, 16]),
+        };
+        feed(
+            &mut handler,
+            &frame(
+                1,
+                vec![reset(64, 64), create(1, 64, 64), map(1, 0, 0), blue],
+            ),
+        );
+        s.apply_egfx_client(&client).unwrap();
+        s.take_dirty();
+        feed(&mut handler, &frame(2, vec![wire.clone()]));
+        s.apply_egfx_client(&client).unwrap();
+        assert_eq!(px(&s, 8, 8), [0x80, 0x80, 0x80, 255]);
+        assert_eq!(px(&s, 23, 23), [0x80, 0x80, 0x80, 255]);
+        assert_eq!(px(&s, 7, 8), [255, 0, 0, 255], "outside the region");
+        assert_eq!(px(&s, 24, 8), [255, 0, 0, 255], "outside the region");
+        assert_eq!(
+            s.dirty(),
+            Some(Rect {
+                left: 8,
+                top: 8,
+                right: 24,
+                bottom: 24
+            })
+        );
+        s.count_egfx_events(&client.take_events());
+        assert_eq!(s.unsupported(), vec![]);
+        assert!(s.snapshot(Provenance::new("p", 1)).unwrap().is_complete());
+
+        // The screen's own route still does not decode Wire To Surface 2 and says so.
+        let mut own = Screen::new();
+        own.apply_egfx_message(&egfx_msg(&[reset(64, 64), create(1, 64, 64), wire]))
+            .unwrap();
+        assert_eq!(own.unsupported(), vec![(Unsupported::EgfxProgressive, 1)]);
+    }
+
+    #[test]
+    fn what_the_driver_could_not_draw_is_counted_and_the_capture_says_so() {
+        let (client, mut handler) = session();
+        let mut s = Screen::new();
+        let wire1 = |codec| {
+            Pdu::WireToSurface1(WireToSurface1 {
+                surface_id: 1,
+                codec,
+                pixel_format: PixelFormat::Xrgb8888,
+                dest_rect: r16(0, 0, 4, 4),
+                bitmap_data: vec![1, 2, 3],
+            })
+        };
+        feed(
+            &mut handler,
+            &frame(
+                1,
+                vec![
+                    reset(8, 8),
+                    create(1, 8, 8),
+                    wire1(CodecId::Avc420),
+                    wire1(CodecId::Avc444),
+                    wire1(CodecId::Alpha),
+                ],
+            ),
+        );
+        s.apply_egfx_client(&client).unwrap();
+        s.count_egfx_events(&client.take_events());
+        assert_eq!(
+            s.unsupported(),
+            vec![
+                (Unsupported::EgfxAvc, 2),
+                (Unsupported::EgfxPlanarOrAlpha, 1)
+            ]
+        );
+        let cap = s.snapshot(Provenance::new("p", 1)).unwrap();
+        assert!(!cap.is_complete());
+    }
+}

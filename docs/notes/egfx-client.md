@@ -50,11 +50,39 @@ Painted: planar (`planar::decode`, flipped bottom-up; test `planar_wire_to_surfa
 covers the decoder), RemoteFX Progressive (`progressive::Decoder` per surface and codec context, tiles painted from
 `TileState::pixels`).
 
-Not painted, reported as `Event::Unsupported`: alpha, AVC420, AVC444 and AVC444v2, a Reduce-Extrapolate progressive
-tile, an unlisted codec id.
+Not painted, reported as `Event::Unsupported`: alpha, AVC420, AVC444 and AVC444v2, a progressive tile whose region
+quantization factor is zero (`TileState::pixels` refuses it), an unlisted codec id.
 
-Unverified: the progressive tile-to-pixel path (`progressive.md`), and whether a progressive tile is to be painted
-whole or only inside the region rectangles (the driver paints whole tiles).
+Unverified: the progressive tile-to-pixel path (`progressive.md`).
+
+### Progressive: region clipping and tile state (2026-12-03)
+
+Read through `openspecs_read` on 2026-12-03: MS-RDPEGFX 2.2.4.2.1.5 (region), 2.2.2.3 and 3.3.5.3 (delete encoding
+context). What the text states: regions of one frame "can share the tiles"; tiles are "not repeated in successive"
+regions; the union of the rectangles of a frame's regions must be covered by the tiles of that frame; "it is valid for
+tiles to carry compressed information for pixels outside of the region"; a region outside a frame begin and end is
+ignored; delete encoding context removes the codec context of that surface from the Codec Contexts.
+
+| Rule | Source |
+| --- | --- |
+| A tile is painted only where it lies inside a rectangle of a region of the stream | chosen reading of "pixels outside of the region" (the specification does not say the decoder must drop them; `Screen`'s RemoteFX path clips the same way by MS-RDPRFX 3.1.8.2.6) |
+| The clip of a tile is the union of the rectangles of every in-frame region of the `WIRE_TO_SURFACE_PDU_2` stream, not of its own region | stated sharing (2.2.4.2.1.5); the union is the consequence |
+| The union is taken per `WIRE_TO_SURFACE_PDU_2`, though the text brackets a frame by the start and end frame PDUs, so a frame spread over several PDUs could share tiles between them | chosen, unverified against a live peer (a tile left by an earlier PDU is clipped by the rectangles of the current one) |
+| Rectangles are in surface pixels, the tile grid at `xIdx * 64`, `yIdx * 64`; there is no destination rectangle in this PDU | stated (2.2.2.2 has none) |
+| The changed area of a surface is the bounding box of the kept pixels | chosen |
+| A tile costs its 4096 pixels plus one unit per row of every rectangle that touches it, charged before it is painted; a refused tile ends the stream with `Dropped("work budget")` | chosen |
+| The tile state is per `(surface, codec context)`, dropped by delete encoding context, delete surface, create surface of the same id, and a driver reset | stated for delete encoding context (3.3.5.3); the other three are chosen (a surface that is gone or replaced has no tiles to upgrade) |
+
+Tests (`tests/egfx_client.rs`): `progressive_tiles_are_painted_only_inside_the_region_rectangles`,
+`a_tile_listed_once_serves_the_rectangles_of_every_region_of_the_frame`,
+`progressive_painting_reaches_the_output_through_the_damage_list`,
+`tile_state_lives_per_surface_and_context_and_goes_with_them`, `progressive_work_and_contexts_are_bounded`. The pixel
+value they check is the neutral grey of a zero-coefficient tile, which `tests/progressive.rs` pins; no test checks a
+peer's pixels (`progressive_wire_to_surface_2_paints_the_surface` stays an ignored stub). Mutations run once each and
+caught: no clipping (three tests), clip per region instead of per stream, no delete-context removal, no removal on
+create, context key without the surface id, no tile cost, changed area not narrowed to the kept pixels. Not caught,
+because it is redundant: the removal in the `DeleteSurface` arm alone (the re-creation of the surface removes the
+contexts too, and a deleted surface cannot receive a stream, so the two are indistinguishable from outside).
 
 ## Follow-ups outside this file
 
@@ -65,8 +93,9 @@ whole or only inside the region rectangles (the driver paints whole tiles).
   `dvc_manager::a_handler_can_send_first_and_ask_the_manager_to_close`,
   `egfx_client::the_initial_handler_advertises_and_asks_for_the_close`. A close request resets the driver, so
   `is_failed` is false afterwards; the `CapsMismatch` or `Failed` event is the record.
-- `Screen` has its own EGFX surface store. It can adopt this driver by reading `EgfxClient::with_output` and
-  `take_damage`, or keep its own; `screen.rs` was not edited.
+- Done 2026-12-03: `Screen::apply_egfx_client` reads `EgfxClient::with_output` and `take_damage` and paints the screen's
+  canvas and dirty rectangle; `Screen::count_egfx_events` counts what the driver did not draw (`docs/notes/screen.md`). `Screen`
+  keeps its own EGFX store for `apply_egfx_message`; the two routes are alternatives, not layers.
 - The planar decoder is now `planar` (public); `display` re-exports `decode_rle_plane`.
 - Item 4 of the hardening list (a pixel cap on `Framebuffer::new`) was already in the tree at the base commit:
   `MAX_FRAMEBUFFER_BYTES`, `MAX_FRAMEBUFFER_PIXELS`, `Framebuffer::with_limit` and `framebuffer_allocation_is_capped`.
