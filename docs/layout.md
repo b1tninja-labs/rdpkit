@@ -22,7 +22,7 @@ The list grows with the matrix; the crate documentation in `src/lib.rs` is the m
 | Session driver | `session` |
 | Updates | `fastpath`, `update`, `orders`, `display`, `input`, `touch` |
 | Codecs | `nscodec`, `planar`, `rfx`, `progressive`, `clearcodec`, `bulk`, `egfx` |
-| Channels | `channel`, `dvc`, `dvc_manager`, `egfx_client`, `clip`, `clip_session`, `disp`, `webauthn`, `usb` |
+| Channels | `channel`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `clip`, `clip_session`, `disp`, `webauthn`, `usb` |
 | Authentication | `credssp`, `credssp_server`, `spnego`, `kerberos` |
 | Support | `error` (private; `Error` is re-exported), `provenance`, `screen` |
 
@@ -89,6 +89,7 @@ notes file is added):
 - `x224.md`: TPKT, X.224 Connection Request and Confirm and the Data TPDU header (`x224`).
 - `lab-runner.md`: the standalone lab runner `tools/labrun` (plain TCP, Standard RDP Security), how the owner runs it against a lab VM and what becomes a test vector.
 - `trace.md`: the redacted trace recorder for lab captures, its redaction rules and the lab procedure (`trace`).
+- `tunnel.md`: the MS-RDPEMT tunnel PDUs and the auto-detect answers inside them, and the tunnel parts of the DVC manager (`tunnel`, `dvc_manager`).
 - `x509.md`: X.509 server certificate chains for Standard RDP Security (`x509`).
 
 `provenance` and `error` have no notes file.

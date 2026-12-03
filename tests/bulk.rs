@@ -1580,3 +1580,123 @@ fn ncrush_the_two_packings_are_not_interchangeable() {
     let r = Rdp6Decompressor::new(Rdp6BitOrder::MsbFirst).decompress(RDP6_FLAGS, &lsb, &mut out);
     assert!(r.is_err() || out != data);
 }
+
+// ---- RDP 8.0 Lite (MS-RDPEDYC 2.2.3.3, 2.2.3.4) -------------------------------------------------
+
+/// The `Data` octets of MS-RDPEDYC 4.3.3 (a literal "q" and a match of distance 1, length 1594) and
+/// of 4.3.4 (a match of distance 1, length 1597 into the history the first one left).
+const LITE_FIRST: [u8; 8] = [0xe0, 0x26, 0x38, 0xc4, 0x3f, 0xf4, 0x74, 0x01];
+const LITE_NEXT: [u8; 7] = [0xe0, 0x26, 0x88, 0x7f, 0xe8, 0xf4, 0x02];
+
+/// A DERIVED Lite segment: `W`'s finish with the type octet changed to 6 (0x26).
+fn lite_segment(w: &W) -> Vec<u8> {
+    let mut seg = w.finish();
+    seg[0] = 0x26;
+    single(&seg)
+}
+
+#[test]
+fn lite_decodes_the_two_dvc_dumps_with_one_history() {
+    let mut d = Rdp8Decompressor::new_lite();
+    let first = d.decompress(&LITE_FIRST, 8192).unwrap();
+    assert_eq!(first, vec![b'q'; 1595]);
+    // The second block refers to the "q" the first one left in the history.
+    let next = d.decompress(&LITE_NEXT, 8192).unwrap();
+    assert_eq!(next, vec![b'q'; 1597]);
+    // A fresh history has no "q" to refer to.
+    assert!(matches!(
+        Rdp8Decompressor::new_lite().decompress(&LITE_NEXT, 8192),
+        Err(Error::Invalid(_))
+    ));
+}
+
+#[test]
+fn the_two_variants_refuse_each_others_type_code() {
+    assert!(matches!(
+        Rdp8Decompressor::new().decompress(&LITE_FIRST, BIG),
+        Err(Error::Unsupported(_))
+    ));
+    let mut as_rdp8 = LITE_FIRST;
+    as_rdp8[1] = 0x24;
+    assert!(matches!(
+        Rdp8Decompressor::new_lite().decompress(&as_rdp8, 8192),
+        Err(Error::Unsupported(_))
+    ));
+}
+
+/// A literal 0x71 and a match of distance 1 and length `len` (DERIVED, 3.1.9.1.2.4: the length prefix
+/// is a 1, then `k` ones and a zero, then `k + 2` bits holding `len - (4 << k)`).
+fn q_run(len: u32) -> W {
+    let mut w = W::default();
+    w.bits(0b0_0111_0001, 9);
+    w.bits(0b10001_00001, 10);
+    let k = (len / 4).ilog2().min(13);
+    w.bits(1, 1);
+    for _ in 0..k {
+        w.bits(1, 1);
+    }
+    w.bits(0, 1);
+    w.bits(len - (4 << k), k + 2);
+    w
+}
+
+#[test]
+fn lite_bounds_a_segment_at_8192() {
+    // 1 + 8191 = 8192 octets is the most; one more is refused, although RDP 8.0 allows it.
+    assert_eq!(
+        Rdp8Decompressor::new_lite()
+            .decompress(&lite_segment(&q_run(8191)), BIG)
+            .unwrap()
+            .len(),
+        8192
+    );
+    assert!(matches!(
+        Rdp8Decompressor::new_lite().decompress(&lite_segment(&q_run(8192)), BIG),
+        Err(Error::Invalid("segment output over 8192"))
+    ));
+    let mut seg = q_run(8192).finish();
+    seg[0] = 0x24;
+    assert_eq!(
+        Rdp8Decompressor::new()
+            .decompress(&single(&seg), BIG)
+            .unwrap()
+            .len(),
+        8193
+    );
+    // An unflagged Lite segment over the bound is refused too.
+    let mut big = vec![0xE0, 0x06];
+    big.extend(vec![0u8; 8193]);
+    assert!(matches!(
+        Rdp8Decompressor::new_lite().decompress(&big, BIG),
+        Err(Error::Invalid(_))
+    ));
+}
+
+#[test]
+fn lite_history_wraps_at_8192() {
+    let mut d = Rdp8Decompressor::new_lite();
+    // Two unflagged segments of 6000 octets: the history keeps the last 8192 of the 12000, which
+    // are 2192 ones and 6000 twos.
+    for fill in [1u8, 2] {
+        let mut seg = vec![0xE0, 0x06];
+        seg.extend(vec![fill; 6000]);
+        d.decompress(&seg, 8192).unwrap();
+    }
+    assert_eq!(d.history_len(), 8192);
+    // Distance 8192 (prefix 101100, 14 bits holding 8192 - 5792) reaches the oldest octet held, a
+    // one; length 3 is the single bit 0.
+    let mut w = W::default();
+    w.bits(0b10_1100, 6);
+    w.bits(2400, 14);
+    w.bits(0, 1);
+    assert_eq!(d.decompress(&lite_segment(&w), 8192).unwrap(), [1, 1, 1]);
+    // Distance 8193 is past the history.
+    let mut w = W::default();
+    w.bits(0b10_1100, 6);
+    w.bits(2401, 14);
+    w.bits(0, 1);
+    assert!(matches!(
+        d.decompress(&lite_segment(&w), 8192),
+        Err(Error::Invalid(_))
+    ));
+}

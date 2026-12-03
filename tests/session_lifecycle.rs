@@ -1161,11 +1161,56 @@ fn network_characteristics_results_are_kept() {
 
 // ---- open rows -----------------------------------------------------------------------------------
 
+/// MS-RDPBCGR 3.2.5.14, 0x0114 and 0x0629, in an `RDP_TUNNEL_SUBHEADER` (MS-RDPEMT 2.2.1.1.1) on the
+/// lossy tunnel. The caller of the `Session` owns the tunnel, so it is the `TunnelClient` of
+/// `rdpkit::tunnel` that answers; the octets are DERIVED (no dump exists) and written out by hand.
+/// `Session` does not see the tunnel (`docs/notes/tunnel.md`).
 #[test]
-#[ignore = "not implemented: the lossy-UDP Bandwidth Measure Results (0x0629) need the MS-RDPEMT tunnel transport"]
 fn autodetect_over_the_lossy_udp_tunnel_is_answered() {
-    unimplemented!(
-        "MS-RDPBCGR 3.2.5.14, 0x0114 and 0x0629: RDP_TUNNEL_SUBHEADER over the lossy channel"
+    use rdpkit::redirect::SecurityCookie;
+    use rdpkit::tunnel::{TunnelClient, TunnelEvent, TunnelKind};
+
+    let (mut t, create) = TunnelClient::new(TunnelKind::Lossy, 7, SecurityCookie([9; 16])).unwrap();
+    assert_eq!(&create[..4], [0x00, 0x18, 0x00, 0x04]);
+    // MS-RDPEMT 4.2: the create response with S_OK.
+    let ok = t.handle(0, &[0x01, 0x04, 0x00, 0x04, 0, 0, 0, 0]).unwrap();
+    assert_eq!(ok.events, vec![TunnelEvent::Opened]);
+    // Bandwidth Measure Start 0x0114, sequence 0x0102: header 4 + 6, no payload.
+    let out = t
+        .handle(
+            1_000,
+            &[0x02, 0, 0, 0x0A, 0x06, 0x00, 0x02, 0x01, 0x14, 0x01],
+        )
+        .unwrap();
+    assert!(out.replies.is_empty() && out.events.is_empty());
+    assert_eq!(t.sequence_number_store(), Some(0x0102));
+    // 700 octets of data PDUs (4 octets of header each, not counted) while the timer runs.
+    for n in [300usize, 400] {
+        let mut pdu = vec![
+            0x02,
+            u8::try_from(n & 0xFF).unwrap(),
+            u8::try_from(n >> 8).unwrap(),
+            0x04,
+        ];
+        pdu.extend(vec![0xAA; n]);
+        let out = t.handle(1_050, &pdu).unwrap();
+        assert_eq!(out.events.len(), 1);
+    }
+    // Bandwidth Measure Stop 0x0629 with the stored sequence number, 250 ms after the Start.
+    let out = t
+        .handle(
+            1_250,
+            &[0x02, 0, 0, 0x0A, 0x06, 0x00, 0x02, 0x01, 0x29, 0x06],
+        )
+        .unwrap();
+    // Results: header 4 + 14; headerLength 0x0E, type 1, the same sequence number, responseType
+    // 0x000B, timeDelta 250, byteCount 700.
+    assert_eq!(
+        out.replies,
+        vec![vec![
+            0x02, 0x00, 0x00, 0x12, 0x0E, 0x01, 0x02, 0x01, 0x0B, 0x00, 0xFA, 0x00, 0x00, 0x00,
+            0xBC, 0x02, 0x00, 0x00
+        ]]
     );
 }
 

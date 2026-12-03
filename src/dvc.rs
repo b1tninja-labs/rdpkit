@@ -1,9 +1,11 @@
 //! Dynamic virtual channel PDUs (MS-RDPEDYC), as carried in the `drdynvc` static virtual channel.
 //!
 //! Layouts: MS-RDPEDYC 2.2 (the one-octet header), 2.2.1 (capabilities), 2.2.2 (create), 2.2.3.1
-//! and 2.2.3.2 (data first, data), 2.2.4 (close), 2.2.5 (soft-sync). Vectors: MS-RDPEDYC 4.1 to 4.4.
-//! The compressed data PDUs (2.2.3.3, 2.2.3.4) are not implemented: decoding one is
-//! [`Error::Unsupported`].
+//! and 2.2.3.2 (data first, data), 2.2.3.3 and 2.2.3.4 (the compressed variants of both), 2.2.4
+//! (close), 2.2.5 (soft-sync). Vectors: MS-RDPEDYC 4.1 to 4.4.
+//! The compressed PDUs carry an `RDP_SEGMENTED_DATA` as opaque octets here; the RDP 8.0 Lite
+//! decompression itself is [`crate::bulk::Rdp8Decompressor::new_lite`], applied by
+//! [`crate::dvc_manager::DvcManager`]. No compressor is built, so nothing here sends them.
 //!
 //! Each [`DvcPdu`] is one complete message of the `drdynvc` static channel: pass
 //! [`DvcPdu::encode`] to [`crate::channel::encode_chunks`] to put it on the wire.
@@ -114,6 +116,24 @@ pub enum DvcPdu {
         /// The block.
         data: Vec<u8>,
     },
+    /// `DYNVC_DATA_FIRST_COMPRESSED` (2.2.3.3): a Data First whose block is an `RDP_SEGMENTED_DATA`
+    /// holding one RDP 8.0 Lite segment. Version 3 only, reliable transports only.
+    DataFirstCompressed {
+        /// `ChannelId`.
+        channel_id: u32,
+        /// `Length`: the total *uncompressed* length of the message.
+        total_length: u32,
+        /// The `RDP_SEGMENTED_DATA` octets, not decompressed.
+        data: Vec<u8>,
+    },
+    /// `DYNVC_DATA_COMPRESSED` (2.2.3.4): a whole message, or a block after a first block, in an
+    /// `RDP_SEGMENTED_DATA`. Version 3 only, reliable transports only.
+    DataCompressed {
+        /// `ChannelId`.
+        channel_id: u32,
+        /// The `RDP_SEGMENTED_DATA` octets, not decompressed.
+        data: Vec<u8>,
+    },
     /// `DYNVC_CLOSE` (2.2.4), request and response alike.
     Close {
         /// `ChannelId`.
@@ -191,19 +211,21 @@ impl DvcPdu {
                 channel_id,
                 total_length,
                 data,
-            } => {
-                let w = width_code(*channel_id);
-                let l = width_code(*total_length);
-                out.push(CMD_DATA_FIRST << 4 | l << 2 | w);
-                put_uint(&mut out, w, *channel_id);
-                put_uint(&mut out, l, *total_length);
-                out.extend_from_slice(data);
-            }
-            Self::Data { channel_id, data } => {
-                let w = width_code(*channel_id);
-                out.push(CMD_DATA << 4 | w);
-                put_uint(&mut out, w, *channel_id);
-                out.extend_from_slice(data);
+            } => put_data_first(&mut out, CMD_DATA_FIRST, *channel_id, *total_length, data),
+            Self::DataFirstCompressed {
+                channel_id,
+                total_length,
+                data,
+            } => put_data_first(
+                &mut out,
+                CMD_DATA_FIRST_COMPRESSED,
+                *channel_id,
+                *total_length,
+                data,
+            ),
+            Self::Data { channel_id, data } => put_data(&mut out, CMD_DATA, *channel_id, data),
+            Self::DataCompressed { channel_id, data } => {
+                put_data(&mut out, CMD_DATA_COMPRESSED, *channel_id, data);
             }
             Self::Close { channel_id } => {
                 let w = width_code(*channel_id);
@@ -234,8 +256,7 @@ impl DvcPdu {
     /// the annotated dumps in MS-RDPEDYC 4.1.1 and 4.3.2 carry a non-zero value there.
     ///
     /// # Errors
-    /// [`Error::Truncated`] if the buffer ends early; [`Error::Unsupported`] for the compressed
-    /// data PDUs; [`Error::Invalid`] for an unknown `Cmd`, a `Cmd` the `sender` cannot send, a
+    /// [`Error::Truncated`] if the buffer ends early; [`Error::Invalid`] for an unknown `Cmd`, a `Cmd` the `sender` cannot send, a
     /// width code of 3, a non-zero pad or version, an unterminated or over-long channel name,
     /// data longer than the announced total, or trailing octets.
     pub fn decode(buf: &[u8], sender: Sender) -> Result<Self, Error> {
@@ -296,8 +317,21 @@ impl DvcPdu {
                 r.finish()?;
                 Ok(Self::Close { channel_id })
             }
-            CMD_DATA_FIRST_COMPRESSED | CMD_DATA_COMPRESSED => {
-                Err(Error::Unsupported("compressed DVC data"))
+            CMD_DATA_FIRST_COMPRESSED => {
+                let channel_id = r.uint(cb)?;
+                let total_length = r.uint(sp)?;
+                Ok(Self::DataFirstCompressed {
+                    channel_id,
+                    total_length,
+                    data: r.rest().to_vec(),
+                })
+            }
+            CMD_DATA_COMPRESSED => {
+                let channel_id = r.uint(cb)?;
+                Ok(Self::DataCompressed {
+                    channel_id,
+                    data: r.rest().to_vec(),
+                })
             }
             CMD_SOFT_SYNC_REQUEST => {
                 if sender != Sender::Server || cb != 0 || r.u8()? != 0 {
@@ -320,6 +354,24 @@ impl DvcPdu {
             _ => Err(Error::Invalid("DVC command")),
         }
     }
+}
+
+/// A Data First or Data First Compressed PDU: `Len` and `cbId` take the narrowest widths.
+fn put_data_first(out: &mut Vec<u8>, cmd: u8, channel_id: u32, total_length: u32, data: &[u8]) {
+    let w = width_code(channel_id);
+    let l = width_code(total_length);
+    out.push(cmd << 4 | l << 2 | w);
+    put_uint(out, w, channel_id);
+    put_uint(out, l, total_length);
+    out.extend_from_slice(data);
+}
+
+/// A Data or Data Compressed PDU.
+fn put_data(out: &mut Vec<u8>, cmd: u8, channel_id: u32, data: &[u8]) {
+    let w = width_code(channel_id);
+    out.push(cmd << 4 | w);
+    put_uint(out, w, channel_id);
+    out.extend_from_slice(data);
 }
 
 fn encode_soft_sync_request(

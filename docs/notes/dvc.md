@@ -20,8 +20,9 @@ updates `docs/sources.md` and `ROADMAP.md`; neither was edited.
 | MS-RDPEDYC 2.2.5.1, 2.2.5.1.1, 2.2.5.2 | read | Soft-sync request, channel list and response |
 | MS-RDPEDYC 3.1.5.1.1, 3.1.5.1.2, 3.1.5.2.1 to 3.1.5.2.4 | read | Sender thresholds, reassembly, packet-error rule (terminate on malformed or out-of-sequence) |
 | MS-RDPEDYC 4.1.1, 4.1.2, 4.2.1, 4.2.2, 4.3.1, 4.3.2, 4.4.1 | read | Dumps, all used as vectors |
-| MS-RDPEDYC 2.2.3.3, 2.2.3.4, 3.1.5.1.3, 3.1.5.1.4, 3.1.5.2.5, 3.1.5.2.6, 4.3.3, 4.3.4 | not read | Compressed data PDUs: decoding is `Error::Unsupported` |
-| MS-RDPEDYC 3.1.5.3, 3.1.5.4, 3.2.x, 3.3.x (state machines, tunnelling, soft-sync processing) | not read | No state machine is implemented, only PDUs, a fragmenter and a reassembler |
+| MS-RDPEDYC 2.2.3.3, 2.2.3.4, 3.1.5.1.3, 3.1.5.1.4, 3.1.5.2.5, 3.1.5.2.6, 4.3.3, 4.3.4 | read (2026-12-03) | Compressed data PDUs: layouts, the RDP 8.0 Lite changes, one context per channel, the dumps; see the last section |
+| MS-RDPEDYC 3.1.5.3, 3.1.5.4.1 to 3.1.5.4.5, 3.3.5.3.1, 3.3.5.3.2, 3.2.3.1.2, 3.2.3.1.3, 3.1.1, 2.2.1.1.2, 2.2.2.1, 2.2.5.1.1 | read (2026-12-03) | Soft-sync, tunnelling of static channels (not built), priority charges; see the last section |
+| MS-RDPEDYC 3.3.x other than the soft-sync pages | not read | Server details; this is a client manager |
 
 ## Decisions
 
@@ -75,9 +76,9 @@ updates `docs/sources.md` and `ROADMAP.md`; neither was edited.
 
 ## Left out
 
-Compressed data PDUs, DVC manager state machines (creation tracking, priority scheduling, soft-sync
-sequencing, tunnelling over multitransport), the static channel `drdynvc` name registration, MCS Send Data
-wrapping, security headers and bulk compression.
+A compressor for sent DVC data, static virtual channels tunnelled over dynamic channels (3.1.5.4), the
+transports themselves, the static channel `drdynvc` name registration, MCS Send Data wrapping and security
+headers. (Compressed data PDUs, soft-sync switching and priority scheduling were built on 2026-12-03, below.)
 
 ## Figures pass (2026-12-02)
 
@@ -97,3 +98,62 @@ Read through `openspecs_read`: MS-RDPEDYC 3.2.3.1, 3.2.3.1.4, 3.2.3.2.1, 3.2.5.1
 - Soft-sync: answered once with `NumberOfTunnels` zero, since no tunnel is used (3.2.5.3.2 says the response MUST list the tunnels the client will write on). A second request ends the manager (3.1.5.2.4, "multiples of packets that are supposed to be received only once"; this reading of soft-sync is unverified).
 - Errors: unrecognized, malformed, out-of-sequence and repeated PDUs end the manager (3.1.5.2.4); the caller terminates the static channel. A message over the per-channel cap is a policy limit, not an error: the channel is closed.
 - `ChannelId` and `CreationStatus` byte order: the text of 2.2.2.1, 2.2.2.2 and the search for a stated byte order was re-read and settles nothing. It stays the live-peer question above; the manager only uses the codec's little-endian choice.
+
+## Tunnels, compressed data and priorities (2026-12-03, `src/dvc_manager.rs`, `src/dvc.rs`, `src/bulk.rs`)
+
+Read through `openspecs_read`: MS-RDPEDYC 2.2.3.3, 2.2.3.4, 3.1.5.1.3, 3.1.5.1.4, 3.1.5.2.5, 3.1.5.2.6, 4.3.3, 4.3.4,
+2.2.1.1.2, 2.2.2.1, 2.2.5.1, 2.2.5.1.1, 2.2.5.2, 3.1.1, 3.1.5.3, 3.1.5.4 and its five children, 3.2.3.1, 3.2.3.1.2,
+3.2.3.1.3, 3.2.5.1, 3.2.5.3.1, 3.2.5.3.2, 3.3.5.3.1, 3.3.5.3.2, 1.3.1.2, 2.1; MS-RDPEMT is in `tunnel.md`.
+
+**Compressed data PDUs.** `DvcPdu::DataFirstCompressed` (Cmd 6, `Len` as in Data First, `Length` is the total
+*uncompressed* length) and `DataCompressed` (Cmd 7) carry an `RDP_SEGMENTED_DATA` as opaque octets. The manager decompresses
+each block with a per-channel `bulk::Rdp8Decompressor::new_lite()` and feeds the plain block to the existing reassembler,
+so a message may mix plain and compressed blocks (3.1.5.2.6 says a Data Compressed after a Data First is decompressed and
+stored with it). RDP 8.0 Lite is the RDP 8.0 token table with compression type 6, an 8,192 octet history and match
+distance, and at most 8,192 octets per segment (2.2.3.3). The decompressor change in `bulk.rs` is additive: a `lite`
+flag, two constants, `new_lite()`. Rules the manager enforces: version 3 negotiated (3.2.3.1: the client answers 3 only
+if it supports compressed data, so `DvcLimits::max_version` now defaults to 3), the single-segment descriptor 0xE0 (2.2.3.3
+says "a single RDP8_BULK_ENCODED_DATA segment"), a reliable transport (2.2.3.3: UDP-R or TCP, so a compressed PDU on
+the lossy tunnel is refused). A failed decompression on the static channel ends the manager like any packet error
+(3.1.5.2.4); on a tunnel it is an error for that datagram only. Nothing compresses what is sent: there is no encoder, and
+the specification only says "when bulk data compression is desired" (3.1.5.1.3, 3.1.5.1.4).
+
+- 4.3.3 and 4.3.4 are the vectors (`tests/bulk.rs`, `tests/dvc.rs`). They decompress to 1,595 and 1,597 octets of `q`
+  (a literal, then a match of distance 1, the second block reaching into the first's history), a total of 3,192, while
+  the dump's `Length` says 3,195 (it repeats the 4.3.1 value). The reassembly test therefore sets `Length` to 3,192; the
+  dump is otherwise unchanged. 4.3.3 labels the `Len` bits `Sp`; the octet `64` agrees with `Len` = 1 (the 2-octet length
+  `7b 0c`).
+- The "1,590 versus 1,598" inconsistency of 2.2.3.2 repeats in 2.2.3.3, 2.2.3.4 and 3.1.5.1.3/4; irrelevant on receive.
+
+**Soft-sync and tunnels.** The client's answer lists the tunnels it will write on (3.2.5.3.2): a tunnel type the request names,
+which the caller made ready (`tunnel_ready`, meaning the tunnel exists and the Initiate Multitransport Response with
+`S_OK` went out, which 3.2.5.3.2 requires first), and that carries at least one *open* channel the request lists.
+Those channels' data is then routed to the tunnel (`Route::Tunnel(tunnel_type)`), the rest stays on `drdynvc`
+("consistently use either"). With no ready tunnel the answer is the empty list as before, so nothing changes for a caller
+that does not use tunnels. Rules: the request is accepted once; a `TunnelType` or `ChannelId` in more than one list is
+`Invalid` (2.2.5.1.1: "MUST NOT appear in more than one"); an unknown tunnel type in a list is ignored; the server's data
+for a listed channel then arrives only on that tunnel, and a Data PDU for it on the static channel is `Invalid`
+(`SOFT_SYNC_TCP_FLUSHED`: no more data over TCP for those DVCs), which is this crate's reading and ends the manager.
+Tunnel datagrams enter through `handle_routed(Route::Tunnel(t), dvc_pdu)`; before the request they are a non-fatal
+`Invalid` (3.2.5.3.1: no reading before the request; the caller keeps the datagram and offers it again), on a tunnel
+the request did not name, for a channel of another transport, or any PDU other than the four data kinds likewise. A tunnel
+datagram never ends the manager.
+
+- A channel opened after the soft-sync request stays on the static channel; whether a server repeats the request for later
+  channels is unknown, and a second request ends the manager as before.
+- `tunnel_closed` marks a lost tunnel: its channels cannot send and their queued PDUs are dropped. The text does not say
+  what a client does with them (no fallback to the static channel is attempted).
+- `Close` and `Create` stay on the static channel; only data moves. The text of 3.1.5.3 is about data and 3.2.5.3.2 says the
+  response goes on the static channel.
+- Static virtual channel tunnelling (3.1.5.4) is read and not built; see `tunnel.md`.
+
+**Priority classes.** `PriorityCharge0..3` of a version 2 or 3 request, and the `Pri` of each create request, give the
+class of a channel. `DvcManager::queue_message` fragments a message into its class queue and `next_outbound` pops the next
+PDU; `send` and `send_routed` still send at once. The mechanism is a virtual-time scheduler (`PriorityScheduler`): a class's
+share of octets is proportional to `1 / PriorityCharge`, which is the formula of 2.2.1.1.2 (a test checks 70, 20, 7 and 3
+per cent for the specification's own example charges to within 0.6 points); a zero charge means sent immediately ahead of the
+priced classes ("the priority formula is not used and the data is sent immediately"); a class that was idle rejoins at the
+earliest clock of the others so idleness is not banked as credit (a standard weighted fair queueing rule, not in the
+text). Within a class order is first in, first out. With version 1, or before capabilities, every channel is class 0. The
+bound is `DvcLimits::max_queued` octets. Handler replies from `handle` are not queued: they go straight back, as before.
+

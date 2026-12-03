@@ -55,5 +55,5 @@ Vectors: 4.5 and 4.6 are the specification's own. Everything for auto-detect, mu
 
 - The security header, TPKT, X.224 and MCS framing, encryption, and the choice of Basic, Non-FIPS or FIPS header.
 - Base64 decoding of `RedirectionGuid` and `TargetCertificate`, X.509 parsing, and the RDSTLS use of the password blob.
-- The MS-RDPEMT tunnel, MS-RDPEUDP, and tunneled auto-detect framing (only the message bodies are here).
+- MS-RDPEUDP and the transports. The MS-RDPEMT tunnel and the tunneled auto-detect framing were built later in `src/tunnel.rs` (`tunnel.md`); only the message bodies are here.
 - The client and server state machines (3.2.5.x, 3.3.5.x) and any timers.

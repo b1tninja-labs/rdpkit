@@ -201,16 +201,60 @@ fn close_dump() {
     ));
 }
 
+/// MS-RDPEDYC 4.3.3: a Data First Compressed on channel 3 with a total length of 3195.
+const DATA_FIRST_COMPRESSED: [u8; 12] = [
+    0x64, 0x03, 0x7b, 0x0c, 0xe0, 0x26, 0x38, 0xc4, 0x3f, 0xf4, 0x74, 0x01,
+];
+/// MS-RDPEDYC 4.3.4: a Data Compressed on channel 3.
+const DATA_COMPRESSED: [u8; 9] = [0x70, 0x03, 0xe0, 0x26, 0x88, 0x7f, 0xe8, 0xf4, 0x02];
+
 #[test]
-fn compressed_and_unknown_commands() {
+fn compressed_data_pdus_match_the_dumps() {
+    let first = DvcPdu::DataFirstCompressed {
+        channel_id: 3,
+        total_length: 3195,
+        data: DATA_FIRST_COMPRESSED[4..].to_vec(),
+    };
+    assert_eq!(first.encode().unwrap(), DATA_FIRST_COMPRESSED);
+    // Either side may send them.
+    for s in [Sender::Server, Sender::Client] {
+        assert_eq!(DvcPdu::decode(&DATA_FIRST_COMPRESSED, s).unwrap(), first);
+    }
+    let next = DvcPdu::DataCompressed {
+        channel_id: 3,
+        data: DATA_COMPRESSED[2..].to_vec(),
+    };
+    assert_eq!(next.encode().unwrap(), DATA_COMPRESSED);
+    assert_eq!(
+        DvcPdu::decode(&DATA_COMPRESSED, Sender::Server).unwrap(),
+        next
+    );
+    // Wide ids and lengths use the wider codes.
+    let wide = DvcPdu::DataFirstCompressed {
+        channel_id: 70_000,
+        total_length: 70_000,
+        data: vec![0xe0, 6, 1],
+    };
+    let bytes = wide.encode().unwrap();
+    assert_eq!(bytes[0], 0x6A);
+    assert_eq!(DvcPdu::decode(&bytes, Sender::Server).unwrap(), wide);
+    // A Len code of 3 is invalid; a channel id with nothing after it is truncated.
     assert!(matches!(
-        DvcPdu::decode(&[0x60, 3, 1, 0], Sender::Server),
-        Err(Error::Unsupported(_))
+        DvcPdu::decode(&[0x6C, 3, 1], Sender::Server),
+        Err(Error::Invalid(_))
     ));
-    assert!(matches!(
-        DvcPdu::decode(&[0x70, 3], Sender::Server),
-        Err(Error::Unsupported(_))
-    ));
+    assert_eq!(
+        DvcPdu::decode(&[0x70], Sender::Server),
+        Err(Error::Truncated)
+    );
+    assert_eq!(
+        DvcPdu::decode(&[0x73, 3], Sender::Server),
+        Err(Error::Invalid("width code"))
+    );
+}
+
+#[test]
+fn unknown_commands() {
     assert!(matches!(
         DvcPdu::decode(&[0xA0], Sender::Server),
         Err(Error::Invalid(_))

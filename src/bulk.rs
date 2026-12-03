@@ -23,6 +23,15 @@ pub const MAX_SEGMENT_OUTPUT: usize = 65_535;
 pub const PACKET_COMPRESSED: u8 = 0x20;
 const PACKET_COMPR_TYPE_MASK: u8 = 0x0F;
 const PACKET_COMPR_TYPE_RDP8: u8 = 0x04;
+const PACKET_COMPR_TYPE_RDP8_LITE: u8 = 0x06;
+
+/// History size and match distance bound of the RDP 8.0 Lite variant that MS-RDPEDYC 2.2.3.3 and
+/// 2.2.3.4 prescribe for dynamic channel data: 8,192 octets instead of [`HISTORY_SIZE`].
+pub const LITE_HISTORY_SIZE: usize = 8_192;
+
+/// The most a single segment of the Lite variant may translate to (MS-RDPEDYC 2.2.3.3): 8,192
+/// octets instead of [`MAX_SEGMENT_OUTPUT`].
+pub const LITE_MAX_SEGMENT_OUTPUT: usize = 8_192;
 const SEGMENTED_SINGLE: u8 = 0xE0;
 const SEGMENTED_MULTIPART: u8 = 0xE1;
 
@@ -122,10 +131,13 @@ impl Bits<'_> {
 /// about recovery, so the caller should drop the channel.
 #[derive(Debug, Clone, Default)]
 pub struct Rdp8Decompressor {
-    /// Grows to [`HISTORY_SIZE`], then wraps.
+    /// Grows to [`HISTORY_SIZE`] (or [`LITE_HISTORY_SIZE`]), then wraps.
     history: Vec<u8>,
     /// Next write index once the buffer is full.
     pos: usize,
+    /// The RDP 8.0 Lite variant of MS-RDPEDYC 2.2.3.3: compression type 6, an 8,192 octet history
+    /// and segments of at most 8,192 octets. The token table is the same.
+    lite: bool,
 }
 
 impl Rdp8Decompressor {
@@ -133,6 +145,33 @@ impl Rdp8Decompressor {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An empty history for the RDP 8.0 Lite variant of dynamic channel data (MS-RDPEDYC 2.2.3.3 and
+    /// 2.2.3.4): `PACKET_COMPR_TYPE_RDP8_LITE` (0x06) in place of 0x04, a history and match distance
+    /// of 8,192 octets and at most 8,192 octets per segment. One per channel and direction.
+    #[must_use]
+    pub fn new_lite() -> Self {
+        Self {
+            lite: true,
+            ..Self::default()
+        }
+    }
+
+    fn history_cap(&self) -> usize {
+        if self.lite {
+            LITE_HISTORY_SIZE
+        } else {
+            HISTORY_SIZE
+        }
+    }
+
+    fn segment_cap(&self) -> usize {
+        if self.lite {
+            LITE_MAX_SEGMENT_OUTPUT
+        } else {
+            MAX_SEGMENT_OUTPUT
+        }
     }
 
     /// Forget the history.
@@ -148,21 +187,26 @@ impl Rdp8Decompressor {
     }
 
     fn put(&mut self, c: u8) {
-        if self.history.len() < HISTORY_SIZE {
+        let cap = self.history_cap();
+        if self.history.len() < cap {
             self.history.push(c);
-            if self.history.len() == HISTORY_SIZE {
+            if self.history.len() == cap {
                 self.pos = 0;
             }
         } else {
             self.history[self.pos] = c;
-            self.pos = (self.pos + 1) % HISTORY_SIZE;
+            self.pos = (self.pos + 1) % cap;
         }
     }
 
     /// The octet `distance` back from the next write position. `distance` is in `1..=history_len()`.
     fn back(&self, distance: usize) -> u8 {
         let len = self.history.len();
-        let write = if len < HISTORY_SIZE { len } else { self.pos };
+        let write = if len < self.history_cap() {
+            len
+        } else {
+            self.pos
+        };
         self.history[(write + len - distance) % len]
     }
 
@@ -175,7 +219,8 @@ impl Rdp8Decompressor {
     /// # Errors
     ///
     /// [`Error::Truncated`] when the bit stream ends inside a token or an unencoded run;
-    /// [`Error::Invalid`] for an empty segment, a compression type other than 4, an undefined token,
+    /// [`Error::Invalid`] for an empty segment, a compression type other than 4 (6 for
+    /// [`Self::new_lite`]), an undefined token,
     /// a match that reaches before the start of the history or past [`HISTORY_SIZE`], or output over
     /// [`MAX_SEGMENT_OUTPUT`]. A match is never satisfied from octets that were not decoded (the
     /// sample code would read zeros there; the specification gives no rule, so it is refused).
@@ -183,10 +228,18 @@ impl Rdp8Decompressor {
         let (&header, data) = segment
             .split_first()
             .ok_or(Error::Invalid("empty segment"))?;
-        if header & PACKET_COMPR_TYPE_MASK != PACKET_COMPR_TYPE_RDP8 {
+        let want = if self.lite {
+            PACKET_COMPR_TYPE_RDP8_LITE
+        } else {
+            PACKET_COMPR_TYPE_RDP8
+        };
+        if header & PACKET_COMPR_TYPE_MASK != want {
             return Err(Error::Unsupported("bulk compression type"));
         }
         if header & PACKET_COMPRESSED == 0 {
+            if self.lite && data.len() > LITE_MAX_SEGMENT_OUTPUT {
+                return Err(Error::Invalid("segment output over 8192"));
+            }
             for &c in data {
                 self.put(c);
             }
@@ -219,7 +272,7 @@ impl Rdp8Decompressor {
                 Kind::Literal => {
                     let c = u8::try_from(base + bits.get(vbits)?)
                         .map_err(|_| Error::Invalid("literal"))?;
-                    Self::room(out, start, 1)?;
+                    self.room(out, start, 1)?;
                     self.put(c);
                     out.push(c);
                 }
@@ -232,7 +285,7 @@ impl Rdp8Decompressor {
                         if bits.pos > bits.limit || bits.remaining() < count * 8 {
                             return Err(Error::Truncated);
                         }
-                        Self::room(out, start, count)?;
+                        self.room(out, start, count)?;
                         let from = bits.pos / 8;
                         for &c in &body[from..from + count] {
                             self.put(c);
@@ -245,7 +298,7 @@ impl Rdp8Decompressor {
                         if distance > self.history.len() {
                             return Err(Error::Invalid("match distance beyond history"));
                         }
-                        Self::room(out, start, count)?;
+                        self.room(out, start, count)?;
                         // Overlapping matches replicate, so copy one octet at a time.
                         for _ in 0..count {
                             let c = self.back(distance);
@@ -292,9 +345,13 @@ impl Rdp8Decompressor {
         Ok(count + bits.get(extra)? as usize)
     }
 
-    fn room(out: &[u8], start: usize, add: usize) -> Result<(), Error> {
-        if out.len() - start + add > MAX_SEGMENT_OUTPUT {
-            Err(Error::Invalid("segment output over 65535"))
+    fn room(&self, out: &[u8], start: usize, add: usize) -> Result<(), Error> {
+        if out.len() - start + add > self.segment_cap() {
+            Err(Error::Invalid(if self.lite {
+                "segment output over 8192"
+            } else {
+                "segment output over 65535"
+            }))
         } else {
             Ok(())
         }
