@@ -9,7 +9,10 @@
 //! The socket half of the row stays open: see the ignored test at the bottom.
 
 use rdpkit::Error;
-use rdpkit::gcc::{ConferenceCreateResponse, ServerBlock, ServerSecurityData};
+use rdpkit::gcc::{
+    ClientBlock, ConferenceCreateRequest, ConferenceCreateResponse, ServerBlock,
+    ServerSecurityData, with_server_selected_protocol,
+};
 use rdpkit::mcs::{ConnectInitial, ConnectResponse, McsResult};
 use rdpkit::session::{Config, Event, McsPdu, Session, State};
 use rdpkit::share::{ConfirmActive, SharePdu};
@@ -549,9 +552,36 @@ fn tls_selection_waits_for_the_caller() {
     assert_eq!(out.len(), 1, "only the Connection Request so far");
     s.security_upgrade_done().unwrap();
     assert_eq!(s.state(), State::AwaitConnectResponse);
+    // The Connect Initial carries the protocol the server selected (MS-RDPBCGR 2.2.1.3.2), not
+    // the PROTOCOL_RDP the caller pre-encoded. Only that field differs from the caller's octets.
+    let caller = config().connect_initial;
+    let sent = drain(&mut s).1;
+    assert_eq!(sent.len(), 1);
+    let initial = ConnectInitial::decode(&sent[0]).unwrap();
+    assert_ne!(initial.user_data, caller.user_data);
     assert_eq!(
-        drain(&mut s).1,
-        [config().connect_initial.encode().unwrap()]
+        initial.user_data,
+        with_server_selected_protocol(&caller.user_data, 1).unwrap()
+    );
+    let core = ConferenceCreateRequest::decode(&initial.user_data)
+        .unwrap()
+        .blocks
+        .into_iter()
+        .find_map(|b| match b {
+            ClientBlock::Core(c) => Some(c),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(core.optional.server_selected_protocol, Some(1));
+    assert_eq!(
+        ConnectInitial {
+            user_data: caller.user_data.clone(),
+            ..initial
+        }
+        .encode()
+        .unwrap(),
+        caller.encode().unwrap(),
+        "nothing but serverSelectedProtocol changed"
     );
 }
 
@@ -573,6 +603,186 @@ fn bad_input_fails_the_session() {
     assert!(s.send_input(rdpkit::input::InputPduData::default()).is_ok());
     assert!(s.feed(&packets[13]).is_err());
     assert_eq!(s.state(), State::Failed);
+}
+
+/// A session fed everything up to and including the Demand Active, in `Finalizing`.
+fn finalizing_session() -> Session {
+    let mut s = Session::new(config()).unwrap();
+    for p in &server_packets()[..10] {
+        s.feed(p).unwrap();
+    }
+    assert_eq!(s.state(), State::Finalizing);
+    s
+}
+
+/// A4: MS-RDPBCGR 1.3.1.1 gives the server order Synchronize, Control (Cooperate), Control
+/// (Granted Control), Font Map, each in response to or after the one before. Each PDU is
+/// accepted once and only in that place; before this change they were accepted in any order and
+/// repeated.
+#[test]
+fn server_finalization_pdus_are_accepted_only_in_order_and_once() {
+    let packets = server_packets();
+    let (sync, coop, granted, font) = (&packets[10], &packets[11], &packets[12], &packets[13]);
+
+    let mut s = finalizing_session();
+    for p in [sync, coop, granted, font] {
+        s.feed(p).unwrap();
+    }
+    assert_eq!(s.state(), State::Active);
+
+    // Every other order, a repeat or a missing PDU is refused at the first PDU out of turn.
+    let bad: [&[&Vec<u8>]; 8] = [
+        &[coop],
+        &[granted],
+        &[font],
+        &[sync, sync],
+        &[sync, granted],
+        &[sync, coop, coop],
+        &[sync, coop, font],
+        &[sync, coop, granted, granted],
+    ];
+    for order in bad {
+        let mut s = finalizing_session();
+        let result = order.iter().try_for_each(|p| s.feed(p));
+        assert!(
+            result.is_err(),
+            "accepted {} PDUs out of order",
+            order.len()
+        );
+        assert_eq!(s.state(), State::Failed);
+    }
+}
+
+/// A fresh Deactivation-Reactivation starts the order again.
+#[test]
+fn finalization_order_restarts_after_deactivate_all() {
+    use rdpkit::redirect::DeactivateAll;
+    use rdpkit::share::SERVER_CHANNEL_ID;
+    let packets = server_packets();
+    let mut s = finalizing_session();
+    for p in &packets[10..14] {
+        s.feed(p).unwrap();
+    }
+    s.feed(&indication(
+        IO,
+        &DeactivateAll::new(SERVER_CHANNEL_ID, SHARE_ID)
+            .encode()
+            .unwrap(),
+    ))
+    .unwrap();
+    s.feed(&packets[9]).unwrap();
+    assert!(
+        s.feed(&packets[11]).is_err(),
+        "Cooperate before Synchronize"
+    );
+}
+
+fn response_with(edit: impl FnOnce(&mut Vec<ServerBlock>)) -> Vec<u8> {
+    let rsp = ConnectResponse::decode(&connect_response(0, 0)).unwrap();
+    let mut gcc = ConferenceCreateResponse::decode(&rsp.user_data).unwrap();
+    edit(&mut gcc.blocks);
+    ConnectResponse {
+        user_data: gcc.encode().unwrap(),
+        ..rsp
+    }
+    .encode()
+    .unwrap()
+}
+
+/// A5: the channelIdArray corresponds in position to the requested channels (2.2.1.4.4), and the
+/// server echoes the requested protocols in the Server Core Data so that the client can tell the
+/// negotiation was not tampered with (3.2.5.3.4).
+#[test]
+fn connect_response_is_checked_against_the_request() {
+    use rdpkit::gcc::{ServerCoreData, ServerNetworkData};
+    let feed_response = |response: &[u8]| {
+        let mut s = Session::new(config()).unwrap();
+        s.feed(&CONNECTION_CONFIRM).unwrap();
+        s.feed(response).map(|()| s.state())
+    };
+    // The unmodified response: three channels requested, three granted.
+    assert_eq!(
+        feed_response(&connect_response(0, 0)),
+        Ok(State::AwaitAttachUserConfirm)
+    );
+    // One identifier too many, one too few.
+    for ids in [vec![1004, 1005, 1006, 1007], vec![1004, 1005]] {
+        let r = response_with(|blocks| {
+            for b in blocks {
+                if let ServerBlock::Network(n) = b {
+                    *n = ServerNetworkData {
+                        mcs_channel_id: n.mcs_channel_id,
+                        channel_ids: ids.clone(),
+                    };
+                }
+            }
+        });
+        assert!(feed_response(&r).is_err(), "{} identifiers", ids.len());
+    }
+    // The echoed protocols differ from the request (which asked for PROTOCOL_RDP).
+    let r = response_with(|blocks| {
+        for b in blocks {
+            if let ServerBlock::Core(c) = b {
+                *c = ServerCoreData {
+                    client_requested_protocols: Some(1),
+                    ..*c
+                };
+            }
+        }
+    });
+    assert_eq!(
+        feed_response(&r),
+        Err(Error::Invalid("clientRequestedProtocols"))
+    );
+    // Absent means PROTOCOL_RDP, which is what was asked.
+    let r = response_with(|blocks| {
+        for b in blocks {
+            if let ServerBlock::Core(c) = b {
+                c.client_requested_protocols = None;
+                c.early_capability_flags = None;
+            }
+        }
+    });
+    assert_eq!(feed_response(&r), Ok(State::AwaitAttachUserConfirm));
+}
+
+#[test]
+fn echoed_protocols_must_match_a_tls_request() {
+    use rdpkit::gcc::ServerCoreData;
+    let mut cfg = config();
+    cfg.connection_request.neg_req = Some(NegReq {
+        flags: 0,
+        requested_protocols: 3,
+    });
+    let go = |echo: u32| {
+        let mut s = Session::new(cfg.clone()).unwrap();
+        let cc = ConnectionConfirm::with_neg_data(
+            0,
+            0x1234,
+            NegData::Response {
+                flags: 0,
+                selected_protocol: 2,
+            },
+        )
+        .encode()
+        .unwrap();
+        s.feed(&cc).unwrap();
+        s.security_upgrade_done().unwrap();
+        let r = response_with(|blocks| {
+            for b in blocks {
+                if let ServerBlock::Core(c) = b {
+                    *c = ServerCoreData {
+                        client_requested_protocols: Some(echo),
+                        ..*c
+                    };
+                }
+            }
+        });
+        s.feed(&r).map(|()| s.state())
+    };
+    assert_eq!(go(3), Ok(State::AwaitAttachUserConfirm));
+    assert!(go(0).is_err());
+    assert!(go(1).is_err());
 }
 
 #[test]

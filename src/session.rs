@@ -26,6 +26,12 @@
 //! reassembly, dynamic channel PDUs on `drdynvc`, Server Redirection, Server Heartbeat,
 //! Deactivate All with the re-exchange, and client input (slow path and fast path).
 //!
+//! The MCS message channel (2.2.1.4.5) is joined when the server grants it, after the I/O
+//! channel and before the static channels (3.2.5.3.8), provided the Connect Initial carried
+//! `CS_MCS_MSGCHANNEL`; the heartbeat, auto-detect and multitransport PDUs are read from it only.
+//! The Connect Initial is sent with the `serverSelectedProtocol` the server returned (2.2.1.3.2).
+//! The server's finalization PDUs must arrive in the order of 1.3.1.1.
+//!
 //! Out of scope, stated as such: Standard RDP Security (a server that selects an encryption
 //! method or level is refused), the Persistent Key List, answering auto-detect, heartbeat,
 //! multitransport and licensing requests (surfaced as events), compressed Data PDUs and
@@ -44,7 +50,10 @@ use crate::fastpath::{
     DEFAULT_MAX_REASSEMBLED, InputPdu as FastInputPdu, OutputPdu, Reassembler as FastReassembler,
     UpdateCode, bitmap_rects,
 };
-use crate::gcc::{ClientBlock, ConferenceCreateRequest, ConferenceCreateResponse, ServerBlock};
+use crate::gcc::{
+    ClientBlock, ConferenceCreateRequest, ConferenceCreateResponse, ServerBlock,
+    requests_message_channel, server_message_channel_id, with_server_selected_protocol,
+};
 use crate::info::{
     AF_INET, ClientInfoPdu, ExtendedInfo, HeaderForm, INFO_DISABLECTRLALTDEL,
     INFO_ENABLEWINDOWSKEY, INFO_LOGONNOTIFY, INFO_MOUSE, INFO_UNICODE, InfoPacket, LicenseDataPdu,
@@ -61,8 +70,9 @@ use crate::redirect::{
 };
 use crate::share::{
     ConfirmActive, Control, ControlAction, DataBody, DataPdu, DemandActive, FontEntries,
-    PDUTYPE_DEACTIVATEALLPDU, PDUTYPE_SERVER_REDIR_PKT, SERVER_CHANNEL_ID, STREAM_LOW,
-    ShareControlHeader, SharePdu, Synchronize,
+    PDUTYPE_CONFIRMACTIVEPDU, PDUTYPE_DATAPDU, PDUTYPE_DEACTIVATEALLPDU, PDUTYPE_DEMANDACTIVEPDU,
+    PDUTYPE_SERVER_REDIR_PKT, SERVER_CHANNEL_ID, STREAM_LOW, ShareControlHeader, SharePdu,
+    Synchronize,
 };
 use crate::update::{
     AutoReconnectStatus, ErrorInfo, MonitorLayout, PDUTYPE2_ARC_STATUS, PDUTYPE2_MONITOR_LAYOUT,
@@ -469,7 +479,16 @@ pub struct Config {
 /// Pointer, Input, Virtual Channel, Share, Color Cache, Sound, Font, Brush, Control, Window
 /// Activation). The Input set additionally advertises `INPUT_FLAG_FASTPATH_INPUT2` and the
 /// General set carries `FASTPATH_OUTPUT_SUPPORTED` (bit 0 of the dump's `extraFlags`), so the
-/// server may use fast-path both ways. No bitmap cache sets are included, which is only sound
+/// server may use fast-path both ways.
+///
+/// The General `extraFlags` are the dump's `0x041d` less `ENC_SALTED_CHECKSUM` (0x0010):
+/// salted MAC generation belongs to Standard RDP Security, which the session refuses, so the
+/// flag would advertise something it never does. The others are honoured:
+/// `FASTPATH_OUTPUT_SUPPORTED` (fast-path output is decoded), `NO_BITMAP_COMPRESSION_HDR`
+/// ([`crate::display`] reads bitmap data without the compressed header),
+/// `LONG_CREDENTIALS_SUPPORTED` (the Save Session Info decoder takes the long logon form) and
+/// `AUTORECONNECT_SUPPORTED` (the cookie reaches the caller in [`Event::SessionInfo`]; the
+/// session itself never reconnects, the caller does). No bitmap cache sets are included, which is only sound
 /// because no order support is advertised: unverified against a server.
 #[must_use]
 pub fn default_capabilities(desktop_width: u16, desktop_height: u16) -> Vec<CapabilitySet> {
@@ -484,7 +503,7 @@ pub fn default_capabilities(desktop_width: u16, desktop_height: u16) -> Vec<Capa
             os_major_type: 1,
             os_minor_type: 3,
             protocol_version: 0x0200,
-            extra_flags: 0x041d,
+            extra_flags: 0x040d,
             refresh_rect_support: 0,
             suppress_output_support: 0,
         }),
@@ -648,7 +667,9 @@ pub enum Event {
     /// a licensing, redirection, heartbeat, auto-detect or multitransport PDU the session
     /// understands (including anything that does not decode as one).
     GlobalChannelData(Vec<u8>),
-    /// A whole message of a static virtual channel (chunks reassembled), other than `drdynvc`.
+    /// A whole message of a static virtual channel (chunks reassembled), other than `drdynvc`,
+    /// or a PDU on the MCS message channel that is none of the heartbeat, auto-detect or
+    /// multitransport PDUs (it is handed out whole, security header included).
     ChannelData {
         /// The channel ID.
         channel_id: u16,
@@ -712,12 +733,13 @@ pub enum Event {
     /// A Server Redirection PDU, standard or enhanced form. The session does not reconnect: the
     /// caller drops this connection and starts a new one with the packet's fields.
     Redirect(ServerRedirectionPacket),
-    /// A Server Heartbeat PDU.
+    /// A Server Heartbeat PDU, from the MCS message channel.
     Heartbeat(HeartbeatPdu),
-    /// An Auto-Detect Request. The session does not answer it; see
+    /// An Auto-Detect Request, from the MCS message channel. The session does not answer it; see
     /// [`Session::send_autodetect_response`].
     AutoDetect(AutoDetectRequest),
-    /// An Initiate Multitransport Request. Not answered by the session.
+    /// An Initiate Multitransport Request, from the MCS message channel. Not answered by the
+    /// session.
     Multitransport(InitiateMultitransportRequest),
     /// The Deactivate All PDU arrived; the session waits for a new Demand Active and repeats
     /// the capability exchange and finalization (MS-RDPBCGR 1.3.1.3).
@@ -740,9 +762,20 @@ pub struct Session {
     join_list: Vec<u16>,
     join_next: usize,
     share_id: u32,
-    seen_sync: bool,
-    seen_coop: bool,
-    seen_granted: bool,
+    /// How many of the server's finalization PDUs (Synchronize, Control Cooperate, Control
+    /// Granted Control, Font Map, in that order) have arrived.
+    final_stage: u8,
+    /// The protocols the Connection Request asked for (0 when it carried no negotiation).
+    requested_protocols: u32,
+    /// The protocol the server selected (0 when none was negotiated).
+    selected_protocol: u32,
+    /// Whether the Connect Initial's GCC data decoded, so that the requested channel list is
+    /// known and the server's `channelIdArray` can be checked against it.
+    request_known: bool,
+    /// Whether the Connect Initial carried `CS_MCS_MSGCHANNEL`.
+    requests_msg_channel: bool,
+    /// The MCS message channel, 0 when none was granted (2.2.1.4.5).
+    message_channel_id: u16,
     client_info: Option<InfoPacket>,
     info_sent: bool,
     requested_channels: Vec<[u8; 8]>,
@@ -764,7 +797,12 @@ impl Session {
         tx.push_back(config.connection_request.encode()?);
         // The requested channel names, to find `drdynvc` among the server's channel IDs. A
         // Connect Initial whose GCC data does not decode just means no names are known.
-        let requested_channels = ConferenceCreateRequest::decode(&config.connect_initial.user_data)
+        let request = ConferenceCreateRequest::decode(&config.connect_initial.user_data).ok();
+        let request_known = request.is_some();
+        let requests_msg_channel = request
+            .as_ref()
+            .is_some_and(|r| requests_message_channel(&r.blocks));
+        let requested_channels: Vec<[u8; 8]> = request
             .map(|r| {
                 r.blocks
                     .into_iter()
@@ -777,6 +815,10 @@ impl Session {
                     .collect()
             })
             .unwrap_or_default();
+        let requested_protocols = config
+            .connection_request
+            .neg_req
+            .map_or(PROTOCOL_RDP, |n| n.requested_protocols);
         Ok(Self {
             config,
             state: State::AwaitConnectionConfirm,
@@ -788,9 +830,12 @@ impl Session {
             join_list: Vec::new(),
             join_next: 0,
             share_id: 0,
-            seen_sync: false,
-            seen_coop: false,
-            seen_granted: false,
+            final_stage: 0,
+            requested_protocols,
+            selected_protocol: PROTOCOL_RDP,
+            request_known,
+            requests_msg_channel,
+            message_channel_id: 0,
             client_info: None,
             info_sent: false,
             requested_channels,
@@ -879,15 +924,19 @@ impl Session {
     }
 
     /// Queue an Auto-Detect Response (Basic security header with `SEC_AUTODETECT_RSP`) on the
-    /// I/O channel. The caller builds the response; see the notes for why it is not automatic.
+    /// MCS message channel, the only channel the flag may appear on (2.2.8.1.1.2.1). The caller
+    /// builds the response; see the notes for why it is not automatic.
     ///
     /// # Errors
-    /// [`Error::Invalid`] before the channels are joined.
+    /// [`Error::Invalid`] before the channels are joined or when no message channel was granted.
     pub fn send_autodetect_response(&mut self, rsp: &AutoDetectResponse) -> Result<(), Error> {
+        if self.message_channel_id == 0 {
+            return Err(Error::Invalid("no message channel"));
+        }
         let mut data = Vec::new();
         SecurityHeader::basic(SEC_AUTODETECT_RSP).encode_into(&mut data);
         data.extend_from_slice(&rsp.encode());
-        self.send_channel_data(self.io_channel_id, data)
+        self.send_channel_data(self.message_channel_id, data)
     }
 
     /// Queue one message on a static virtual channel, chunked with the Channel PDU Header.
@@ -1033,6 +1082,7 @@ impl Session {
             }) => selected_protocol,
             None => PROTOCOL_RDP,
         };
+        self.selected_protocol = selected_protocol;
         self.events
             .push_back(Event::ConnectionConfirmed { selected_protocol });
         if selected_protocol == PROTOCOL_RDP {
@@ -1043,8 +1093,19 @@ impl Session {
         }
     }
 
+    /// Queue the Connect Initial. Its `serverSelectedProtocol` is set to the protocol the server
+    /// selected in its RDP Negotiation Response (2.2.1.3.2), whatever the caller pre-encoded.
+    /// With nothing negotiated (selected 0) a request whose GCC data cannot be patched is sent
+    /// as the caller built it; with TLS or `CredSSP` selected it is an error, because the
+    /// request would carry the wrong protocol.
     fn send_connect_initial(&mut self) -> Result<(), Error> {
-        self.tx.push_back(self.config.connect_initial.encode()?);
+        let mut initial = self.config.connect_initial.clone();
+        match with_server_selected_protocol(&initial.user_data, self.selected_protocol) {
+            Ok(patched) => initial.user_data = patched,
+            Err(e) if self.selected_protocol != PROTOCOL_RDP => return Err(e),
+            Err(_) => {}
+        }
+        self.tx.push_back(initial.encode()?);
         self.state = State::AwaitConnectResponse;
         Ok(())
     }
@@ -1055,9 +1116,21 @@ impl Session {
             return Err(Error::Invalid("Connect Response result"));
         }
         let gcc = ConferenceCreateResponse::decode(&rsp.user_data)?;
+        // 2.2.1.4.5: a non-zero identifier is joined, zero means the channel does not exist.
+        // The server sends the block only when the client sent CS_MCS_MSGCHANNEL.
+        let message_channel = server_message_channel_id(&gcc.blocks)?.unwrap_or(0);
         let mut net = None;
         for block in gcc.blocks {
             match block {
+                ServerBlock::Core(c) => {
+                    // 3.2.5.3.4: the server echoes the requested protocols, the check that
+                    // nothing tampered with the negotiation; absent means PROTOCOL_RDP.
+                    if c.client_requested_protocols.unwrap_or(PROTOCOL_RDP)
+                        != self.requested_protocols
+                    {
+                        return Err(Error::Invalid("clientRequestedProtocols"));
+                    }
+                }
                 ServerBlock::Security(s) if s.encryption_method != 0 || s.encryption_level != 0 => {
                     return Err(Error::Unsupported("Standard RDP Security"));
                 }
@@ -1066,6 +1139,15 @@ impl Session {
             }
         }
         let net = net.ok_or(Error::Invalid("no server network data"))?;
+        // Each identifier corresponds in position to a requested channel (2.2.1.4.4).
+        if self.request_known && net.channel_ids.len() != self.requested_channels.len() {
+            return Err(Error::Invalid(
+                "channelIdArray length differs from the requested channels",
+            ));
+        }
+        if self.requests_msg_channel {
+            self.message_channel_id = message_channel;
+        }
         self.io_channel_id = net.mcs_channel_id;
         self.static_channels = net
             .channel_ids
@@ -1100,8 +1182,12 @@ impl Session {
                 self.events.push_back(Event::UserAttached {
                     user_id: self.user_id,
                 });
-                // User channel first, then the I/O channel, then the static channels.
+                // 3.2.5.3.8: the user channel, the I/O channel, the message channel when its
+                // identifier is non-zero, then the static channels.
                 let mut list = alloc::vec![self.user_id, self.io_channel_id];
+                if self.message_channel_id != 0 {
+                    list.push(self.message_channel_id);
+                }
                 list.append(&mut self.join_list);
                 self.join_list = list;
                 self.join_next = 0;
@@ -1148,6 +1234,9 @@ impl Session {
             ) => {
                 if channel_id == self.io_channel_id {
                     self.on_io_data(user_data)
+                } else if self.message_channel_id != 0 && channel_id == self.message_channel_id {
+                    self.on_message_channel(user_data);
+                    Ok(())
                 } else {
                     self.on_static_channel(channel_id, &user_data)
                 }
@@ -1246,12 +1335,62 @@ impl Session {
 
     // ---- the I/O channel --------------------------------------------------------------------
 
-    /// A share PDU starts with `totalLength`, which equals the length of the user data; every
-    /// other PDU on the I/O channel starts with a security header whose first two octets are
-    /// flags. The test is this crate's way of telling them apart when no encryption is in use
-    /// (2.2.1.13.1 says the Demand Active has no security header then); it is not a rule the
-    /// specification states.
+    /// Whether `data` has the shape of a Share Control Header: `totalLength` equal to the whole
+    /// user data and a `type` that is one of the five the specification lists (2.2.8.1.1.1.1).
+    fn has_share_shape(data: &[u8]) -> bool {
+        let [l0, l1, t0, _, ..] = *data else {
+            return false;
+        };
+        usize::from(u16::from_le_bytes([l0, l1])) == data.len()
+            && matches!(
+                t0 & 0x0F,
+                PDUTYPE_DEMANDACTIVEPDU
+                    | PDUTYPE_CONFIRMACTIVEPDU
+                    | PDUTYPE_DEACTIVATEALLPDU
+                    | PDUTYPE_DATAPDU
+                    | PDUTYPE_SERVER_REDIR_PKT
+            )
+    }
+
+    /// Whether `data` is a Basic Security Header PDU the I/O channel carries without encryption
+    /// that decodes in full: a licensing PDU (preamble `wMsgSize` consistent with the data) or a
+    /// Standard Security Server Redirection PDU.
+    fn is_security_pdu(data: &[u8]) -> bool {
+        let Ok((header, rest)) = SecurityHeader::decode(data, HeaderForm::Basic) else {
+            return false;
+        };
+        if header.flags & SEC_ENCRYPT != 0 {
+            return false;
+        }
+        (header.flags & SEC_LICENSE_PKT != 0 && matches!(LicensePdu::decode(rest), Ok((_, []))))
+            || (header.flags & SEC_REDIRECTION_PKT != 0
+                && ServerRedirectionPacket::decode(rest).is_ok())
+    }
+
+    /// Tell a share PDU from a PDU that starts with a security header.
+    ///
+    /// The specification fixes the presence of a security header by the encryption in force:
+    /// with method and level both none it is not included in any packet except the Client Info
+    /// and the licensing PDUs (5.3.8, 2.2.1.13.1), and this session refuses every other
+    /// encryption, so Demand Active and every Data PDU arrive bare and licensing and the
+    /// standard redirection PDU arrive under a Basic header. Both forms start with a 16-bit
+    /// field, so the test is structural, not a bare length comparison: a PDU is a share PDU
+    /// when its Share Control Header has the right shape (`totalLength` equals the data and
+    /// `type` is a listed one), and a security PDU when it is not and its payload decodes as
+    /// licensing or standard redirection. The collision the old length-only rule missed (a
+    /// 128-octet licensing PDU has `flags` 0x0080 equal to its length, a 1024-octet redirection
+    /// PDU 0x0400) is excluded by the `type` check, because the second field of a security
+    /// header, `flagsHi`, is zero unless `SEC_FLAGSHI_VALID` is set. A PDU of neither kind is a
+    /// share PDU when its length matches (so a corrupt share PDU still fails the session) and
+    /// otherwise an unknown one for the caller. When both tests hold, which needs a random
+    /// `flagsHi` and a licensing body of exactly the right size, the share reading wins.
     fn is_share_pdu(data: &[u8]) -> bool {
+        if Self::has_share_shape(data) {
+            return true;
+        }
+        if Self::is_security_pdu(data) {
+            return false;
+        }
         data.len() >= 2 && usize::from(u16::from_le_bytes([data[0], data[1]])) == data.len()
     }
 
@@ -1264,6 +1403,9 @@ impl Session {
         }
     }
 
+    /// A PDU on the I/O channel that starts with a security header: licensing or the standard
+    /// redirection PDU. The heartbeat, auto-detect and multitransport flags are not accepted
+    /// here: 2.2.8.1.1.2.1 says they MUST NOT appear off the message channel.
     fn on_security_pdu(&mut self, data: Vec<u8>) {
         let Ok((header, rest)) = SecurityHeader::decode(&data, HeaderForm::Basic) else {
             self.events.push_back(Event::GlobalChannelData(data));
@@ -1284,19 +1426,38 @@ impl Session {
             ServerRedirectionPacket::decode(&rest)
                 .ok()
                 .map(Event::Redirect)
-        } else if flags & SEC_HEARTBEAT != 0 {
-            HeartbeatPdu::decode(&rest).ok().map(Event::Heartbeat)
-        } else if flags & SEC_AUTODETECT_REQ != 0 {
-            AutoDetectRequest::decode(&rest).ok().map(Event::AutoDetect)
-        } else if flags & SEC_TRANSPORT_REQ != 0 {
-            InitiateMultitransportRequest::decode(&rest)
-                .ok()
-                .map(Event::Multitransport)
         } else {
             None
         };
         self.events
             .push_back(event.unwrap_or(Event::GlobalChannelData(data)));
+    }
+
+    /// A PDU on the MCS message channel (2.2.1.4.5): the Initiate Multitransport Request
+    /// (2.2.15.1), the Auto-Detect Request (2.2.14.3) or the Heartbeat (2.2.16.1), each under a
+    /// Basic Security Header carrying its flag. Anything else is handed out whole as
+    /// [`Event::ChannelData`].
+    fn on_message_channel(&mut self, data: Vec<u8>) {
+        let channel_id = self.message_channel_id;
+        let event = match SecurityHeader::decode(&data, HeaderForm::Basic) {
+            Ok((header, rest)) if header.flags & SEC_ENCRYPT == 0 => {
+                let flags = header.flags;
+                if flags & SEC_HEARTBEAT != 0 {
+                    HeartbeatPdu::decode(rest).ok().map(Event::Heartbeat)
+                } else if flags & SEC_AUTODETECT_REQ != 0 {
+                    AutoDetectRequest::decode(rest).ok().map(Event::AutoDetect)
+                } else if flags & SEC_TRANSPORT_REQ != 0 {
+                    InitiateMultitransportRequest::decode(rest)
+                        .ok()
+                        .map(Event::Multitransport)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        self.events
+            .push_back(event.unwrap_or(Event::ChannelData { channel_id, data }));
     }
 
     fn license_event(pdu: LicensePdu) -> Event {
@@ -1326,9 +1487,7 @@ impl Session {
         if header.pdu_type == PDUTYPE_DEACTIVATEALLPDU {
             self.events.push_back(Event::DeactivateAll);
             self.state = State::AwaitDemandActive;
-            self.seen_sync = false;
-            self.seen_coop = false;
-            self.seen_granted = false;
+            self.final_stage = 0;
             self.server_fastpath_input = false;
             self.fast_rx = FastReassembler::new(DEFAULT_MAX_REASSEMBLED);
             return Ok(());
@@ -1469,21 +1628,30 @@ impl Session {
 
     // ---- finalization -----------------------------------------------------------------------
 
+    /// The server's finalization PDUs come in one order (1.3.1.1): the Synchronize PDU is sent
+    /// in response to the Confirm Active, the Control (Cooperate) PDU after it, the Control
+    /// (Granted Control) PDU in response to the client's Request Control, which follows its
+    /// Cooperate, and the Font Map PDU in response to the Font List. Each is expected exactly
+    /// once and out of turn is an error. Other Data PDUs may interleave and are not tracked; the
+    /// contents of the fields of these four are ignored (3.2.5.3.19 to 3.2.5.3.22).
     fn track_finalization(&mut self, body: &DataBody) -> Result<(), Error> {
-        match body {
-            DataBody::Synchronize(_) => self.seen_sync = true,
-            DataBody::Control(c) => match c.action {
-                ControlAction::Cooperate => self.seen_coop = true,
-                ControlAction::GrantedControl => self.seen_granted = true,
-                _ => {}
-            },
-            DataBody::FontMap(_) => {
-                if !(self.seen_sync && self.seen_coop && self.seen_granted) {
-                    return Err(Error::Invalid("Font Map before the finalization PDUs"));
-                }
-                self.state = State::Active;
+        let (stage, what) = match body {
+            DataBody::Synchronize(_) => (0, "Synchronize PDU out of order"),
+            DataBody::Control(c) if c.action == ControlAction::Cooperate => {
+                (1, "Control (Cooperate) PDU out of order")
             }
-            _ => {}
+            DataBody::Control(c) if c.action == ControlAction::GrantedControl => {
+                (2, "Control (Granted Control) PDU out of order")
+            }
+            DataBody::FontMap(_) => (3, "Font Map PDU out of order"),
+            _ => return Ok(()),
+        };
+        if self.final_stage != stage {
+            return Err(Error::Invalid(what));
+        }
+        self.final_stage += 1;
+        if stage == 3 {
+            self.state = State::Active;
         }
         Ok(())
     }

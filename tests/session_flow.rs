@@ -24,18 +24,21 @@ use rdpkit::fastpath::{
     Fragmentation, InputPdu as FastInputPdu, OutputPdu, Security, Update, UpdateCode, fragment,
 };
 use rdpkit::gcc::{
-    ClientBlock, ConferenceCreateRequest, ConferenceCreateResponse, ServerBlock, ServerSecurityData,
+    CS_MCS_MSGCHANNEL, ClientBlock, ConferenceCreateRequest, ConferenceCreateResponse,
+    SC_MCS_MSGCHANNEL, ServerBlock, ServerSecurityData, UnknownBlock,
 };
 use rdpkit::info::{
-    ClientInfoPdu, InfoPacket, LicenseErrorMessage, LicensePdu, Password, SEC_HEARTBEAT,
-    SEC_INFO_PKT, SEC_LICENSE_PKT, SecurityHeader,
+    ClientInfoPdu, InfoPacket, LicenseErrorMessage, LicensePdu, Password, SEC_INFO_PKT,
+    SEC_LICENSE_PKT, SecurityHeader,
 };
 use rdpkit::input::{FastPathEvent, PTRFLAGS_MOVE, PointerEvent};
 use rdpkit::mcs::{ConnectInitial, ConnectResponse, McsResult};
 use rdpkit::orders::{Order, PrimaryOrder};
 use rdpkit::redirect::{
-    DeactivateAll, EnhancedServerRedirection, HeartbeatPdu, Secret, ServerRedirectionPacket,
-    encode_unicode_string,
+    AutoDetectRequest, AutoDetectResponse, DeactivateAll, EnhancedServerRedirection, HeartbeatPdu,
+    InitiateMultitransportRequest, RequestedProtocol, SEC_AUTODETECT_REQ, SEC_AUTODETECT_RSP,
+    SEC_HEARTBEAT, SEC_REDIRECTION_PKT, SEC_TRANSPORT_REQ, Secret, SecurityCookie,
+    ServerRedirectionPacket, encode_unicode_string,
 };
 use rdpkit::session::{Config, Event, McsPdu, Session, State, client_info, default_capabilities};
 use rdpkit::share::{ConfirmActive, DataBody, DataPdu, DemandActive, SERVER_CHANNEL_ID, SharePdu};
@@ -177,6 +180,8 @@ const V2_STRINGS: &str = "4e 00 54 00 44 00 45 00 56 00 00 00 \
 /// MS-RDPEGDI 4.1.10, the Mem3Blt order alone (22 octets).
 const MEM3BLT: &str = "49 0e 3f 8e 01 00 3c 01 1f 01 40 00 0c 00 b8 ff ff 00 3b 1e ff 7f";
 const PASSWORD: &str = "hunter2-not-a-real-secret";
+/// The MCS message channel the assembled server grants (SC_MCS_MSGCHANNEL, 2.2.1.4.5).
+const MSG: u16 = 1008;
 const DRDYNVC_CHANNEL: u16 = 1004;
 const PLAIN_CHANNEL: u16 = 1005;
 
@@ -192,7 +197,8 @@ fn x224_request() -> ConnectionRequest {
     }
 }
 
-/// The 4.1.3 Connect Initial with the first requested channel renamed `drdynvc`.
+/// The 4.1.3 Connect Initial with the first requested channel renamed `drdynvc` and a
+/// `CS_MCS_MSGCHANNEL` block added (2.2.1.3.7: flags, zero).
 fn connect_initial() -> ConnectInitial {
     let ci = ConnectInitial::decode(&initial_dump()).unwrap();
     let mut req = ConferenceCreateRequest::decode(&ci.user_data).unwrap();
@@ -201,6 +207,10 @@ fn connect_initial() -> ConnectInitial {
             n.channels[0].name = *b"drdynvc\0";
         }
     }
+    req.blocks.push(ClientBlock::Unknown(UnknownBlock {
+        block_type: CS_MCS_MSGCHANNEL,
+        data: vec![0; 4],
+    }));
     ConnectInitial {
         user_data: req.encode().unwrap(),
         ..ci
@@ -259,6 +269,11 @@ fn join_confirm(channel: u16) -> Vec<u8> {
 }
 
 fn connect_response() -> Vec<u8> {
+    connect_response_with(Some(MSG))
+}
+
+/// The 4.1.4 response with security none and, when given, an `SC_MCS_MSGCHANNEL` block.
+fn connect_response_with(message_channel: Option<u16>) -> Vec<u8> {
     let rsp = ConnectResponse::decode(&response_dump()).unwrap();
     let mut gcc = ConferenceCreateResponse::decode(&rsp.user_data).unwrap();
     for b in &mut gcc.blocks {
@@ -270,6 +285,12 @@ fn connect_response() -> Vec<u8> {
                 server_certificate: Vec::new(),
             });
         }
+    }
+    if let Some(id) = message_channel {
+        gcc.blocks.push(ServerBlock::Unknown(UnknownBlock {
+            block_type: SC_MCS_MSGCHANNEL,
+            data: id.to_le_bytes().to_vec(),
+        }));
     }
     ConnectResponse {
         user_data: gcc.encode().unwrap(),
@@ -374,7 +395,9 @@ fn server_packets() -> Vec<Vec<u8>> {
         JOIN_CONF_1007.to_vec(),
         JOIN_CONF_1003.to_vec(),
     ];
-    v.extend([1004, 1005, 1006].map(join_confirm));
+    // The message channel is joined after the I/O channel and before the static channels
+    // (3.2.5.3.8).
+    v.extend([MSG, 1004, 1005, 1006].map(join_confirm));
     // Licensing: a License Request-like message the caller must handle, then the 4.1.11 alert.
     let request = LicensePdu {
         msg_type: 0x01,
@@ -426,7 +449,7 @@ fn server_packets() -> Vec<Vec<u8>> {
     ));
     v.push(indication(io, &data_pdu(PDUTYPE2_UPDATE, bitmap_update())));
     v.push(indication(
-        io,
+        MSG,
         &security_pdu(
             SEC_HEARTBEAT,
             &HeartbeatPdu {
@@ -496,7 +519,7 @@ fn server_packets() -> Vec<Vec<u8>> {
     v
 }
 
-const ACTIVE_AT: usize = 14;
+const ACTIVE_AT: usize = 15;
 
 fn drain(s: &mut Session) -> (Vec<Event>, Vec<Vec<u8>>) {
     let mut events = Vec::new();
@@ -547,8 +570,10 @@ fn assembled_connection_runs_to_active_and_reactivates() {
         ATTACH_USER.to_vec(),
         JOIN_REQ_1007.to_vec(),
         join_req(1003),
+        join_req(MSG),
+        join_req(1004),
     ];
-    assert_eq!(out[..6], expected_start);
+    assert_eq!(out[..8], expected_start);
 
     // Client Info: sent once, right after the last channel join, and equal to the PDU built here.
     let info_packet = request_on(
@@ -797,7 +822,7 @@ fn malformed_updates_fail_the_session() {
 fn licensing_garbage_is_passed_through_not_fatal() {
     let packets = server_packets();
     let mut s = new_session();
-    for p in &packets[..8] {
+    for p in &packets[..9] {
         s.feed(p).unwrap();
     }
     // A security header with SEC_LICENSE_PKT and a truncated packet.
@@ -806,4 +831,238 @@ fn licensing_garbage_is_passed_through_not_fatal() {
     let (events, _) = drain(&mut s);
     assert_eq!(events.last(), Some(&Event::GlobalChannelData(junk)));
     assert_eq!(s.state(), State::AwaitDemandActive);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The MCS message channel and the I/O channel's two kinds of PDU (review findings A2, A3)
+// ---------------------------------------------------------------------------------------------
+
+/// A session through the last Channel Join Confirm: in `AwaitDemandActive`, events drained.
+fn joined_session() -> Session {
+    let mut s = new_session();
+    for p in &server_packets()[..9] {
+        s.feed(p).unwrap();
+    }
+    assert_eq!(s.state(), State::AwaitDemandActive);
+    drain(&mut s);
+    s
+}
+
+fn multitransport_request() -> InitiateMultitransportRequest {
+    InitiateMultitransportRequest {
+        request_id: 0x0102_0304,
+        requested_protocol: RequestedProtocol::UdpFecReliable,
+        security_cookie: SecurityCookie([7; 16]),
+    }
+}
+
+/// A Bandwidth Measure Payload whose Basic-header PDU is exactly `total` octets.
+fn autodetect_payload_of(total: usize) -> AutoDetectRequest {
+    let probe = AutoDetectRequest::BwPayload {
+        sequence_number: 9,
+        payload: Vec::new(),
+    };
+    let fixed = 4 + probe.encode().unwrap().len();
+    AutoDetectRequest::BwPayload {
+        sequence_number: 9,
+        payload: vec![0x5A; total - fixed],
+    }
+}
+
+/// A2: SC_MCS_MSGCHANNEL gives a channel the client asked for with CS_MCS_MSGCHANNEL; it is
+/// joined between the I/O channel and the static channels (3.2.5.3.8) and the Initiate
+/// Multitransport Request, Auto-Detect Request and Heartbeat reach their events from it
+/// (2.2.15.1, 2.2.14.3, 2.2.16.1). Before this change the channel was never joined and its
+/// traffic went to the static channel reassembler.
+#[test]
+fn message_channel_is_joined_and_its_pdus_are_routed() {
+    let mut s = new_session();
+    let packets = server_packets();
+    for p in &packets[..3] {
+        s.feed(p).unwrap();
+    }
+    drain(&mut s);
+    // The join requests go out one per confirm: user, I/O, message, then the static channels.
+    let mut joined = Vec::new();
+    for p in &packets[3..9] {
+        s.feed(p).unwrap();
+        joined.extend(drain(&mut s).1);
+    }
+    assert_eq!(joined[..3], [join_req(1003), join_req(MSG), join_req(1004)]);
+    assert_eq!(s.state(), State::AwaitDemandActive);
+
+    let mut s = joined_session();
+    let mt = multitransport_request();
+    s.feed(&indication(
+        MSG,
+        &security_pdu(SEC_TRANSPORT_REQ, &mt.encode()),
+    ))
+    .unwrap();
+    // A 4096-octet auto-detect PDU: its flags are 0x1000, equal to its length.
+    let probe = autodetect_payload_of(4096);
+    let pdu = security_pdu(SEC_AUTODETECT_REQ, &probe.encode().unwrap());
+    assert_eq!(pdu.len(), 4096);
+    s.feed(&indication(MSG, &pdu)).unwrap();
+    let hb = HeartbeatPdu {
+        period: 5,
+        count1: 3,
+        count2: 2,
+    };
+    s.feed(&indication(MSG, &security_pdu(SEC_HEARTBEAT, &hb.encode())))
+        .unwrap();
+    // A PDU with none of the three flags comes out whole as channel data.
+    let other = security_pdu(0, &[1, 2, 3]);
+    s.feed(&indication(MSG, &other)).unwrap();
+    let (events, out) = drain(&mut s);
+    assert_eq!(
+        events,
+        [
+            Event::Multitransport(mt),
+            Event::AutoDetect(probe),
+            Event::Heartbeat(hb),
+            Event::ChannelData {
+                channel_id: MSG,
+                data: other
+            },
+        ]
+    );
+    assert_eq!(out.len(), 0, "nothing is sent in reply");
+
+    // The reply goes out on the message channel, where SEC_AUTODETECT_RSP is allowed.
+    let rsp = AutoDetectResponse::RttResponse { sequence_number: 9 };
+    s.send_autodetect_response(&rsp).unwrap();
+    assert_eq!(
+        s.poll_transmit().unwrap(),
+        request_on(MSG, &security_pdu(SEC_AUTODETECT_RSP, &rsp.encode()))
+    );
+}
+
+/// The three message-channel flags MUST NOT appear off the message channel (2.2.8.1.1.2.1), so
+/// on the I/O channel they are not routed.
+#[test]
+fn message_channel_flags_on_the_io_channel_are_not_routed() {
+    let mut s = joined_session();
+    let hb = security_pdu(
+        SEC_HEARTBEAT,
+        &HeartbeatPdu {
+            period: 5,
+            count1: 3,
+            count2: 2,
+        }
+        .encode(),
+    );
+    s.feed(&indication(IO, &hb)).unwrap();
+    let mt = security_pdu(SEC_TRANSPORT_REQ, &multitransport_request().encode());
+    s.feed(&indication(IO, &mt)).unwrap();
+    let (events, _) = drain(&mut s);
+    assert_eq!(
+        events,
+        [Event::GlobalChannelData(hb), Event::GlobalChannelData(mt)]
+    );
+}
+
+/// A zero MCSChannelID means the channel MUST NOT be joined; a block without a request for it
+/// is ignored; no block means no message channel. In each case no reply can be built for it.
+#[test]
+fn message_channel_is_not_joined_when_absent_zero_or_unrequested() {
+    let rsp = AutoDetectResponse::RttResponse { sequence_number: 1 };
+    let cases: [(Option<u16>, bool); 3] = [(None, true), (Some(0), true), (Some(MSG), false)];
+    for (granted, requested) in cases {
+        let mut cfg = config();
+        if !requested {
+            cfg.connect_initial = ConnectInitial::decode(&initial_dump()).unwrap();
+        }
+        let mut s = Session::new(cfg).unwrap();
+        for p in [
+            CONNECTION_CONFIRM.to_vec(),
+            connect_response_with(granted),
+            ATTACH_CONFIRM.to_vec(),
+            JOIN_CONF_1007.to_vec(),
+            JOIN_CONF_1003.to_vec(),
+        ] {
+            s.feed(&p).unwrap();
+        }
+        let (_, out) = drain(&mut s);
+        assert!(!out.contains(&join_req(MSG)), "{granted:?} {requested}");
+        assert_eq!(out.last(), Some(&join_req(1004)));
+        assert!(s.send_autodetect_response(&rsp).is_err());
+    }
+}
+
+/// A3: PDUs on the I/O channel that the old rule (first `u16` equals the length) took for share
+/// PDUs: a 128-octet licensing PDU (`flags` 0x0080), a 1024-octet standard redirection PDU
+/// (0x0400). Both now reach their events. (The 4096-octet auto-detect PDU of the review is on
+/// the message channel, see the test above.)
+#[test]
+fn licensing_and_redirection_pdus_whose_flags_equal_their_length_are_not_share_pdus() {
+    let mut s = joined_session();
+    let lic = LicensePdu {
+        msg_type: 0x01,
+        flags: 3,
+        body: vec![0x11; 120],
+    };
+    let wire = security_pdu(SEC_LICENSE_PKT, &lic.encode().unwrap());
+    assert_eq!(wire.len(), 128);
+    s.feed(&indication(IO, &wire)).unwrap();
+
+    let sized = |lbi: usize| ServerRedirectionPacket {
+        session_id: 5,
+        load_balance_info: Some(Secret::new(vec![0x42; lbi])),
+        ..ServerRedirectionPacket::default()
+    };
+    let base = sized(0).encode().unwrap().len() + 4;
+    let packet = sized(1024 - base);
+    let wire = security_pdu(SEC_REDIRECTION_PKT, &packet.encode().unwrap());
+    assert_eq!(wire.len(), 1024);
+    s.feed(&indication(IO, &wire)).unwrap();
+
+    let (events, _) = drain(&mut s);
+    assert_eq!(events, [Event::License(lic), Event::Redirect(packet)]);
+    assert_eq!(s.state(), State::AwaitDemandActive);
+}
+
+/// The other direction: a share PDU whose length is also a security flag value (a Data PDU of
+/// 128 octets is 0x0080, `SEC_LICENSE_PKT`) is still a share PDU.
+#[test]
+fn a_share_pdu_whose_length_is_a_security_flag_is_still_a_share_pdu() {
+    let mut s = new_session();
+    for p in &server_packets()[..=ACTIVE_AT] {
+        s.feed(p).unwrap();
+    }
+    assert_eq!(s.state(), State::Active);
+    drain(&mut s);
+    // An unknown pduType2 stays an opaque Share event, so its body can be any length.
+    let header = data_pdu(0x3F, Vec::new()).len();
+    let pdu = data_pdu(0x3F, vec![0xEE; 128 - header]);
+    assert_eq!(pdu.len(), 128);
+    s.feed(&indication(IO, &pdu)).unwrap();
+    let (events, _) = drain(&mut s);
+    assert!(matches!(
+        events.as_slice(),
+        [Event::Share(SharePdu::Data(_))]
+    ));
+}
+
+/// A6: the default General capability set advertises what the session does and not salted MAC
+/// generation, which belongs to Standard RDP Security.
+#[test]
+fn default_capabilities_do_not_advertise_salted_checksums() {
+    use rdpkit::caps::CapabilitySet;
+    let caps = default_capabilities(1024, 768);
+    let general = caps
+        .iter()
+        .find_map(|c| match c {
+            CapabilitySet::General(g) => Some(g),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(general.extra_flags & 0x0010, 0, "ENC_SALTED_CHECKSUM");
+    for (bit, name) in [
+        (0x0001, "FASTPATH_OUTPUT_SUPPORTED"),
+        (0x0004, "LONG_CREDENTIALS_SUPPORTED"),
+        (0x0008, "AUTORECONNECT_SUPPORTED"),
+        (0x0400, "NO_BITMAP_COMPRESSION_HDR"),
+    ] {
+        assert_ne!(general.extra_flags & bit, 0, "{name}");
+    }
 }

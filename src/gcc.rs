@@ -32,6 +32,10 @@ pub const SC_CORE: u16 = 0x0C01;
 pub const SC_SECURITY: u16 = 0x0C02;
 /// `SC_NET` block type.
 pub const SC_NET: u16 = 0x0C03;
+/// `CS_MCS_MSGCHANNEL` block type (2.2.1.3.1, 2.2.1.3.7).
+pub const CS_MCS_MSGCHANNEL: u16 = 0xC006;
+/// `SC_MCS_MSGCHANNEL` block type (2.2.1.4.5).
+pub const SC_MCS_MSGCHANNEL: u16 = 0x0C04;
 
 /// Octets of a `TS_UD_HEADER`.
 const HEADER_LEN: usize = 4;
@@ -55,8 +59,10 @@ const KEY_SERVER: [u8; 4] = *b"McDn";
 const RESPONSE_HEAD: u8 = 0x14;
 /// Minimum `UserID` (T.124 `UserID` lower bound, per the 4.1.4 annotation).
 const USER_ID_BASE: u16 = 1001;
-/// Octets after the tag in the response: result success, one user-data set, key present, key
-/// length 4 (4.1.4 dump).
+/// Octets after the tag in the response, as the 4.1.4 dump shows them: `result` success, a
+/// user-data set count of one, and the octet `0xC0` that precedes the key length (the key CHOICE
+/// is `h221NonStandard`). The key length octet itself (`0x00`, a length of 4) is written
+/// separately, after this constant.
 const RESPONSE_MID: [u8; 3] = [0x00, 0x01, 0xC0];
 
 // ---------------------------------------------------------------------------------------------
@@ -630,6 +636,11 @@ impl ServerBlock {
                         usize::try_from(r.u32()?).map_err(|_| Error::Invalid("serverCertLen"))?;
                     s.server_random = r.take(SERVER_RANDOM_LEN)?.to_vec();
                     s.server_certificate = r.take(cert_len)?.to_vec();
+                } else if r.len() == 8 && r.buf.iter().all(|b| *b == 0) {
+                    // 2.2.1.4.3 says the two length words MUST NOT be present when method and
+                    // level are both zero; that binds the sender. A receiver gets nothing from
+                    // two zero lengths, so they are skipped rather than refused.
+                    r.take(8)?;
                 }
                 finish(&r, "server security data length")?;
                 Ok(Self::Security(s))
@@ -637,19 +648,22 @@ impl ServerBlock {
             SC_NET => {
                 let mcs_channel_id = r.u16()?;
                 let count = usize::from(r.u16()?);
-                let pad = count % 2 * 2;
-                let want = count * 2 + pad;
-                if r.len() < want {
+                // The receiver rule (3.2.5.3.4) is only that the block holds `count` identifiers.
+                // The pad is a sender obligation (present for an odd count, absent for an even
+                // one) and its value is ignored, so a missing pad or a spare two-octet pad is
+                // accepted here; any other length is not a pad.
+                if r.len() < count * 2 {
                     return Err(Error::Truncated);
-                }
-                if r.len() > want {
-                    return Err(Error::Invalid("server network data length"));
                 }
                 let mut channel_ids = Vec::with_capacity(count);
                 for _ in 0..count {
                     channel_ids.push(r.u16()?);
                 }
-                // Pad, if any, must be ignored (2.2.1.4.4).
+                if !matches!(r.len(), 0 | 2) {
+                    return Err(Error::Invalid("server network data length"));
+                }
+                // The two pad octets, when the block carries them, were validated above; their
+                // values are ignored (2.2.1.4.4).
                 Ok(Self::Network(ServerNetworkData {
                     mcs_channel_id,
                     channel_ids,
@@ -794,7 +808,8 @@ impl ConferenceCreateRequest {
 pub struct ConferenceCreateResponse {
     /// `nodeID`, a `UserID` (at least 1001).
     pub node_id: u16,
-    /// `tag`, an INTEGER; one octet is supported.
+    /// `tag`, an INTEGER. Encoding writes one octet; decoding accepts one to four and keeps the
+    /// low-order octet, because the client ignores the field (MS-RDPBCGR 3.2.5.3.4).
     pub tag: u8,
     /// The server data blocks, in wire order.
     pub blocks: Vec<ServerBlock>,
@@ -844,10 +859,14 @@ impl ConferenceCreateResponse {
         let node_id = u16::from_be_bytes(r.array()?)
             .checked_add(USER_ID_BASE)
             .ok_or(Error::Invalid("nodeID"))?;
-        if r.u8()? != 0x01 {
+        // `tag` is an unconstrained INTEGER: a length octet and that many octets. The client
+        // ignores every Conference Create Response field except `userData` (3.2.5.3.4), so any
+        // length that is one to four octets is skipped. `tag` keeps the low-order octet.
+        let tag_len = usize::from(r.u8()?);
+        if !(1..=4).contains(&tag_len) {
             return Err(Error::Unsupported("tag length"));
         }
-        let tag = r.u8()?;
+        let tag = *r.take(tag_len)?.last().unwrap_or(&0);
         r.expect(&[0x00], "ConferenceCreateResponse result")?;
         r.expect(
             &RESPONSE_MID[1..],
@@ -868,4 +887,67 @@ impl ConferenceCreateResponse {
             blocks: decode_server_blocks(r.take(blocks_len)?)?,
         })
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Helpers over whole requests and responses
+// ---------------------------------------------------------------------------------------------
+
+/// Returns `user_data`, a GCC Conference Create Request, with the `serverSelectedProtocol` of its
+/// `CS_CORE` block set to `protocol`.
+///
+/// MS-RDPBCGR 2.2.1.3.2 says the field carries the `selectedProtocol` the server returned in its
+/// RDP Negotiation Response (`PROTOCOL_RDP`, 0, when none was received) and MUST be present when a
+/// Negotiation Request was sent. A caller builds the request before the Connection Confirm
+/// arrives, so [`crate::session::Session`] calls this once the answer is known. Every other octet
+/// is re-encoded unchanged.
+///
+/// # Errors
+/// Any decode error of the request; [`Error::Invalid`] when there is no `CS_CORE` block or its
+/// optional part stops before `serverSelectedProtocol` (the field cannot be patched in without
+/// inventing the values before it).
+pub fn with_server_selected_protocol(user_data: &[u8], protocol: u32) -> Result<Vec<u8>, Error> {
+    let mut request = ConferenceCreateRequest::decode(user_data)?;
+    let mut found = false;
+    for block in &mut request.blocks {
+        if let ClientBlock::Core(core) = block {
+            if core.optional.server_selected_protocol.is_none() {
+                return Err(Error::Invalid(
+                    "client core data ends before serverSelectedProtocol",
+                ));
+            }
+            core.optional.server_selected_protocol = Some(protocol);
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        return Err(Error::Invalid("no client core data block"));
+    }
+    request.encode()
+}
+
+/// The `MCSChannelID` of the `SC_MCS_MSGCHANNEL` block among `blocks` (2.2.1.4.5), if the server
+/// sent one. A value of zero means the channel MUST NOT be joined and is returned as `Some(0)`.
+///
+/// # Errors
+/// [`Error::Invalid`] when the block is not exactly two octets.
+pub fn server_message_channel_id(blocks: &[ServerBlock]) -> Result<Option<u16>, Error> {
+    let found = blocks.iter().find_map(|b| match b {
+        ServerBlock::Unknown(u) if u.block_type == SC_MCS_MSGCHANNEL => Some(&u.data),
+        _ => None,
+    });
+    match found.map(Vec::as_slice) {
+        None => Ok(None),
+        Some([a, b]) => Ok(Some(u16::from_le_bytes([*a, *b]))),
+        Some(_) => Err(Error::Invalid("server message channel data length")),
+    }
+}
+
+/// Whether `blocks` carry a `CS_MCS_MSGCHANNEL` block (2.2.1.3.7).
+#[must_use]
+pub fn requests_message_channel(blocks: &[ClientBlock]) -> bool {
+    blocks
+        .iter()
+        .any(|b| matches!(b, ClientBlock::Unknown(u) if u.block_type == CS_MCS_MSGCHANNEL))
 }

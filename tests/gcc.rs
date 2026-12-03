@@ -3,10 +3,12 @@
 
 use rdpkit::Error;
 use rdpkit::gcc::{
-    ChannelDef, ClientBlock, ClientCoreData, ClientCoreOptional, ClientNetworkData,
-    ClientSecurityData, ConferenceCreateRequest, ConferenceCreateResponse, ServerBlock,
-    ServerCoreData, ServerNetworkData, ServerSecurityData, UnknownBlock, decode_client_blocks,
-    decode_server_blocks, encode_client_blocks, encode_server_blocks, pack_utf16,
+    CS_MCS_MSGCHANNEL, ChannelDef, ClientBlock, ClientCoreData, ClientCoreOptional,
+    ClientNetworkData, ClientSecurityData, ConferenceCreateRequest, ConferenceCreateResponse,
+    SC_MCS_MSGCHANNEL, ServerBlock, ServerCoreData, ServerNetworkData, ServerSecurityData,
+    UnknownBlock, decode_client_blocks, decode_server_blocks, encode_client_blocks,
+    encode_server_blocks, pack_utf16, requests_message_channel, server_message_channel_id,
+    with_server_selected_protocol,
 };
 
 fn hex(s: &str) -> Vec<u8> {
@@ -284,11 +286,14 @@ fn malformed_blocks_are_errors_not_panics() {
     assert!(decode_client_blocks(&net).is_err());
     // CS_SECURITY with a trailing octet.
     assert!(decode_client_blocks(&[2, 0xC0, 13, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]).is_err());
-    // SC_NET: count 3 with an odd array and no pad.
-    let net = [3, 0x0C, 14, 0, 0xEB, 3, 3, 0, 1, 0, 2, 0, 3, 0];
+    // SC_NET: count 3 with only one octet of the array after the second identifier.
+    let net = [3, 0x0C, 13, 0, 0xEB, 3, 3, 0, 1, 0, 2, 0, 3];
+    assert_eq!(decode_server_blocks(&net), Err(Error::Truncated));
+    // SC_NET: count 2 followed by four spare octets, which is not a pad.
+    let net = [3, 0x0C, 18, 0, 0xEB, 3, 2, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0];
     assert!(decode_server_blocks(&net).is_err());
-    // SC_NET: count 2 with a pad that must not be there.
-    let net = [3, 0x0C, 16, 0, 0xEB, 3, 2, 0, 1, 0, 2, 0, 0, 0, 0, 0];
+    // SC_NET: count 3 followed by one spare octet.
+    let net = [3, 0x0C, 15, 0, 0xEB, 3, 3, 0, 1, 0, 2, 0, 3, 0, 9];
     assert!(decode_server_blocks(&net).is_err());
     // SC_SECURITY: encryption on, serverRandomLen not 32.
     let sec = [
@@ -432,4 +437,144 @@ fn per_length_limits() {
     let enc = small.encode().unwrap();
     assert_eq!(&enc[21..23], &[0x80, 0x80]);
     assert_eq!(ConferenceCreateRequest::decode(&enc).unwrap(), small);
+}
+
+/// MS-RDPBCGR 2.2.1.4.4 puts the pad on the sender: present for an odd count, absent for an even
+/// one, value ignored. 3.2.5.3.4 asks a receiver only for enough data to extract `count`
+/// identifiers, so a block without the odd pad, or with a spare pad after an even count, is read
+/// (B3 of docs/notes/review-2026-12-02.md).
+#[test]
+fn server_network_pad_is_tolerated_either_way() {
+    let want = |ids: &[u16]| {
+        vec![ServerBlock::Network(ServerNetworkData {
+            mcs_channel_id: 0x03EB,
+            channel_ids: ids.to_vec(),
+        })]
+    };
+    // Odd count, pad absent.
+    let net = [3, 0x0C, 14, 0, 0xEB, 3, 3, 0, 1, 0, 2, 0, 3, 0];
+    assert_eq!(decode_server_blocks(&net).unwrap(), want(&[1, 2, 3]));
+    // Odd count, pad present with a non-zero value (ignored).
+    let net = [3, 0x0C, 16, 0, 0xEB, 3, 3, 0, 1, 0, 2, 0, 3, 0, 0xAA, 0xBB];
+    assert_eq!(decode_server_blocks(&net).unwrap(), want(&[1, 2, 3]));
+    // Even count with a spare pad.
+    let net = [3, 0x0C, 14, 0, 0xEB, 3, 2, 0, 1, 0, 2, 0, 0, 0];
+    assert_eq!(decode_server_blocks(&net).unwrap(), want(&[1, 2]));
+    // Even count, no pad: the canonical form.
+    let net = [3, 0x0C, 12, 0, 0xEB, 3, 2, 0, 1, 0, 2, 0];
+    assert_eq!(decode_server_blocks(&net).unwrap(), want(&[1, 2]));
+    // The encoder still writes the canonical block.
+    let enc = encode_server_blocks(&want(&[1, 2, 3])).unwrap();
+    assert_eq!(enc, [3, 0x0C, 16, 0, 0xEB, 3, 3, 0, 1, 0, 2, 0, 3, 0, 0, 0]);
+}
+
+/// 2.2.1.4.3: with method and level both zero the two length words MUST NOT be present. The
+/// sender is bound, not the receiver, so two zero words are skipped; any other trailing data is
+/// still an error (B4).
+#[test]
+fn server_security_zero_method_tolerates_zero_length_words() {
+    let none = vec![ServerBlock::Security(ServerSecurityData {
+        encryption_method: 0,
+        encryption_level: 0,
+        server_random: Vec::new(),
+        server_certificate: Vec::new(),
+    })];
+    let canonical = [2, 0x0C, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    assert_eq!(decode_server_blocks(&canonical).unwrap(), none);
+    let with_words = [
+        2, 0x0C, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    assert_eq!(decode_server_blocks(&with_words).unwrap(), none);
+    // Non-zero words, or a different amount of trailing data, stay errors.
+    let mut bad = with_words;
+    bad[12] = 0x20;
+    assert!(decode_server_blocks(&bad).is_err());
+    let short = [2, 0x0C, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    assert!(decode_server_blocks(&short).is_err());
+    // Encoding still writes the canonical form.
+    assert_eq!(encode_server_blocks(&none).unwrap(), canonical);
+}
+
+/// 3.2.5.3.4: the client ignores every field of the Conference Create Response but `userData`,
+/// so a `tag` INTEGER of two octets decodes (B5). Zero or more than four octets is not read.
+#[test]
+fn response_tag_of_any_small_length_is_skipped() {
+    let dump = response_dump();
+    // The tag is `01 01` (length one, value one), right before the result and the user-data set.
+    let at = dump
+        .windows(5)
+        .position(|w| w == [0x01, 0x01, 0x00, 0x01, 0xc0])
+        .unwrap();
+    let mut two = dump[..at].to_vec();
+    two.extend_from_slice(&[0x02, 0x00, 0x01]);
+    two.extend_from_slice(&dump[at + 2..]);
+    let got = ConferenceCreateResponse::decode(&two).unwrap();
+    let base = ConferenceCreateResponse::decode(&dump).unwrap();
+    assert_eq!(got.tag, 0x01);
+    assert_eq!(got.blocks, base.blocks);
+    let mut zero = dump[..at].to_vec();
+    zero.push(0x00);
+    zero.extend_from_slice(&dump[at + 2..]);
+    assert!(ConferenceCreateResponse::decode(&zero).is_err());
+    let mut five = dump[..at].to_vec();
+    five.extend_from_slice(&[0x05, 0, 0, 0, 0, 0x01]);
+    five.extend_from_slice(&dump[at + 2..]);
+    assert!(ConferenceCreateResponse::decode(&five).is_err());
+}
+
+/// A1: `serverSelectedProtocol` in the encoded Connect Initial user data is rewritten and
+/// nothing else changes.
+#[test]
+fn server_selected_protocol_is_patched_in_encoded_user_data() {
+    let original = request_dump();
+    let same = with_server_selected_protocol(&original, 0).unwrap();
+    assert_eq!(same, original, "the dump already carries PROTOCOL_RDP");
+    let tls = with_server_selected_protocol(&original, 1).unwrap();
+    assert_eq!(tls.len(), original.len());
+    let diff: Vec<usize> = (0..tls.len()).filter(|i| tls[*i] != original[*i]).collect();
+    assert_eq!(diff.len(), 1, "one octet differs");
+    let req = ConferenceCreateRequest::decode(&tls).unwrap();
+    assert_eq!(
+        core_of(&req.blocks).optional.server_selected_protocol,
+        Some(1)
+    );
+    // Without the field the protocol cannot be set; without a core block likewise.
+    let mut short = ConferenceCreateRequest::decode(&original).unwrap();
+    for b in &mut short.blocks {
+        if let ClientBlock::Core(c) = b {
+            c.optional = ClientCoreOptional::default();
+        }
+    }
+    assert!(with_server_selected_protocol(&short.encode().unwrap(), 2).is_err());
+    let none = ConferenceCreateRequest { blocks: Vec::new() }
+        .encode()
+        .unwrap();
+    assert!(with_server_selected_protocol(&none, 0).is_err());
+}
+
+#[test]
+fn message_channel_blocks_are_found() {
+    let blocks = vec![
+        ServerBlock::Unknown(UnknownBlock {
+            block_type: SC_MCS_MSGCHANNEL,
+            data: vec![0xEF, 0x03],
+        }),
+        ServerBlock::Network(ServerNetworkData {
+            mcs_channel_id: 1003,
+            channel_ids: Vec::new(),
+        }),
+    ];
+    assert_eq!(server_message_channel_id(&blocks).unwrap(), Some(1007));
+    assert_eq!(server_message_channel_id(&blocks[1..]).unwrap(), None);
+    let bad = vec![ServerBlock::Unknown(UnknownBlock {
+        block_type: SC_MCS_MSGCHANNEL,
+        data: vec![1],
+    })];
+    assert!(server_message_channel_id(&bad).is_err());
+    let client = vec![ClientBlock::Unknown(UnknownBlock {
+        block_type: CS_MCS_MSGCHANNEL,
+        data: vec![0; 4],
+    })];
+    assert!(requests_message_channel(&client));
+    assert!(!requests_message_channel(&[]));
 }

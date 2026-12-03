@@ -59,15 +59,14 @@ octet by octet; a wrong bit position fails it.
   server's `channelIdArray` (the order the 4.1.8 dumps show). A confirm that disagrees (result, initiator, requested,
   channelId) fails the session.
 - After the joins the session waits for a Demand Active (`State::AwaitDemandActive`). A packet on the I/O channel that
-  does not decode as a Demand Active in that state is handed out as `Event::GlobalChannelData`. This is a guess: a
-  licensing PDU starts with a security header, a Demand Active (with encryption none) with a share control header, and
-  the session tries the share decode first. Not verified against a server.
+  does not decode as a Demand Active in that state is handed out as `Event::GlobalChannelData`. Share PDU or security
+  header is decided structurally, see "Review of 2026-12-02" below.
 - The Client Info PDU is sent by the session when the caller supplied credentials with `set_client_info` (see "Driver additions"); otherwise the caller still sends its own with `send_channel_data`.
 - On a Demand Active the session queues Confirm Active (source `pdu_source` is the user channel, `originatorID`
   0x03EA, capabilities and descriptor from `Config`), then Synchronize (target 0x03EA), Control Cooperate, Control
   Request Control (both with zero `grantId` and `controlId`), Font List with the default values, all on the I/O channel
-  with high priority and begin | end, as the dumps show. Sync, Cooperate and Granted Control may arrive in any order;
-  the Font Map must follow all three or the session fails; it ends in `Active`.
+  with high priority and begin | end, as the dumps show. The server's Synchronize, Cooperate, Granted Control and Font
+  Map must arrive in that order, once each (1.3.1.1; changed 2026-12-02); the Font Map ends in `Active`.
 - `send_input` is allowed from Finalizing on (the spec says input may be sent once the Confirm Active is sent).
 - Deactivate All is reported as `Event::DeactivateAll` and the session returns to `AwaitDemandActive`. The reactivation
   sequence was not read; that is a guess.
@@ -86,9 +85,9 @@ octet by octet; a wrong bit position fails it.
 - T.125 gives the `AttachUserConfirm` `initiator` as OPTIONAL; a non-successful result with no initiator is accepted by
   the decoder and then refused by the session.
 - The X.224 Data TPDU `02 f0 80` is taken from the dumps (X.224 13.7 not read), as in `docs/notes/mcs.md`.
-- The order of the server messages Synchronize, Cooperate, Granted Control relative to each other is not enforced; only
-  the Font Map is required to come after all three. The text says the Granted Control answers the Request Control and the
-  Font Map the Font List.
+- The order of the server messages Synchronize, Cooperate, Granted Control and Font Map is enforced since 2026-12-02,
+  from the dependency list in 1.3.1.1. A server that interleaves them differently would be refused; no real server was
+  seen.
 - Newer clients batch the Channel Join Requests (1.3.1.1); a server that expects a batch is not affected by waiting.
 
 ## Driver additions (2026-12-02)
@@ -111,9 +110,8 @@ What the session now does:
   `Event::License(LicensePdu)` and the caller answers with `send_license_pdu`. MS-RDPELE was not read, so no reply is
   generated. Nothing requires licensing to precede the Demand Active, and a non-valid error code is not treated as fatal.
   Anything that does not decode (the old `LICENSING_LIKE` test packet is one) stays `Event::GlobalChannelData`.
-- **Share PDU or security header?** With no encryption both start the user data. The session calls it a share PDU when
-  its first `u16` equals the length of the user data (`totalLength`), otherwise it reads a security header. This is a
-  decision, not a rule the specification states; it would misread a security header whose flags equal the data length.
+- **Share PDU or security header?** Replaced 2026-12-02, see "Review of 2026-12-02". The first rule (first `u16`
+  equals the length) misread a 128-octet licensing PDU and a 1024-octet standard redirection PDU.
 - **Capabilities.** `Config.capabilities` empty means `default_capabilities(1024, 768)`: General, Bitmap, Order with no
   order support, Pointer, Input, Virtual Channel, Share, Color Cache, Sound, Font, Brush, Control, Window Activation,
   with values from the 4.1.13 dump (Input also gets `INPUT_FLAG_FASTPATH_INPUT2`). Whether a server accepts a list
@@ -129,8 +127,9 @@ What the session now does:
   compressed updates, so a connection that negotiated compression fails with `Unsupported`; wiring `bulk` in is open.
 - **Redirection.** The enhanced form (share control type 0xA) and the standard form (`SEC_REDIRECTION_PKT` security
   header) become `Event::Redirect`; the secrets inside are redacted in `Debug`. The session does not reconnect.
-- **Heartbeat, auto-detect, multitransport.** Surfaced as events. No reply is automatic: the auto-detect reply rules
-  (which request types, what to echo) were not read in this pass. `send_autodetect_response` queues a caller-built one.
+- **Heartbeat, auto-detect, multitransport.** Surfaced as events, from the MCS message channel only (see "Review of
+  2026-12-02"). No reply is automatic: the auto-detect reply rules (which request types, what to echo) were not read in
+  this pass. `send_autodetect_response` queues a caller-built one, on the message channel.
 - **Static and dynamic channels.** Static channel chunks are reassembled per channel (`channel::Reassembler`, 4 MiB cap);
   `Event::ChannelData` is now a whole message (it was a raw chunk). The `drdynvc` channel ID is found by matching the
   server's channel ID order to the names in the Connect Initial's GCC data. `drdynvc` messages are `DvcPdu::decode`d as
@@ -156,4 +155,66 @@ Provider Ultimatum PDU layout, 3.2.5.9 beyond the fast-path reassembly the `fast
 
 Standard RDP Security (Security Exchange, key derivation, encrypted headers), licensing replies (MS-RDPELE), Persistent
 Key List, automatic auto-detect and heartbeat handling, Disconnect Provider Ultimatum, compressed PDUs, `VCChunkSize`
-negotiation and the Hyper-V socket transport itself.
+negotiation, skipping the Channel Join exchange (`RNS_UD_CS_SUPPORT_SKIP_CHANNELJOIN`, 3.2.5.3.8: a caller must not set
+that flag in the Connect Initial, because the session always joins) and the Hyper-V socket transport itself.
+
+## Review of 2026-12-02 (findings A1 to A6 of `review-2026-12-02.md`)
+
+Read through `openspecs_read`: MS-RDPBCGR 2.2.1.3.2 (`serverSelectedProtocol`), 2.2.1.3.7 (`CS_MCS_MSGCHANNEL`), 2.2.1.4.3,
+2.2.1.4.4, 2.2.1.4.5, 3.2.5.3.3, 3.2.5.3.4, 3.2.5.3.8, 1.3.1.1 (finalization dependencies), 3.2.5.3.19 to 3.2.5.3.22 and
+3.3.5.3.14 to 3.3.5.3.18 (the fields of the finalization PDUs are ignored), 2.2.8.1.1.1.1, 2.2.8.1.1.2.1, 5.3.8, 2.2.14.3,
+2.2.15.1, 2.2.16.1, 2.2.1.1.1, 2.2.1.2.1, 3.2.5.3.1 and 2.2.7.1.1. All six findings were confirmed.
+
+- **A1, confirmed.** 2.2.1.3.2 says `serverSelectedProtocol` carries the value returned in the RDP Negotiation Response
+  and MUST be present when a Negotiation Request was sent. The Connect Initial was sent as pre-encoded. Now
+  `gcc::with_server_selected_protocol` rewrites that field in the encoded user data and the session calls it from
+  `send_connect_initial` for every selection (the caller's value is replaced; with PROTOCOL_RDP and GCC data that does not
+  patch, the caller's octets are sent as given; with TLS or CredSSP selected a request that cannot be patched is an
+  error). Tests: `transport::tls_selection_waits_for_the_caller` (its old assertion, that the sent octets equal the
+  caller's, was wrong for TLS and is replaced), `gcc::server_selected_protocol_is_patched_in_encoded_user_data`.
+- **A2, confirmed.** 3.2.5.3.8 lists the message channel in the join order (user, I/O, message when non-zero, static);
+  2.2.1.4.5 says a zero identifier MUST NOT be joined; 2.2.8.1.1.2.1 says `SEC_TRANSPORT_REQ`, `SEC_AUTODETECT_*` and
+  `SEC_HEARTBEAT` MUST NOT appear off the message channel (2.2.14.3, 2.2.15.1, 2.2.16.1 say "MUST only be sent over the
+  MCS message channel"). Now the session joins it when the response grants a non-zero identifier and the Connect Initial
+  carried `CS_MCS_MSGCHANNEL` (a grant the client did not ask for is ignored, the specification does not say; the block is
+  read through `gcc::server_message_channel_id`), and reads the three PDU kinds from that channel only. Anything else on it
+  is `Event::ChannelData` with the whole PDU. On the I/O channel the three flags are no longer routed (a behaviour change:
+  the old test sent the heartbeat on the I/O channel and now sends it on the message channel). `send_autodetect_response`
+  now goes out on the message channel (it was the I/O channel, which 2.2.8.1.1.2.1 forbids) and fails when none was
+  granted. Tests: `session_flow::message_channel_is_joined_and_its_pdus_are_routed`, `message_channel_flags_on_the_io_channel_are_not_routed`,
+  `message_channel_is_not_joined_when_absent_zero_or_unrequested`, and the main flow test now joins it.
+- **A3, confirmed.** 5.3.8 and 2.2.1.13.1: with encryption none no security header is included except in the Client Info
+  and licensing PDUs. The session refuses every other encryption, so on the I/O channel share PDUs are bare and licensing
+  and the standard redirection PDU carry a Basic header. Nothing in the specification marks which is which, so the
+  discriminator is structural: a share PDU has `totalLength` equal to the user data and a `type` in the specification's
+  list of five; failing that, a PDU whose Basic header and payload decode in full as licensing (`wMsgSize` consistent) or as
+  a standard redirection packet is a security PDU; a PDU that is neither stays a share PDU when its length matches (so a
+  corrupt share PDU fails the session as before) and is otherwise handed out whole. A remaining collision needs a random
+  `flagsHi` (2.2.8.1.1.2.1 allows it when `SEC_FLAGSHI_VALID` is clear) and a licensing body of exactly the right size; the
+  share reading wins then. Tests: `session_flow::licensing_and_redirection_pdus_whose_flags_equal_their_length_are_not_share_pdus`
+  (128-octet licensing, 1024-octet redirection; it fails with the old rule), `a_share_pdu_whose_length_is_a_security_flag_is_still_a_share_pdu`.
+  The 4096-octet auto-detect PDU of the review is a message channel PDU and cannot be confused (tested in the A2 test).
+- **A4, confirmed.** 1.3.1.1: Synchronize in response to the Confirm Active, Cooperate after Synchronize, Granted Control
+  in response to the Request Control (which the client sends after its Cooperate), Font Map in response to the Font List.
+  Now exactly that order, once each; an out-of-turn one fails the session. The values of the fields are ignored
+  (3.2.5.3.19 to 3.2.5.3.22). Other Data PDUs may interleave. The count restarts after a Deactivate All. Tests:
+  `transport::server_finalization_pdus_are_accepted_only_in_order_and_once`, `finalization_order_restarts_after_deactivate_all`.
+- **A5, partly a defect.** (a) 3.2.5.3.4 says the Server Core Data `clientRequestedProtocols` is examined to contain the
+  flags the client sent, absent meaning PROTOCOL_RDP, and the client SHOULD drop the connection otherwise: implemented.
+  (b) "Selected protocol must be one of the requested ones" is not stated anywhere read (2.2.1.2.1 does not say it), so it
+  is not enforced; the echo check in (a) is the specification's own tamper check. (c) 2.2.1.4.4 says each channel ID
+  corresponds in position to a requested channel, so a `channelIdArray` of another length breaks that correspondence: the
+  session now fails when the length differs from the number of channels in the Connect Initial's `CS_NET` (checked only when
+  the Connect Initial's GCC data decodes). No MUST names the count; this is the positional rule read strictly. Tests:
+  `transport::connect_response_is_checked_against_the_request`, `echoed_protocols_must_match_a_tls_request`.
+- **A6, confirmed for one flag.** The General `extraFlags` default (the dump's 0x041d) advertised `ENC_SALTED_CHECKSUM`
+  (2.2.7.1.1: salted MAC generation), which belongs to Standard RDP Security that the session refuses; it is removed
+  (0x040d). The others are honoured: `FASTPATH_OUTPUT_SUPPORTED` (fast-path output decoded), `NO_BITMAP_COMPRESSION_HDR`
+  (`display` reads bitmap data without the header), `LONG_CREDENTIALS_SUPPORTED` (the Save Session Info decoder takes
+  `INFOTYPE_LOGON_LONG`) and `AUTORECONNECT_SUPPORTED` as far as the cookie reaching the caller in `Event::SessionInfo`;
+  the session never reconnects itself. The doc of `default_capabilities` says so. Test:
+  `session_flow::default_capabilities_do_not_advertise_salted_checksums`.
+
+Still not covered: a message channel `SEC_ENCRYPT` PDU (no encryption is supported), the Multitransport Response
+(`SEC_TRANSPORT_RSP`, no API), and whether any real server sends anything on the message channel in an order other than
+the one the tests assume.
