@@ -1236,3 +1236,270 @@ impl Rdp6Decompressor {
         Ok(())
     }
 }
+
+// ---- RDP 6.0 compressor (Figure 8 of MS-RDPEGDI 3.1.8.1.4.3) ----
+
+/// Canonical code (value, length) of every symbol of a length table, in symbol order within a
+/// length: the same assignment [`Huffman`] decodes.
+fn canonical_codes(lengths: &[u8]) -> Vec<(u32, u8)> {
+    let mut count = [0u32; 16];
+    for &l in lengths {
+        count[usize::from(l)] += 1;
+    }
+    let max = lengths.iter().copied().max().unwrap_or(0);
+    let mut next = [0u32; 16];
+    let mut code = 0u32;
+    for l in 1..=usize::from(max) {
+        next[l] = code;
+        code = (code + count[l]) << 1;
+    }
+    lengths
+        .iter()
+        .map(|&l| {
+            let c = next[usize::from(l)];
+            next[usize::from(l)] += 1;
+            (c, l)
+        })
+        .collect()
+}
+
+/// Bit writer for the RDP 6.0 stream, the mirror of the reader of [`Rdp6Decompressor`].
+struct Rdp6Writer {
+    order: Rdp6BitOrder,
+    bytes: Vec<u8>,
+    nbits: usize,
+}
+
+impl Rdp6Writer {
+    fn bit(&mut self, b: bool) {
+        if self.nbits % 8 == 0 {
+            self.bytes.push(0);
+        }
+        if b {
+            let shift = match self.order {
+                Rdp6BitOrder::LsbFirst => self.nbits % 8,
+                Rdp6BitOrder::MsbFirst => 7 - self.nbits % 8,
+            };
+            if let Some(last) = self.bytes.last_mut() {
+                *last |= 1 << shift;
+            }
+        }
+        self.nbits += 1;
+    }
+
+    /// A Huffman code: the canonical code, first bit its most significant.
+    fn code(&mut self, (code, len): (u32, u8)) {
+        for i in (0..u32::from(len)).rev() {
+            self.bit((code >> i) & 1 == 1);
+        }
+    }
+
+    /// An extra-bit field of `n` bits, first bit as the order says.
+    fn extra(&mut self, v: u32, n: u8) {
+        for i in 0..u32::from(n) {
+            let k = match self.order {
+                Rdp6BitOrder::LsbFirst => i,
+                Rdp6BitOrder::MsbFirst => u32::from(n) - 1 - i,
+            };
+            self.bit((v >> k) & 1 == 1);
+        }
+    }
+}
+
+/// The longest match a length-of-match code can carry (code 27: base 514 plus 8 bits).
+const RDP6_MAX_MATCH: usize = 769;
+const RDP6_HASH_BITS: u32 = 13;
+
+/// The RDP 6.0 bulk compressor (MS-RDPEGDI 3.1.8.1, Figure 8), the sender of [`Rdp6Decompressor`].
+///
+/// Greedy and bounded: one candidate per three-octet hash plus the four `OffsetCache` distances
+/// (a cached distance may match from two octets), matches up to 769 octets, and a 64 KiB history
+/// that is never exceeded. Every packet is `PACKET_COMPRESSED` and ends with the end-of-stream
+/// code; the caller sizes its output for at most 13 bits per octet plus the end code.
+///
+/// A packet that would pass the end of the history slides the history back by half and carries
+/// `PACKET_AT_FRONT`; a packet of more than 32,768 octets cannot follow a slide, so it is sent after
+/// an automatic `PACKET_FLUSHED` instead. Flush sends `PACKET_FLUSHED` only (the decoder starts at
+/// offset 0 after it).
+///
+/// The same three choices as the decoder apply and the specification text does not settle them:
+/// the bit packing ([`Rdp6BitOrder`], named by the caller), the copy-offset being the distance back
+/// (`CopyOffset + 1` is looked up in the base table, as 3.1.8.1.4.3.1 states), and the `OffsetCache`
+/// update (miss: insert at the head and push the rest back; hit: swap with the head). A live RDP 6.0
+/// peer must confirm them; `docs/notes/bulk.md` has the question.
+#[derive(Debug, Clone)]
+pub struct Rdp6Compressor {
+    order: Rdp6BitOrder,
+    history: Vec<u8>,
+    offset: usize,
+    cache: [usize; 4],
+    /// Most recent history position plus one (0 is empty) of each three-octet hash.
+    table: Vec<u32>,
+    flush: bool,
+    lec: Vec<(u32, u8)>,
+    lom: Vec<(u32, u8)>,
+}
+
+impl Rdp6Compressor {
+    /// A zero-filled history, offset 0, an empty cache: the state of a fresh [`Rdp6Decompressor`].
+    #[must_use]
+    pub fn new(order: Rdp6BitOrder) -> Self {
+        Self {
+            order,
+            history: alloc::vec![0; RDP6_HISTORY_SIZE],
+            offset: 0,
+            cache: [0; 4],
+            table: alloc::vec![0; 1 << RDP6_HASH_BITS],
+            flush: false,
+            lec: canonical_codes(&LEC_LENGTHS),
+            lom: canonical_codes(&L_LENGTHS),
+        }
+    }
+
+    /// Ask for the next packet to carry `PACKET_FLUSHED` and restart with an empty history and cache.
+    pub fn flush(&mut self) {
+        self.flush = true;
+    }
+
+    /// The current `HistoryOffset` (equal to the receiver's after it decodes the packet).
+    #[must_use]
+    pub fn history_offset(&self) -> usize {
+        self.offset
+    }
+
+    /// The four cached distances, head first; 0 is an empty slot.
+    #[must_use]
+    pub fn offset_cache(&self) -> [usize; 4] {
+        self.cache
+    }
+
+    fn hash(&self, pos: usize) -> usize {
+        let h = u32::from(self.history[pos])
+            | u32::from(self.history[pos + 1]) << 8
+            | u32::from(self.history[pos + 2]) << 16;
+        (h.wrapping_mul(0x9E37_79B1) >> (32 - RDP6_HASH_BITS)) as usize
+    }
+
+    fn insert(&mut self, pos: usize, end: usize) {
+        if pos + 3 <= end {
+            let h = self.hash(pos);
+            // Positions are below the 64 KiB history, so they fit a u32.
+            self.table[h] = u32::try_from(pos + 1).unwrap_or(0);
+        }
+    }
+
+    /// Length of the common run of `history[c..]` and `history[pos..]`, up to `limit`.
+    fn run(&self, c: usize, pos: usize, limit: usize) -> usize {
+        let mut n = 0;
+        while n < limit && self.history[c + n] == self.history[pos + n] {
+            n += 1;
+        }
+        n
+    }
+
+    /// Compress `data` into `out` and return the compression flags octet to send with it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when `data` is longer than the 64 KiB history, which no packet may be.
+    pub fn compress(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<u8, Error> {
+        let half = RDP6_HISTORY_SIZE / 2;
+        if data.len() > RDP6_HISTORY_SIZE {
+            return Err(Error::Invalid("packet longer than the history"));
+        }
+        let mut flags = PACKET_COMPR_TYPE_RDP6 | PACKET_COMPRESSED;
+        let mut flushed = self.flush;
+        if self.offset + data.len() > RDP6_HISTORY_SIZE && data.len() > half {
+            // No slide leaves room for it.
+            flushed = true;
+        }
+        if flushed {
+            self.flush = false;
+            self.history.fill(0);
+            self.table.fill(0);
+            self.offset = 0;
+            self.cache = [0; 4];
+            flags |= PACKET_FLUSHED;
+        } else if self.offset + data.len() > RDP6_HISTORY_SIZE {
+            self.history.copy_within(half.., 0);
+            for e in &mut self.table {
+                let e0 = *e as usize;
+                // Entry `p + 1` for a position `p` of the upper half moves down by `half`.
+                *e = if e0 > half {
+                    u32::try_from(e0 - half).unwrap_or(0)
+                } else {
+                    0
+                };
+            }
+            self.offset = half;
+            flags |= PACKET_AT_FRONT;
+        }
+        let start = self.offset;
+        let end = start + data.len();
+        self.history[start..end].copy_from_slice(data);
+        let mut w = Rdp6Writer {
+            order: self.order,
+            bytes: Vec::new(),
+            nbits: 0,
+        };
+        let mut pos = start;
+        while pos < end {
+            let limit = (end - pos).min(RDP6_MAX_MATCH);
+            let mut best: (usize, usize) = (0, 0);
+            for &d in &self.cache {
+                if d != 0 && d <= pos {
+                    let n = self.run(pos - d, pos, limit);
+                    if n >= 2 && n > best.0 {
+                        best = (n, d);
+                    }
+                }
+            }
+            if pos + 3 <= end {
+                let cand = self.table[self.hash(pos)] as usize;
+                if cand != 0 && cand - 1 < pos {
+                    let n = self.run(cand - 1, pos, limit);
+                    if n >= 3 && n > best.0 {
+                        best = (n, pos - (cand - 1));
+                    }
+                }
+            }
+            let (len, distance) = best;
+            if len == 0 {
+                self.insert(pos, end);
+                w.code(self.lec[usize::from(self.history[pos])]);
+                pos += 1;
+                continue;
+            }
+            if let Some(i) = self.cache.iter().position(|&c| c == distance) {
+                self.cache.swap(0, i);
+                w.code(self.lec[289 + i]);
+            } else {
+                self.cache = [distance, self.cache[0], self.cache[1], self.cache[2]];
+                // 3.1.8.1.4.3.1: look up CopyOffset + 1 in the base table.
+                let i = COPY_OFFSET_BASE
+                    .iter()
+                    .rposition(|&b| b as usize <= distance + 1)
+                    .unwrap_or(0);
+                w.code(self.lec[257 + i]);
+                // Distances are below 65,536, so they fit a u32.
+                let e = u32::try_from(distance + 1).unwrap_or(0) - COPY_OFFSET_BASE[i];
+                w.extra(e, COPY_OFFSET_BITS[i]);
+            }
+            let l = LOM_BASE
+                .iter()
+                .rposition(|&b| b as usize <= len)
+                .unwrap_or(0);
+            w.code(self.lom[l]);
+            // Lengths are at most 769, so they fit a u32.
+            w.extra(u32::try_from(len).unwrap_or(0) - LOM_BASE[l], LOM_BITS[l]);
+            for p in pos..pos + len {
+                self.insert(p, end);
+            }
+            pos += len;
+        }
+        w.code(self.lec[LEC_EOS]);
+        self.offset = end;
+        out.extend_from_slice(&w.bytes);
+        Ok(flags)
+    }
+}

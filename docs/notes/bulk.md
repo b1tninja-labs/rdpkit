@@ -170,3 +170,54 @@ confirmed against a peer). Mutation check: changing the 64 to 319 offset base by
 
 Not built: an NCRUSH encoder (would only round-trip against our own guess of the three rules), RDP 6.1 level-2 compression
 on the send side. Known limit: one candidate per hash slot, so far matches are lost to slot overwrites; correct, not tight.
+
+## Update 2026-12-03 (second pass): the NCRUSH compressor
+
+Re-read MS-RDPEGDI 3.1.8.1.4, 3.1.8.1.4.3.1 (+ example .1.1) and 3.1.8.1.4.3.2 (+ example .2.1) through
+`openspecs_read`. What is new and what is not:
+
+- **New, and consistent with the decoder.** The encoder looks up `CopyOffset + 1` in the base table and outputs
+  `CopyOffset & (2^n - 1)` as the extra bits; the examples give extra bits 0 for 8 and 3 for 11 in index 6. In every row
+  of Table 3 `Base - 1` is a multiple of `2^n`, so that equals `CopyOffset + 1 - Base`, and the decoder's
+  `Base + Bits - 1` returns the same `CopyOffset`. The value coding is therefore closed; the distance reading (0 refused)
+  is unchanged. Length-of-match extra bits are `(LoM - 2) & (2^n - 1)`; in every row `Base - 2` is a multiple of `2^n`,
+  so that equals `LoM - Base`.
+- **Not new.** `OutputBits` "in the appropriate order"; the examples print `OutputBits(0x0034, 6) = bin:110100` and
+  `OutputBits(0x01df, 9) = bin:111011111`, i.e. the numeric value in binary, which agrees with the table values but says
+  nothing about which end goes on the wire first. The paragraph of 3.1.8.1.4 ("little-endian ... most significant bit of
+  each byte in the first position") concerns multi-byte fields. No stream bit order, no distance-versus-minus-one
+  statement, no cache rule beyond the figures.
+
+Built: `bulk::Rdp6Compressor` (new with an `Rdp6BitOrder`, `flush`, `compress(data, out) -> flags`).
+
+- Huffman codes are not copied a second time: they are derived as the canonical codes of the length tables (the same
+  assignment the decoder uses) and the test `ncrush_compressor_emits_the_table_codes_and_the_offset_cache` compares the
+  output bit for bit with the test-local encoder built from the specification's printed code tables, so the derivation is
+  checked against Tables 2 and 5 independently.
+- The four-entry cache follows Figure 8 as read: miss, insert at the head and push back; hit, swap with the head, code
+  289 plus the slot, then a length-of-match code. A cached distance may match from two octets (hash candidates from
+  three).
+- Bounded: 64 KiB history, matches up to 769 (code 27 is the last the decoder accepts, so 28 to 31 are never emitted),
+  one candidate per hash slot, no allocation beyond the history, hash table and output.
+- History: a packet that would pass the end slides the history back by half (`PACKET_AT_FRONT`, the decoder's reading of
+  3.1.8.1.1) and keeps the cache; a packet over 32,768 octets that does not fit is sent after a `PACKET_FLUSHED` (history
+  zeroed, offset 0, cache emptied) because no slide leaves room. `flush()` sends `PACKET_FLUSHED` alone. A packet over
+  65,536 octets is `Invalid`. Every packet is `PACKET_COMPRESSED` and ends with code 256.
+- Evidence: round trips through `Rdp6Decompressor` in both packings across 80 packets with slides and a flush, far
+  distances, long runs, an empty packet; offset and cache of the two ends compared after each packet; corrupted and
+  truncated streams (every truncation, every single-bit flip, noise) never panic in either packing.
+  Mutation check: removing the cache swap on a hit fails three round-trip tests.
+
+What stays open (live peer), the exact questions a real RDP 6.0 server capture (a compressed `PACKET_COMPR_TYPE_RDP6`
+packet whose plain text is known) must answer:
+
+1. Is the stream packed LSB-first or MSB-first (`Rdp6BitOrder`)? Decode the first packet in both; the one that reaches the
+   end-of-stream code (256) at the last bit with the known text is the answer.
+2. Is the copy-offset value the distance or the distance minus one? A first copy of a repeated pair at a known distance
+   decides it (a value of 0 decodes only under the second reading).
+3. Does a peer swap on a cache hit (as the compressor and decoder here do) or leave the order unchanged, and does a hit
+   carry a length-of-match code? Two consecutive copies at the same distance, then a copy at an older cache slot, decide it.
+4. What `PACKET_AT_FRONT` does to the history and the cache, and what a flushed RDP 6.0 packet's flags are.
+
+Until those are answered the compressor is correct against our decoder and against the specification's tables and
+examples, not against a peer. `Rdp6Compressor` is therefore not a statement that a server accepts its output.

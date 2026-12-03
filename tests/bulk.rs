@@ -489,7 +489,7 @@ fn rdp61_at_front_resets_the_offset() {
 }
 
 #[test]
-#[ignore = "not implemented: RDP 6.0 stream packing is not settled by the specification pages (docs/notes/bulk.md); MPPC, the level-2 chain and the RDP 6.0 decoder are built; un-ignore when the row is flipped"]
+#[ignore = "not implemented: needs a live RDP 6.0 peer capture to settle the stream bit order, the copy-offset base, the OffsetCache swap and slide-back (docs/notes/bulk.md); MPPC, the level-2 chain and the NCRUSH decoder and compressor are built; un-ignore when a capture closes the row"]
 fn rdp4_to_rdp61_bulk_compression_and_egfx_wiring() {
     // The MPPC stream of MS-RDPBCGR 3.1.8.2.3 (the specification's tuple stream, bit-encoded with the
     // tables of 3.1.8.4.1), then the RDP 6.1 chain with a level-2 stage; the RDP 8.0 wiring into
@@ -1387,4 +1387,196 @@ fn mppc_compressor_refuses_a_packet_longer_than_the_history() {
     let mut out = Vec::new();
     assert!(c.compress(&vec![0u8; 8193], &mut out).is_err());
     assert!(c.compress(&vec![0u8; 8192], &mut out).is_ok());
+}
+
+// ---- RDP 6.0 compressor (Rdp6Compressor) ----
+//
+// The expected bit strings come from the test-local `Enc`, which is built from the specification's
+// printed tables 1 to 6 and not from the canonical-code derivation the compressor uses, so a match
+// is an independent check of that derivation. Both packings are exercised from one logical sequence.
+
+use rdpkit::bulk::Rdp6Compressor;
+
+#[test]
+fn ncrush_compressor_emits_the_table_codes_and_the_offset_cache() {
+    // "abc1234567abcX23Y": a copy at distance 10 (length 3), then a two-octet copy at the cached
+    // distance 10, which is a hit on slot 0 (code 289) and not a new copy-offset.
+    let data = b"abc1234567abcX23Y";
+    for (order, lsb) in ORDERS {
+        let mut e = Enc::default();
+        e.lits(b"abc1234567");
+        e.copy(10, 3, lsb);
+        e.lit(b'X');
+        e.copy(10, 2, lsb);
+        e.lit(b'Y');
+        e.eos();
+        assert_eq!(e.model, data);
+        let mut c = Rdp6Compressor::new(order);
+        let mut out = Vec::new();
+        let flags = c.compress(data, &mut out).unwrap();
+        assert_eq!(flags, RDP6_FLAGS);
+        assert_eq!(out, e.pack(order), "{order:?}");
+        assert_eq!(c.offset_cache(), [10, 0, 0, 0]);
+        assert_eq!(c.history_offset(), data.len());
+    }
+}
+
+#[test]
+fn ncrush_compressor_round_trips_far_distances_and_long_runs() {
+    // Blocks repeated across gaps of 1 to 9000 octets, and runs of 3 to 770 octets (the longest
+    // match is 769, so the longest run is split), decoded back and compared with the input.
+    for (order, _) in ORDERS {
+        let mut c = Rdp6Compressor::new(order);
+        let mut d = Rdp6Decompressor::new(order);
+        let noise = text(60_000);
+        for (n, size) in [(0usize, 40_000usize), (1, 3_000)] {
+            let mut data = noise[n * 7..n * 7 + size].to_vec();
+            // A block, a gap of `g` distinct octets, the block again.
+            for g in [1usize, 4, 40, 300, 2000, 9000] {
+                let block: Vec<u8> = text(12)
+                    .iter()
+                    .map(|b| b ^ u8::try_from(g % 251).unwrap())
+                    .collect();
+                let start = data.len();
+                data.extend_from_slice(&block);
+                data.extend(noise[500 * (g % 7)..500 * (g % 7) + g].iter().map(|b| !b));
+                data.extend_from_slice(&block);
+                assert!(data.len() > start);
+            }
+            for len in [2usize, 3, 9, 10, 17, 18, 129, 130, 257, 513, 769] {
+                data.extend(std::iter::repeat_n(0x41u8, len + 1));
+                data.push(0x42);
+            }
+            let mut out = Vec::new();
+            let flags = c.compress(&data, &mut out).unwrap();
+            let mut back = Vec::new();
+            d.decompress(flags, &out, &mut back).unwrap();
+            assert_eq!(back, data, "{order:?} packet {n}");
+            assert_eq!(d.offset_cache(), c.offset_cache());
+            assert!(out.len() < data.len() + data.len() / 8, "no runaway size");
+        }
+    }
+}
+
+#[test]
+fn ncrush_compressor_round_trips_over_many_packets_slides_and_flushes() {
+    for (order, _) in ORDERS {
+        let mut c = Rdp6Compressor::new(order);
+        let mut d = Rdp6Decompressor::new(order);
+        let base = text(6000);
+        let (mut fronts, mut flushes) = (0, 0);
+        for i in 0..80usize {
+            let from = (i * 37) % 900;
+            let mut data = base[from..from + 1500 + i * 29].to_vec();
+            data.extend(std::iter::repeat_n(u8::try_from(i).unwrap(), i % 7 * 60));
+            if i == 50 {
+                c.flush();
+            }
+            let mut out = Vec::new();
+            let flags = c.compress(&data, &mut out).unwrap();
+            fronts += usize::from(flags & PACKET_AT_FRONT != 0);
+            flushes += usize::from(flags & PACKET_FLUSHED != 0);
+            let mut back = Vec::new();
+            d.decompress(flags, &out, &mut back).unwrap();
+            assert_eq!(back, data, "{order:?} packet {i}");
+            assert_eq!(d.history_offset(), c.history_offset());
+            assert_eq!(d.offset_cache(), c.offset_cache());
+        }
+        assert!(
+            fronts >= 2,
+            "{order:?}: the history must slide more than once"
+        );
+        assert_eq!(flushes, 1);
+    }
+}
+
+#[test]
+fn ncrush_compressor_flushes_for_a_packet_no_slide_can_hold_and_refuses_longer() {
+    for (order, _) in ORDERS {
+        let mut c = Rdp6Compressor::new(order);
+        let mut d = Rdp6Decompressor::new(order);
+        // Fill most of the history, then send a packet above half of it: no slide leaves room.
+        for data in [text(50_000), text(40_000), text(RDP6_HISTORY_SIZE)] {
+            let mut out = Vec::new();
+            let flags = c.compress(&data, &mut out).unwrap();
+            let mut back = Vec::new();
+            d.decompress(flags, &out, &mut back).unwrap();
+            assert_eq!(back, data);
+            if data.len() == 40_000 || data.len() == RDP6_HISTORY_SIZE {
+                assert_ne!(flags & PACKET_FLUSHED, 0, "{} octets", data.len());
+            }
+        }
+        assert_eq!(c.history_offset(), RDP6_HISTORY_SIZE);
+        let mut out = Vec::new();
+        assert!(
+            c.compress(&vec![0u8; RDP6_HISTORY_SIZE + 1], &mut out)
+                .is_err()
+        );
+        // An empty packet is the end code alone and decodes to nothing.
+        let mut out = Vec::new();
+        let flags = c.compress(&[], &mut out).unwrap();
+        let mut back = Vec::new();
+        d.decompress(flags, &out, &mut back).unwrap();
+        assert_eq!(back.len(), 0);
+    }
+}
+
+#[test]
+fn ncrush_decoder_never_panics_on_corrupted_streams() {
+    // Truncations, single-bit flips and noise through both packings: every outcome is a value, and
+    // after an error the decoder still works on a flushed packet.
+    let data: Vec<u8> = text(300)
+        .into_iter()
+        .chain(text(300))
+        .chain(std::iter::repeat_n(7, 900))
+        .collect();
+    for (order, _) in ORDERS {
+        let mut c = Rdp6Compressor::new(order);
+        let mut good = Vec::new();
+        c.compress(&data, &mut good).unwrap();
+        let mut d = Rdp6Decompressor::new(order);
+        let mut cases: Vec<Vec<u8>> = Vec::new();
+        for cut in 0..good.len() {
+            cases.push(good[..cut].to_vec());
+        }
+        for i in 0..good.len() * 8 {
+            let mut m = good.clone();
+            m[i / 8] ^= 1 << (i % 8);
+            cases.push(m);
+        }
+        for s in 0..200u32 {
+            cases.push(
+                text(1 + (s as usize) % 90)
+                    .iter()
+                    .map(|b| b ^ u8::try_from(s).unwrap())
+                    .collect(),
+            );
+        }
+        for m in cases {
+            let mut out = Vec::new();
+            let _ = d.decompress(RDP6_FLAGS | PACKET_FLUSHED, &m, &mut out);
+            assert!(out.len() <= RDP6_HISTORY_SIZE);
+        }
+        let mut out = Vec::new();
+        d.decompress(RDP6_FLAGS | PACKET_FLUSHED, &good, &mut out)
+            .unwrap();
+        assert_eq!(out, data);
+    }
+}
+
+#[test]
+fn ncrush_the_two_packings_are_not_interchangeable() {
+    // The packing is a caller choice because the text does not settle it; the choice must matter,
+    // or naming it would be theatre.
+    let data = text(200);
+    let mut c = Rdp6Compressor::new(Rdp6BitOrder::LsbFirst);
+    let mut lsb = Vec::new();
+    c.compress(&data, &mut lsb).unwrap();
+    let mut c = Rdp6Compressor::new(Rdp6BitOrder::MsbFirst);
+    let mut msb = Vec::new();
+    c.compress(&data, &mut msb).unwrap();
+    assert_ne!(lsb, msb);
+    let mut out = Vec::new();
+    let r = Rdp6Decompressor::new(Rdp6BitOrder::MsbFirst).decompress(RDP6_FLAGS, &lsb, &mut out);
+    assert!(r.is_err() || out != data);
 }
