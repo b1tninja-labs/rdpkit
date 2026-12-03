@@ -1,0 +1,74 @@
+# Notes: row `rdp.egfx` graphics pipeline PDUs (`src/egfx.rs`)
+
+What was read, by reference. No specification text is held here. This file is a hand-off for whoever updates
+`docs/sources.md` and `ROADMAP.md`; neither was edited.
+
+| Source | Status | Facts taken |
+| --- | --- | --- |
+| MS-RDPEGFX 2.1 | read | Channel name `Microsoft::Windows::RDS::Graphics`; server-to-client messages are wrapped in `RDP_SEGMENTED_DATA`, client-to-server are not; one wrapper yields one or more messages |
+| MS-RDPEGFX 2.2.1.1 to 2.2.1.4 | read | `RDPGFX_POINT16` (i16 x, y), `RDPGFX_RECT16` (u16 left, top, right, bottom, right/bottom exclusive), `RDPGFX_COLOR32` (octets B, G, R, XA), `RDPGFX_PIXELFORMAT` (0x20 XRGB, 0x21 ARGB) |
+| MS-RDPEGFX 2.2.1.5 | read | Header: u16 `cmdId`, u16 `flags` (MUST be zero), u32 `pduLength` including the 8 octets; command ids 0x0001 to 0x0013, 0x0015 to 0x0018 (0x0014 is not defined) |
+| MS-RDPEGFX 2.2.1.6 | read | `RDPGFX_CAPSET`: u32 version, u32 `capsDataLength`, data; the ten version values |
+| MS-RDPEGFX 2.2.2.1 to 2.2.2.23 | read | Every graphics command layout; carried in `Pdu` |
+| MS-RDPEGFX 2.2.3.1 to 2.2.3.10 | read | Capability sets 8, 8.1, 10, 10.1, 10.2, 10.3, 10.4, 10.5, 10.6, 10.7: all but 10.1 are `capsDataLength` 4 plus u32 `flags`; 10.1 is length 16 of zero octets. Flag values THINCLIENT 1, SMALL_CACHE 2, AVC420_ENABLED 0x10, AVC_DISABLED 0x20, AVC_THINCLIENT 0x40, SCALEDMAP_DISABLE 0x80 |
+| MS-RDPEGFX 2.2.5.1 to 2.2.5.3 | read | `RDP_SEGMENTED_DATA` (descriptor 0xE0 single / 0xE1 multipart, u16 count, u32 uncompressed size), `RDP_DATA_SEGMENT` (u32 size), `RDP8_BULK_ENCODED_DATA` (header: type nibble 4, 0x20 compressed) |
+| MS-RDPEGFX 3.1.5.1, 3.1.9.1.1, 3.1.9.1.2.1, 3.1.9.1.2.2 | read | `pduLength` must match the data read; segment layout; an unflagged segment is copied unchanged |
+| MS-RDPEGFX 3.2.5.19, 3.3.1.4, 3.3.5.1 | read | Server confirms the highest common capset; cache limits; wire-to-surface alpha handling |
+| MS-RDPEGFX 4.2.1.1.1, 4.2.1.1.2, 4.2.1.1.4 | read | Bulk samples, used verbatim as vectors (4.2.1.1.3 and 4.2.1.1.5 read, not used) |
+| MS-RDPBCGR 2.2.1.3.6.1 | read | `TS_MONITOR_DEF`: i32 left, top, right, bottom (inclusive), u32 flags, 20 octets |
+| MS-RDPEGFX 2.2.4.x (codec streams), 3.1.8, 3.2.8, 3.3.8 | not read | ClearCodec, RemoteFX Progressive, AVC and alpha payloads are carried opaque; nothing decodes them |
+| MS-RDPEGFX 3.1.9.1.2.3, 3.1.9.1.2.4, 4.2.1.2 | not read | Huffman bit stream and trailer of a `PACKET_COMPRESSED` segment: decoding one is `Error::Unsupported` |
+| MS-RDPEGFX 3.2.x, 3.3.x state machines (surface, cache, frame bookkeeping) | not read | No state machine is implemented, only PDUs |
+| MS-RDPEGDI, MS-RDPRFX, MS-RDPERP | not read | Referenced only by name |
+
+## Decisions
+
+- All integers are little-endian. The specification states no byte order in the pages read and shows no dump of a
+  command PDU, so this is **unverified** for the command PDUs. The bulk-compression samples confirm it for the
+  segmented wrapper (`03 00` is three segments, `2B 00 00 00` is 0x2B, `11 00 00 00` is 17).
+- The input of `Pdu::decode` is one reassembled DVC message (or one PDU of it); the DVC layer is `crate::dvc`.
+  `Pdu::decode` returns the length consumed so that several PDUs in one message can be walked, and
+  `Pdu::decode_segmented` unwraps `RDP_SEGMENTED_DATA` first.
+- `pduLength` must equal the size the structure needs (3.1.5.1 says an inconsistent length SHOULD drop the connection).
+  The reset PDU is the exception: its length must be 340 and the trailing pad is ignored on input, zero on output.
+- An unknown `cmdId` is `Error::Unsupported`, not `Invalid`: 3.1.5.1 says an unexpected message SHOULD be ignored,
+  and `Header::decode` gives the length to skip it.
+- Reserved fields that "MUST be set to zero" (`flags`, the `reserved` u16 of the map-to-output PDUs, the 16 reserved
+  octets of capability set 10.1) are rejected when non-zero.
+- Capability sets with an unlisted version are kept as `CapSet::Unknown` rather than rejected, because an advertise
+  PDU may carry versions the receiver does not know (3.2.5.19 speaks of capability sets "not specified in 2.2.3").
+  A known version with a `capsDataLength` other than the stated one is `Invalid`. `flags` are carried raw, not
+  validated against the combinations 2.2.3.2 says it SHOULD use.
+- `timestamp` of the start-frame PDU is a raw `u32`. The bitmask diagram lists milliseconds, seconds, minutes, hours
+  in that order from bit 0 at the left; whether that is the most or the least significant end is not decided here.
+- Allocations are bounded: every element count is multiplied by the element size and compared with the octets left
+  before `Vec::with_capacity`, and byte-string lengths are only ever taken as slices of the input.
+- `WireToSurface1::uncompressed_pixels` checks `(right - left) * (bottom - top) * 4` octets. This is **derived**:
+  2.2.2.1 says only that pixels run left to right then top to bottom, and both pixel formats are 32bpp. It is a
+  method, not a decode-time check, so a peer that sends something else still decodes.
+- `WIRE_TO_SURFACE_PDU_1` rejects codec 0x0009 and `_PDU_2` accepts only 0x0009, as the two tables list.
+
+## Inconsistencies in the specification
+
+- 2.2.2.14 says the reset PDU is 340 octets and the monitor array has at most 16 entries; 8 + 12 + 16 * 20 is exactly
+  340, so a full array leaves no padding. Consistent, noted because the pad is called "variable".
+- 2.2.3.3 (version 10) lists only SMALL_CACHE and AVC_DISABLED, while 3.3.1.4 names THINCLIENT for the bitmap-cache
+  size across several versions. The codec treats `flags` as opaque, so the difference does not matter here.
+- 2.2.3.2 gives four SHOULD combinations of flags for version 8.1 but does not say what a receiver does with another.
+- 2.2.2.16 limits `cacheEntriesCount` to under 5462 (0x1556); the codec enforces `<` on both encode and decode.
+- No annotated dump exists for any command PDU in MS-RDPEGFX 4, so every command vector in the tests is hand-derived.
+
+## Unverified
+
+- Byte order of the command PDU fields (see above).
+- The `uncompressed_pixels` length rule.
+- That a `PACKET_COMPRESSED`-clear segment of type 4 is copied unchanged for every consumer: stated by 3.1.9.1.2.2 and
+  shown by examples 2 and 4.
+- Reserved high bits of the `RDP8_BULK_ENCODED_DATA` header: ignored on input, written as zero.
+- Whether the multipart `uncompressedSize` is checked by real peers; the codec checks it when reassembling.
+
+## Left out
+
+Codec payload decoding (ClearCodec, RemoteFX, RemoteFX Progressive, AVC, alpha, planar), Huffman decoding of RDP 8.0
+bulk compression and its encoder, the progressive context and bitmap cache state, frame acknowledgement bookkeeping,
+the DVC channel plumbing, and the persistent cache.
