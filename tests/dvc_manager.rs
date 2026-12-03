@@ -6,12 +6,13 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use rdpkit::Error;
+use rdpkit::bulk::{Rdp8Decompressor, Rdp8LiteCompressor};
 use rdpkit::dvc::{
     CapsRequest, DvcPdu, SOFT_SYNC_CHANNEL_LIST_PRESENT, SOFT_SYNC_TCP_FLUSHED, Sender,
     SoftSyncChannelList, TUNNELTYPE_UDPFECL, TUNNELTYPE_UDPFECR,
 };
 use rdpkit::dvc_manager::{
-    CREATE_STATUS_FAILED, DvcHandler, DvcLimits, DvcManager, Outbound, Route,
+    CREATE_STATUS_FAILED, DvcHandler, DvcLimits, DvcManager, Outbound, Route, StaticChunk,
 };
 
 /// MS-RDPEDYC 4.1.1.
@@ -981,4 +982,606 @@ fn a_handler_can_send_first_and_ask_the_manager_to_close() {
     assert_eq!(client_pdu(&out[1]), DvcPdu::Close { channel_id: 3 });
     assert!(!m.is_open(3));
     assert_eq!(log.borrow().closed, vec![3]);
+}
+
+// ---- sending compressed data (MS-RDPEDYC 3.1.5.1.3, 3.1.5.1.4) ------------------------------------
+
+/// What a version 3 server does with the PDUs the client sent: one RDP 8.0 Lite context per channel,
+/// Data First and Data (compressed or not) reassembled. Returns the messages and, per PDU, its `Cmd`.
+struct ServerEnd {
+    contexts: Vec<(u32, Rdp8Decompressor)>,
+    partial: Option<(u32, usize, Vec<u8>)>,
+}
+
+impl ServerEnd {
+    fn new() -> Self {
+        Self {
+            contexts: Vec::new(),
+            partial: None,
+        }
+    }
+
+    fn block(&mut self, channel_id: u32, data: &[u8]) -> Vec<u8> {
+        if !self.contexts.iter().any(|c| c.0 == channel_id) {
+            self.contexts
+                .push((channel_id, Rdp8Decompressor::new_lite()));
+        }
+        let ctx = self
+            .contexts
+            .iter_mut()
+            .find(|c| c.0 == channel_id)
+            .unwrap();
+        ctx.1.decompress(data, 8192).unwrap()
+    }
+
+    /// Feed one PDU; the message it completes, if any.
+    fn feed(&mut self, pdu: &[u8]) -> Option<Vec<u8>> {
+        let (id, total, block) = match DvcPdu::decode(pdu, Sender::Client).unwrap() {
+            DvcPdu::DataFirst {
+                channel_id,
+                total_length,
+                data,
+            } => (channel_id, Some(total_length), data),
+            DvcPdu::Data { channel_id, data } => (channel_id, None, data),
+            DvcPdu::DataFirstCompressed {
+                channel_id,
+                total_length,
+                data,
+            } => (
+                channel_id,
+                Some(total_length),
+                self.block(channel_id, &data),
+            ),
+            DvcPdu::DataCompressed { channel_id, data } => {
+                (channel_id, None, self.block(channel_id, &data))
+            }
+            other => panic!("not data: {other:?}"),
+        };
+        match (total, self.partial.take()) {
+            (Some(t), None) => {
+                if block.len() == t as usize {
+                    return Some(block);
+                }
+                self.partial = Some((id, t as usize, block));
+                None
+            }
+            (None, None) => Some(block),
+            (None, Some((pid, t, mut have))) => {
+                assert_eq!(pid, id);
+                have.extend_from_slice(&block);
+                assert!(have.len() <= t);
+                if have.len() == t {
+                    return Some(have);
+                }
+                self.partial = Some((pid, t, have));
+                None
+            }
+            (Some(_), Some(_)) => panic!("data first inside a message"),
+        }
+    }
+}
+
+fn cmd_of(pdu: &[u8]) -> u8 {
+    pdu[0] >> 4
+}
+
+fn compressing(request: CapsRequest) -> (DvcManager, Rc<RefCell<Log>>) {
+    let (mut m, log) = manager(
+        DvcLimits {
+            compress: true,
+            ..DvcLimits::default()
+        },
+        true,
+    );
+    m.handle(&enc(DvcPdu::CapsRequest(request))).unwrap();
+    m.handle(&CREATE_REQ).unwrap();
+    (m, log)
+}
+
+/// A redundant message: the same sentence, numbered.
+fn text(n: usize) -> Vec<u8> {
+    (0..n)
+        .flat_map(|i| format!("line {} of the same report\r\n", i % 7).into_bytes())
+        .collect()
+}
+
+#[test]
+fn compressed_sending_is_opt_in_and_needs_version_3() {
+    let msg = text(40);
+    // Not asked for: plain Data, whatever was negotiated.
+    let (mut m, _) = with_channels(CapsRequest::V3(CHARGES));
+    assert_eq!(m.send(3, &msg).unwrap(), vec![data_pdu(3, &msg)]);
+    // Asked for, but the server offered version 2: plain.
+    let (mut m, _) = compressing(CapsRequest::V2(CHARGES));
+    assert_eq!(m.version(), Some(2));
+    assert_eq!(m.send(3, &msg).unwrap(), vec![data_pdu(3, &msg)]);
+    // Asked for with version 3: one Data Compressed PDU, smaller than the message.
+    let (mut m, _) = compressing(CapsRequest::V3(CHARGES));
+    let sent = m.send(3, &msg).unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(cmd_of(&sent[0]), 7);
+    assert!(sent[0].len() < msg.len() / 4, "{} octets", sent[0].len());
+    assert_eq!(ServerEnd::new().feed(&sent[0]).unwrap(), msg);
+    // Asked for but the answer is capped to version 2: plain again.
+    let (mut m, _) = manager(
+        DvcLimits {
+            compress: true,
+            max_version: 2,
+            ..DvcLimits::default()
+        },
+        true,
+    );
+    m.handle(&enc(DvcPdu::CapsRequest(CapsRequest::V3(CHARGES))))
+        .unwrap();
+    m.handle(&CREATE_REQ).unwrap();
+    assert_eq!(m.send(3, &msg).unwrap(), vec![data_pdu(3, &msg)]);
+}
+
+#[test]
+fn compressed_messages_fragment_into_first_and_data_pdus_and_share_one_context() {
+    let (mut m, _) = compressing(CapsRequest::V3(CHARGES));
+    let mut server = ServerEnd::new();
+    let short = b"hello".to_vec();
+    let medium = text(70); // over 1,590 octets: Data First Compressed, then Data Compressed
+    let long = text(2000);
+    // Random octets do not shrink, and every PDU still fits the 1,600 octet bound.
+    let mut seed = 0x9e37_79b9u32;
+    let random: Vec<u8> = (0..6000)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            u8::try_from((seed >> 11) & 0xFF).unwrap()
+        })
+        .collect();
+    let mut sizes = Vec::new();
+    let repeat = random[..1000].to_vec();
+    for msg in [&short, &medium, &long, &random, &repeat] {
+        let pdus = m.send(3, msg).unwrap();
+        assert!(pdus.iter().all(|p| p.len() <= 1600));
+        let first = cmd_of(&pdus[0]);
+        assert_eq!(first, if msg.len() > 1590 { 6 } else { 7 });
+        assert!(pdus[1..].iter().all(|p| cmd_of(p) == 7));
+        if let DvcPdu::DataFirstCompressed { total_length, .. } =
+            DvcPdu::decode(&pdus[0], Sender::Client).unwrap()
+        {
+            assert_eq!(total_length as usize, msg.len(), "the uncompressed total");
+        }
+        let mut done = None;
+        for p in &pdus {
+            done = server.feed(p);
+        }
+        assert_eq!(done.as_ref(), Some(msg));
+        sizes.push(pdus.iter().map(Vec::len).sum::<usize>());
+    }
+    // The text is much smaller on the wire; the random octets are not.
+    assert!(sizes[2] * 8 < long.len());
+    assert!(sizes[3] > random.len());
+    // A repeat of the start of the random message refers to the history that message left (3.1.5.1.3: any
+    // compressed data refers only to the prior data sent on that channel).
+    assert!(sizes[4] < 200, "{} octets", sizes[4]);
+}
+
+#[test]
+fn each_channel_compresses_with_its_own_context() {
+    let (mut m, _) = manager(
+        DvcLimits {
+            compress: true,
+            ..DvcLimits::default()
+        },
+        true,
+    );
+    m.register(
+        b"other",
+        Box::new(Echo {
+            log: Rc::default(),
+            accept: true,
+        }),
+    )
+    .unwrap();
+    m.handle(&enc(DvcPdu::CapsRequest(CapsRequest::V3(CHARGES))))
+        .unwrap();
+    m.handle(&CREATE_REQ).unwrap();
+    m.handle(&enc(DvcPdu::CreateRequest {
+        channel_id: 4,
+        priority: 0,
+        name: b"other".to_vec(),
+    }))
+    .unwrap();
+    let msg = text(40);
+    let a = m.send(3, &msg).unwrap();
+    let b = m.send(4, &msg).unwrap();
+    // Channel 4 has no history of its own, so its first copy is as large as channel 3's first copy;
+    // a second copy on channel 3 is far smaller.
+    let again = m.send(3, &msg).unwrap();
+    assert_eq!(a[0].len() - 1, b[0].len() - 1);
+    assert!(again[0].len() < a[0].len() / 2);
+    // Each decodes in a server that keeps one context per channel.
+    let mut server = ServerEnd::new();
+    for p in [&a[0], &b[0], &again[0]] {
+        assert_eq!(server.feed(p).unwrap(), msg);
+    }
+}
+
+#[test]
+fn compression_goes_on_the_static_channel_and_the_reliable_tunnel_never_the_lossy_one() {
+    let msg = text(40);
+    for (tunnel, compressed) in [(TUNNELTYPE_UDPFECR, true), (TUNNELTYPE_UDPFECL, false)] {
+        let (mut m, _) = compressing(CapsRequest::V3(CHARGES));
+        // Static channel before soft-sync: compressed.
+        let out = m.send_routed(3, &msg).unwrap();
+        assert_eq!((out[0].route, cmd_of(&out[0].pdu)), (Route::Static, 7));
+        m.tunnel_ready(tunnel).unwrap();
+        m.handle(&soft_sync(&[(tunnel, &[3])])).unwrap();
+        let t = Route::Tunnel(tunnel);
+        assert_eq!(m.route_of(3), Some(t));
+        let out = m.send_routed(3, &msg).unwrap();
+        assert!(out.iter().all(|o| o.route == t));
+        if compressed {
+            assert_eq!(cmd_of(&out[0].pdu), 7);
+        } else {
+            // The lossy transport takes plain data (2.2.3.3: reliable transports only).
+            assert_eq!(out, vec![route(t, data_pdu(3, &msg))]);
+        }
+    }
+}
+
+#[test]
+fn a_compressed_pdu_queued_before_the_channel_went_lossy_is_not_sent_there() {
+    let msg = text(40);
+    let (mut m, _) = compressing(CapsRequest::V3(CHARGES));
+    m.queue_message(3, &msg).unwrap();
+    m.tunnel_ready(TUNNELTYPE_UDPFECL).unwrap();
+    m.handle(&soft_sync(&[(TUNNELTYPE_UDPFECL, &[3])])).unwrap();
+    assert_eq!(m.queued(), 1);
+    assert_eq!(m.next_outbound(), None);
+    // What is queued afterwards is plain and goes.
+    m.queue_message(3, &msg).unwrap();
+    let out = m.next_outbound().unwrap();
+    assert_eq!(
+        out,
+        route(Route::Tunnel(TUNNELTYPE_UDPFECL), data_pdu(3, &msg))
+    );
+    // On the static channel a queued compressed message goes out as queued.
+    let (mut m, _) = compressing(CapsRequest::V3(CHARGES));
+    m.queue_message(3, &msg).unwrap();
+    let out = m.next_outbound().unwrap();
+    assert_eq!((out.route, cmd_of(&out.pdu)), (Route::Static, 7));
+    assert_eq!(ServerEnd::new().feed(&out.pdu).unwrap(), msg);
+}
+
+#[test]
+fn a_refused_queue_entry_leaves_the_compression_context_alone() {
+    let msg = text(40);
+    let (mut m, _) = manager(
+        DvcLimits {
+            compress: true,
+            max_queued: 300,
+            ..DvcLimits::default()
+        },
+        true,
+    );
+    m.handle(&enc(DvcPdu::CapsRequest(CapsRequest::V3(CHARGES))))
+        .unwrap();
+    m.handle(&CREATE_REQ).unwrap();
+    let mut server = ServerEnd::new();
+    let first = m.send(3, &msg).unwrap();
+    assert_eq!(server.feed(&first[0]).unwrap(), msg);
+    // The worst case of this message (it does not shrink) passes the bound of 300 octets, so it is
+    // refused before anything is compressed.
+    let other: Vec<u8> = (0..=255u8).cycle().take(400).collect();
+    assert_eq!(
+        m.queue_message(3, &other),
+        Err(Error::TooLong("DVC send queue"))
+    );
+    assert_eq!(m.queued(), 0);
+    // The context still equals the server's: a copy of the first message refers to its history.
+    let second = m.send(3, &msg).unwrap();
+    assert_eq!(server.feed(&second[0]).unwrap(), msg);
+    assert!(second[0].len() < first[0].len());
+}
+
+// ---- static virtual channels over dynamic channels (MS-RDPEDYC 3.1.5.4) ------------------------
+
+type Chunks = Rc<RefCell<Vec<(u32, u32, u32, Vec<u8>)>>>;
+
+/// The application end of a tunnelled static channel: it logs each block and answers the last one.
+struct Chunker {
+    chunks: Chunks,
+}
+
+impl DvcHandler for Chunker {
+    fn open(&mut self, _channel_id: u32, _priority: u8) -> bool {
+        true
+    }
+    fn message(&mut self, _channel_id: u32, _data: &[u8]) -> Vec<Vec<u8>> {
+        panic!("a tunnelled static channel is never reassembled");
+    }
+    fn closed(&mut self, _channel_id: u32) {}
+    fn chunk(&mut self, channel_id: u32, chunk: &StaticChunk<'_>) -> Vec<Vec<u8>> {
+        self.chunks.borrow_mut().push((
+            channel_id,
+            chunk.flags,
+            chunk.total_length,
+            chunk.data.to_vec(),
+        ));
+        if chunk.last() {
+            vec![b"ack".to_vec()]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+const FIRST: u32 = 1;
+const LAST: u32 = 2;
+
+/// A manager with the static channel `cliprdr` registered; the server creates it as channel 5.
+fn tunnelling(enable: bool, limits: DvcLimits) -> (DvcManager, Chunks) {
+    let chunks = Chunks::default();
+    let mut m = DvcManager::new(limits);
+    m.register_static_channel(
+        b"cliprdr",
+        Box::new(Chunker {
+            chunks: chunks.clone(),
+        }),
+    )
+    .unwrap();
+    if enable {
+        m.enable_static_channel_tunnelling();
+    }
+    m.handle(&enc(DvcPdu::CapsRequest(CapsRequest::V3(CHARGES))))
+        .unwrap();
+    (m, chunks)
+}
+
+fn create_static(m: &mut DvcManager, id: u32) -> Vec<Vec<u8>> {
+    m.handle(&enc(DvcPdu::CreateRequest {
+        channel_id: id,
+        priority: 0,
+        name: b"cliprdr".to_vec(),
+    }))
+    .unwrap()
+}
+
+fn data_first(id: u32, total: u32, data: &[u8]) -> Vec<u8> {
+    enc(DvcPdu::DataFirst {
+        channel_id: id,
+        total_length: total,
+        data: data.to_vec(),
+    })
+}
+
+#[test]
+fn static_channel_tunnelling_needs_both_sides_and_never_takes_drdynvc() {
+    use rdpkit::dvc_manager::{
+        SOFTSYNC_TCP_TO_UDP, TRANSPORTTYPE_UDP_PREFERRED, static_channel_tunnelling_supported,
+    };
+    let both = TRANSPORTTYPE_UDP_PREFERRED | SOFTSYNC_TCP_TO_UDP;
+    assert!(static_channel_tunnelling_supported(both, both));
+    assert!(static_channel_tunnelling_supported(
+        TRANSPORTTYPE_UDP_PREFERRED,
+        both
+    ));
+    assert!(!static_channel_tunnelling_supported(
+        both,
+        SOFTSYNC_TCP_TO_UDP
+    ));
+    assert!(!static_channel_tunnelling_supported(0, both));
+    // 3.1.5.4.1: DRDYNVC stays a static channel; names are still checked.
+    let mut m = DvcManager::new(DvcLimits::default());
+    let h = || {
+        Box::new(Chunker {
+            chunks: Chunks::default(),
+        })
+    };
+    for name in [&b"drdynvc"[..], b"DRDYNVC", b"", b"a\0b"] {
+        assert!(matches!(
+            m.register_static_channel(name, h()),
+            Err(Error::Invalid(_))
+        ));
+    }
+    m.register_static_channel(b"rdpsnd", h()).unwrap();
+    assert!(m.register_static_channel(b"rdpsnd", h()).is_err());
+    assert!(m.register(b"rdpsnd", h()).is_err());
+    // Not enabled: the create request is answered with a failure and nothing opens.
+    let (mut m, chunks) = tunnelling(false, DvcLimits::default());
+    let out = create_static(&mut m, 5);
+    assert_eq!(
+        client_pdu(&out[0]),
+        DvcPdu::CreateResponse {
+            channel_id: 5,
+            status: CREATE_STATUS_FAILED
+        }
+    );
+    assert!(!m.is_open(5) && chunks.borrow().is_empty());
+    // Enabled: it opens and is a tunnelled static channel.
+    let (mut m, _) = tunnelling(true, DvcLimits::default());
+    assert_eq!(
+        client_pdu(&create_static(&mut m, 5)[0]),
+        DvcPdu::CreateResponse {
+            channel_id: 5,
+            status: 0
+        }
+    );
+    assert!(m.is_open(5) && m.is_static_channel(5));
+}
+
+/// 3.1.5.4.2 and 3.1.5.4.4: the blocks are handed over as they arrive, not reassembled, with FIRST and
+/// LAST recovered from the PDU kinds; what the application sends goes out as dynamic channel data.
+#[test]
+fn static_channel_blocks_are_not_reassembled_and_carry_the_recovered_flags() {
+    let (mut m, chunks) = tunnelling(true, DvcLimits::default());
+    create_static(&mut m, 5);
+    // A whole message in one Data PDU: FIRST and LAST.
+    let out = m.handle(&data_pdu(5, b"whole")).unwrap();
+    assert_eq!(
+        chunks.borrow().last().unwrap(),
+        &(5, FIRST | LAST, 5, b"whole".to_vec())
+    );
+    // The handler's answer is an ordinary Data PDU on the dynamic channel, no Channel PDU Header.
+    assert_eq!(out, vec![data_pdu(5, b"ack")]);
+    // A Data First, a middle block and the last block of one message.
+    assert_eq!(m.handle(&data_first(5, 10, b"abcd")).unwrap().len(), 0);
+    assert_eq!(m.handle(&data_pdu(5, b"efg")).unwrap().len(), 0);
+    let out = m.handle(&data_pdu(5, b"hij")).unwrap();
+    assert_eq!(out, vec![data_pdu(5, b"ack")]);
+    let log = chunks.borrow();
+    assert_eq!(
+        &log[1..],
+        &[
+            (5, FIRST, 10, b"abcd".to_vec()),
+            (5, 0, 10, b"efg".to_vec()),
+            (5, LAST, 10, b"hij".to_vec()),
+        ]
+    );
+    drop(log);
+    // A message is announced, not held: a huge announced total is no allocation and no refusal.
+    assert_eq!(m.handle(&data_first(5, u32::MAX, b"x")).unwrap().len(), 0);
+    assert_eq!(chunks.borrow().last().unwrap().2, u32::MAX);
+}
+
+#[test]
+fn static_channel_blocks_may_be_compressed_and_the_flags_still_follow() {
+    let (mut m, chunks) = tunnelling(true, DvcLimits::default());
+    create_static(&mut m, 5);
+    let mut c = Rdp8LiteCompressor::new();
+    let body = text(10);
+    let (a, b) = body.split_at(120);
+    // Cmd 6, Len code 1 (two octets), cbId 0, channel 5, the total length.
+    let mut first = vec![0x64, 5];
+    first.extend_from_slice(&u16::try_from(body.len()).unwrap().to_le_bytes());
+    first.extend_from_slice(&c.compress(a).unwrap());
+    assert_eq!(m.handle(&first).unwrap().len(), 0);
+    let mut next = vec![0x70, 5];
+    next.extend_from_slice(&c.compress(b).unwrap());
+    m.handle(&next).unwrap();
+    let log = chunks.borrow();
+    assert_eq!(
+        log[0],
+        (5, FIRST, u32::try_from(body.len()).unwrap(), a.to_vec())
+    );
+    assert_eq!(
+        log[1],
+        (5, LAST, u32::try_from(body.len()).unwrap(), b.to_vec())
+    );
+}
+
+#[test]
+fn a_static_channel_block_past_its_announced_total_is_a_protocol_error() {
+    let (mut m, _) = tunnelling(true, DvcLimits::default());
+    create_static(&mut m, 5);
+    m.handle(&data_first(5, 4, b"ab")).unwrap();
+    assert!(matches!(
+        m.handle(&data_pdu(5, b"cde")),
+        Err(Error::Invalid(_))
+    ));
+    assert!(m.is_dead());
+    let (mut m, _) = tunnelling(true, DvcLimits::default());
+    create_static(&mut m, 5);
+    m.handle(&data_first(5, 4, b"ab")).unwrap();
+    // A Data First inside a message, as the reassembler of an ordinary channel refuses it.
+    assert!(matches!(
+        m.handle(&data_first(5, 4, b"ab")),
+        Err(Error::Invalid(_))
+    ));
+}
+
+#[test]
+fn a_tunnelled_static_channel_moves_to_the_reliable_tunnel_and_refuses_the_lossy_one() {
+    let (mut m, chunks) = tunnelling(true, DvcLimits::default());
+    create_static(&mut m, 5);
+    m.tunnel_ready(TUNNELTYPE_UDPFECR).unwrap();
+    m.handle(&soft_sync(&[(TUNNELTYPE_UDPFECR, &[5])])).unwrap();
+    let t = Route::Tunnel(TUNNELTYPE_UDPFECR);
+    assert_eq!(m.route_of(5), Some(t));
+    // Its data now arrives on the tunnel, still in blocks, and the answer goes back there.
+    let out = m.handle_routed(t, &data_first(5, 6, b"abc")).unwrap();
+    assert_eq!(out.len(), 0);
+    let out = m.handle_routed(t, &data_pdu(5, b"def")).unwrap();
+    assert_eq!(out, vec![route(t, data_pdu(5, b"ack"))]);
+    assert_eq!(chunks.borrow().len(), 2);
+    // 3.1.5.4.3: the server MUST name a reliable transport. A request that names the lossy tunnel for
+    // this channel ends the manager.
+    let (mut m, _) = tunnelling(true, DvcLimits::default());
+    create_static(&mut m, 5);
+    m.tunnel_ready(TUNNELTYPE_UDPFECL).unwrap();
+    assert!(matches!(
+        m.handle(&soft_sync(&[(TUNNELTYPE_UDPFECL, &[5])])),
+        Err(Error::Invalid(_))
+    ));
+    assert!(m.is_dead());
+}
+
+#[test]
+fn a_closed_static_channel_keeps_its_dynamic_channel_and_drops_what_arrives() {
+    let (mut m, chunks) = tunnelling(true, DvcLimits::default());
+    create_static(&mut m, 5);
+    // A channel that is not a tunnelled static channel, or not open, cannot be discarded.
+    assert!(m.discard_static_channel(9).is_err());
+    m.handle(&data_pdu(5, b"one")).unwrap();
+    m.discard_static_channel(5).unwrap();
+    // 3.1.5.4.5: the channel stays open, nothing is sent, nothing is delivered, even for a PDU that would
+    // otherwise be an error to the application.
+    assert!(m.is_open(5));
+    assert_eq!(m.handle(&data_pdu(5, b"two")).unwrap().len(), 0);
+    assert_eq!(m.handle(&data_first(5, 9, b"abc")).unwrap().len(), 0);
+    assert_eq!(chunks.borrow().len(), 1);
+    assert!(!m.is_dead());
+    // Sending on it is refused.
+    assert!(m.send(5, b"x").is_err());
+    assert!(m.send_routed(5, b"x").is_err());
+    assert!(m.queue_message(5, b"x").is_err());
+    // The server may still close it, and the answer is the usual one.
+    let out = m.handle(&enc(DvcPdu::Close { channel_id: 5 })).unwrap();
+    assert_eq!(out, vec![enc(DvcPdu::Close { channel_id: 5 })]);
+    // An ordinary channel is not a static channel.
+    let (mut m, _) = opened(DvcLimits::default());
+    assert!(m.discard_static_channel(3).is_err());
+}
+
+#[test]
+fn static_channel_sends_are_compressed_like_any_other_dynamic_channel_data() {
+    let (mut m, _) = tunnelling(
+        true,
+        DvcLimits {
+            compress: true,
+            ..DvcLimits::default()
+        },
+    );
+    create_static(&mut m, 5);
+    // 3.1.5.4.4: static channel bulk compression is not used; dynamic channel compression may be.
+    let msg = text(40);
+    let sent = m.send(5, &msg).unwrap();
+    assert_eq!(cmd_of(&sent[0]), 7);
+    assert_eq!(ServerEnd::new().feed(&sent[0]).unwrap(), msg);
+}
+
+#[test]
+fn compressed_sending_with_odd_pdu_bounds_is_an_error_or_fits_and_never_panics() {
+    for max_pdu in [0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 100, 1600, 20_000] {
+        let (mut m, _) = manager(
+            DvcLimits {
+                compress: true,
+                max_pdu,
+                ..DvcLimits::default()
+            },
+            true,
+        );
+        m.handle(&enc(DvcPdu::CapsRequest(CapsRequest::V3(CHARGES))))
+            .unwrap();
+        m.handle(&CREATE_REQ).unwrap();
+        let mut server = ServerEnd::new();
+        for len in [0usize, 1, 2, 3, 10, 1589, 1590, 1591, 5000, 17_000] {
+            let msg = text(len / 27 + 1)[..len].to_vec();
+            if let Ok(pdus) = m.send(3, &msg) {
+                assert!(pdus.iter().all(|p| p.len() <= max_pdu), "{max_pdu}/{len}");
+                let mut done = None;
+                for p in &pdus {
+                    done = server.feed(p);
+                }
+                assert_eq!(done, Some(msg.clone()), "{max_pdu}/{len}");
+            }
+        }
+    }
 }

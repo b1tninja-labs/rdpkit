@@ -221,3 +221,32 @@ packet whose plain text is known) must answer:
 
 Until those are answered the compressor is correct against our decoder and against the specification's tables and
 examples, not against a peer. `Rdp6Compressor` is therefore not a statement that a server accepts its output.
+
+## Update 2026-12-03 (third pass): the RDP 8.0 Lite compressor
+
+Source: MS-RDPEDYC 2.2.3.3, 2.2.3.4, 3.1.5.1.3, 3.1.5.1.4, 4.3.3 (`openspecs_read`); the token table is that of MS-RDPEGFX
+3.1.9.1.2.4, already in `TOKENS` and read by the decoder's pass. The framing, the manager's use of it and the evidence are
+in `dvc.md` (last section).
+
+Built: `bulk::Rdp8LiteCompressor` (`new`, `reset`, `history_len`, `compress(block) -> RDP_SEGMENTED_DATA`). It is the sender
+side of `Rdp8Decompressor::new_lite`: type 6, history and distance 8,192, a block of 1 to 8,192 octets (anything else is
+`Invalid` and changes nothing), one single-segment `0xE0` descriptor out, never more than two octets longer than the block.
+
+- Match search: the latest position of a three-octet hash (4,096 buckets, stream positions that wrap, every candidate
+  range-checked and compared octet by octet, so a stale entry costs a missed match and nothing else), plus distance 1
+  tried first so that a run is one match; the longer of the two wins, the nearer on a tie. Matches stop at the end of the
+  block (a block is one segment). The last two octets of a block are hashed at the start of the next call.
+- Encoding: a short literal token where the table has one (looked up in the decoder's own `TOKENS`, so the two cannot
+  disagree), else `0` and eight bits; a distance in the six classes of the table (a test covers both sides of every class
+  boundary and 8,192, and checks that 8,193 is not emitted); a length of 3 as one `0` bit, else `1`, `k` ones, `0`, then
+  `k + 2` bits of `length - (4 << k)`, with `k` at most 13 (the decoder's bound; 8,191 needs 10).
+- The trailer is the unused bit count of the last octet (0 to 7), as the decoder reads it.
+- A block whose compressed segment would not be shorter is sent unflagged (type octet 0x06) and still enters the history,
+  which is what the decoder does with an unflagged segment.
+- Evidence (`tests/bulk.rs`): the two verbatim dumps of 4.3.3 and 4.3.4 are reproduced octet for octet; a 400-block stream
+  of fresh bytes, copies of recent output, runs and repeated text (the history wraps) round-trips through
+  `Rdp8Decompressor::new_lite` in lockstep with equal history lengths and under half the plain size; every distance class
+  boundary; random octets stay within +2; edge sizes 1, 2, 3, 256 and 8,192; `reset`. Mutation check: moving one class
+  base (672 to 673) fails three of the five tests, the dump test still passes since the dumps use distance 1 only.
+- Not verified: a live peer's acceptance. The two dumps, the only specification vectors, use distance 1 matches only; the
+  other distance classes are checked against our decoder, which reads the same table.

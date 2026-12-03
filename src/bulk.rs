@@ -7,7 +7,8 @@
 //! Also here: the RDP 4.0 and 5.0 MPPC decompressors ([`MppcDecompressor`], MS-RDPBCGR 3.1.8), the RDP 6.0
 //! decompressor ([`Rdp6Decompressor`], MS-RDPEGDI 3.1.8.1) and the RDP 6.1 two-level chain
 //! ([`Rdp61Level1Decompressor`]). The RDP 6.0 bit packing is chosen by the caller ([`Rdp6BitOrder`]); see
-//! `docs/notes/bulk.md`. No encoder is built.
+//! `docs/notes/bulk.md`. The only encoders are [`MppcCompressor`], [`Rdp6Compressor`] and
+//! [`Rdp8LiteCompressor`] (the RDP 8.0 Lite variant for dynamic channel data).
 
 use alloc::vec::Vec;
 
@@ -411,6 +412,215 @@ impl Rdp8Decompressor {
             return Err(Error::Invalid("output over limit"));
         }
         Ok(out)
+    }
+}
+
+/// The sender side of the RDP 8.0 Lite variant of MS-RDPEDYC 2.2.3.3 and 2.2.3.4, the counterpart of
+/// [`Rdp8Decompressor::new_lite`]: compression type 6, a history and match distance of 8,192 octets and at
+/// most 8,192 octets per segment. One per dynamic channel and direction: the history is the prior data sent
+/// on that channel (3.1.5.1.3, 3.1.5.1.4).
+///
+/// MS-RDPEGFX 3.1.9.1 fixes the token table, not the match search; this one is greedy on three-octet
+/// hashes of the most recent occurrence, and also tries a distance of 1 so that a run is one match. It is
+/// verified against [`Rdp8Decompressor::new_lite`] and against the octets of MS-RDPEDYC 4.3.3 and 4.3.4,
+/// which it reproduces. A block that does not shrink is sent as an unflagged segment, two octets longer
+/// than the data (2.2.3.3); either way the block enters the history, as the receiver's does.
+#[derive(Debug, Clone)]
+pub struct Rdp8LiteCompressor {
+    /// The last [`LITE_HISTORY_SIZE`] octets sent, at most.
+    history: Vec<u8>,
+    /// The stream position, counted in octets and wrapping, of `history[0]`.
+    base: u32,
+    /// The stream position of the most recent occurrence of each three-octet hash. A stale or empty
+    /// entry is harmless: a candidate is checked for range and compared octet by octet.
+    table: Vec<u32>,
+}
+
+const LITE_HASH_BITS: u32 = 12;
+
+/// The match distance tokens of 3.1.9.1.2.4: prefix, prefix length, value bits, base.
+const LITE_DISTANCE_TOKENS: [(u32, u32, u32, u32); 6] = [
+    (17, 5, 5, 0),
+    (18, 5, 7, 32),
+    (19, 5, 9, 160),
+    (20, 5, 10, 672),
+    (21, 5, 12, 1696),
+    (44, 6, 14, 5792),
+];
+
+impl Default for Rdp8LiteCompressor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Rdp8LiteCompressor {
+    /// An empty history.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            history: Vec::new(),
+            base: 0,
+            table: alloc::vec![0; 1 << LITE_HASH_BITS],
+        }
+    }
+
+    /// Forget the history. The peer's context must be reset at the same point, which MS-RDPEDYC does not
+    /// define a message for, so a caller uses this only for a new channel.
+    pub fn reset(&mut self) {
+        self.history.clear();
+        self.base = 0;
+        self.table.fill(0);
+    }
+
+    /// Octets a match may currently reach back over (at most [`LITE_HISTORY_SIZE`]).
+    #[must_use]
+    pub fn history_len(&self) -> usize {
+        self.history.len()
+    }
+
+    fn hash(buf: &[u8], pos: usize) -> usize {
+        let h = u32::from(buf[pos]) | u32::from(buf[pos + 1]) << 8 | u32::from(buf[pos + 2]) << 16;
+        (h.wrapping_mul(0x9E37_79B1) >> (32 - LITE_HASH_BITS)) as usize
+    }
+
+    fn insert(&mut self, buf: &[u8], pos: usize) {
+        if pos + 3 <= buf.len() {
+            // Stream positions wrap, as the table's comparison does.
+            self.table[Self::hash(buf, pos)] =
+                self.base.wrapping_add(u32::try_from(pos).unwrap_or(0));
+        }
+    }
+
+    /// The longest match for `buf[pos..]` in `buf[..pos]`, as (length, distance); length 0 for none.
+    fn find(&self, buf: &[u8], pos: usize) -> (usize, usize) {
+        let limit = buf.len() - pos;
+        if limit < 3 {
+            return (0, 0);
+        }
+        let run = |from: usize| {
+            let mut n = 0;
+            while n < limit && buf[from + n] == buf[pos + n] {
+                n += 1;
+            }
+            n
+        };
+        let mut best = (0, 0);
+        if pos >= 1 {
+            let n = run(pos - 1);
+            if n >= 3 {
+                best = (n, 1);
+            }
+        }
+        let cand = self.table[Self::hash(buf, pos)].wrapping_sub(self.base) as usize;
+        if cand < pos && pos - cand <= LITE_HISTORY_SIZE {
+            let n = run(cand);
+            if n >= 3 && n > best.0 {
+                best = (n, pos - cand);
+            }
+        }
+        best
+    }
+
+    /// Compress one block (at most [`LITE_MAX_SEGMENT_OUTPUT`] octets, not empty) into the
+    /// `RDP_SEGMENTED_DATA` that the `Data` field of a compressed DVC PDU holds: the single-segment
+    /// descriptor `0xE0`, the `RDP8_BULK_ENCODED_DATA` header (0x26, or 0x06 for a block sent as it is)
+    /// and the data.
+    ///
+    /// The result is never more than two octets longer than `data`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for an empty block or one over [`LITE_MAX_SEGMENT_OUTPUT`]; nothing changes.
+    pub fn compress(&mut self, data: &[u8]) -> Result<Vec<u8>, Error> {
+        if data.is_empty() || data.len() > LITE_MAX_SEGMENT_OUTPUT {
+            return Err(Error::Invalid("Lite block length"));
+        }
+        let had = self.history.len();
+        let mut buf = Vec::with_capacity(had + data.len());
+        buf.extend_from_slice(&self.history);
+        buf.extend_from_slice(data);
+        // The last two octets of the previous block could not be hashed then.
+        for p in had.saturating_sub(2)..had {
+            self.insert(&buf, p);
+        }
+        let mut w = BitWriter::default();
+        let mut pos = had;
+        while pos < buf.len() {
+            let (len, distance) = self.find(&buf, pos);
+            if len >= 3 {
+                w.lite_distance(distance);
+                w.lite_length(len);
+                for p in pos..pos + len {
+                    self.insert(&buf, p);
+                }
+                pos += len;
+            } else {
+                self.insert(&buf, pos);
+                w.lite_literal(buf[pos]);
+                pos += 1;
+            }
+        }
+        // The next block's matches reach back over this one: keep the last 8,192 octets.
+        let drop = buf.len().saturating_sub(LITE_HISTORY_SIZE);
+        self.base = self.base.wrapping_add(u32::try_from(drop).unwrap_or(0));
+        buf.drain(..drop);
+        self.history = buf;
+        // 3.1.9.1.2.4: the last octet counts the unused bits of the one before it.
+        let unused = u8::try_from((8 - w.used % 8) % 8).unwrap_or(0);
+        let mut out = Vec::with_capacity(w.bytes.len() + 3);
+        out.push(SEGMENTED_SINGLE);
+        if w.bytes.len() + 1 >= data.len() {
+            out.push(PACKET_COMPR_TYPE_RDP8_LITE);
+            out.extend_from_slice(data);
+        } else {
+            out.push(PACKET_COMPR_TYPE_RDP8_LITE | PACKET_COMPRESSED);
+            out.extend_from_slice(&w.bytes);
+            out.push(unused);
+        }
+        Ok(out)
+    }
+}
+
+impl BitWriter {
+    /// A literal: the short token of 3.1.9.1.2.4 where the table has one, else a zero and eight bits.
+    fn lite_literal(&mut self, c: u8) {
+        for &(len, code, vbits, kind, base) in &TOKENS {
+            if matches!(kind, Kind::Literal) && vbits == 0 && base == u32::from(c) {
+                self.bits(u32::from(code), u32::from(len));
+                return;
+            }
+        }
+        self.bits(u32::from(c), 9);
+    }
+
+    /// A non-zero match distance, at most 8,192.
+    fn lite_distance(&mut self, d: usize) {
+        let d = u32::try_from(d).unwrap_or(0);
+        let &(code, len, vbits, base) = LITE_DISTANCE_TOKENS
+            .iter()
+            .rev()
+            .find(|t| t.3 <= d)
+            .unwrap_or(&LITE_DISTANCE_TOKENS[0]);
+        self.bits(code, len);
+        self.bits(d - base, vbits);
+    }
+
+    /// The match length token: a zero for 3, else a one, `k` ones and a zero, then `k + 2` bits holding
+    /// the length less `4 << k`.
+    fn lite_length(&mut self, l: usize) {
+        let l = u32::try_from(l).unwrap_or(3);
+        if l == 3 {
+            self.bits(0, 1);
+            return;
+        }
+        let k = (l / 4).ilog2();
+        self.bits(1, 1);
+        for _ in 0..k {
+            self.bits(1, 1);
+        }
+        self.bits(0, 1);
+        self.bits(l - (4 << k), k + 2);
     }
 }
 

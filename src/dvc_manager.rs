@@ -18,7 +18,26 @@
 //!
 //! Compressed data PDUs (2.2.3.3, 2.2.3.4) are accepted once version 3 is negotiated, on the static channel
 //! and on a reliable tunnel, with one RDP 8.0 Lite decompression context per channel
-//! ([`crate::bulk::Rdp8Decompressor::new_lite`]). Nothing here compresses what it sends.
+//! ([`crate::bulk::Rdp8Decompressor::new_lite`]). Sending them is opt-in ([`DvcLimits::compress`]): with it
+//! set and version 3 negotiated, every message the manager sends on a channel is compressed with that
+//! channel's own [`crate::bulk::Rdp8LiteCompressor`] (3.1.5.1.3, 3.1.5.1.4), on the static channel and on
+//! the reliable tunnel and never on the lossy one, where the message goes uncompressed.
+//! Compression state advances when a message is encoded, so the PDUs returned for a message must all be
+//! sent, in order; a compressed PDU still queued when its channel moves to the lossy tunnel is dropped.
+//!
+//! # Static virtual channels over dynamic channels
+//!
+//! MS-RDPEDYC 3.1.5.4: when both sides set `TRANSPORTTYPE_UDP_PREFERRED` ([`TRANSPORTTYPE_UDP_PREFERRED`],
+//! [`static_channel_tunnelling_supported`]) the server creates a dynamic channel named after each static
+//! channel, except `drdynvc`, and all that channel's data travels on it. The caller says so with
+//! [`DvcManager::enable_static_channel_tunnelling`] and registers the application end with
+//! [`DvcManager::register_static_channel`]; a create request for such a name is refused unless the
+//! tunnelling is enabled. The manager does not reassemble the data: [`DvcHandler::chunk`] gets each block as
+//! it arrives with the `CHANNEL_FLAG_FIRST` and `CHANNEL_FLAG_LAST` the specification says can be recovered
+//! (3.1.5.4.4) and the announced total length, so that the application performs the reassembly of MS-RDPBCGR
+//! 3.1.5.2.2.1 itself. What the handler sends goes out as ordinary dynamic channel data, with no Channel PDU
+//! Header. [`DvcManager::discard_static_channel`] is the application closing its static channel: the dynamic
+//! channel stays open and what arrives is dropped silently (3.1.5.4.5).
 //!
 //! Priority classes (2.2.1.1.2, 2.2.2.1): [`DvcManager::queue_message`] files a message under its channel's
 //! `Pri` and [`DvcManager::next_outbound`] hands out PDUs so that each class gets the share the
@@ -36,21 +55,40 @@
 //! * A tunnel datagram never ends the manager: its errors are returned and the caller drops the datagram
 //!   (a lossy tunnel loses some anyway). A compressed PDU on the lossy tunnel, or a data PDU on a tunnel
 //!   the channel was not switched to, is such an error.
+//! * A Soft-Sync Request that puts a tunnelled static channel on the lossy tunnel breaks a MUST of
+//!   3.1.5.4.3 (a reliable transport) and ends the manager like any other protocol error.
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use crate::Error;
-use crate::bulk::{LITE_MAX_SEGMENT_OUTPUT, Rdp8Decompressor};
+use crate::bulk::{LITE_MAX_SEGMENT_OUTPUT, Rdp8Decompressor, Rdp8LiteCompressor};
+use crate::channel::{CHANNEL_FLAG_FIRST, CHANNEL_FLAG_LAST};
 use crate::dvc::{
     CapsRequest, DVC_MAX_PDU_LEN, DvcPdu, DvcReassembler, Sender, SoftSyncChannelList,
-    TUNNELTYPE_UDPFECL, TUNNELTYPE_UDPFECR, fragment,
+    TUNNELTYPE_UDPFECL, TUNNELTYPE_UDPFECR, fragment, fragment_compressed,
 };
 
 /// The `RDP_SEGMENTED_DATA` descriptor of a single segment (MS-RDPEGFX 2.2.5.1, `DEBLOCK_SINGLE`), the
 /// only form MS-RDPEDYC 2.2.3.3 and 2.2.3.4 allow.
 const SEGMENTED_SINGLE: u8 = 0xE0;
+
+/// `TRANSPORTTYPE_UDP_PREFERRED` (0x100): in the Server and Client Multitransport Channel Data, the
+/// sender supports tunnelling static virtual channel traffic over dynamic channels (MS-RDPEDYC 3.1.5.4.1).
+pub const TRANSPORTTYPE_UDP_PREFERRED: u32 = 0x100;
+
+/// `SOFTSYNC_TCP_TO_UDP` (0x200): the flag that `TRANSPORTTYPE_UDP_PREFERRED` SHOULD be set only together
+/// with (MS-RDPEDYC 3.1.5.4.1). Its own meaning is MS-RDPBCGR's and was not read here.
+pub const SOFTSYNC_TCP_TO_UDP: u32 = 0x200;
+
+/// Whether tunnelling static virtual channel traffic is supported by both sides: each of the Client and
+/// Server Multitransport Channel Data `flags` has [`TRANSPORTTYPE_UDP_PREFERRED`] (MS-RDPEDYC 3.1.5.4.1).
+/// A side that sets it without [`SOFTSYNC_TCP_TO_UDP`] breaks a SHOULD and is still taken at its word.
+#[must_use]
+pub fn static_channel_tunnelling_supported(client_flags: u32, server_flags: u32) -> bool {
+    client_flags & server_flags & TRANSPORTTYPE_UDP_PREFERRED != 0
+}
 
 /// Where a DVC PDU travels: the `drdynvc` static channel of the main connection, or a multitransport
 /// tunnel named by its soft-sync `TunnelType` ([`TUNNELTYPE_UDPFECR`] or [`TUNNELTYPE_UDPFECL`]).
@@ -75,6 +113,34 @@ pub struct Outbound {
 /// `E_FAIL`, the `CreationStatus` sent when no handler is registered or a bound is reached.
 pub const CREATE_STATUS_FAILED: i32 = i32::MIN + 0x4005;
 
+/// One block of a tunnelled static virtual channel (MS-RDPEDYC 3.1.5.4.2, 3.1.5.4.4), as it arrived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StaticChunk<'a> {
+    /// `CHANNEL_FLAG_FIRST` and `CHANNEL_FLAG_LAST` ([`crate::channel`]) as recovered from the PDU kind: FIRST
+    /// for a Data First (compressed or not) and for a Data that is the whole message, LAST for a Data
+    /// that completes the message. The other flags cannot be recovered and are never set.
+    pub flags: u32,
+    /// The total length of the message this block belongs to, in octets: the `Length` of the Data First
+    /// that began it, or the length of a whole message sent in one Data.
+    pub total_length: u32,
+    /// The block, after decompression if the PDU was compressed.
+    pub data: &'a [u8],
+}
+
+impl StaticChunk<'_> {
+    /// Whether this block begins a message.
+    #[must_use]
+    pub fn first(&self) -> bool {
+        self.flags & CHANNEL_FLAG_FIRST != 0
+    }
+
+    /// Whether this block ends a message.
+    #[must_use]
+    pub fn last(&self) -> bool {
+        self.flags & CHANNEL_FLAG_LAST != 0
+    }
+}
+
 /// The application end of one named dynamic channel. No I/O: replies are returned, not sent.
 pub trait DvcHandler {
     /// The server asked to open the channel; return `false` to refuse (the create response then
@@ -97,6 +163,14 @@ pub trait DvcHandler {
         let _ = channel_id;
         false
     }
+    /// One block of a static virtual channel tunnelled over this dynamic channel, for a handler
+    /// registered with [`DvcManager::register_static_channel`] (which never calls [`Self::message`]). The
+    /// block is not reassembled: the application does that from the flags. Each returned payload is sent
+    /// back on the channel as one message. Default: ignore the block.
+    fn chunk(&mut self, channel_id: u32, chunk: &StaticChunk<'_>) -> Vec<Vec<u8>> {
+        let _ = (channel_id, chunk);
+        Vec::new()
+    }
 }
 
 /// Bounds and version for a [`DvcManager`].
@@ -113,6 +187,10 @@ pub struct DvcLimits {
     pub max_pdu: usize,
     /// Most octets [`DvcManager::queue_message`] holds, across all priority classes.
     pub max_queued: usize,
+    /// Compress what the manager sends, when version 3 is negotiated (MS-RDPEDYC 3.1.5.1.3, 3.1.5.1.4):
+    /// off by default. The peer has to support version 3 too, which its capabilities request shows; the
+    /// manager answers with the lower version, so this takes effect only when both do.
+    pub compress: bool,
 }
 
 impl Default for DvcLimits {
@@ -124,6 +202,7 @@ impl Default for DvcLimits {
             max_channels: 64,
             max_pdu: DVC_MAX_PDU_LEN,
             max_queued: 4 * 1024 * 1024,
+            compress: false,
         }
     }
 }
@@ -151,6 +230,8 @@ pub struct PriorityScheduler {
 struct Queued {
     channel_id: u32,
     pdu: Vec<u8>,
+    /// A compressed PDU: it may not go out on the lossy tunnel.
+    compressed: bool,
 }
 
 impl PriorityScheduler {
@@ -172,6 +253,10 @@ impl PriorityScheduler {
 
     /// File an encoded PDU of `channel_id` under `class` (0..=3; a larger value is treated as 3).
     pub fn push(&mut self, class: u8, channel_id: u32, pdu: Vec<u8>) {
+        self.push_flagged(class, channel_id, pdu, false);
+    }
+
+    fn push_flagged(&mut self, class: u8, channel_id: u32, pdu: Vec<u8>, compressed: bool) {
         let c = usize::from(class.min(3));
         if self.queues[c].is_empty() && self.charges[c] != 0 {
             let floor = (0..4)
@@ -183,11 +268,19 @@ impl PriorityScheduler {
             }
         }
         self.octets = self.octets.saturating_add(pdu.len());
-        self.queues[c].push_back(Queued { channel_id, pdu });
+        self.queues[c].push_back(Queued {
+            channel_id,
+            pdu,
+            compressed,
+        });
     }
 
     /// The next PDU to send and its channel, or `None` when nothing is queued.
     pub fn pop(&mut self) -> Option<(u32, Vec<u8>)> {
+        self.pop_flagged().map(|(c, p, _)| (c, p))
+    }
+
+    fn pop_flagged(&mut self) -> Option<(u32, Vec<u8>, bool)> {
         let immediate = (0..4).find(|&c| self.charges[c] == 0 && !self.queues[c].is_empty());
         let class = immediate.or_else(|| {
             (0..4)
@@ -200,7 +293,7 @@ impl PriorityScheduler {
             let cost = (q.pdu.len() as u64).saturating_mul(u64::from(self.charges[class]));
             self.clocks[class] = self.clocks[class].saturating_add(cost);
         }
-        Some((q.channel_id, q.pdu))
+        Some((q.channel_id, q.pdu, q.compressed))
     }
 
     /// Drop everything queued for `channel_id`.
@@ -243,12 +336,22 @@ struct Open {
     server_tunnel: Option<u32>,
     /// The receive context of the RDP 8.0 Lite compression (3.1.5.2.5, 3.1.5.2.6): one per channel.
     decompressor: Rdp8Decompressor,
+    /// The send context (3.1.5.1.3, 3.1.5.1.4), made when the first compressed message goes out.
+    compressor: Option<Rdp8LiteCompressor>,
+    /// A static virtual channel tunnelled over this channel (3.1.5.4): data is handed on in blocks.
+    tunnelled: bool,
+    /// The application closed its static channel: received data is dropped, nothing is sent (3.1.5.4.5).
+    discarding: bool,
+    /// For a tunnelled channel: the announced total and the octets received of the message in progress.
+    partial: Option<(u32, usize)>,
 }
 
 /// The DVC client manager state. See the module documentation.
 pub struct DvcManager {
     limits: DvcLimits,
-    handlers: Vec<(Vec<u8>, Box<dyn DvcHandler>)>,
+    /// Name, handler and whether it is the end of a tunnelled static virtual channel.
+    handlers: Vec<(Vec<u8>, Box<dyn DvcHandler>, bool)>,
+    static_tunnelling: bool,
     open: Vec<Open>,
     negotiated: Option<u16>,
     soft_synced: bool,
@@ -279,6 +382,7 @@ impl DvcManager {
         Self {
             limits,
             handlers: Vec::new(),
+            static_tunnelling: false,
             open: Vec::new(),
             negotiated: None,
             soft_synced: false,
@@ -296,11 +400,63 @@ impl DvcManager {
     /// # Errors
     /// [`Error::Invalid`] for an empty name, one holding NUL, or one already registered.
     pub fn register(&mut self, name: &[u8], handler: Box<dyn DvcHandler>) -> Result<(), Error> {
-        if name.is_empty() || name.contains(&0) || self.handlers.iter().any(|(n, _)| n == name) {
+        if name.is_empty() || name.contains(&0) || self.handlers.iter().any(|(n, _, _)| n == name) {
             return Err(Error::Invalid("DVC listener name"));
         }
-        self.handlers.push((name.to_vec(), handler));
+        self.handlers.push((name.to_vec(), handler, false));
         Ok(())
+    }
+
+    /// Register the application end of a static virtual channel that the server tunnels over a dynamic
+    /// channel of the same name (MS-RDPEDYC 3.1.5.4.2); `name` is the ANSI name from the
+    /// `channelDefArray` of the Client Network Data. The handler gets [`DvcHandler::chunk`] calls, not
+    /// messages. A create request for it fails until [`Self::enable_static_channel_tunnelling`].
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] for an empty name, one holding NUL, one already registered, or `drdynvc`
+    /// (compared without regard to case), which "MUST continue to be used as a static virtual channel".
+    pub fn register_static_channel(
+        &mut self,
+        name: &[u8],
+        handler: Box<dyn DvcHandler>,
+    ) -> Result<(), Error> {
+        if name.eq_ignore_ascii_case(b"drdynvc") {
+            return Err(Error::Invalid("DRDYNVC is not tunnelled"));
+        }
+        if name.is_empty() || name.contains(&0) || self.handlers.iter().any(|(n, _, _)| n == name) {
+            return Err(Error::Invalid("DVC listener name"));
+        }
+        self.handlers.push((name.to_vec(), handler, true));
+        Ok(())
+    }
+
+    /// Both sides support tunnelling static virtual channels ([`static_channel_tunnelling_supported`]):
+    /// create requests for the names of [`Self::register_static_channel`] are now answered. Without it
+    /// they get a failure status. Not enabling it is also what "MUST NOT be used unless supported by
+    /// both" asks of a side whose peer did not set the flag.
+    pub fn enable_static_channel_tunnelling(&mut self) {
+        self.static_tunnelling = true;
+    }
+
+    /// The application closed a tunnelled static virtual channel. The dynamic channel stays open for
+    /// the length of the connection and what arrives on it is silently dropped (MS-RDPEDYC 3.1.5.4.5,
+    /// "SHOULD remain open", "SHOULD silently discard"); sending on it fails.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] if the channel is not open or is not a tunnelled static channel.
+    pub fn discard_static_channel(&mut self, channel_id: u32) -> Result<(), Error> {
+        match self
+            .open
+            .iter_mut()
+            .find(|o| o.id == channel_id && o.tunnelled)
+        {
+            Some(o) => {
+                o.discarding = true;
+                o.partial = None;
+                Ok(())
+            }
+            None => Err(Error::Invalid("not a tunnelled static channel")),
+        }
     }
 
     /// The version answered in the capabilities response, once negotiated.
@@ -313,6 +469,12 @@ impl DvcManager {
     #[must_use]
     pub fn is_open(&self, channel_id: u32) -> bool {
         self.open.iter().any(|o| o.id == channel_id)
+    }
+
+    /// Whether the channel is the dynamic end of a tunnelled static virtual channel.
+    #[must_use]
+    pub fn is_static_channel(&self, channel_id: u32) -> bool {
+        self.open.iter().any(|o| o.id == channel_id && o.tunnelled)
     }
 
     /// Whether the server sent a soft-sync request.
@@ -554,6 +716,19 @@ impl DvcManager {
         if types.windows(2).any(|w| w[0] == w[1]) || ids.windows(2).any(|w| w[0] == w[1]) {
             return Err(Error::Invalid("soft-sync channel lists repeat a value"));
         }
+        // 3.1.5.4.3: the server MUST name a reliable transport for a tunnelled static channel.
+        for l in lists {
+            if l.tunnel_type == TUNNELTYPE_UDPFECL
+                && self
+                    .open
+                    .iter()
+                    .any(|o| o.tunnelled && l.dvc_ids.contains(&o.id))
+            {
+                return Err(Error::Invalid(
+                    "tunnelled static channel on the lossy tunnel",
+                ));
+            }
+        }
         self.soft_synced = true;
         let mut switched = Vec::new();
         for l in lists {
@@ -582,9 +757,14 @@ impl DvcManager {
     }
 
     fn create(&mut self, channel_id: u32, priority: u8, name: &[u8]) -> i32 {
-        let Some(handler) = self.handlers.iter().position(|(n, _)| n == name) else {
+        let Some(handler) = self.handlers.iter().position(|(n, _, _)| n == name) else {
             return CREATE_STATUS_FAILED;
         };
+        let tunnelled = self.handlers[handler].2;
+        // 3.1.5.4.1: tunnelling MUST NOT be used unless both sides support it.
+        if tunnelled && !self.static_tunnelling {
+            return CREATE_STATUS_FAILED;
+        }
         if self.open.len() >= self.limits.max_channels {
             return CREATE_STATUS_FAILED;
         }
@@ -599,6 +779,10 @@ impl DvcManager {
             route: Route::Static,
             server_tunnel: None,
             decompressor: Rdp8Decompressor::new_lite(),
+            compressor: None,
+            tunnelled,
+            discarding: false,
+            partial: None,
         });
         0
     }
@@ -612,6 +796,10 @@ impl DvcManager {
         let Some(pos) = self.open.iter().position(|o| o.id == channel_id) else {
             return Ok(());
         };
+        // 3.1.5.4.5: after the application closed its static channel, what arrives is dropped.
+        if self.open[pos].discarding {
+            return Ok(());
+        }
         // A compressed PDU is decompressed into the plain PDU the reassembler takes (3.1.5.2.5,
         // 3.1.5.2.6): the message may mix compressed and plain blocks.
         let plain;
@@ -637,6 +825,13 @@ impl DvcManager {
             }
             other => other,
         };
+        if self.open[pos].tunnelled {
+            // 3.1.5.4.2: each block is delivered as it is; the application reassembles.
+            let chunk = static_chunk(&mut self.open[pos], feed)?;
+            let handler = self.open[pos].handler;
+            let replies = self.handlers[handler].1.chunk(channel_id, &chunk);
+            return self.after_handler(channel_id, false, &replies, out);
+        }
         let msg = match self.open[pos].reassembler.push(feed) {
             Ok(m) => m,
             Err(Error::TooLong(_)) => {
@@ -710,19 +905,60 @@ impl DvcManager {
         Ok(route)
     }
 
+    /// Whether a message to `channel_id` over `route` is compressed: asked for, version 3, not empty
+    /// and not for the lossy tunnel (2.2.3.3, 2.2.3.4: reliable transports only).
+    fn will_compress(&self, channel_id: u32, route: Route, payload: &[u8]) -> bool {
+        self.limits.compress
+            && self.negotiated == Some(3)
+            && route != Route::Tunnel(TUNNELTYPE_UDPFECL)
+            && !payload.is_empty()
+            && self.is_open(channel_id)
+    }
+
+    fn check_sendable(&self, channel_id: u32) -> Result<(), Error> {
+        if self.open.iter().any(|o| o.id == channel_id && o.discarding) {
+            return Err(Error::Invalid("static channel closed by the application"));
+        }
+        Ok(())
+    }
+
+    /// The encoded PDUs of one message, compressed with the channel's context when it applies, and
+    /// whether they are.
+    fn encode_message(
+        &mut self,
+        channel_id: u32,
+        route: Route,
+        payload: &[u8],
+    ) -> Result<(Vec<Vec<u8>>, bool), Error> {
+        self.check_sendable(channel_id)?;
+        let max_pdu = self.limits.max_pdu;
+        if self.will_compress(channel_id, route, payload) {
+            if let Some(o) = self.open.iter_mut().find(|o| o.id == channel_id) {
+                let comp = o.compressor.get_or_insert_with(Rdp8LiteCompressor::new);
+                let pdus = fragment_compressed(channel_id, payload, max_pdu, |b| comp.compress(b))?;
+                let mut encoded = Vec::with_capacity(pdus.len());
+                for p in &pdus {
+                    encoded.push(p.encode()?);
+                }
+                return Ok((encoded, true));
+            }
+        }
+        let mut encoded = Vec::new();
+        for p in fragment(channel_id, payload, max_pdu)? {
+            encoded.push(p.encode()?);
+        }
+        Ok((encoded, false))
+    }
+
     fn send_into(
-        &self,
+        &mut self,
         channel_id: u32,
         payload: &[u8],
         out: &mut Vec<Outbound>,
     ) -> Result<(), Error> {
         let route = self.route_for_send(channel_id)?;
-        for pdu in fragment(channel_id, payload, self.limits.max_pdu)? {
-            out.push(Outbound {
-                route,
-                pdu: pdu.encode()?,
-            });
-        }
+        let (encoded, _) = self.encode_message(channel_id, route, payload)?;
+        out.extend(encoded.into_iter().map(|pdu| Outbound { route, pdu }));
         Ok(())
     }
 
@@ -732,7 +968,7 @@ impl DvcManager {
     /// # Errors
     /// [`Error::Invalid`] if the channel is not open, the manager ended, or the channel is routed to a
     /// tunnel.
-    pub fn send(&self, channel_id: u32, payload: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
+    pub fn send(&mut self, channel_id: u32, payload: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
         if self.route_of(channel_id) != Some(Route::Static) || self.dead {
             return Err(Error::Invalid("DVC channel not open on the static channel"));
         }
@@ -746,7 +982,7 @@ impl DvcManager {
     ///
     /// # Errors
     /// [`Error::Invalid`] if the channel is not open, the manager ended, or its tunnel is closed.
-    pub fn send_routed(&self, channel_id: u32, payload: &[u8]) -> Result<Vec<Outbound>, Error> {
+    pub fn send_routed(&mut self, channel_id: u32, payload: &[u8]) -> Result<Vec<Outbound>, Error> {
         if self.dead || !self.is_open(channel_id) {
             return Err(Error::Invalid("DVC channel not open"));
         }
@@ -774,30 +1010,48 @@ impl DvcManager {
         } else {
             0
         };
-        self.route_for_send(channel_id)?;
-        let pdus = fragment(channel_id, payload, self.limits.max_pdu)?;
-        let mut encoded = Vec::with_capacity(pdus.len());
+        let route = self.route_for_send(channel_id)?;
+        self.check_sendable(channel_id)?;
+        // The bound is checked on the worst case, a message that does not shrink, before compressing
+        // changes the channel's context: a refused message must leave it alone.
+        let pdus = if self.will_compress(channel_id, route, payload) {
+            fragment_compressed(channel_id, payload, self.limits.max_pdu, |b| {
+                let mut stored = alloc::vec![SEGMENTED_SINGLE, LITE_STORED];
+                stored.extend_from_slice(b);
+                Ok(stored)
+            })?
+        } else {
+            fragment(channel_id, payload, self.limits.max_pdu)?
+        };
         let mut total = self.scheduler.queued_octets();
         for p in &pdus {
-            let e = p.encode()?;
-            total = total.saturating_add(e.len());
-            encoded.push(e);
+            total = total.saturating_add(p.encode()?.len());
         }
         if total > self.limits.max_queued {
             return Err(Error::TooLong("DVC send queue"));
         }
+        let (encoded, compressed) = self.encode_message(channel_id, route, payload)?;
         for e in encoded {
-            self.scheduler.push(class, channel_id, e);
+            self.scheduler
+                .push_flagged(class, channel_id, e, compressed);
         }
         Ok(())
     }
 
     /// The next queued PDU, chosen by priority class (see [`PriorityScheduler`]), with the route its
     /// channel has at this moment.
+    ///
+    /// A compressed PDU whose channel was moved to the lossy tunnel since it was queued is dropped here:
+    /// 2.2.3.3 and 2.2.3.4 allow compressed data on reliable transports only.
     pub fn next_outbound(&mut self) -> Option<Outbound> {
-        let (channel_id, pdu) = self.scheduler.pop()?;
-        let route = self.route_of(channel_id).unwrap_or(Route::Static);
-        Some(Outbound { route, pdu })
+        loop {
+            let (channel_id, pdu, compressed) = self.scheduler.pop_flagged()?;
+            let route = self.route_of(channel_id).unwrap_or(Route::Static);
+            if compressed && route == Route::Tunnel(TUNNELTYPE_UDPFECL) {
+                continue;
+            }
+            return Some(Outbound { route, pdu });
+        }
     }
 
     /// PDUs waiting in the priority queues.
@@ -821,6 +1075,71 @@ impl DvcManager {
         self.scheduler.remove_channel(channel_id);
         self.handlers[o.handler].1.closed(channel_id);
         DvcPdu::Close { channel_id }.encode()
+    }
+}
+
+/// The `RDP8_BULK_ENCODED_DATA` header of a block sent as it is: type 6, `PACKET_COMPRESSED` clear.
+const LITE_STORED: u8 = 0x06;
+
+/// The block of a tunnelled static channel that `pdu` (a plain Data First or Data, decompressed already)
+/// carries, with the flags of 3.1.5.4.4, and the message state advanced.
+fn static_chunk<'a>(o: &mut Open, pdu: &'a DvcPdu) -> Result<StaticChunk<'a>, Error> {
+    // An error leaves no message in progress, as the reassembler does.
+    let partial = o.partial.take();
+    match pdu {
+        DvcPdu::DataFirst {
+            total_length, data, ..
+        } => {
+            if partial.is_some() {
+                return Err(Error::Invalid("data first inside a message"));
+            }
+            let total =
+                usize::try_from(*total_length).map_err(|_| Error::TooLong("DVC message"))?;
+            if data.len() > total {
+                return Err(Error::Invalid("data longer than total length"));
+            }
+            let mut flags = CHANNEL_FLAG_FIRST;
+            if data.len() == total {
+                // Nothing follows, so the block also ends the message (unverified: the text
+                // names Data PDUs for LAST, and a Data First this long is not expected).
+                flags |= CHANNEL_FLAG_LAST;
+            } else {
+                o.partial = Some((*total_length, data.len()));
+            }
+            Ok(StaticChunk {
+                flags,
+                total_length: *total_length,
+                data,
+            })
+        }
+        DvcPdu::Data { data, .. } => match partial {
+            None => Ok(StaticChunk {
+                flags: CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST,
+                total_length: u32::try_from(data.len())
+                    .map_err(|_| Error::TooLong("DVC message"))?,
+                data,
+            }),
+            Some((announced, got)) => {
+                let total =
+                    usize::try_from(announced).map_err(|_| Error::TooLong("DVC message"))?;
+                let now = got.saturating_add(data.len());
+                if now > total {
+                    return Err(Error::Invalid("data longer than total length"));
+                }
+                let mut flags = 0;
+                if now == total {
+                    flags = CHANNEL_FLAG_LAST;
+                } else {
+                    o.partial = Some((announced, now));
+                }
+                Ok(StaticChunk {
+                    flags,
+                    total_length: announced,
+                    data,
+                })
+            }
+        },
+        _ => Err(Error::Invalid("PDU for a tunnelled static channel")),
     }
 }
 

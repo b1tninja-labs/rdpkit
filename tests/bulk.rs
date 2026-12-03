@@ -3,7 +3,7 @@
 //! DERIVED are built with the small bit writer below from the token table of 3.1.9.1.2.4.
 
 use rdpkit::Error;
-use rdpkit::bulk::{HISTORY_SIZE, MAX_SEGMENT_OUTPUT, Rdp8Decompressor};
+use rdpkit::bulk::{HISTORY_SIZE, MAX_SEGMENT_OUTPUT, Rdp8Decompressor, Rdp8LiteCompressor};
 
 const BIG: usize = 1 << 24;
 
@@ -1699,4 +1699,175 @@ fn lite_history_wraps_at_8192() {
         d.decompress(&lite_segment(&w), 8192),
         Err(Error::Invalid(_))
     ));
+}
+
+// ---- the RDP 8.0 Lite compressor (MS-RDPEDYC 3.1.5.1.3, 3.1.5.1.4) -------------------------------
+
+/// A deterministic byte source (xorshift32).
+struct Rng(u32);
+
+impl Rng {
+    fn next(&mut self) -> u32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        self.0
+    }
+
+    fn byte(&mut self) -> u8 {
+        u8::try_from((self.next() >> 8) & 0xFF).unwrap()
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        self.next() as usize % n
+    }
+
+    fn bytes(&mut self, n: usize) -> Vec<u8> {
+        (0..n).map(|_| self.byte()).collect()
+    }
+}
+
+/// Compress `block`, decode it with a Lite decoder in lockstep and check the bounds.
+fn lite_step(c: &mut Rdp8LiteCompressor, d: &mut Rdp8Decompressor, block: &[u8]) -> Vec<u8> {
+    let seg = c.compress(block).unwrap();
+    assert!(
+        seg.len() <= block.len() + 2,
+        "never more than two octets over"
+    );
+    assert_eq!(seg[0], 0xE0);
+    assert_eq!(d.decompress(&seg, 8192).unwrap(), block);
+    seg
+}
+
+#[test]
+fn lite_compressor_reproduces_the_two_dvc_dumps_byte_for_byte() {
+    // MS-RDPEDYC 4.3.3: a literal "q" and a match of distance 1 and length 1594; 4.3.4: a match of
+    // distance 1 and length 1597 into the history the first block left.
+    let mut c = Rdp8LiteCompressor::new();
+    assert_eq!(c.compress(&vec![b'q'; 1595]).unwrap(), LITE_FIRST);
+    assert_eq!(c.history_len(), 1595);
+    assert_eq!(c.compress(&vec![b'q'; 1597]).unwrap(), LITE_NEXT);
+    // A fresh compressor has no history, so the second block is a literal and a match, not the dump.
+    assert_ne!(
+        Rdp8LiteCompressor::new()
+            .compress(&vec![b'q'; 1597])
+            .unwrap(),
+        LITE_NEXT
+    );
+}
+
+#[test]
+fn lite_compressor_round_trips_a_long_redundant_stream_through_the_decoder() {
+    let mut rng = Rng(0x1234_5678);
+    let (mut c, mut d) = (Rdp8LiteCompressor::new(), Rdp8Decompressor::new_lite());
+    let mut plain = 0usize;
+    let mut sent = 0usize;
+    let mut sent_all: Vec<u8> = Vec::new();
+    for round in 0..400 {
+        // Pieces: fresh bytes, a copy of recent output, a run, a text-like repeat.
+        let mut block = Vec::new();
+        let want = 1 + rng.below(1590);
+        while block.len() < want {
+            match rng.below(4) {
+                0 => {
+                    let n = 1 + rng.below(40);
+                    block.extend(rng.bytes(n));
+                }
+                1 if sent_all.len() > 8 => {
+                    let n = 3 + rng.below(200);
+                    let window = sent_all.len().min(8000);
+                    let from = sent_all.len() - window + rng.below(window - 4);
+                    block.extend_from_slice(&sent_all[from..(from + n).min(sent_all.len())]);
+                }
+                2 => {
+                    let n = 1 + rng.below(300);
+                    block.extend(vec![rng.byte(); n]);
+                }
+                _ => block.extend_from_slice(b"the quick brown fox jumps over the lazy dog "),
+            }
+        }
+        block.truncate(want);
+        let seg = lite_step(&mut c, &mut d, &block);
+        plain += block.len();
+        sent += seg.len();
+        sent_all.extend_from_slice(&block);
+        assert!(c.history_len() <= 8192, "round {round}");
+        assert_eq!(c.history_len(), d.history_len());
+    }
+    assert!(sent_all.len() > 8192, "the history wrapped");
+    assert!(sent * 2 < plain, "{sent} octets for {plain}");
+}
+
+#[test]
+fn lite_compressor_covers_every_distance_class_and_the_8192_bound() {
+    // Block one is a marker and filler of `d` octets in all; block two repeats the marker and the
+    // start of the filler, so a match reaches back exactly `d` octets. The classes of 3.1.9.1.2.4
+    // begin at 1, 32, 160, 672, 1696 and 5792 and the history ends at 8192.
+    let marker = [1u8, 2, 3];
+    for d in [
+        3usize, 4, 31, 32, 33, 159, 160, 161, 671, 672, 673, 1695, 1696, 1697, 5791, 5792, 5793,
+        8191, 8192,
+    ] {
+        let mut first = marker.to_vec();
+        first.resize(d, 0);
+        let mut second = marker.to_vec();
+        second.resize(63, 0);
+        let (mut c, mut dec) = (Rdp8LiteCompressor::new(), Rdp8Decompressor::new_lite());
+        lite_step(&mut c, &mut dec, &first);
+        let seg = lite_step(&mut c, &mut dec, &second);
+        // One match, however long the first block was.
+        assert_eq!(seg[1], 0x26, "distance {d} is a match");
+        assert!(seg.len() < 10, "distance {d}: {} octets", seg.len());
+    }
+    // 8193 reaches past the history: the compressor must not emit it (the decoder would refuse it).
+    let mut first = marker.to_vec();
+    first.resize(8193, 0);
+    let mut second = marker.to_vec();
+    second.resize(63, 0);
+    let (mut c, mut dec) = (Rdp8LiteCompressor::new(), Rdp8Decompressor::new_lite());
+    lite_step(&mut c, &mut dec, &first[..4000]);
+    lite_step(&mut c, &mut dec, &first[4000..]);
+    let seg = lite_step(&mut c, &mut dec, &second);
+    assert!(seg.len() > 6, "the marker is literal: {seg:02x?}");
+}
+
+#[test]
+fn lite_compressor_keeps_incompressible_blocks_and_edge_sizes_bounded() {
+    let mut rng = Rng(7);
+    let (mut c, mut d) = (Rdp8LiteCompressor::new(), Rdp8Decompressor::new_lite());
+    // Random octets do not shrink: the block goes as it is, two octets longer.
+    let random = rng.bytes(1590);
+    let seg = lite_step(&mut c, &mut d, &random);
+    assert_eq!((seg.len(), seg[1]), (1592, 0x06));
+    // The block still entered the history: a repeat of it refers back to it.
+    let again = lite_step(&mut c, &mut d, &random[..100]);
+    assert_eq!(again[1], 0x26);
+    assert!(again.len() < 20);
+    // Edge sizes: 1, 2, 3 octets, every octet value, and the largest block of one octet value.
+    let every: Vec<u8> = (0..=255).collect();
+    for block in [&[0u8][..], &[0xFF, 0xFF][..], &[7, 7, 7][..], &every[..]] {
+        lite_step(&mut c, &mut d, block);
+    }
+    let seg = lite_step(&mut c, &mut d, &vec![0u8; 8192]);
+    assert_eq!(seg[1], 0x26);
+    let seg = lite_step(&mut c, &mut d, &vec![0xAAu8; 8192]);
+    assert_eq!(seg[1], 0x26);
+    // A reset forgets the history; the peer must too.
+    c.reset();
+    d.reset();
+    assert_eq!(c.history_len(), 0);
+    lite_step(&mut c, &mut d, &vec![0x55u8; 5000]);
+}
+
+#[test]
+fn lite_compressor_refuses_empty_and_oversize_blocks_and_stays_usable() {
+    let mut c = Rdp8LiteCompressor::default();
+    assert!(matches!(c.compress(&[]), Err(Error::Invalid(_))));
+    assert!(matches!(
+        c.compress(&vec![1u8; 8193]),
+        Err(Error::Invalid(_))
+    ));
+    assert_eq!(c.history_len(), 0);
+    let mut d = Rdp8Decompressor::new_lite();
+    lite_step(&mut c, &mut d, b"abcabcabcabc");
 }

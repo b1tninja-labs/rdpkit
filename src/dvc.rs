@@ -4,8 +4,9 @@
 //! and 2.2.3.2 (data first, data), 2.2.3.3 and 2.2.3.4 (the compressed variants of both), 2.2.4
 //! (close), 2.2.5 (soft-sync). Vectors: MS-RDPEDYC 4.1 to 4.4.
 //! The compressed PDUs carry an `RDP_SEGMENTED_DATA` as opaque octets here; the RDP 8.0 Lite
-//! decompression itself is [`crate::bulk::Rdp8Decompressor::new_lite`], applied by
-//! [`crate::dvc_manager::DvcManager`]. No compressor is built, so nothing here sends them.
+//! decompression is [`crate::bulk::Rdp8Decompressor::new_lite`] and the compression
+//! [`crate::bulk::Rdp8LiteCompressor`], both applied by [`crate::dvc_manager::DvcManager`].
+//! [`fragment_compressed`] cuts a message into the blocks the compressed PDUs carry.
 //!
 //! Each [`DvcPdu`] is one complete message of the `drdynvc` static channel: pass
 //! [`DvcPdu::encode`] to [`crate::channel::encode_chunks`] to put it on the wire.
@@ -511,6 +512,68 @@ pub fn fragment(channel_id: u32, payload: &[u8], max_pdu: usize) -> Result<Vec<D
         out.push(DvcPdu::Data {
             channel_id,
             data: part.to_vec(),
+        });
+        rest = tail;
+    }
+    Ok(out)
+}
+
+/// The most that [`fragment_compressed`] sends as a single Data Compressed PDU: 3.1.5.1.4 says a message
+/// of at most 1,590 octets goes in one, and a longer one starts with a Data First Compressed.
+pub const DVC_SINGLE_COMPRESSED_MAX: usize = 1590;
+
+/// Split one message into compressed PDUs: a Data Compressed PDU, or a Data First Compressed PDU and the
+/// Data Compressed PDUs after it (MS-RDPEDYC 2.2.3.3, 2.2.3.4, 3.1.5.1.3, 3.1.5.1.4).
+///
+/// `compress` turns one block into the `RDP_SEGMENTED_DATA` for it and is called once per block, in order.
+/// A block is cut so that its PDU still fits `max_pdu` when the block does not shrink: the segment is then
+/// two octets longer than the block (2.2.3.3), so a block is `max_pdu` less the header and two octets, and
+/// at most [`crate::bulk::LITE_MAX_SEGMENT_OUTPUT`]. A message of at most [`DVC_SINGLE_COMPRESSED_MAX`]
+/// octets (and at most one block) is a single Data Compressed PDU. The `Length` of the Data First
+/// Compressed is the uncompressed total.
+///
+/// # Errors
+/// [`Error::Invalid`] if `payload` is empty or `max_pdu` leaves no room for data, or whatever `compress`
+/// returns; [`Error::TooLong`] if the message exceeds `u32::MAX` octets.
+pub fn fragment_compressed<F>(
+    channel_id: u32,
+    payload: &[u8],
+    max_pdu: usize,
+    mut compress: F,
+) -> Result<Vec<DvcPdu>, Error>
+where
+    F: FnMut(&[u8]) -> Result<Vec<u8>, Error>,
+{
+    use crate::bulk::LITE_MAX_SEGMENT_OUTPUT;
+    let total = u32::try_from(payload.len()).map_err(|_| Error::TooLong("DVC message"))?;
+    let id_len = width_len(channel_id);
+    // Two octets for the descriptor and the `RDP8_BULK_ENCODED_DATA` header of an incompressible block.
+    let data_room = max_pdu
+        .saturating_sub(1 + id_len + 2)
+        .min(LITE_MAX_SEGMENT_OUTPUT);
+    let first_room = max_pdu
+        .saturating_sub(1 + id_len + width_len(total) + 2)
+        .min(LITE_MAX_SEGMENT_OUTPUT);
+    if payload.is_empty() || data_room == 0 || first_room == 0 {
+        return Err(Error::Invalid("DVC PDU size"));
+    }
+    if payload.len() <= data_room.min(DVC_SINGLE_COMPRESSED_MAX) {
+        return Ok(alloc::vec![DvcPdu::DataCompressed {
+            channel_id,
+            data: compress(payload)?,
+        }]);
+    }
+    let (head, mut rest) = payload.split_at(first_room.min(payload.len()));
+    let mut out = alloc::vec![DvcPdu::DataFirstCompressed {
+        channel_id,
+        total_length: total,
+        data: compress(head)?,
+    }];
+    while !rest.is_empty() {
+        let (part, tail) = rest.split_at(rest.len().min(data_room));
+        out.push(DvcPdu::DataCompressed {
+            channel_id,
+            data: compress(part)?,
         });
         rest = tail;
     }
