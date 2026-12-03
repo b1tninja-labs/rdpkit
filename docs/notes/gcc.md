@@ -14,7 +14,7 @@ This file is a hand-off for whoever updates `docs/sources.md`.
 | MS-RDPBCGR 4.1.3 | read | Client dump: the `userData` octets (307) are the decode and round-trip vector; the fixed GCC request pattern is taken from its octets and annotation |
 | MS-RDPBCGR 4.1.4 | read | Server dump: `userData` (287 octets) is the decode vector; fixed GCC response pattern taken from it |
 | MS-RDPBCGR 2.2.1.3 (request framing) | not read this pass | Only 4.1.3 and the 2.2.1.4 text were used for the request wrapper; the `userData` size caps are not enforced |
-| MS-RDPBCGR 2.2.1.3.5 to 2.2.1.3.10, 2.2.1.4.6 | not read | Cluster, monitor, multitransport, monitor-ex, unused1 and the server multitransport block stay `UnknownBlock` |
+| MS-RDPBCGR 2.2.1.3.8, 2.2.1.4.6 | not read | The multitransport client block and the server multitransport block stay `UnknownBlock` |
 | MS-RDPBCGR 2.2.1.3.7, 2.2.1.4.5 | read 2026-12-02 | `CS_MCS_MSGCHANNEL` (0xC006, one reserved `flags` word) and `SC_MCS_MSGCHANNEL` (0x0C04, one 16-bit `MCSChannelID`, zero means do not join). Still `UnknownBlock`; `gcc::requests_message_channel` and `gcc::server_message_channel_id` read them |
 | MS-RDPBCGR 3.2.5.3.3, 3.2.5.3.4 | read 2026-12-02 | The client ignores every Conference Create Response field except `userData`; the receiver checks on the server blocks (SHOULD-level: `clientRequestedProtocols` echo, `serverRandomLen` 32, enough data for the channel IDs) |
 | MS-RDPBCGR 2.2.1.3.2 (`serverSelectedProtocol`) | read 2026-12-02 | The field carries the `selectedProtocol` of the RDP Negotiation Response and MUST be present when a Negotiation Request was sent; `gcc::with_server_selected_protocol` rewrites it |
@@ -70,3 +70,33 @@ Sources: `D:\reference\itu\corpus\T.124-2007-01.pdf` (`pdftotext -raw`), `X.691-
 - **Change.** `ConferenceCreateRequest::decode` and `ConferenceCreateResponse::decode` now read PER (a `Per` bit reader in `src/gcc.rs`): any numeric conference name, optional text, passwords, privilege sets, descriptions and other `UserData` sets are accepted (the `Duca` or `McDn` set is used); PER extension additions and a `result` other than success stay `Unsupported`. Encoder bytes are unchanged, except that a `tag` of 128 or more is written as a two-octet INTEGER (`02 00 xx`, X.691 13.2.4; before, `01 80` was INTEGER -128). Tests: `request_wrapper_is_the_x691_encoding_of_the_t124_asn1` and `response_wrapper_is_the_x691_encoding_of_the_t124_asn1` (an independent bit writer written from the clauses reproduces both dumps), `request_decoder_reads_general_per_not_a_pattern`, `request_decoder_refuses_what_it_cannot_read`, `response_tag_at_or_above_128_is_a_two_octet_integer`. No existing assertion changed. Mutation: reading digits in 3 bits failed four tests (reverted). A mutation of the H.221 length width (252 to 256) is not caught: for a four-octet key both forms give the same octets, so that clause is derived but the dumps cannot distinguish it.
 - The 4.1.4 `connectPDU` length (`2a`) is confirmed wrong: the true length is 279 (two-octet form), as already tested.
 - Still open: the user-data size caps of 2.2.1.3. The `nodeID` bound is now T.124's `DynamicChannelID` (1001..65535).
+
+## Client cluster, monitor, monitor extended, message channel and unused1 blocks (2026-12-03)
+
+| Source | Status | Facts taken |
+| --- | --- | --- |
+| MS-RDPBCGR 2.2.1.3.5 | read | `TS_UD_CS_CLUSTER` (0xC004): `Flags` then `RedirectedSessionID`, both 32-bit. Flag bits `REDIRECTION_SUPPORTED` 0x1, `REDIRECTED_SESSIONID_FIELD_VALID` 0x2, version mask 0x3C (value shifted down two bits, 0 to 5 for versions 1 to 6), `REDIRECTED_SMARTCARD` 0x40 |
+| MS-RDPBCGR 2.2.1.3.6, 2.2.1.3.6.1 | read | `TS_UD_CS_MONITOR` (0xC005): reserved `flags` zero, `monitorCount` (at most 16), then `TS_MONITOR_DEF` of five 32-bit fields (left, top, right, bottom signed, inclusive; flags with `TS_MONITOR_PRIMARY` 0x1). Virtual desktop union at most 32,766 and at least 200 on each axis; the primary monitor's upper-left is (0, 0) |
+| MS-RDPBCGR 2.2.1.3.7 | read | `TS_UD_CS_MCS_MSGCHANNEL` (0xC006): one reserved `flags` word, zero |
+| MS-RDPBCGR 2.2.1.3.9 | read | `TS_UD_CS_UNUSED1` (0xC00C): `pad2Octets`, values ignored |
+| MS-RDPBCGR 2.2.1.3.10, 2.2.1.3.10.1 | read | `TS_UD_CS_MONITOR_EX` (0xC008): reserved `flags` zero, `monitorAttributeSize` 20, `monitorCount` equal to the monitor block's, then `TS_MONITOR_ATTRIBUTES` of five 32-bit fields (physical width and height in mm, orientation 0/90/180/270, desktop and device scale factor). Out-of-range values are to be ignored by the receiver |
+| MS-RDPBCGR 4.1.3 | read | The cluster block `04 c0 0c 00 0d 00 00 00 00 00 00 00` is the one printed octet example; it decodes to flags 0x0D (supported, version value 3) and now types as `ClientBlock::Cluster` |
+
+Decisions: all five are `ClientBlock` variants. Decode and encode share one validator, so what the encoder emits is what the
+decoder accepts. Strict: reserved `flags` words must be zero, counts 1 to 16, lengths exact, the monitor and extended counts
+equal (checked across the block list; an extended block without a monitor block is refused), undefined cluster flag bits and
+versions above 5 refused, primary monitor must sit at the origin, the virtual desktop is measured in `i64` so `i32::MIN` and
+`i32::MAX` coordinates cannot wrap. Attribute values outside their documented ranges are carried as read, with accessors that
+return `None`, because the specification tells a receiver to ignore them rather than fail.
+`gcc::requests_message_channel` accepts both the typed block and a hand-built `Unknown` 0xC006.
+
+Unverified: the 2.2.1.3.9 table says `pad2Octets` is two octets while its text calls it a 32-bit integer; the code takes two
+(header length 6) and refuses any other length. A peer that sends four would be refused. The spec does not say whether more
+than one primary monitor is allowed, so that is not checked. `EXTENDED_CLIENT_DATA_SUPPORTED` gating (the server must
+advertise it before a client sends these blocks) is a session concern and is not enforced in `gcc.rs`.
+
+Follow-ups for the session owner (`src/session.rs` was not touched): a `Config` field for the monitor list and its scale
+attributes, building `CS_MONITOR` and `CS_MONITOR_EX` only when the server's early capability flags allow extended client data,
+a cluster block with `REDIRECTED_SESSIONID_FIELD_VALID` for session-ID reconnect, and `DISP`/`Screen` use of the primary monitor
+size. Stub: `gcc_blocks::session_config_requests_multi_monitor_desktop` (ROADMAP row `[open]`).
+

@@ -5,12 +5,19 @@
 //! All multi-byte fields are little-endian (MS-RDPBCGR 2.2). The surrounding share control / share
 //! data headers, the security header and the fast-path PDU header (`fpInputHeader`, lengths, FIPS
 //! information, signature, `numEvents`) are not handled here: the caller passes the event list and,
-//! for fast-path, the event count it took from that header. Relative mouse, unused and `QoE`
-//! timestamp events are not decoded. See `docs/notes/input.md`.
+//! for fast-path, the event count it took from that header. The unused slow-path event is not
+//! decoded; the relative mouse event (both paths) and the fast-path `QoE` timestamp event are, and
+//! [`InputEvent::check_capabilities`] and [`FastPathEvent::check_capabilities`] apply the
+//! Input Capability Set gates. See `docs/notes/input.md`.
 
 use alloc::vec::Vec;
 
 use crate::Error;
+use crate::caps::{INPUT_FLAG_MOUSE_RELATIVE, INPUT_FLAG_QOE_TIMESTAMPS};
+
+/// First Client Core Data `version` at which `INPUT_FLAG_MOUSE_RELATIVE` is honoured
+/// (2.2.7.1.6); below it the server ignores the flag.
+pub const RELATIVE_MOUSE_MIN_VERSION: u32 = 0x0008_0011;
 
 /// `KBDFLAGS_EXTENDED` (2.2.8.1.1.3.1.1.1): extended scancode.
 pub const KBDFLAGS_EXTENDED: u16 = 0x0100;
@@ -128,6 +135,62 @@ pub struct PointerEvent {
     pub y: u16,
 }
 
+/// A relative mouse event (`TS_RELPOINTER_EVENT`, 2.2.8.1.1.3.1.1.7; fast-path
+/// `TS_FP_RELPOINTER_EVENT`, 2.2.8.1.2.2.7). Only the flags listed there are defined; `PTRFLAGS_DOWN`
+/// needs a button flag. [`SlowPathEvent`] and [`FastPathEvent`] reject other values on encode and
+/// decode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelativePointerEvent {
+    /// `pointerFlags`: `PTRFLAGS_MOVE`, `PTRFLAGS_DOWN`, `PTRFLAGS_BUTTON1` to `3`,
+    /// `PTRXFLAGS_BUTTON1`, `PTRXFLAGS_BUTTON2`.
+    pub flags: u16,
+    /// `xDelta`: movement since the previous update; negative is left.
+    pub x_delta: i16,
+    /// `yDelta`: movement since the previous update; negative is up.
+    pub y_delta: i16,
+}
+
+impl RelativePointerEvent {
+    fn validate(self) -> Result<(), Error> {
+        let buttons = PTRFLAGS_BUTTON1
+            | PTRFLAGS_BUTTON2
+            | PTRFLAGS_BUTTON3
+            | PTRXFLAGS_BUTTON1
+            | PTRXFLAGS_BUTTON2;
+        if self.flags & !(buttons | PTRFLAGS_MOVE | PTRFLAGS_DOWN) != 0 {
+            return Err(Error::Invalid("relative mouse flags"));
+        }
+        if self.flags & PTRFLAGS_DOWN != 0 && self.flags & buttons == 0 {
+            return Err(Error::Invalid("relative mouse press without a button"));
+        }
+        Ok(())
+    }
+
+    fn put(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.flags.to_le_bytes());
+        out.extend_from_slice(&self.x_delta.to_le_bytes());
+        out.extend_from_slice(&self.y_delta.to_le_bytes());
+    }
+
+    fn get(b: [u8; 6]) -> Result<Self, Error> {
+        let e = Self {
+            flags: u16::from_le_bytes([b[0], b[1]]),
+            x_delta: i16::from_le_bytes([b[2], b[3]]),
+            y_delta: i16::from_le_bytes([b[4], b[5]]),
+        };
+        e.validate()?;
+        Ok(e)
+    }
+}
+
+/// The relative mouse gate of 2.2.7.1.6: the Input Capability Set advertises
+/// `INPUT_FLAG_MOUSE_RELATIVE` and the Client Core Data `version` is at least
+/// [`RELATIVE_MOUSE_MIN_VERSION`].
+#[must_use]
+pub fn relative_mouse_allowed(input_flags: u16, client_version: u32) -> bool {
+    input_flags & INPUT_FLAG_MOUSE_RELATIVE != 0 && client_version >= RELATIVE_MOUSE_MIN_VERSION
+}
+
 /// The data of one slow-path input event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputEvent {
@@ -141,6 +204,24 @@ pub enum InputEvent {
     Mouse(PointerEvent),
     /// `INPUT_EVENT_MOUSEX`.
     MouseX(PointerEvent),
+    /// `INPUT_EVENT_MOUSEREL`.
+    MouseRelative(RelativePointerEvent),
+}
+
+impl InputEvent {
+    /// Whether the peer's Input Capability Set permits this event: relative mouse needs
+    /// [`relative_mouse_allowed`]; the other events are not gated here.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] for a relative mouse event the gate does not allow.
+    pub fn check_capabilities(&self, input_flags: u16, client_version: u32) -> Result<(), Error> {
+        match self {
+            Self::MouseRelative(_) if !relative_mouse_allowed(input_flags, client_version) => {
+                Err(Error::Invalid("relative mouse event not advertised"))
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 /// A slow-path input event with its time stamp (`TS_INPUT_EVENT`, 2.2.8.1.1.3.1.1).
@@ -153,7 +234,7 @@ pub struct SlowPathEvent {
 }
 
 impl SlowPathEvent {
-    fn encode_into(&self, out: &mut Vec<u8>) {
+    fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), Error> {
         out.extend_from_slice(&self.event_time.to_le_bytes());
         match self.event {
             InputEvent::Sync(toggle) => {
@@ -184,7 +265,13 @@ impl SlowPathEvent {
                 out.extend_from_slice(&p.x.to_le_bytes());
                 out.extend_from_slice(&p.y.to_le_bytes());
             }
+            InputEvent::MouseRelative(p) => {
+                p.validate()?;
+                out.extend_from_slice(&INPUT_EVENT_MOUSEREL.to_le_bytes());
+                p.put(out);
+            }
         }
+        Ok(())
     }
 
     fn decode(chunk: &[u8; SLOW_EVENT_LEN]) -> Result<Self, Error> {
@@ -215,7 +302,9 @@ impl SlowPathEvent {
                 }
             }
             INPUT_EVENT_UNUSED => return Err(Error::Unsupported("unused input event")),
-            INPUT_EVENT_MOUSEREL => return Err(Error::Unsupported("relative mouse event")),
+            INPUT_EVENT_MOUSEREL => InputEvent::MouseRelative(RelativePointerEvent::get([
+                chunk[6], chunk[7], chunk[8], chunk[9], chunk[10], chunk[11],
+            ])?),
             _ => return Err(Error::Invalid("input event type")),
         };
         Ok(Self { event_time, event })
@@ -234,14 +323,15 @@ impl InputPduData {
     /// Encode `numEvents`, the padding and the events.
     ///
     /// # Errors
-    /// [`Error::TooLong`] if there are more than 65535 events.
+    /// [`Error::TooLong`] if there are more than 65535 events; [`Error::Invalid`] for a relative
+    /// mouse event with undefined flags.
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
         let n = u16::try_from(self.events.len()).map_err(|_| Error::TooLong("input events"))?;
         let mut out = Vec::with_capacity(SLOW_LIST_HEADER_LEN + SLOW_EVENT_LEN * self.events.len());
         out.extend_from_slice(&n.to_le_bytes());
         out.extend_from_slice(&[0, 0]);
         for e in &self.events {
-            e.encode_into(&mut out);
+            e.encode_into(&mut out)?;
         }
         Ok(out)
     }
@@ -251,8 +341,9 @@ impl InputPduData {
     ///
     /// # Errors
     /// [`Error::Truncated`] if the buffer is shorter than the header and the events it announces;
-    /// [`Error::Invalid`] for trailing octets or an unknown event type; [`Error::Unsupported`]
-    /// for the unused and relative mouse event types, which are not decoded.
+    /// [`Error::Invalid`] for trailing octets, an unknown event type or relative mouse flags
+    /// outside the defined set; [`Error::Unsupported`]
+    /// for the unused event type, which is not decoded.
     pub fn decode(buf: &[u8]) -> Result<Self, Error> {
         let [n0, n1, _, _, body @ ..] = buf else {
             return Err(Error::Truncated);
@@ -303,9 +394,32 @@ pub enum FastPathEvent {
         /// The 5-bit event flags.
         toggle_flags: u8,
     },
+    /// `TS_FP_RELPOINTER_EVENT`; the header flags are zero.
+    MouseRelative(RelativePointerEvent),
+    /// `TS_FP_QOETIMESTAMP_EVENT`: a client timestamp in milliseconds; the header flags are zero.
+    /// Only sent when the server advertised `TS_INPUT_FLAG_QOE_TIMESTAMPS`; there is no slow-path
+    /// form.
+    QoeTimestamp(u32),
 }
 
 impl FastPathEvent {
+    /// Whether the peer's Input Capability Set permits this event: relative mouse needs
+    /// [`relative_mouse_allowed`], a `QoE` timestamp needs `TS_INPUT_FLAG_QOE_TIMESTAMPS`.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] when the gate does not allow the event.
+    pub fn check_capabilities(&self, input_flags: u16, client_version: u32) -> Result<(), Error> {
+        match self {
+            Self::MouseRelative(_) if !relative_mouse_allowed(input_flags, client_version) => {
+                Err(Error::Invalid("relative mouse event not advertised"))
+            }
+            Self::QoeTimestamp(_) if input_flags & INPUT_FLAG_QOE_TIMESTAMPS == 0 => {
+                Err(Error::Invalid("QoE timestamp event not advertised"))
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn header(code: u8, flags: u8) -> Result<u8, Error> {
         if flags > FP_FLAGS_MASK {
             return Err(Error::Invalid("fast-path event flags"));
@@ -316,7 +430,8 @@ impl FastPathEvent {
     /// Append the encoded event to `out`.
     ///
     /// # Errors
-    /// [`Error::Invalid`] if a flags value does not fit in five bits.
+    /// [`Error::Invalid`] if a flags value does not fit in five bits or a relative mouse event has
+    /// undefined flags.
     pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), Error> {
         match *self {
             Self::Scancode { flags, key_code } => {
@@ -342,6 +457,15 @@ impl FastPathEvent {
                 out.extend_from_slice(&p.y.to_le_bytes());
             }
             Self::Sync { toggle_flags } => out.push(Self::header(FP_SYNC, toggle_flags)?),
+            Self::MouseRelative(p) => {
+                p.validate()?;
+                out.push(Self::header(FP_MOUSEREL, 0)?);
+                p.put(out);
+            }
+            Self::QoeTimestamp(t) => {
+                out.push(Self::header(FP_QOE_TIMESTAMP, 0)?);
+                out.extend_from_slice(&t.to_le_bytes());
+            }
         }
         Ok(())
     }
@@ -350,8 +474,8 @@ impl FastPathEvent {
     ///
     /// # Errors
     /// [`Error::Truncated`] if the event is cut short; [`Error::Invalid`] for an unknown event
-    /// code or nonzero header flags on a mouse event; [`Error::Unsupported`] for the relative
-    /// mouse and `QoE` timestamp codes, which are not decoded.
+    /// code, nonzero header flags on a mouse, relative mouse or `QoE` event, or relative mouse
+    /// flags outside the defined set.
     pub fn decode(buf: &[u8]) -> Result<(Self, usize), Error> {
         let (&header, rest) = buf.split_first().ok_or(Error::Truncated)?;
         let flags = header & FP_FLAGS_MASK;
@@ -394,8 +518,27 @@ impl FastPathEvent {
                 },
                 1,
             )),
-            FP_MOUSEREL => Err(Error::Unsupported("fast-path relative mouse event")),
-            FP_QOE_TIMESTAMP => Err(Error::Unsupported("fast-path QoE timestamp event")),
+            FP_MOUSEREL => {
+                let [f0, f1, x0, x1, y0, y1, ..] = *rest else {
+                    return Err(Error::Truncated);
+                };
+                if flags != 0 {
+                    return Err(Error::Invalid("fast-path relative mouse event flags"));
+                }
+                Ok((
+                    Self::MouseRelative(RelativePointerEvent::get([f0, f1, x0, x1, y0, y1])?),
+                    7,
+                ))
+            }
+            FP_QOE_TIMESTAMP => {
+                let [t0, t1, t2, t3, ..] = *rest else {
+                    return Err(Error::Truncated);
+                };
+                if flags != 0 {
+                    return Err(Error::Invalid("fast-path QoE timestamp event flags"));
+                }
+                Ok((Self::QoeTimestamp(u32::from_le_bytes([t0, t1, t2, t3])), 5))
+            }
             _ => Err(Error::Invalid("fast-path event code")),
         }
     }

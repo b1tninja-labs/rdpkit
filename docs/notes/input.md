@@ -13,12 +13,13 @@ Sections of MS-RDPBCGR read through `openspecs_read`, and what was taken from ea
 | 2.2.8.1.1.3.1.1.4 | read | Extended pointer: same layout, own flag values. |
 | 2.2.8.1.1.3.1.1.5 | read | Sync: pad (2), toggleFlags (4); flag values. |
 | 2.2.8.1.1.3.1.1.6 | read | Unused event is 6 octets of padding; only its type code and size are used. Not decoded. |
-| 2.2.8.1.1.3.1.1.7 | not read | Relative mouse (type code known only from 2.2.8.1.1.3.1.1). Not decoded. |
+| 2.2.8.1.1.3.1.1.7 | read 2026-12-03 | `TS_RELPOINTER_EVENT`: `pointerFlags` (2), `xDelta` (signed 16), `yDelta` (signed 16); `INPUT_EVENT_MOUSEREL` 0x8004. Flags listed: MOVE, DOWN, BUTTON1 to 3, extended BUTTON1 and BUTTON2; a press has at least one button flag |
 | 2.2.8.1.2 | read | Header byte layout (action low 2 bits, numEvents, flags), length forms, FIPS info, signature, optional numEvents. Only the meaning of `numEvents` is used. |
 | 2.2.8.1.2.2 | read | Event header: eventFlags in the low 5 bits, eventCode in the high 3; code values. |
 | 2.2.8.1.2.2.1 to .5 | read | Keyboard (header + 1 octet), unicode (header + 2), mouse and mouse-x (header + 6, header flags zero), sync (header only, toggles in the 5 flag bits); flag values. |
-| 2.2.8.1.2.2.6 | read | QoE timestamp: header + 4 octets. Not decoded (needs the Input Capability Set flag). |
-| 2.2.8.1.2.2.7 | not read | Relative mouse. Not decoded. |
+| 2.2.8.1.2.2.6 | read | QoE timestamp: header (code 6, flags zero) + 32-bit millisecond timestamp. Sent only when `TS_INPUT_FLAG_QOE_TIMESTAMPS` was received; no slow-path form (2.2.7.1.6) |
+| 2.2.8.1.2.2.7 | read 2026-12-03 | `TS_FP_RELPOINTER_EVENT`: header (code 5, flags zero), then the same three fields as the slow-path form |
+| 2.2.7.1.6 (`inputFlags`) | read 2026-12-03 | `INPUT_FLAG_MOUSE_RELATIVE` 0x0080 is ignored by the server when the Client Core Data version is below 0x00080011; `TS_INPUT_FLAG_QOE_TIMESTAMPS` 0x0200 |
 | 2.2.8.1.2.1 | not read | FIPS information. |
 | 2.2.8.1.1.1, 2.2.8.1.1.2, 2.2.8.1.1.3 | not read | Share headers, security headers, the PDU wrapper. |
 | 4.7 | read | The only annotated input dump in section 4: a fast-path mouse move, header byte 0xc4 (secure-checksum + encrypted, 1 event), decrypted event bytes `20 00 08 ab 02 6f 01`. The decrypted event is the test vector. |
@@ -35,5 +36,18 @@ Slow-path vectors: section 4 has no annotated slow-path input PDU (checked the o
 
 - Share control / share data headers, security headers (basic, non-FIPS, FIPS), TPKT/X.224/MCS wrapping.
 - The fast-path PDU header: `fpInputHeader`, `length1`/`length2`, FIPS info, `dataSignature`, optional `numEvents`, and encryption. The event-array functions take and return already-decrypted event bytes and the count.
-- Relative mouse event (slow and fast path), the unused event, and the fast-path QoE timestamp event; decode returns `Error::Unsupported`.
-- Semantic rules (wheel events ignoring x/y, the PAUSE key sequence, capability gating).
+- The unused slow-path event; decode returns `Error::Unsupported`.
+- Semantic rules (wheel events ignoring x/y, the PAUSE key sequence). Capability gating exists only for the two new events.
+
+## Relative mouse and QoE timestamp (2026-12-03)
+
+`InputEvent::MouseRelative` and `FastPathEvent::MouseRelative` carry a `RelativePointerEvent`; `FastPathEvent::QoeTimestamp(u32)`
+is the fast-path-only timestamp. Vectors are derived from the field tables (section 4 prints none) and live in
+`tests/input_extra.rs`. Decisions and strictness:
+
+- Pointer flags are limited to the set listed in 2.2.8.1.1.3.1.1.7; wheel flags and undefined bits are `Invalid` on encode and decode, and `PTRFLAGS_DOWN` without a button flag is `Invalid` (the text says at least one button flag MUST be set).
+- Fast-path header flags of both new events must be zero (the specification says they MUST be zeroed), as for the other mouse events.
+- Gating is a method, `check_capabilities(input_flags, client_version)`, not part of decode, because decode has no session state. Relative mouse needs `INPUT_FLAG_MOUSE_RELATIVE` and a Core Data version of at least `RELATIVE_MOUSE_MIN_VERSION` (0x00080011); the QoE timestamp needs `TS_INPUT_FLAG_QOE_TIMESTAMPS`. The session layer is not wired to call it (`src/session.rs` belongs to another change).
+
+Unverified: the relative-mouse delta sign convention is taken from the field text only; whether a server accepts a relative event with `PTRFLAGS_MOVE` and zero deltas was not looked up (it is accepted here). `eventTime` of the slow-path relative event is carried like the others.
+

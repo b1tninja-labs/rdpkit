@@ -156,11 +156,8 @@ fn slow_path_unknown_and_unsupported_types() {
         Err(Error::Unsupported(_))
     ));
     bytes[8] = 0x04;
-    bytes[9] = 0x80; // INPUT_EVENT_MOUSEREL 0x8004, not decoded
-    assert!(matches!(
-        InputPduData::decode(&bytes),
-        Err(Error::Unsupported(_))
-    ));
+    bytes[9] = 0x80; // INPUT_EVENT_MOUSEREL 0x8004 is decoded since 2026-12-03
+    assert!(InputPduData::decode(&bytes).is_ok());
 }
 
 #[test]
@@ -236,15 +233,9 @@ fn fast_path_negative_cases() {
         decode_fast_path_events(&[0xE0], 1),
         Err(Error::Invalid(_))
     ));
-    // Not decoded: relative mouse (5) and QoE timestamp (6).
-    assert!(matches!(
-        decode_fast_path_events(&[0xA0], 1),
-        Err(Error::Unsupported(_))
-    ));
-    assert!(matches!(
-        decode_fast_path_events(&[0xC0], 1),
-        Err(Error::Unsupported(_))
-    ));
+    // Relative mouse (5) and QoE timestamp (6) are decoded; a header alone is truncated.
+    assert_eq!(decode_fast_path_events(&[0xA0], 1), Err(Error::Truncated));
+    assert_eq!(decode_fast_path_events(&[0xC0], 1), Err(Error::Truncated));
     // Length mismatch: trailing octets.
     assert!(matches!(
         decode_fast_path_events(&[0x66, 0x00], 1),

@@ -29,6 +29,14 @@ pub const CS_CORE: u16 = 0xC001;
 pub const CS_SECURITY: u16 = 0xC002;
 /// `CS_NET` block type.
 pub const CS_NET: u16 = 0xC003;
+/// `CS_CLUSTER`, the client cluster data block (2.2.1.3.5).
+pub const CS_CLUSTER: u16 = 0xC004;
+/// `CS_MONITOR`, the client monitor data block (2.2.1.3.6).
+pub const CS_MONITOR: u16 = 0xC005;
+/// `CS_MONITOR_EX`, the client monitor extended data block (2.2.1.3.10).
+pub const CS_MONITOR_EX: u16 = 0xC008;
+/// `CS_UNUSED1`, the unused data block (2.2.1.3.9).
+pub const CS_UNUSED1: u16 = 0xC00C;
 /// `SC_CORE` block type.
 pub const SC_CORE: u16 = 0x0C01;
 /// `SC_SECURITY` block type.
@@ -311,8 +319,217 @@ pub enum ClientBlock {
     Security(ClientSecurityData),
     /// `CS_NET`.
     Network(ClientNetworkData),
+    /// `CS_CLUSTER` (2.2.1.3.5).
+    Cluster(ClientClusterData),
+    /// `CS_MONITOR` (2.2.1.3.6).
+    Monitor(ClientMonitorData),
+    /// `CS_MONITOR_EX` (2.2.1.3.10).
+    MonitorEx(ClientMonitorExData),
+    /// `CS_MCS_MSGCHANNEL` (2.2.1.3.7); the reserved `flags` word is zero.
+    MessageChannel,
+    /// `CS_UNUSED1` (2.2.1.3.9); the two pad octets are ignored by a receiver and kept here.
+    Unused1(u16),
     /// Any other type, kept opaque.
     Unknown(UnknownBlock),
+}
+
+/// `TS_UD_CS_CLUSTER` (2.2.1.3.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientClusterData {
+    /// Cluster information flags; see the `CLUSTER_*` constants.
+    pub flags: u32,
+    /// Session to associate with the connection; meaningful when
+    /// [`CLUSTER_REDIRECTED_SESSIONID_FIELD_VALID`] is set.
+    pub redirected_session_id: u32,
+}
+
+/// `REDIRECTION_SUPPORTED`.
+pub const CLUSTER_REDIRECTION_SUPPORTED: u32 = 0x0000_0001;
+/// `REDIRECTED_SESSIONID_FIELD_VALID`.
+pub const CLUSTER_REDIRECTED_SESSIONID_FIELD_VALID: u32 = 0x0000_0002;
+/// `ServerSessionRedirectionVersionMask`, a 4-bit value starting at bit 2.
+pub const CLUSTER_VERSION_MASK: u32 = 0x0000_003C;
+/// `REDIRECTED_SMARTCARD`.
+pub const CLUSTER_REDIRECTED_SMARTCARD: u32 = 0x0000_0040;
+/// Highest defined redirection version value (`REDIRECTION_VERSION6` is 5).
+const CLUSTER_MAX_VERSION: u32 = 5;
+
+impl ClientClusterData {
+    /// The redirection version value (0 for `REDIRECTION_VERSION1` through 5 for version 6), when
+    /// [`CLUSTER_REDIRECTION_SUPPORTED`] is set.
+    #[must_use]
+    pub fn redirection_version(&self) -> Option<u8> {
+        if self.flags & CLUSTER_REDIRECTION_SUPPORTED == 0 {
+            return None;
+        }
+        u8::try_from((self.flags & CLUSTER_VERSION_MASK) >> 2).ok()
+    }
+
+    /// The requested session identifier, when the flag marks the field valid.
+    #[must_use]
+    pub fn requested_session_id(&self) -> Option<u32> {
+        (self.flags & CLUSTER_REDIRECTED_SESSIONID_FIELD_VALID != 0)
+            .then_some(self.redirected_session_id)
+    }
+
+    fn validate(self) -> Result<(), Error> {
+        let defined = CLUSTER_REDIRECTION_SUPPORTED
+            | CLUSTER_REDIRECTED_SESSIONID_FIELD_VALID
+            | CLUSTER_VERSION_MASK
+            | CLUSTER_REDIRECTED_SMARTCARD;
+        if self.flags & !defined != 0 {
+            return Err(Error::Invalid("cluster flags"));
+        }
+        if self.flags & CLUSTER_REDIRECTION_SUPPORTED != 0
+            && (self.flags & CLUSTER_VERSION_MASK) >> 2 > CLUSTER_MAX_VERSION
+        {
+            return Err(Error::Invalid("cluster redirection version"));
+        }
+        Ok(())
+    }
+}
+
+/// Most monitors a `TS_UD_CS_MONITOR` block may describe (2.2.1.3.6).
+pub const MAX_MONITORS: usize = 16;
+/// Largest virtual desktop extent, in pixels, on either axis (2.2.1.3.6).
+pub const MAX_VIRTUAL_DESKTOP: i64 = 32_766;
+/// Smallest virtual desktop extent, in pixels, on either axis (2.2.1.3.6).
+pub const MIN_VIRTUAL_DESKTOP: i64 = 200;
+/// `TS_MONITOR_PRIMARY`.
+pub const MONITOR_PRIMARY: u32 = 0x0000_0001;
+/// Octets of one `TS_MONITOR_DEF`.
+const MONITOR_DEF_LEN: usize = 20;
+/// Octets of one `TS_MONITOR_ATTRIBUTES`, the value `monitorAttributeSize` must carry.
+pub const MONITOR_ATTRIBUTES_LEN: usize = 20;
+
+/// `TS_MONITOR_DEF` (2.2.1.3.6.1). Coordinates are relative to the primary monitor's upper-left
+/// corner; `right` and `bottom` are inclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorDef {
+    /// Upper-left x.
+    pub left: i32,
+    /// Upper-left y.
+    pub top: i32,
+    /// Lower-right x, inclusive.
+    pub right: i32,
+    /// Lower-right y, inclusive.
+    pub bottom: i32,
+    /// [`MONITOR_PRIMARY`] or zero.
+    pub flags: u32,
+}
+
+/// `TS_UD_CS_MONITOR` (2.2.1.3.6). The reserved `flags` word is always zero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientMonitorData {
+    /// One to [`MAX_MONITORS`] monitors.
+    pub monitors: Vec<MonitorDef>,
+}
+
+impl ClientMonitorData {
+    fn validate(&self) -> Result<(), Error> {
+        let n = self.monitors.len();
+        if n == 0 || n > MAX_MONITORS {
+            return Err(Error::Invalid("monitorCount"));
+        }
+        for m in &self.monitors {
+            if m.flags & !MONITOR_PRIMARY != 0 {
+                return Err(Error::Invalid("monitor flags"));
+            }
+            if m.right < m.left || m.bottom < m.top {
+                return Err(Error::Invalid("monitor rectangle"));
+            }
+            if m.flags & MONITOR_PRIMARY != 0 && (m.left != 0 || m.top != 0) {
+                return Err(Error::Invalid("primary monitor not at origin"));
+            }
+        }
+        let (w, h) = self.virtual_desktop_size();
+        if !(MIN_VIRTUAL_DESKTOP..=MAX_VIRTUAL_DESKTOP).contains(&w)
+            || !(MIN_VIRTUAL_DESKTOP..=MAX_VIRTUAL_DESKTOP).contains(&h)
+        {
+            return Err(Error::Invalid("virtual desktop size"));
+        }
+        Ok(())
+    }
+
+    /// Width and height of the union of the monitors, in pixels.
+    #[must_use]
+    pub fn virtual_desktop_size(&self) -> (i64, i64) {
+        let l = self.monitors.iter().map(|m| i64::from(m.left)).min();
+        let t = self.monitors.iter().map(|m| i64::from(m.top)).min();
+        let r = self.monitors.iter().map(|m| i64::from(m.right)).max();
+        let b = self.monitors.iter().map(|m| i64::from(m.bottom)).max();
+        match (l, t, r, b) {
+            (Some(l), Some(t), Some(r), Some(b)) => (r - l + 1, b - t + 1),
+            _ => (0, 0),
+        }
+    }
+}
+
+/// `TS_MONITOR_ATTRIBUTES` (2.2.1.3.10.1). Out-of-range values are carried as read: the
+/// specification says a receiver ignores them, so the accessors report them as `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorAttributes {
+    /// Physical width in millimetres.
+    pub physical_width: u32,
+    /// Physical height in millimetres.
+    pub physical_height: u32,
+    /// Orientation in degrees: 0, 90, 180 or 270.
+    pub orientation: u32,
+    /// Desktop scale factor, percent.
+    pub desktop_scale_factor: u32,
+    /// Device scale factor, percent.
+    pub device_scale_factor: u32,
+}
+
+impl MonitorAttributes {
+    /// The physical size in millimetres, unless either dimension is outside 10 to 10,000.
+    #[must_use]
+    pub fn physical_size_mm(&self) -> Option<(u32, u32)> {
+        let ok = |v: u32| (10..=10_000).contains(&v);
+        (ok(self.physical_width) && ok(self.physical_height))
+            .then_some((self.physical_width, self.physical_height))
+    }
+
+    /// The orientation, unless it is not one of the four defined values.
+    #[must_use]
+    pub fn valid_orientation(&self) -> Option<u32> {
+        matches!(self.orientation, 0 | 90 | 180 | 270).then_some(self.orientation)
+    }
+
+    /// The (desktop, device) scale factors, unless desktop is outside 100 to 500 or device is not
+    /// 100, 140 or 180.
+    #[must_use]
+    pub fn valid_scale_factors(&self) -> Option<(u32, u32)> {
+        ((100..=500).contains(&self.desktop_scale_factor)
+            && matches!(self.device_scale_factor, 100 | 140 | 180))
+        .then_some((self.desktop_scale_factor, self.device_scale_factor))
+    }
+}
+
+/// `TS_UD_CS_MONITOR_EX` (2.2.1.3.10). The reserved `flags` word is zero and
+/// `monitorAttributeSize` is 20.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientMonitorExData {
+    /// One entry per monitor of the `CS_MONITOR` block, in the same order.
+    pub attributes: Vec<MonitorAttributes>,
+}
+
+/// Checks that a `CS_MONITOR_EX` block, when present, has as many entries as the `CS_MONITOR`
+/// block (2.2.1.3.10: "MUST be the same").
+fn check_monitor_pair(blocks: &[ClientBlock]) -> Result<(), Error> {
+    let mon = blocks.iter().find_map(|b| match b {
+        ClientBlock::Monitor(m) => Some(m.monitors.len()),
+        _ => None,
+    });
+    let ex = blocks.iter().find_map(|b| match b {
+        ClientBlock::MonitorEx(m) => Some(m.attributes.len()),
+        _ => None,
+    });
+    match (mon, ex) {
+        (Some(a), Some(b)) if a != b => Err(Error::Invalid("monitor extended count")),
+        (None, Some(_)) => Err(Error::Invalid("monitor extended without monitor")),
+        _ => Ok(()),
+    }
 }
 
 /// One server data block.
@@ -469,6 +686,52 @@ impl ClientBlock {
                 }
                 put_block(out, CS_NET, &b)
             }
+            Self::Cluster(c) => {
+                c.validate()?;
+                let mut b = Vec::new();
+                b.extend_from_slice(&c.flags.to_le_bytes());
+                b.extend_from_slice(&c.redirected_session_id.to_le_bytes());
+                put_block(out, CS_CLUSTER, &b)
+            }
+            Self::Monitor(m) => {
+                m.validate()?;
+                let count =
+                    u32::try_from(m.monitors.len()).map_err(|_| Error::TooLong("monitor list"))?;
+                let mut b = Vec::new();
+                b.extend_from_slice(&0u32.to_le_bytes());
+                b.extend_from_slice(&count.to_le_bytes());
+                for d in &m.monitors {
+                    b.extend_from_slice(&d.left.to_le_bytes());
+                    b.extend_from_slice(&d.top.to_le_bytes());
+                    b.extend_from_slice(&d.right.to_le_bytes());
+                    b.extend_from_slice(&d.bottom.to_le_bytes());
+                    b.extend_from_slice(&d.flags.to_le_bytes());
+                }
+                put_block(out, CS_MONITOR, &b)
+            }
+            Self::MonitorEx(m) => {
+                if m.attributes.is_empty() || m.attributes.len() > MAX_MONITORS {
+                    return Err(Error::Invalid("monitorCount"));
+                }
+                let count = u32::try_from(m.attributes.len())
+                    .map_err(|_| Error::TooLong("monitor list"))?;
+                let size = u32::try_from(MONITOR_ATTRIBUTES_LEN)
+                    .map_err(|_| Error::TooLong("monitorAttributeSize"))?;
+                let mut b = Vec::new();
+                b.extend_from_slice(&0u32.to_le_bytes());
+                b.extend_from_slice(&size.to_le_bytes());
+                b.extend_from_slice(&count.to_le_bytes());
+                for a in &m.attributes {
+                    b.extend_from_slice(&a.physical_width.to_le_bytes());
+                    b.extend_from_slice(&a.physical_height.to_le_bytes());
+                    b.extend_from_slice(&a.orientation.to_le_bytes());
+                    b.extend_from_slice(&a.desktop_scale_factor.to_le_bytes());
+                    b.extend_from_slice(&a.device_scale_factor.to_le_bytes());
+                }
+                put_block(out, CS_MONITOR_EX, &b)
+            }
+            Self::MessageChannel => put_block(out, CS_MCS_MSGCHANNEL, &0u32.to_le_bytes()),
+            Self::Unused1(pad) => put_block(out, CS_UNUSED1, &pad.to_le_bytes()),
             Self::Unknown(u) => put_block(out, u.block_type, &u.data),
         }
     }
@@ -476,6 +739,29 @@ impl ClientBlock {
     fn decode(block_type: u16, body: &[u8]) -> Result<Self, Error> {
         let mut r = Reader::new(body);
         match block_type {
+            CS_CLUSTER => {
+                let c = ClientClusterData {
+                    flags: r.u32()?,
+                    redirected_session_id: r.u32()?,
+                };
+                finish(&r, "client cluster data")?;
+                c.validate()?;
+                Ok(Self::Cluster(c))
+            }
+            CS_MONITOR => decode_monitor(&mut r),
+            CS_MONITOR_EX => decode_monitor_ex(&mut r),
+            CS_MCS_MSGCHANNEL => {
+                if r.u32()? != 0 {
+                    return Err(Error::Invalid("message channel flags"));
+                }
+                finish(&r, "client message channel data")?;
+                Ok(Self::MessageChannel)
+            }
+            CS_UNUSED1 => {
+                let pad = r.u16()?;
+                finish(&r, "client unused1 data")?;
+                Ok(Self::Unused1(pad))
+            }
             CS_CORE => {
                 let version = r.u32()?;
                 let desktop_width = r.u16()?;
@@ -542,6 +828,67 @@ impl ClientBlock {
             })),
         }
     }
+}
+
+fn decode_monitor(r: &mut Reader<'_>) -> Result<ClientBlock, Error> {
+    if r.u32()? != 0 {
+        return Err(Error::Invalid("monitor block flags"));
+    }
+    let count = usize::try_from(r.u32()?).map_err(|_| Error::Invalid("monitorCount"))?;
+    if count == 0 || count > MAX_MONITORS {
+        return Err(Error::Invalid("monitorCount"));
+    }
+    if r.len() != count * MONITOR_DEF_LEN {
+        return Err(if r.len() < count * MONITOR_DEF_LEN {
+            Error::Truncated
+        } else {
+            Error::Invalid("client monitor data length")
+        });
+    }
+    let mut monitors = Vec::with_capacity(count);
+    for _ in 0..count {
+        monitors.push(MonitorDef {
+            left: i32::from_le_bytes(r.array()?),
+            top: i32::from_le_bytes(r.array()?),
+            right: i32::from_le_bytes(r.array()?),
+            bottom: i32::from_le_bytes(r.array()?),
+            flags: r.u32()?,
+        });
+    }
+    let m = ClientMonitorData { monitors };
+    m.validate()?;
+    Ok(ClientBlock::Monitor(m))
+}
+
+fn decode_monitor_ex(r: &mut Reader<'_>) -> Result<ClientBlock, Error> {
+    if r.u32()? != 0 {
+        return Err(Error::Invalid("monitor extended flags"));
+    }
+    if usize::try_from(r.u32()?) != Ok(MONITOR_ATTRIBUTES_LEN) {
+        return Err(Error::Invalid("monitorAttributeSize"));
+    }
+    let count = usize::try_from(r.u32()?).map_err(|_| Error::Invalid("monitorCount"))?;
+    if count == 0 || count > MAX_MONITORS {
+        return Err(Error::Invalid("monitorCount"));
+    }
+    if r.len() != count * MONITOR_ATTRIBUTES_LEN {
+        return Err(if r.len() < count * MONITOR_ATTRIBUTES_LEN {
+            Error::Truncated
+        } else {
+            Error::Invalid("client monitor extended data length")
+        });
+    }
+    let mut attributes = Vec::with_capacity(count);
+    for _ in 0..count {
+        attributes.push(MonitorAttributes {
+            physical_width: r.u32()?,
+            physical_height: r.u32()?,
+            orientation: r.u32()?,
+            desktop_scale_factor: r.u32()?,
+            device_scale_factor: r.u32()?,
+        });
+    }
+    Ok(ClientBlock::MonitorEx(ClientMonitorExData { attributes }))
 }
 
 fn finish(r: &Reader<'_>, what: &'static str) -> Result<(), Error> {
@@ -703,6 +1050,7 @@ fn split_blocks(data: &[u8]) -> Result<Vec<(u16, &[u8])>, Error> {
 /// Any block that cannot be encoded; see [`ClientBlock`].
 pub fn encode_client_blocks(blocks: &[ClientBlock]) -> Result<Vec<u8>, Error> {
     let mut out = Vec::new();
+    check_monitor_pair(blocks)?;
     for b in blocks {
         b.encode_into(&mut out)?;
     }
@@ -714,10 +1062,12 @@ pub fn encode_client_blocks(blocks: &[ClientBlock]) -> Result<Vec<u8>, Error> {
 /// # Errors
 /// [`Error::Truncated`] or [`Error::Invalid`] on a malformed block.
 pub fn decode_client_blocks(data: &[u8]) -> Result<Vec<ClientBlock>, Error> {
-    split_blocks(data)?
+    let blocks: Vec<ClientBlock> = split_blocks(data)?
         .into_iter()
         .map(|(t, body)| ClientBlock::decode(t, body))
-        .collect()
+        .collect::<Result<_, _>>()?;
+    check_monitor_pair(&blocks)?;
+    Ok(blocks)
 }
 
 /// Encodes server blocks as concatenated `TS_UD_HEADER`-prefixed blocks (no GCC wrapper).
@@ -1196,7 +1546,9 @@ pub fn server_message_channel_id(blocks: &[ServerBlock]) -> Result<Option<u16>, 
 /// Whether `blocks` carry a `CS_MCS_MSGCHANNEL` block (2.2.1.3.7).
 #[must_use]
 pub fn requests_message_channel(blocks: &[ClientBlock]) -> bool {
-    blocks
-        .iter()
-        .any(|b| matches!(b, ClientBlock::Unknown(u) if u.block_type == CS_MCS_MSGCHANNEL))
+    blocks.iter().any(|b| match b {
+        ClientBlock::MessageChannel => true,
+        ClientBlock::Unknown(u) => u.block_type == CS_MCS_MSGCHANNEL,
+        _ => false,
+    })
 }

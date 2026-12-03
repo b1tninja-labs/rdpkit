@@ -3,12 +3,12 @@
 
 use rdpkit::Error;
 use rdpkit::gcc::{
-    CS_MCS_MSGCHANNEL, ChannelDef, ClientBlock, ClientCoreData, ClientCoreOptional,
-    ClientNetworkData, ClientSecurityData, ConferenceCreateRequest, ConferenceCreateResponse,
-    SC_MCS_MSGCHANNEL, ServerBlock, ServerCoreData, ServerNetworkData, ServerSecurityData,
-    UnknownBlock, decode_client_blocks, decode_server_blocks, encode_client_blocks,
-    encode_server_blocks, pack_utf16, requests_message_channel, server_message_channel_id,
-    with_server_selected_protocol,
+    CS_MCS_MSGCHANNEL, ChannelDef, ClientBlock, ClientClusterData, ClientCoreData,
+    ClientCoreOptional, ClientNetworkData, ClientSecurityData, ConferenceCreateRequest,
+    ConferenceCreateResponse, SC_MCS_MSGCHANNEL, ServerBlock, ServerCoreData, ServerNetworkData,
+    ServerSecurityData, UnknownBlock, decode_client_blocks, decode_server_blocks,
+    encode_client_blocks, encode_server_blocks, pack_utf16, requests_message_channel,
+    server_message_channel_id, with_server_selected_protocol,
 };
 
 fn hex(s: &str) -> Vec<u8> {
@@ -110,12 +110,12 @@ fn request_dump_decodes() {
     assert_eq!(o.server_selected_protocol, Some(0));
     assert_eq!(o.desktop_physical_width, None);
 
-    // CS_CLUSTER (0xC004) is not typed here and stays opaque.
+    // CS_CLUSTER (0xC004): flags 0x0D is REDIRECTION_SUPPORTED with version value 3.
     assert_eq!(
         req.blocks[1],
-        ClientBlock::Unknown(UnknownBlock {
-            block_type: 0xC004,
-            data: vec![0x0D, 0, 0, 0, 0, 0, 0, 0]
+        ClientBlock::Cluster(ClientClusterData {
+            flags: 0x0D,
+            redirected_session_id: 0
         })
     );
     assert_eq!(
@@ -422,7 +422,7 @@ fn per_length_limits() {
     // The two-octet PER determinant stops at 16383; the outer length here would exceed it.
     let big = ConferenceCreateRequest {
         blocks: vec![ClientBlock::Unknown(UnknownBlock {
-            block_type: 0xC00C,
+            block_type: 0xC0F0,
             data: vec![0; 16379],
         })],
     };
@@ -430,7 +430,7 @@ fn per_length_limits() {
     // 124 octets of body: blocks length 128 needs the two-octet form.
     let small = ConferenceCreateRequest {
         blocks: vec![ClientBlock::Unknown(UnknownBlock {
-            block_type: 0xC00C,
+            block_type: 0xC0F0,
             data: vec![0; 124],
         })],
     };
