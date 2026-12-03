@@ -1,0 +1,24 @@
+[package]
+name = "labrun"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Lab runner for rdpkit: plain TCP, Standard RDP Security, redacted trace and a rendered screen. Not part of the library."
+license = "Apache-2.0"
+publish = false
+
+# Standalone: not a member of any workspace, so `cargo test` in the repository root never builds it and the
+# library's dependency graph (none) is unchanged.
+[workspace]
+
+[dependencies]
+# The library under test, by path. No third-party crate: OS randomness, the clock, the socket and the files are std.
+rdpkit = { path = "../.." }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }

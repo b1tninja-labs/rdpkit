@@ -76,3 +76,8 @@ Independent re-read, tests in `tests/second_reader.rs`: MS-RDPEGFX 2.2.1.1 to 2.
 ## Kerberos GSS Wrap rotation default (2026-12-03)
 
 Read: MS-KILE 3.4.5.4.1 (RRC field 12 or 28; "The trailing meta-data H1 is rotated by RRC+EC bytes, which is different from RRC alone"), MS-KILE 4.3 (order of operations "right rotation by (EC+RRC) count"; the signature is `clearhdr + padding + enchdr + checksum + confounder`; a figure, no octets), through `openspecs_read`. RFC 4121 4.2.4 (header copy with RRC 00 00 inside the encrypted part) and 4.2.5 (RRC is the right rotation count; "the receiver MUST be able to interpret all possible rotation count values") through `rfc_grep`, because `rfc_read` of those sections returned an error on 2026-12-03 while the corpus was present. No published AES Wrap token with octets was found in MS-KILE 4.x; the default `WrapStyle::MsKileLiteral` (rotation RRC+EC) rests on prose and is unverified against a live Windows peer. See `docs/notes/kerberos-interop.md` 2.2.
+
+Lab runner, 2026-12-03 (`tools/labrun`, `docs/notes/lab-runner.md`): no new specification was read. The Connect Initial
+values of `labrun::connect_initial` (domain parameters, selectors, core and security block fields) are those of the
+MS-RDPBCGR 4.1.3 dump as it is carried in `tests/session_flow.rs`; the Windows policy names in the notes are
+administration settings, marked there as not checked against a specification.
