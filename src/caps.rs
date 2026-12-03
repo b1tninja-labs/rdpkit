@@ -1,11 +1,18 @@
-//! Capability sets: the generic `TS_CAPS_SET` framing and five typed sets.
+//! Capability sets: the generic `TS_CAPS_SET` framing and the typed sets.
 //!
 //! Layouts: MS-RDPBCGR 2.2.1.13.1.1.1 (`TS_CAPS_SET`: type, length, data), 2.2.1.13.1.1 (the
 //! `numberCapabilities` / `pad2Octets` prefix of the list), 2.2.7.1.1 (General), 2.2.7.1.2
-//! (Bitmap), 2.2.7.1.3 (Order), 2.2.7.1.6 (Input), 2.2.7.1.10 (Virtual Channel). Every other
-//! type is carried as [`CapabilitySet::Unknown`] and round-trips byte for byte. All multi-octet
-//! fields are little-endian, as the 4.1.12 dump shows. Padding and fields the specification says
-//! to ignore are written as zero and are not kept on decode. The Share Control Header and the
+//! (Bitmap), 2.2.7.1.3 (Order), 2.2.7.1.4.1 and 2.2.7.1.4.2 (Bitmap Cache revisions 1 and 2),
+//! 2.2.7.1.5 (Pointer), 2.2.7.1.6 (Input), 2.2.7.1.7 (Brush), 2.2.7.1.8 (Glyph Cache), 2.2.7.1.9
+//! (Offscreen Cache), 2.2.7.1.10 (Virtual Channel), 2.2.7.1.11 (Sound), 2.2.7.2.1 to 2.2.7.2.10
+//! (Bitmap Cache Host Support, Control, Window Activation, Share, Font, Multifragment Update,
+//! Large Pointer, Desktop Composition, Surface Commands, Bitmap Codecs), MS-RDPEGDI 2.2.1.1 to
+//! 2.2.1.3 (Color Table Cache, `DrawNineGrid`, Draw GDI+) and MS-RDPRFX 2.2.1.3 (Frame
+//! Acknowledge). Every other type, among them Remote Programs and Window List (MS-RDPERP, not
+//! readable here), is carried as [`CapabilitySet::Unknown`] and round-trips byte for byte. All
+//! multi-octet fields are little-endian, as the 4.1.12 dump shows. Padding and fields the
+//! specification says to ignore are written as zero and are not kept on decode, so a typed set
+//! re-encodes to the same octets only when those were zero. The Share Control Header and the
 //! rest of the Demand/Confirm Active PDUs are not handled here. See `docs/notes/caps.md`.
 
 use alloc::vec::Vec;
@@ -15,11 +22,80 @@ use crate::Error;
 /// Octets in the type and length fields that start every capability set.
 pub const CAPS_HEADER_LEN: usize = 4;
 
-const CAPSTYPE_GENERAL: u16 = 0x0001;
-const CAPSTYPE_BITMAP: u16 = 0x0002;
-const CAPSTYPE_ORDER: u16 = 0x0003;
-const CAPSTYPE_INPUT: u16 = 0x000D;
-const CAPSTYPE_VIRTUALCHANNEL: u16 = 0x0014;
+/// `CAPSTYPE_GENERAL`.
+pub const CAPSTYPE_GENERAL: u16 = 0x0001;
+/// `CAPSTYPE_BITMAP`.
+pub const CAPSTYPE_BITMAP: u16 = 0x0002;
+/// `CAPSTYPE_ORDER`.
+pub const CAPSTYPE_ORDER: u16 = 0x0003;
+/// `CAPSTYPE_BITMAPCACHE` (revision 1).
+pub const CAPSTYPE_BITMAPCACHE: u16 = 0x0004;
+/// `CAPSTYPE_CONTROL`.
+pub const CAPSTYPE_CONTROL: u16 = 0x0005;
+/// `CAPSTYPE_ACTIVATION`.
+pub const CAPSTYPE_ACTIVATION: u16 = 0x0007;
+/// `CAPSTYPE_POINTER`.
+pub const CAPSTYPE_POINTER: u16 = 0x0008;
+/// `CAPSTYPE_SHARE`.
+pub const CAPSTYPE_SHARE: u16 = 0x0009;
+/// `CAPSTYPE_COLORCACHE`.
+pub const CAPSTYPE_COLORCACHE: u16 = 0x000A;
+/// `CAPSTYPE_SOUND`.
+pub const CAPSTYPE_SOUND: u16 = 0x000C;
+/// `CAPSTYPE_INPUT`.
+pub const CAPSTYPE_INPUT: u16 = 0x000D;
+/// `CAPSTYPE_FONT`.
+pub const CAPSTYPE_FONT: u16 = 0x000E;
+/// `CAPSTYPE_BRUSH`.
+pub const CAPSTYPE_BRUSH: u16 = 0x000F;
+/// `CAPSTYPE_GLYPHCACHE`.
+pub const CAPSTYPE_GLYPHCACHE: u16 = 0x0010;
+/// `CAPSTYPE_OFFSCREENCACHE`.
+pub const CAPSTYPE_OFFSCREENCACHE: u16 = 0x0011;
+/// `CAPSTYPE_BITMAPCACHE_HOSTSUPPORT`.
+pub const CAPSTYPE_BITMAPCACHE_HOSTSUPPORT: u16 = 0x0012;
+/// `CAPSTYPE_BITMAPCACHE_REV2`.
+pub const CAPSTYPE_BITMAPCACHE_REV2: u16 = 0x0013;
+/// `CAPSTYPE_VIRTUALCHANNEL`.
+pub const CAPSTYPE_VIRTUALCHANNEL: u16 = 0x0014;
+/// `CAPSTYPE_DRAWNINEGRIDCACHE`.
+pub const CAPSTYPE_DRAWNINEGRIDCACHE: u16 = 0x0015;
+/// `CAPSTYPE_DRAWGDIPLUS`.
+pub const CAPSTYPE_DRAWGDIPLUS: u16 = 0x0016;
+/// `CAPSTYPE_RAIL` (carried as `Unknown`).
+pub const CAPSTYPE_RAIL: u16 = 0x0017;
+/// `CAPSTYPE_WINDOW` (carried as `Unknown`).
+pub const CAPSTYPE_WINDOW: u16 = 0x0018;
+/// `CAPSETTYPE_COMPDESK`.
+pub const CAPSETTYPE_COMPDESK: u16 = 0x0019;
+/// `CAPSETTYPE_MULTIFRAGMENTUPDATE`.
+pub const CAPSETTYPE_MULTIFRAGMENTUPDATE: u16 = 0x001A;
+/// `CAPSETTYPE_LARGE_POINTER`.
+pub const CAPSETTYPE_LARGE_POINTER: u16 = 0x001B;
+/// `CAPSETTYPE_SURFACE_COMMANDS`.
+pub const CAPSETTYPE_SURFACE_COMMANDS: u16 = 0x001C;
+/// `CAPSETTYPE_BITMAP_CODECS`.
+pub const CAPSETTYPE_BITMAP_CODECS: u16 = 0x001D;
+/// `CAPSSETTYPE_FRAME_ACKNOWLEDGE`.
+pub const CAPSSETTYPE_FRAME_ACKNOWLEDGE: u16 = 0x001E;
+
+/// `INPUT_FLAG_SCANCODES` in `inputFlags`.
+pub const INPUT_FLAG_SCANCODES: u16 = 0x0001;
+/// `INPUT_FLAG_MOUSEX`.
+pub const INPUT_FLAG_MOUSEX: u16 = 0x0004;
+/// `INPUT_FLAG_FASTPATH_INPUT` (RDP 5.0 and 5.1 servers).
+pub const INPUT_FLAG_FASTPATH_INPUT: u16 = 0x0008;
+/// `INPUT_FLAG_UNICODE`, the name in the 2.2.7.1.6 table. The 4.1.12 and 4.1.13 annotations call
+/// the same bit `INPUT_FLAG_VKPACKET`.
+pub const INPUT_FLAG_UNICODE: u16 = 0x0010;
+/// `INPUT_FLAG_FASTPATH_INPUT2`.
+pub const INPUT_FLAG_FASTPATH_INPUT2: u16 = 0x0020;
+/// `INPUT_FLAG_MOUSE_RELATIVE`.
+pub const INPUT_FLAG_MOUSE_RELATIVE: u16 = 0x0080;
+/// `TS_INPUT_FLAG_MOUSE_HWHEEL`.
+pub const INPUT_FLAG_MOUSE_HWHEEL: u16 = 0x0100;
+/// `TS_INPUT_FLAG_QOE_TIMESTAMPS`.
+pub const INPUT_FLAG_QOE_TIMESTAMPS: u16 = 0x0200;
 
 const GENERAL_LEN: usize = 24;
 const BITMAP_LEN: usize = 28;
@@ -27,6 +103,35 @@ const ORDER_LEN: usize = 88;
 const INPUT_LEN: usize = 88;
 const VC_LEN: usize = 8;
 const VC_LEN_WITH_CHUNK: usize = 12;
+const POINTER_LEN: usize = 10;
+const POINTER_LEN_NO_NEW: usize = 8;
+const SHARE_LEN: usize = 8;
+const COLORCACHE_LEN: usize = 8;
+const SOUND_LEN: usize = 8;
+const FONT_LEN: usize = 8;
+const FONT_LEN_SHORT: usize = 4;
+const GLYPHCACHE_LEN: usize = 52;
+const BRUSH_LEN: usize = 8;
+const OFFSCREEN_LEN: usize = 12;
+const BITMAPCACHE_LEN: usize = 40;
+const BITMAPCACHE_REV2_LEN: usize = 40;
+const HOSTSUPPORT_LEN: usize = 8;
+const CONTROL_LEN: usize = 12;
+const ACTIVATION_LEN: usize = 12;
+const NINEGRID_LEN: usize = 12;
+const GDIPLUS_LEN: usize = 40;
+const LARGE_POINTER_LEN: usize = 6;
+const SURFCMDS_LEN: usize = 12;
+const MULTIFRAG_LEN: usize = 8;
+const COMPDESK_LEN: usize = 6;
+const FRAMEACK_LEN: usize = 8;
+
+/// Most cell caches a Revision 2 Bitmap Cache set may declare (`NumCellCaches`).
+pub const MAX_BITMAP_CELL_CACHES: usize = 5;
+/// Glyph caches in a Glyph Cache set (`GlyphCache` array).
+pub const GLYPH_CACHES: usize = 10;
+/// Octets in a codec GUID.
+pub const CODEC_GUID_LEN: usize = 16;
 
 /// Bytes in the `orderSupport` array.
 pub const ORDER_SUPPORT_LEN: usize = 32;
@@ -129,6 +234,326 @@ pub struct VirtualChannel {
     pub vc_chunk_size: Option<u32>,
 }
 
+/// The Pointer Capability Set (MS-RDPBCGR 2.2.7.1.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pointer {
+    /// `colorPointerFlag`; the specification says it is ignored and assumed TRUE.
+    pub color_pointer_flag: u16,
+    /// `colorPointerCacheSize`.
+    pub color_pointer_cache_size: u16,
+    /// `pointerCacheSize`; `None` when the set is 8 octets long (the field is absent, so the
+    /// server does not use the New Pointer Update).
+    pub pointer_cache_size: Option<u16>,
+}
+
+/// The Share Capability Set (MS-RDPBCGR 2.2.7.2.4). `pad2octets` is ignored and written as zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Share {
+    /// `nodeID`: zero from a client, the server channel ID (0x03EA) from a server.
+    pub node_id: u16,
+}
+
+/// The Color Table Cache Capability Set (MS-RDPEGDI 2.2.1.1). `pad2octets` is arbitrary and
+/// ignored; it is written as zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColorCache {
+    /// `colorTableCacheSize`; ignored by the receiver, which assumes 6.
+    pub color_table_cache_size: u16,
+}
+
+/// The Sound Capability Set (MS-RDPBCGR 2.2.7.1.11). `pad2octetsA` is ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sound {
+    /// `soundFlags` (`SOUND_FLAG_BEEPS` is 0x0001).
+    pub sound_flags: u16,
+}
+
+/// The Font Capability Set (MS-RDPBCGR 2.2.7.2.5).
+///
+/// The 4.1.12 dump carries a 4-octet set the page calls a bug; it decodes with
+/// `font_support_flags` `None` and re-encodes to the same 4 octets. A well-formed set is 8
+/// octets and `pad2octets` is ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Font {
+    /// `fontSupportFlags` (`FONTSUPPORT_FONTLIST` is 0x0001), absent in the short form.
+    pub font_support_flags: Option<u16>,
+}
+
+/// A `TS_CACHE_DEFINITION` (entries and maximum cell size, MS-RDPBCGR 2.2.7.1.8.1 as the 4.1.13
+/// annotation shows it), also the layout of each cache of the Revision 1 Bitmap Cache set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheDefinition {
+    /// `CacheEntries`.
+    pub entries: u16,
+    /// `CacheMaximumCellSize`.
+    pub max_cell_size: u16,
+}
+
+/// The Glyph Cache Capability Set (MS-RDPBCGR 2.2.7.1.8). `pad2octets` is ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GlyphCache {
+    /// `GlyphCache`, caches 0 to 9.
+    pub glyph_cache: [CacheDefinition; GLYPH_CACHES],
+    /// `FragCache`.
+    pub frag_cache: CacheDefinition,
+    /// `GlyphSupportLevel`: 0 none, 1 partial, 2 full, 3 encode.
+    pub glyph_support_level: u16,
+}
+
+/// The Brush Capability Set (MS-RDPBCGR 2.2.7.1.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Brush {
+    /// `brushSupportLevel`: 0 default, 1 color 8x8, 2 color full.
+    pub brush_support_level: u32,
+}
+
+/// The Offscreen Bitmap Cache Capability Set (MS-RDPBCGR 2.2.7.1.9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OffscreenCache {
+    /// `offscreenSupportLevel` (0 or 1).
+    pub offscreen_support_level: u32,
+    /// `offscreenCacheSize`, in kilobytes.
+    pub offscreen_cache_size: u16,
+    /// `offscreenCacheEntries`.
+    pub offscreen_cache_entries: u16,
+}
+
+/// The Revision 1 Bitmap Cache Capability Set (MS-RDPBCGR 2.2.7.1.4.1). The six `pad` fields
+/// are ignored and written as zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BitmapCacheRev1 {
+    /// Caches 0, 1 and 2: `CacheNEntries` and `CacheNMaximumCellSize`.
+    pub caches: [CacheDefinition; 3],
+}
+
+/// A `TS_BITMAPCACHE_CELL_CACHE_INFO` (MS-RDPBCGR 2.2.7.1.4.2.1): 31 bits of entry count and
+/// the persistence bit `k` in the most significant bit (0x800009fb in 4.1.13 is 2555 entries,
+/// persistent).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CellCacheInfo {
+    /// `NumEntries`; must fit 31 bits to encode.
+    pub num_entries: u32,
+    /// `k`.
+    pub persistent: bool,
+}
+
+/// The Revision 2 Bitmap Cache Capability Set (MS-RDPBCGR 2.2.7.1.4.2). `Pad2` and `Pad3` are
+/// ignored. Cell infos past `NumCellCaches` are "not valid"; they are written as zero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BitmapCacheRev2 {
+    /// `CacheFlags` (0x0001 persistent keys expected, 0x0002 allow cache waiting list).
+    pub cache_flags: u16,
+    /// The first `NumCellCaches` cell infos, at most [`MAX_BITMAP_CELL_CACHES`].
+    pub cells: Vec<CellCacheInfo>,
+}
+
+/// The Bitmap Cache Host Support Capability Set (MS-RDPBCGR 2.2.7.2.1). `pad1` and `pad2` are
+/// ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BitmapCacheHostSupport {
+    /// `cacheVersion`; the specification requires `TS_BITMAPCACHE_REV2` (0x01).
+    pub cache_version: u8,
+}
+
+/// The Control Capability Set (MS-RDPBCGR 2.2.7.2.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Control {
+    /// `controlFlags` (SHOULD be 0).
+    pub control_flags: u16,
+    /// `remoteDetachFlag` (SHOULD be 0).
+    pub remote_detach_flag: u16,
+    /// `controlInterest` (SHOULD be `CONTROLPRIORITY_NEVER`, 2).
+    pub control_interest: u16,
+    /// `detachInterest` (SHOULD be 2).
+    pub detach_interest: u16,
+}
+
+/// The Window Activation Capability Set (MS-RDPBCGR 2.2.7.2.3); every field SHOULD be 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowActivation {
+    /// `helpKeyFlag`.
+    pub help_key_flag: u16,
+    /// `helpKeyIndexFlag`.
+    pub help_key_index_flag: u16,
+    /// `helpExtendedKeyFlag`.
+    pub help_extended_key_flag: u16,
+    /// `windowManagerKeyFlag`.
+    pub window_manager_key_flag: u16,
+}
+
+/// The `DrawNineGrid` Cache Capability Set (MS-RDPEGDI 2.2.1.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrawNineGrid {
+    /// `drawNineGridSupportLevel` (0 none, 1 supported, 2 supported revision 2).
+    pub support_level: u32,
+    /// `drawNineGridCacheSize`.
+    pub cache_size: u16,
+    /// `drawNineGridCacheEntries`.
+    pub cache_entries: u16,
+}
+
+/// The Draw GDI+ Capability Set (MS-RDPEGDI 2.2.1.3).
+///
+/// The three trailing structures are typed from the field names in the 4.1.12 annotation
+/// (their own sections, 2.2.1.3.x, were not read): five entry counts, four chunk sizes, three
+/// image cache properties, all `u16`. A server leaves them uninitialised, so they are kept
+/// verbatim and the set always re-encodes exactly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrawGdiPlus {
+    /// `drawGDIPlusSupportLevel` (0 or 1).
+    pub support_level: u32,
+    /// `GdipVersion`.
+    pub gdip_version: u32,
+    /// `drawGdiplusCacheLevel` (0 or 1).
+    pub cache_level: u32,
+    /// `TS_GDIPLUS_CACHE_ENTRIES`: graphics, brush, pen, image, image attributes.
+    pub cache_entries: [u16; 5],
+    /// `TS_GDIPLUS_CACHE_CHUNK_SIZE`: graphics, brush, pen, image attributes.
+    pub cache_chunk_size: [u16; 4],
+    /// `TS_GDIPLUS_IMAGE_CACHE_PROPERTIES`: chunk size, total size, maximum size.
+    pub image_cache: [u16; 3],
+}
+
+/// The Large Pointer Capability Set (MS-RDPBCGR 2.2.7.2.7).
+///
+/// The text gives `largePointerSupportFlags` as 2 octets while the figure draws a 32-bit box and
+/// the flag values are written as 32-bit constants; this crate follows the text (a 6-octet
+/// set).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LargePointer {
+    /// `largePointerSupportFlags` (0x0001 up to 96x96, 0x0002 up to 384x384).
+    pub flags: u16,
+}
+
+/// The Surface Commands Capability Set (MS-RDPBCGR 2.2.7.2.9). `reserved` MUST be zero and is
+/// written as zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SurfaceCommands {
+    /// `cmdFlags` (0x02 Set Surface Bits, 0x10 Frame Marker, 0x40 Stream Surface Bits).
+    pub cmd_flags: u32,
+}
+
+/// The Multifragment Update Capability Set (MS-RDPBCGR 2.2.7.2.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MultifragmentUpdate {
+    /// `MaxRequestSize`.
+    pub max_request_size: u32,
+}
+
+/// The Desktop Composition Capability Set (MS-RDPBCGR 2.2.7.2.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompDesk {
+    /// `CompDeskSupportLevel` (0 not supported, 1 supported).
+    pub comp_desk_support_level: u16,
+}
+
+/// The Frame Acknowledge Capability Set (MS-RDPRFX 2.2.1.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameAcknowledge {
+    /// `maxUnacknowledgedFrameCount`.
+    pub max_unacknowledged_frame_count: u32,
+}
+
+/// A codec GUID (MS-RDPBCGR 2.2.7.2.10.1.1.1): a `u32`, two `u16` and eight octets, the first
+/// three little-endian on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodecGuid {
+    /// `codecGUID1`.
+    pub data1: u32,
+    /// `codecGUID2`.
+    pub data2: u16,
+    /// `codecGUID3`.
+    pub data3: u16,
+    /// `codecGUID4` to `codecGUID11`.
+    pub data4: [u8; 8],
+}
+
+impl CodecGuid {
+    /// `CODEC_GUID_NSCODEC`.
+    pub const NSCODEC: Self = Self::new(
+        0xCA8D_1BB9,
+        0x000F,
+        0x154F,
+        [0x58, 0x9F, 0xAE, 0x2D, 0x1A, 0x87, 0xE2, 0xD6],
+    );
+    /// `CODEC_GUID_REMOTEFX`.
+    pub const REMOTEFX: Self = Self::new(
+        0x7677_2F12,
+        0xBD72,
+        0x4463,
+        [0xAF, 0xB3, 0xB7, 0x3C, 0x9C, 0x6F, 0x78, 0x86],
+    );
+    /// `CODEC_GUID_IMAGE_REMOTEFX`.
+    pub const IMAGE_REMOTEFX: Self = Self::new(
+        0x2744_CCD4,
+        0x9D8A,
+        0x4E74,
+        [0x80, 0x3C, 0x0E, 0xCB, 0xEE, 0xA1, 0x9C, 0x54],
+    );
+    /// `CODEC_GUID_IGNORE`: the structure MUST be ignored.
+    pub const IGNORE: Self = Self::new(
+        0x9C43_51A6,
+        0x3535,
+        0x42AE,
+        [0x91, 0x0C, 0xCD, 0xFC, 0xE5, 0x76, 0x0B, 0x58],
+    );
+
+    /// Build a GUID from its components.
+    #[must_use]
+    pub const fn new(data1: u32, data2: u16, data3: u16, data4: [u8; 8]) -> Self {
+        Self {
+            data1,
+            data2,
+            data3,
+            data4,
+        }
+    }
+
+    /// The 16 wire octets.
+    #[must_use]
+    pub fn to_bytes(self) -> [u8; CODEC_GUID_LEN] {
+        let mut b = [0; CODEC_GUID_LEN];
+        b[0..4].copy_from_slice(&self.data1.to_le_bytes());
+        b[4..6].copy_from_slice(&self.data2.to_le_bytes());
+        b[6..8].copy_from_slice(&self.data3.to_le_bytes());
+        b[8..].copy_from_slice(&self.data4);
+        b
+    }
+
+    /// Read a GUID from its 16 wire octets.
+    #[must_use]
+    pub fn from_bytes(b: &[u8; CODEC_GUID_LEN]) -> Self {
+        let mut data4 = [0; 8];
+        data4.copy_from_slice(&b[8..]);
+        Self {
+            data1: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            data2: u16::from_le_bytes([b[4], b[5]]),
+            data3: u16::from_le_bytes([b[6], b[7]]),
+            data4,
+        }
+    }
+}
+
+/// One `TS_BITMAPCODEC` (MS-RDPBCGR 2.2.7.2.10.1.1). `properties` is opaque: an `NSCodec`
+/// Capability Set (MS-RDPNSC) or a `RemoteFX` caps container (MS-RDPRFX 2.2.1.1 or 2.2.1.2), none
+/// of which was read for this crate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BitmapCodec {
+    /// `codecGUID`.
+    pub guid: CodecGuid,
+    /// `codecID`; the client chooses it, and it MUST be 0x01 for `NSCodec`.
+    pub codec_id: u8,
+    /// `codecProperties`, `codecPropertiesLength` octets.
+    pub properties: Vec<u8>,
+}
+
+/// The Bitmap Codecs Capability Set (MS-RDPBCGR 2.2.7.2.10 and 2.2.7.2.10.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BitmapCodecs {
+    /// `bitmapCodecArray`; at most 255 entries (`bitmapCodecCount` is one octet).
+    pub codecs: Vec<BitmapCodec>,
+}
+
 /// One capability set (MS-RDPBCGR 2.2.1.13.1.1.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CapabilitySet {
@@ -142,6 +567,48 @@ pub enum CapabilitySet {
     Input(Input),
     /// `CAPSTYPE_VIRTUALCHANNEL`.
     VirtualChannel(VirtualChannel),
+    /// `CAPSTYPE_POINTER`.
+    Pointer(Pointer),
+    /// `CAPSTYPE_SHARE`.
+    Share(Share),
+    /// `CAPSTYPE_COLORCACHE`.
+    ColorCache(ColorCache),
+    /// `CAPSTYPE_SOUND`.
+    Sound(Sound),
+    /// `CAPSTYPE_FONT`.
+    Font(Font),
+    /// `CAPSTYPE_GLYPHCACHE`.
+    GlyphCache(GlyphCache),
+    /// `CAPSTYPE_BRUSH`.
+    Brush(Brush),
+    /// `CAPSTYPE_OFFSCREENCACHE`.
+    OffscreenCache(OffscreenCache),
+    /// `CAPSTYPE_BITMAPCACHE`.
+    BitmapCacheRev1(BitmapCacheRev1),
+    /// `CAPSTYPE_BITMAPCACHE_REV2`.
+    BitmapCacheRev2(BitmapCacheRev2),
+    /// `CAPSTYPE_BITMAPCACHE_HOSTSUPPORT`.
+    BitmapCacheHostSupport(BitmapCacheHostSupport),
+    /// `CAPSTYPE_CONTROL`.
+    Control(Control),
+    /// `CAPSTYPE_ACTIVATION`.
+    WindowActivation(WindowActivation),
+    /// `CAPSTYPE_DRAWNINEGRIDCACHE`.
+    DrawNineGrid(DrawNineGrid),
+    /// `CAPSTYPE_DRAWGDIPLUS`.
+    DrawGdiPlus(DrawGdiPlus),
+    /// `CAPSETTYPE_LARGE_POINTER`.
+    LargePointer(LargePointer),
+    /// `CAPSETTYPE_SURFACE_COMMANDS`.
+    SurfaceCommands(SurfaceCommands),
+    /// `CAPSETTYPE_MULTIFRAGMENTUPDATE`.
+    MultifragmentUpdate(MultifragmentUpdate),
+    /// `CAPSETTYPE_COMPDESK`.
+    CompDesk(CompDesk),
+    /// `CAPSSETTYPE_FRAME_ACKNOWLEDGE`.
+    FrameAcknowledge(FrameAcknowledge),
+    /// `CAPSETTYPE_BITMAP_CODECS`.
+    BitmapCodecs(BitmapCodecs),
     /// Any other type: the type code and the `capabilityData` octets, undecoded.
     Unknown {
         /// `capabilitySetType`.
@@ -187,6 +654,34 @@ impl<'a> Reader<'a> {
     fn skip(&mut self, n: usize) -> Result<(), Error> {
         self.take(n).map(|_| ())
     }
+    fn cache_definition(&mut self) -> Result<CacheDefinition, Error> {
+        Ok(CacheDefinition {
+            entries: self.u16()?,
+            max_cell_size: self.u16()?,
+        })
+    }
+}
+
+/// Decode the `TS_BITMAPCODECS` body; it must consume the whole set.
+fn decode_codecs(r: &mut Reader<'_>) -> Result<BitmapCodecs, Error> {
+    let count = r.u8()?;
+    let mut codecs = Vec::new();
+    for _ in 0..count {
+        let mut g = [0; CODEC_GUID_LEN];
+        g.copy_from_slice(r.take(CODEC_GUID_LEN)?);
+        let codec_id = r.u8()?;
+        let plen = usize::from(r.u16()?);
+        codecs.push(BitmapCodec {
+            guid: CodecGuid::from_bytes(&g),
+            codec_id,
+            properties: r.take(plen)?.to_vec(),
+        });
+    }
+    if r.0.is_empty() {
+        Ok(BitmapCodecs { codecs })
+    } else {
+        Err(Error::Invalid("bitmap codecs trailing octets"))
+    }
 }
 
 impl CapabilitySet {
@@ -199,6 +694,27 @@ impl CapabilitySet {
             Self::Order(_) => CAPSTYPE_ORDER,
             Self::Input(_) => CAPSTYPE_INPUT,
             Self::VirtualChannel(_) => CAPSTYPE_VIRTUALCHANNEL,
+            Self::Pointer(_) => CAPSTYPE_POINTER,
+            Self::Share(_) => CAPSTYPE_SHARE,
+            Self::ColorCache(_) => CAPSTYPE_COLORCACHE,
+            Self::Sound(_) => CAPSTYPE_SOUND,
+            Self::Font(_) => CAPSTYPE_FONT,
+            Self::GlyphCache(_) => CAPSTYPE_GLYPHCACHE,
+            Self::Brush(_) => CAPSTYPE_BRUSH,
+            Self::OffscreenCache(_) => CAPSTYPE_OFFSCREENCACHE,
+            Self::BitmapCacheRev1(_) => CAPSTYPE_BITMAPCACHE,
+            Self::BitmapCacheRev2(_) => CAPSTYPE_BITMAPCACHE_REV2,
+            Self::BitmapCacheHostSupport(_) => CAPSTYPE_BITMAPCACHE_HOSTSUPPORT,
+            Self::Control(_) => CAPSTYPE_CONTROL,
+            Self::WindowActivation(_) => CAPSTYPE_ACTIVATION,
+            Self::DrawNineGrid(_) => CAPSTYPE_DRAWNINEGRIDCACHE,
+            Self::DrawGdiPlus(_) => CAPSTYPE_DRAWGDIPLUS,
+            Self::LargePointer(_) => CAPSETTYPE_LARGE_POINTER,
+            Self::SurfaceCommands(_) => CAPSETTYPE_SURFACE_COMMANDS,
+            Self::MultifragmentUpdate(_) => CAPSETTYPE_MULTIFRAGMENTUPDATE,
+            Self::CompDesk(_) => CAPSETTYPE_COMPDESK,
+            Self::FrameAcknowledge(_) => CAPSSETTYPE_FRAME_ACKNOWLEDGE,
+            Self::BitmapCodecs(_) => CAPSETTYPE_BITMAP_CODECS,
             Self::Unknown { cap_type, .. } => *cap_type,
         }
     }
@@ -208,6 +724,7 @@ impl CapabilitySet {
     /// # Errors
     /// [`Error::TooLong`] if an [`CapabilitySet::Unknown`] body makes the set exceed 65535
     /// octets. On error `out` is unchanged.
+    #[allow(clippy::too_many_lines)] // one flat arm per layout
     pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), Error> {
         let mut w = Writer(Vec::new());
         match self {
@@ -271,6 +788,128 @@ impl CapabilitySet {
                 w.u32(v.flags);
                 if let Some(size) = v.vc_chunk_size {
                     w.u32(size);
+                }
+            }
+            Self::Pointer(p) => {
+                w.u16(p.color_pointer_flag);
+                w.u16(p.color_pointer_cache_size);
+                if let Some(n) = p.pointer_cache_size {
+                    w.u16(n);
+                }
+            }
+            Self::Share(v) => {
+                w.u16(v.node_id);
+                w.zeros(2); // pad2octets
+            }
+            Self::ColorCache(v) => {
+                w.u16(v.color_table_cache_size);
+                w.zeros(2); // pad2octets
+            }
+            Self::Sound(v) => {
+                w.u16(v.sound_flags);
+                w.zeros(2); // pad2octetsA
+            }
+            Self::Font(v) => {
+                if let Some(flags) = v.font_support_flags {
+                    w.u16(flags);
+                    w.zeros(2); // pad2octets
+                }
+            }
+            Self::GlyphCache(g) => {
+                for c in g.glyph_cache.iter().chain([&g.frag_cache]) {
+                    w.u16(c.entries);
+                    w.u16(c.max_cell_size);
+                }
+                w.u16(g.glyph_support_level);
+                w.zeros(2); // pad2octets
+            }
+            Self::Brush(v) => w.u32(v.brush_support_level),
+            Self::OffscreenCache(v) => {
+                w.u32(v.offscreen_support_level);
+                w.u16(v.offscreen_cache_size);
+                w.u16(v.offscreen_cache_entries);
+            }
+            Self::BitmapCacheRev1(v) => {
+                w.zeros(24); // pad1 to pad6
+                for c in &v.caches {
+                    w.u16(c.entries);
+                    w.u16(c.max_cell_size);
+                }
+            }
+            Self::BitmapCacheRev2(v) => {
+                if v.cells.len() > MAX_BITMAP_CELL_CACHES {
+                    return Err(Error::Invalid("bitmap cache revision 2 cell count"));
+                }
+                w.u16(v.cache_flags);
+                w.0.push(0); // Pad2
+                w.0.push(u8::try_from(v.cells.len()).map_err(|_| Error::TooLong("cell caches"))?);
+                for i in 0..MAX_BITMAP_CELL_CACHES {
+                    let raw = match v.cells.get(i) {
+                        Some(c) if c.num_entries >= 1 << 31 => {
+                            return Err(Error::Invalid("bitmap cache entry count"));
+                        }
+                        Some(c) => c.num_entries | (u32::from(c.persistent) << 31),
+                        None => 0,
+                    };
+                    w.u32(raw);
+                }
+                w.zeros(12); // Pad3
+            }
+            Self::BitmapCacheHostSupport(v) => {
+                w.0.push(v.cache_version);
+                w.0.push(0); // pad1
+                w.zeros(2); // pad2
+            }
+            Self::Control(v) => {
+                w.u16(v.control_flags);
+                w.u16(v.remote_detach_flag);
+                w.u16(v.control_interest);
+                w.u16(v.detach_interest);
+            }
+            Self::WindowActivation(v) => {
+                w.u16(v.help_key_flag);
+                w.u16(v.help_key_index_flag);
+                w.u16(v.help_extended_key_flag);
+                w.u16(v.window_manager_key_flag);
+            }
+            Self::DrawNineGrid(v) => {
+                w.u32(v.support_level);
+                w.u16(v.cache_size);
+                w.u16(v.cache_entries);
+            }
+            Self::DrawGdiPlus(v) => {
+                w.u32(v.support_level);
+                w.u32(v.gdip_version);
+                w.u32(v.cache_level);
+                for x in v
+                    .cache_entries
+                    .iter()
+                    .chain(&v.cache_chunk_size)
+                    .chain(&v.image_cache)
+                {
+                    w.u16(*x);
+                }
+            }
+            Self::LargePointer(v) => w.u16(v.flags),
+            Self::SurfaceCommands(v) => {
+                w.u32(v.cmd_flags);
+                w.zeros(4); // reserved
+            }
+            Self::MultifragmentUpdate(v) => w.u32(v.max_request_size),
+            Self::CompDesk(v) => w.u16(v.comp_desk_support_level),
+            Self::FrameAcknowledge(v) => w.u32(v.max_unacknowledged_frame_count),
+            Self::BitmapCodecs(v) => {
+                w.0.push(
+                    u8::try_from(v.codecs.len())
+                        .map_err(|_| Error::TooLong("bitmap codec count"))?,
+                );
+                for c in &v.codecs {
+                    let plen = u16::try_from(c.properties.len())
+                        .map_err(|_| Error::TooLong("codec properties"))?;
+                    w.0.extend_from_slice(&c.guid.to_bytes());
+                    w.0.push(c.codec_id);
+                    w.u16(plen);
+                    w.0.extend_from_slice(&c.properties);
                 }
             }
             Self::Unknown { data, .. } => w.0.extend_from_slice(data),
@@ -404,6 +1043,221 @@ impl CapabilitySet {
                     flags,
                     vc_chunk_size,
                 })
+            }
+            CAPSTYPE_POINTER => {
+                if len != POINTER_LEN && len != POINTER_LEN_NO_NEW {
+                    return Err(Error::Invalid("pointer capability set length"));
+                }
+                let color_pointer_flag = r.u16()?;
+                let color_pointer_cache_size = r.u16()?;
+                let pointer_cache_size = if len == POINTER_LEN {
+                    Some(r.u16()?)
+                } else {
+                    None
+                };
+                Self::Pointer(Pointer {
+                    color_pointer_flag,
+                    color_pointer_cache_size,
+                    pointer_cache_size,
+                })
+            }
+            CAPSTYPE_SHARE => {
+                fixed(len, SHARE_LEN, "share capability set length")?;
+                Self::Share(Share { node_id: r.u16()? })
+            }
+            CAPSTYPE_COLORCACHE => {
+                fixed(len, COLORCACHE_LEN, "color cache capability set length")?;
+                Self::ColorCache(ColorCache {
+                    color_table_cache_size: r.u16()?,
+                })
+            }
+            CAPSTYPE_SOUND => {
+                fixed(len, SOUND_LEN, "sound capability set length")?;
+                Self::Sound(Sound {
+                    sound_flags: r.u16()?,
+                })
+            }
+            CAPSTYPE_FONT => {
+                if len != FONT_LEN && len != FONT_LEN_SHORT {
+                    return Err(Error::Invalid("font capability set length"));
+                }
+                let font_support_flags = if len == FONT_LEN {
+                    Some(r.u16()?)
+                } else {
+                    None
+                };
+                Self::Font(Font { font_support_flags })
+            }
+            CAPSTYPE_GLYPHCACHE => {
+                fixed(len, GLYPHCACHE_LEN, "glyph cache capability set length")?;
+                let mut glyph_cache = [CacheDefinition {
+                    entries: 0,
+                    max_cell_size: 0,
+                }; GLYPH_CACHES];
+                for c in &mut glyph_cache {
+                    *c = r.cache_definition()?;
+                }
+                let frag_cache = r.cache_definition()?;
+                Self::GlyphCache(GlyphCache {
+                    glyph_cache,
+                    frag_cache,
+                    glyph_support_level: r.u16()?,
+                })
+            }
+            CAPSTYPE_BRUSH => {
+                fixed(len, BRUSH_LEN, "brush capability set length")?;
+                Self::Brush(Brush {
+                    brush_support_level: r.u32()?,
+                })
+            }
+            CAPSTYPE_OFFSCREENCACHE => {
+                fixed(len, OFFSCREEN_LEN, "offscreen cache capability set length")?;
+                Self::OffscreenCache(OffscreenCache {
+                    offscreen_support_level: r.u32()?,
+                    offscreen_cache_size: r.u16()?,
+                    offscreen_cache_entries: r.u16()?,
+                })
+            }
+            CAPSTYPE_BITMAPCACHE => {
+                fixed(len, BITMAPCACHE_LEN, "bitmap cache capability set length")?;
+                r.skip(24)?; // pad1 to pad6
+                Self::BitmapCacheRev1(BitmapCacheRev1 {
+                    caches: [
+                        r.cache_definition()?,
+                        r.cache_definition()?,
+                        r.cache_definition()?,
+                    ],
+                })
+            }
+            CAPSTYPE_BITMAPCACHE_REV2 => {
+                fixed(
+                    len,
+                    BITMAPCACHE_REV2_LEN,
+                    "bitmap cache revision 2 capability set length",
+                )?;
+                let cache_flags = r.u16()?;
+                r.skip(1)?; // Pad2
+                let num = usize::from(r.u8()?);
+                if num > MAX_BITMAP_CELL_CACHES {
+                    return Err(Error::Invalid("bitmap cache revision 2 cell count"));
+                }
+                let mut cells = Vec::with_capacity(num);
+                for i in 0..MAX_BITMAP_CELL_CACHES {
+                    let raw = r.u32()?;
+                    if i < num {
+                        cells.push(CellCacheInfo {
+                            num_entries: raw & 0x7FFF_FFFF,
+                            persistent: raw >> 31 == 1,
+                        });
+                    }
+                }
+                Self::BitmapCacheRev2(BitmapCacheRev2 { cache_flags, cells })
+            }
+            CAPSTYPE_BITMAPCACHE_HOSTSUPPORT => {
+                fixed(len, HOSTSUPPORT_LEN, "bitmap cache host support length")?;
+                Self::BitmapCacheHostSupport(BitmapCacheHostSupport {
+                    cache_version: r.u8()?,
+                })
+            }
+            CAPSTYPE_CONTROL => {
+                fixed(len, CONTROL_LEN, "control capability set length")?;
+                Self::Control(Control {
+                    control_flags: r.u16()?,
+                    remote_detach_flag: r.u16()?,
+                    control_interest: r.u16()?,
+                    detach_interest: r.u16()?,
+                })
+            }
+            CAPSTYPE_ACTIVATION => {
+                fixed(
+                    len,
+                    ACTIVATION_LEN,
+                    "window activation capability set length",
+                )?;
+                Self::WindowActivation(WindowActivation {
+                    help_key_flag: r.u16()?,
+                    help_key_index_flag: r.u16()?,
+                    help_extended_key_flag: r.u16()?,
+                    window_manager_key_flag: r.u16()?,
+                })
+            }
+            CAPSTYPE_DRAWNINEGRIDCACHE => {
+                fixed(len, NINEGRID_LEN, "drawninegrid capability set length")?;
+                Self::DrawNineGrid(DrawNineGrid {
+                    support_level: r.u32()?,
+                    cache_size: r.u16()?,
+                    cache_entries: r.u16()?,
+                })
+            }
+            CAPSTYPE_DRAWGDIPLUS => {
+                fixed(len, GDIPLUS_LEN, "draw gdi+ capability set length")?;
+                let support_level = r.u32()?;
+                let gdip_version = r.u32()?;
+                let cache_level = r.u32()?;
+                let mut cache_entries = [0; 5];
+                let mut cache_chunk_size = [0; 4];
+                let mut image_cache = [0; 3];
+                for x in cache_entries
+                    .iter_mut()
+                    .chain(&mut cache_chunk_size)
+                    .chain(&mut image_cache)
+                {
+                    *x = r.u16()?;
+                }
+                Self::DrawGdiPlus(DrawGdiPlus {
+                    support_level,
+                    gdip_version,
+                    cache_level,
+                    cache_entries,
+                    cache_chunk_size,
+                    image_cache,
+                })
+            }
+            CAPSETTYPE_LARGE_POINTER => {
+                fixed(
+                    len,
+                    LARGE_POINTER_LEN,
+                    "large pointer capability set length",
+                )?;
+                Self::LargePointer(LargePointer { flags: r.u16()? })
+            }
+            CAPSETTYPE_SURFACE_COMMANDS => {
+                fixed(len, SURFCMDS_LEN, "surface commands capability set length")?;
+                Self::SurfaceCommands(SurfaceCommands {
+                    cmd_flags: r.u32()?,
+                })
+            }
+            CAPSETTYPE_MULTIFRAGMENTUPDATE => {
+                fixed(
+                    len,
+                    MULTIFRAG_LEN,
+                    "multifragment update capability set length",
+                )?;
+                Self::MultifragmentUpdate(MultifragmentUpdate {
+                    max_request_size: r.u32()?,
+                })
+            }
+            CAPSETTYPE_COMPDESK => {
+                fixed(
+                    len,
+                    COMPDESK_LEN,
+                    "desktop composition capability set length",
+                )?;
+                Self::CompDesk(CompDesk {
+                    comp_desk_support_level: r.u16()?,
+                })
+            }
+            CAPSSETTYPE_FRAME_ACKNOWLEDGE => {
+                fixed(len, FRAMEACK_LEN, "frame acknowledge capability set length")?;
+                Self::FrameAcknowledge(FrameAcknowledge {
+                    max_unacknowledged_frame_count: r.u32()?,
+                })
+            }
+            CAPSETTYPE_BITMAP_CODECS => {
+                Self::BitmapCodecs(decode_codecs(&mut r).map_err(|e| match e {
+                    Error::Truncated => Error::Invalid("bitmap codecs length"),
+                    other => other,
+                })?)
             }
             _ => Self::Unknown {
                 cap_type,

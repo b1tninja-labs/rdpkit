@@ -4,27 +4,46 @@ Read through `openspecs_read` on 2026-12-02. No specification text is held here;
 
 | Section | Status | Facts taken |
 | --- | --- | --- |
-| MS-RDPBCGR 2.2.1.13.1.1.1 (`TS_CAPS_SET`) | read | Header is type (u16) then `lengthCapability` (u16), then data. The length counts the header itself. The type table lists 0x0001 General, 0x0002 Bitmap, 0x0003 Order, 0x000D Input, 0x0014 Virtual Channel, and the other types, which stay opaque. |
+| MS-RDPBCGR 2.2.1.13.1.1.1 (`TS_CAPS_SET`) | read | Header is type (u16) then `lengthCapability` (u16), then data. The length counts the header itself. The type table was re-read for the round-two sets: 0x0004 Bitmap Cache rev 1, 0x0005 Control, 0x0007 Activation, 0x0008 Pointer, 0x0009 Share, 0x000A Color Cache, 0x000C Sound, 0x000E Font, 0x000F Brush, 0x0010 Glyph Cache, 0x0011 Offscreen Cache, 0x0012 Bitmap Cache Host Support, 0x0013 Bitmap Cache rev 2, 0x0015 DrawNineGrid, 0x0016 Draw GDI+, 0x0017 RAIL, 0x0018 Window, 0x0019 Comp Desk, 0x001A Multifragment Update, 0x001B Large Pointer, 0x001C Surface Commands, 0x001D Bitmap Codecs, 0x001E Frame Acknowledge. Compression Host, Bitmap Cache v3 and Monitor are not in the table (see below). |
 | MS-RDPBCGR 2.2.1.13.1.1 (Demand Active PDU data) | read | The set list is `numberCapabilities` (u16), `pad2Octets` (u16), then that many sets; `lengthCombinedCapabilities` counts those three. Used only for the list container. |
-| MS-RDPBCGR 2.2.7.1.1 General | read | 24 octets, field order and widths as coded. Fields the spec says are zero or ignored (compression types, update flag, unshare flag, compression level, pad) are written as zero. |
+| MS-RDPBCGR 2.2.7.1.1 General | read | 24 octets, field order and widths as coded. Fields the spec says are zero or ignored are written as zero. |
 | MS-RDPBCGR 2.2.7.1.2 Bitmap | read | 28 octets; `highColorFlags` and `drawingFlags` are one octet each. |
-| MS-RDPBCGR 2.2.7.1.3 Order | read | 88 octets; `orderSupport` is 32 octets. `terminalDescriptor`, `textFlags` and pads are dropped on decode and zero on encode. |
-| MS-RDPBCGR 2.2.7.1.6 Input | read | 88 octets; `imeFileName` is 64 raw octets. |
+| MS-RDPBCGR 2.2.7.1.3 Order | read (re-read in round two) | 88 octets; `orderSupport` is 32 octets. `terminalDescriptor`, `pad4octetsA/B`, `pad2octetsA/C/D/E` and `textFlags` are all "ignored"/"MUST be ignored", so they are dropped on decode and zero on encode. The unused `orderSupport` indices 0x05, 0x06, 0x0A, 0x0C-0x0E, 0x17, 0x1C-0x1F are also "ignored" but are kept in the array. |
+| MS-RDPBCGR 2.2.7.1.4.1 Bitmap Cache rev 1 | read | 40 octets: six 4-octet pads (ignored), then three (entries u16, max cell size u16) pairs. Entry limits (200, 600, 65535) are stated but not enforced. |
+| MS-RDPBCGR 2.2.7.1.4.2, 2.2.7.1.4.2.1 Bitmap Cache rev 2, cell info | read | 40 octets: `CacheFlags` u16, `Pad2` u8, `NumCellCaches` u8 (max 5), five u32 cell infos, 12 octets `Pad3`. Cell info is 31 bits of entry count with `k` in the top bit (4.1.13: 0x800009fb is 2555 entries, persistent). Cells past `NumCellCaches` are "not valid" and are zeroed. Per-cache entry limits are stated but not enforced. |
+| MS-RDPBCGR 2.2.7.1.5 Pointer | read | 10 octets; the final `pointerCacheSize` may be absent (8-octet set). |
+| MS-RDPBCGR 2.2.7.1.6 Input | read (re-read) | 88 octets; `imeFileName` is 64 raw octets; flag table in the next section. |
+| MS-RDPBCGR 2.2.7.1.7 Brush, 2.2.7.1.8 Glyph Cache, 2.2.7.1.9 Offscreen Cache, 2.2.7.1.11 Sound | read | Brush 8, Glyph Cache 52 (ten cache definitions, fragment cache, level, pad), Offscreen 12, Sound 8. |
+| MS-RDPBCGR 2.2.7.1.8.1 `TS_CACHE_DEFINITION` | not read as a page | Two u16 (entries, maximum cell size), taken from the search hit on that page and the 4.1.13 annotation. |
 | MS-RDPBCGR 2.2.7.1.10 Virtual Channel | read | 8 octets, or 12 with the optional `VCChunkSize`. |
-| MS-RDPBCGR 4.1.12 (Server Demand Active dump) | read | Used as the vector in `tests/caps.rs`: the decrypted combined capabilities, 13 sets, 337 octets. Byte order is little-endian, taken from the dump. The Font set in it is 4 octets (the page says this is a bug); it decodes as `Unknown` with empty data. Windowing is 11 octets, so sets are not aligned. |
-| MS-RDPBCGR 4.1.13 (Client Confirm Active dump) | read in part | Only the first paragraph was returned by the read; the dump body was not read or used as a vector. |
-| Every other capability set page (2.2.7.1.4-2.2.7.1.5, .7-.9, .11, 2.2.7.2.x, MS-RDPEGDI, MS-RDPERP, MS-RDPRFX sets) | not read | Carried as `Unknown`. |
+| MS-RDPBCGR 2.2.7.2.1-2.2.7.2.9 | read | Host Support 8, Control 12, Window Activation 12, Share 8, Font 8, Multifragment Update 8, Large Pointer (see below), Comp Desk (2-octet level, 6 octets), Surface Commands 12 (`cmdFlags` u32 and a reserved u32 that MUST be zero). |
+| MS-RDPBCGR 2.2.7.2.10, 2.2.7.2.10.1, 2.2.7.2.10.1.1, 2.2.7.2.10.1.1.1 Bitmap Codecs | read | `bitmapCodecCount` u8, then entries of GUID (16), `codecID` u8, `codecPropertiesLength` u16, properties. GUID components are u32, u16, u16, then 8 octets; the 4 GUIDs and their values are the page's. The wire order of the GUID (first three components little-endian) is the page's field widths applied to the little-endian rule, not a captured example: the vector is marked DERIVED. |
+| MS-RDPEGDI 2.2.1.1 Color Table Cache, 2.2.1.2 DrawNineGrid, 2.2.1.3 Draw GDI+ | read | 8, 12 and 40 octets. The sub-structure sections of Draw GDI+ (2.2.1.3.x) were not read; their field widths are taken from the 4.1.12 annotation. |
+| MS-RDPRFX 2.2.1.3 Frame Acknowledge | read | 8 octets, one u32. |
+| MS-RDPBCGR 4.1.12 (Server Demand Active dump) | read | Vector of `capability_sets_round_trip`: 13 sets, 337 octets. The Font set in it is 4 octets (the page calls it a bug); it decodes as `Font` with no flags. Windowing is 11 octets, so sets are not aligned. |
+| MS-RDPBCGR 4.1.13 (Client Confirm Active dump) | read in full | Vector of `confirm_active_dump_4_1_13_round_trips`: the 18 annotated sets, taken one by one (the combined `lengthCombinedCapabilities` of 470 is reproduced from them). The raw encrypted PDU and the decrypted hex block were not copied; the per-set hex of the annotations was. |
+| MS-RDPERP 2.2.1.1.1, 2.2.1.1.2 (RAIL, Window List capability sets) | not read | The server reported the document catalogued but not downloaded. These stay `Unknown`. |
+| MS-RDPNSC, MS-RDPRFX 2.2.1.1/2.2.1.2 (codec property structures) | not read | Codec properties are opaque bytes. |
+| Compression Host, Bitmap Cache v3, Monitor, Monitor Layout/Remote as capability sets | not found | No type value for them appears in the 2.2.1.13.1.1.1 table, and searches of MS-RDPBCGR found no capability set of those names. Not implemented and not guessed; the Monitor and Monitor Layout structures are GCC and PDU data, not capability sets. Bitmap Cache v3 is a secondary order, advertised by `orderSupportExFlags` 0x0002 in the Order set. |
 | MS-RDPBCGR 2.2.8.1.1.1.1 (Share Control Header), T.128 8.4.x | not read | Not needed for the list. |
+
+## Settled by re-reading
+
+- **Input flag 0x0010.** The normative table (2.2.7.1.6, updated 2025-04-07) names it `INPUT_FLAG_UNICODE`; the 4.1.12 and 4.1.13 annotations call the same bit `INPUT_FLAG_VKPACKET`. They are one bit with two names, the annotations being older prose. The code exports `INPUT_FLAG_UNICODE` and says so; `input_flags` stays a raw `u16`.
+- **Non-zero padding in the 4.1.12 dump.** The earlier note said the Order and Input sets there are non-zero. Re-reading shows: Order has non-zero `pad4octetsA/B`, `pad2octetsC` and `textFlags`, all of which the text says to ignore, so dropping them is conformant. Input is exact: the non-zero octets are the uninitialised `keyboard*` and `imeFileName` fields, which the struct keeps. Share has a non-zero `pad2octets` (0xe2dc), ignored. The test now compares the re-encoded set to the dump with exactly those ignored ranges zeroed (`masked`) for every set, instead of skipping Order and Input.
+- **Strict sizing of typed sets.** The specification text read states no rule for extra trailing data in any set. Fixed-size sets are therefore decoded only at their stated length; an inbound set of another length is `Error::Invalid`. Two sets are exceptions because the text or a dump shows two lengths: Pointer (8 or 10, since `pointerCacheSize` may be absent) and Font (4 in the 4.1.12 dump, 8 by the text). Virtual Channel already took 8 or 12. Whether a real peer sends other lengths is not checked, and no capture was used.
+- **Large Pointer width.** The 2.2.7.2.7 text says `largePointerSupportFlags` is 2 octets, but the figure draws a 32-bit box and the flags are written as 32-bit values. The crate follows the text (6-octet set). Unresolved; there is no dump of this set to settle it.
+- **Surface Commands and Desktop Composition lengths.** Their `lengthCapability` descriptions omit "including the header". The crate assumes the same convention as every other set.
 
 ## Unverified or noted
 
-- The Input flag at 0x0010 is `INPUT_FLAG_UNICODE` in the 2.2.7.1.6 table but `INPUT_FLAG_VKPACKET` in the 4.1.12 annotation. The code keeps raw `input_flags` and names neither.
-- Typed sets other than Virtual Channel must have exactly the length of their layout, else `Error::Invalid`. Whether a real peer ever sends a longer General, Bitmap, Order or Input set was not checked; the spec text read does not mention extra trailing data.
-- `protocolVersion` is kept as a field and not checked against 0x0200.
-- Padding and ignored fields are not preserved, so a typed set re-encodes to the same bytes only when those were zero (the Order and Input sets in the 4.1.12 dump are not).
+- `protocolVersion`, `cacheVersion` and similar MUST values are kept as fields and not checked.
+- Per-cache entry maximums (Bitmap Cache rev 1 and 2, Glyph, FragCache) are not enforced.
+- Direction rules (client only, server only, "MUST be set") are not enforced.
+- A typed set re-encodes to the same octets only if its ignored fields were zero; the specific ranges are listed in `tests/caps.rs` (`ignored`).
 
 ## Left out
 
 - Demand Active and Confirm Active PDU bodies (share ID, source descriptor, lengths, session ID) and the Share Control Header.
-- All capability sets other than the five above, including flag and enum names beyond the raw integers.
-- Direction-specific rules (client versus server, "MUST be set") are not enforced.
+- RAIL and Window List sets, NSCodec and RemoteFX property structures, Compression Host, Bitmap Cache v3 as a capability set, Monitor sets.
+- Flag and enum names beyond raw integers, except the Input flags and the codec GUIDs.
