@@ -1,0 +1,435 @@
+//! Row `rdp.gcc`. The vectors are the `userData` octets of the annotated dumps in MS-RDPBCGR
+//! 4.1.3 (Conference Create Request, 307 octets) and 4.1.4 (Conference Create Response, 287).
+
+use rdpkit::Error;
+use rdpkit::gcc::{
+    ChannelDef, ClientBlock, ClientCoreData, ClientCoreOptional, ClientNetworkData,
+    ClientSecurityData, ConferenceCreateRequest, ConferenceCreateResponse, ServerBlock,
+    ServerCoreData, ServerNetworkData, ServerSecurityData, UnknownBlock, decode_client_blocks,
+    decode_server_blocks, encode_client_blocks, encode_server_blocks, pack_utf16,
+};
+
+fn hex(s: &str) -> Vec<u8> {
+    s.split_whitespace()
+        .map(|b| u8::from_str_radix(b, 16).unwrap())
+        .collect()
+}
+
+fn request_dump() -> Vec<u8> {
+    hex("00 05 00 14 7c 00 01 81 2a 00 08 00 10 00 01 c0
+         00 44 75 63 61 81 1c 01 c0 d8 00 04 00 08 00 00
+         05 00 04 01 ca 03 aa 09 04 00 00 ce 0e 00 00 45
+         00 4c 00 54 00 4f 00 4e 00 53 00 2d 00 44 00 45
+         00 56 00 32 00 00 00 00 00 00 00 00 00 00 00 04
+         00 00 00 00 00 00 00 0c 00 00 00 00 00 00 00 00
+         00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+         00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+         00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+         00 00 00 00 00 00 00 00 00 00 00 01 ca 01 00 00
+         00 00 00 18 00 07 00 01 00 36 00 39 00 37 00 31
+         00 32 00 2d 00 37 00 38 00 33 00 2d 00 30 00 33
+         00 35 00 37 00 39 00 37 00 34 00 2d 00 34 00 32
+         00 37 00 31 00 34 00 00 00 00 00 00 00 00 00 00
+         00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 04
+         c0 0c 00 0d 00 00 00 00 00 00 00 02 c0 0c 00 1b
+         00 00 00 00 00 00 00 03 c0 2c 00 03 00 00 00 72
+         64 70 64 72 00 00 00 00 00 80 80 63 6c 69 70 72
+         64 72 00 00 00 a0 c0 72 64 70 73 6e 64 00 00 00
+         00 00 c0")
+}
+
+fn response_dump() -> Vec<u8> {
+    hex("00 05 00 14 7c 00 01 2a 14 76 0a 01 01 00 01 c0
+         00 4d 63 44 6e 81 08 01 0c 0c 00 04 00 08 00 00
+         00 00 00 03 0c 10 00 eb 03 03 00 ec 03 ed 03 ee
+         03 00 00 02 0c ec 00 02 00 00 00 02 00 00 00 20
+         00 00 00 b8 00 00 00 10 11 77 20 30 61 0a 12 e4
+         34 a1 1e f2 c3 9f 31 7d a4 5f 01 89 34 96 e0 ff
+         11 08 69 7f 1a c3 d2 01 00 00 00 01 00 00 00 01
+         00 00 00 06 00 5c 00 52 53 41 31 48 00 00 00 00
+         02 00 00 3f 00 00 00 01 00 01 00 cb 81 fe ba 6d
+         61 c3 55 05 d5 5f 2e 87 f8 71 94 d6 f1 a5 cb f1
+         5f 0c 3d f8 70 02 96 c4 fb 9b c8 3c 2d 55 ae e8
+         ff 32 75 ea 68 79 e5 a2 01 fd 31 a0 b1 1f 55 a6
+         1f c1 f6 d1 83 88 63 26 56 12 bc 00 00 00 00 00
+         00 00 00 08 00 48 00 e9 e1 d6 28 46 8b 4e f5 0a
+         df fd ee 21 99 ac b4 e1 8f 5f 81 57 82 ef 9d 96
+         52 63 27 18 29 db b3 4a fd 9a da 42 ad b5 69 21
+         89 0e 1d c0 4c 1a a8 aa 71 3e 0f 54 b9 9a e4 99
+         68 3f 6c d6 76 84 61 00 00 00 00 00 00 00 00")
+}
+
+fn core_of(blocks: &[ClientBlock]) -> &ClientCoreData {
+    match &blocks[0] {
+        ClientBlock::Core(c) => c,
+        other => panic!("not core: {other:?}"),
+    }
+}
+
+fn request_with_width(width: u16) -> Vec<u8> {
+    let mut req = ConferenceCreateRequest::decode(&request_dump()).unwrap();
+    let ClientBlock::Core(c) = &mut req.blocks[0] else {
+        panic!()
+    };
+    c.desktop_width = width;
+    req.encode().unwrap()
+}
+
+#[test]
+fn request_dump_decodes() {
+    let dump = request_dump();
+    assert_eq!(dump.len(), 307);
+    let req = ConferenceCreateRequest::decode(&dump).unwrap();
+    assert_eq!(req.blocks.len(), 4);
+    let c = core_of(&req.blocks);
+    assert_eq!(c.version, 0x0008_0004);
+    assert_eq!((c.desktop_width, c.desktop_height), (1280, 1024));
+    assert_eq!(c.color_depth, 0xCA01);
+    assert_eq!(c.sas_sequence, 0xAA03);
+    assert_eq!(c.keyboard_layout, 0x409);
+    assert_eq!(c.client_build, 3790);
+    assert_eq!(c.client_name, pack_utf16::<32>("ELTONS-DEV2").unwrap());
+    assert_eq!(c.keyboard_type, 4);
+    assert_eq!(c.keyboard_function_key, 12);
+    assert_eq!(c.ime_file_name, [0u8; 64]);
+    let o = &c.optional;
+    assert_eq!(o.post_beta2_color_depth, Some(0xCA01));
+    assert_eq!(o.client_product_id, Some(1));
+    assert_eq!(o.serial_number, Some(0));
+    assert_eq!(o.high_color_depth, Some(24));
+    assert_eq!(o.supported_color_depths, Some(7));
+    assert_eq!(o.early_capability_flags, Some(1));
+    assert_eq!(
+        o.client_dig_product_id,
+        Some(pack_utf16::<64>("69712-783-0357974-42714").unwrap())
+    );
+    assert_eq!(o.connection_type, Some(0));
+    assert_eq!(o.pad1octet, Some(0));
+    assert_eq!(o.server_selected_protocol, Some(0));
+    assert_eq!(o.desktop_physical_width, None);
+
+    // CS_CLUSTER (0xC004) is not typed here and stays opaque.
+    assert_eq!(
+        req.blocks[1],
+        ClientBlock::Unknown(UnknownBlock {
+            block_type: 0xC004,
+            data: vec![0x0D, 0, 0, 0, 0, 0, 0, 0]
+        })
+    );
+    assert_eq!(
+        req.blocks[2],
+        ClientBlock::Security(ClientSecurityData {
+            encryption_methods: 0x1B,
+            ext_encryption_methods: 0
+        })
+    );
+    let ClientBlock::Network(n) = &req.blocks[3] else {
+        panic!()
+    };
+    let names: Vec<_> = n.channels.iter().map(|c| c.name).collect();
+    assert_eq!(names, [*b"rdpdr\0\0\0", *b"cliprdr\0", *b"rdpsnd\0\0"]);
+    let options: Vec<_> = n.channels.iter().map(|c| c.options).collect();
+    assert_eq!(options, [0x8080_0000, 0xC0A0_0000, 0xC000_0000]);
+}
+
+#[test]
+fn request_dump_round_trips_byte_exact() {
+    let dump = request_dump();
+    let req = ConferenceCreateRequest::decode(&dump).unwrap();
+    assert_eq!(req.encode().unwrap(), dump);
+}
+
+#[test]
+fn response_dump_decodes() {
+    let dump = response_dump();
+    assert_eq!(dump.len(), 287);
+    // The dump's connectPDU length (0x2a) is wrong; the decoder must not care.
+    assert_eq!(dump[7], 0x2A);
+    let rsp = ConferenceCreateResponse::decode(&dump).unwrap();
+    assert_eq!(rsp.node_id, 31219);
+    assert_eq!(rsp.tag, 1);
+    assert_eq!(rsp.blocks.len(), 3);
+    assert_eq!(
+        rsp.blocks[0],
+        ServerBlock::Core(ServerCoreData {
+            version: 0x0008_0004,
+            client_requested_protocols: Some(0),
+            early_capability_flags: None
+        })
+    );
+    assert_eq!(
+        rsp.blocks[1],
+        ServerBlock::Network(ServerNetworkData {
+            mcs_channel_id: 1003,
+            channel_ids: vec![1004, 1005, 1006]
+        })
+    );
+    let ServerBlock::Security(s) = &rsp.blocks[2] else {
+        panic!()
+    };
+    assert_eq!((s.encryption_method, s.encryption_level), (2, 2));
+    assert_eq!(s.server_random.len(), 32);
+    assert_eq!(&s.server_random[..4], &[0x10, 0x11, 0x77, 0x20]);
+    assert_eq!(s.server_certificate.len(), 184);
+    assert_eq!(&s.server_certificate[..4], &[1, 0, 0, 0]);
+}
+
+#[test]
+fn response_re_encodes_with_the_true_connect_pdu_length() {
+    let dump = response_dump();
+    let rsp = ConferenceCreateResponse::decode(&dump).unwrap();
+    let enc = rsp.encode().unwrap();
+    // 15 octets of GCC response header + 264 of blocks = 279 = 0x117, a two-octet PER length.
+    let mut want = dump[..7].to_vec();
+    want.extend_from_slice(&[0x81, 0x17]);
+    want.extend_from_slice(&dump[8..]);
+    assert_eq!(enc, want);
+    assert_eq!(ConferenceCreateResponse::decode(&enc).unwrap(), rsp);
+}
+
+#[test]
+fn byte_order_is_little_endian_in_blocks_and_big_endian_in_per() {
+    // desktopWidth 0x0102 is `02 01` on the wire. Offsets: 7 key + 2 PER length + 12 request
+    // prefix and key + 2 PER length = 23, then 4 header + 4 version.
+    let enc = request_with_width(0x0102);
+    assert_eq!(&enc[23 + 8..23 + 10], &[0x02, 0x01]);
+    assert_eq!(
+        core_of(&ConferenceCreateRequest::decode(&enc).unwrap().blocks).desktop_width,
+        0x0102
+    );
+    // The PER length of the blocks (284 = 0x011C) is big-endian: `81 1c`.
+    assert_eq!(&enc[21..23], &[0x81, 0x1C]);
+    // nodeID is stored big-endian, minus 1001: 31219 -> 0x760A.
+    let rsp = ConferenceCreateResponse {
+        node_id: 31219,
+        tag: 1,
+        blocks: vec![],
+    };
+    // Empty blocks: connectPDU is 15 octets, so a one-octet length; 7 + 1 + head 1 = 9.
+    assert_eq!(&rsp.encode().unwrap()[9..11], &[0x76, 0x0A]);
+}
+
+#[test]
+fn every_truncation_and_overlong_input_is_an_error() {
+    let dump = request_dump();
+    for n in 0..dump.len() {
+        assert!(
+            ConferenceCreateRequest::decode(&dump[..n]).is_err(),
+            "request prefix {n}"
+        );
+    }
+    let mut longer = dump.clone();
+    longer.push(0);
+    assert!(ConferenceCreateRequest::decode(&longer).is_err());
+
+    let dump = response_dump();
+    for n in 0..dump.len() {
+        assert!(
+            ConferenceCreateResponse::decode(&dump[..n]).is_err(),
+            "response prefix {n}"
+        );
+    }
+    let mut longer = dump.clone();
+    longer.push(0);
+    assert!(ConferenceCreateResponse::decode(&longer).is_err());
+}
+
+#[test]
+fn foreign_gcc_pattern_is_rejected() {
+    let mut dump = request_dump();
+    dump[2] = 0x01; // t124Identifier
+    assert!(matches!(
+        ConferenceCreateRequest::decode(&dump),
+        Err(Error::Unsupported(_))
+    ));
+    // A server key in a client request.
+    let mut dump = request_dump();
+    dump[19..23].copy_from_slice(b"McDn");
+    assert!(ConferenceCreateRequest::decode(&dump).is_err());
+    // Fragmented PER length.
+    let mut dump = request_dump();
+    dump[7] = 0xC1;
+    assert_eq!(
+        ConferenceCreateRequest::decode(&dump),
+        Err(Error::Unsupported("fragmented PER length"))
+    );
+}
+
+#[test]
+fn malformed_blocks_are_errors_not_panics() {
+    // Header says 3 octets, less than the header itself.
+    assert!(decode_client_blocks(&[0x01, 0xC0, 0x03, 0x00]).is_err());
+    // Header says 8 octets, one is present.
+    assert_eq!(
+        decode_client_blocks(&[0x01, 0xC0, 0x08, 0x00, 0x00]),
+        Err(Error::Truncated)
+    );
+    // Only part of a header.
+    assert_eq!(
+        decode_client_blocks(&[0x01, 0xC0, 0x08]),
+        Err(Error::Truncated)
+    );
+    // CS_CORE missing most of its fixed part.
+    assert!(decode_client_blocks(&[0x01, 0xC0, 0x08, 0x00, 4, 0, 8, 0]).is_err());
+    // CS_NET: 32 channels is above the limit of 31.
+    let mut net = vec![0x03, 0xC0, 0x08, 0x00, 32, 0, 0, 0];
+    assert!(decode_client_blocks(&net).is_err());
+    // CS_NET: count says 1, body holds none.
+    net[4] = 1;
+    assert_eq!(decode_client_blocks(&net), Err(Error::Truncated));
+    // CS_NET: count says 0, body holds one more octet.
+    net[4] = 0;
+    net.push(0);
+    net[2] = 9;
+    assert!(decode_client_blocks(&net).is_err());
+    // CS_SECURITY with a trailing octet.
+    assert!(decode_client_blocks(&[2, 0xC0, 13, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]).is_err());
+    // SC_NET: count 3 with an odd array and no pad.
+    let net = [3, 0x0C, 14, 0, 0xEB, 3, 3, 0, 1, 0, 2, 0, 3, 0];
+    assert!(decode_server_blocks(&net).is_err());
+    // SC_NET: count 2 with a pad that must not be there.
+    let net = [3, 0x0C, 16, 0, 0xEB, 3, 2, 0, 1, 0, 2, 0, 0, 0, 0, 0];
+    assert!(decode_server_blocks(&net).is_err());
+    // SC_SECURITY: encryption on, serverRandomLen not 32.
+    let sec = [
+        2, 0x0C, 20, 0, 2, 0, 0, 0, 2, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    assert!(decode_server_blocks(&sec).is_err());
+    // SC_SECURITY: a certificate length that overruns the block.
+    let sec = [
+        2, 0x0C, 20, 0, 2, 0, 0, 0, 2, 0, 0, 0, 32, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0x7F,
+    ];
+    assert_eq!(decode_server_blocks(&sec), Err(Error::Truncated));
+    // SC_CORE with a half-present optional field.
+    assert!(decode_server_blocks(&[1, 0x0C, 10, 0, 4, 0, 8, 0, 0, 0]).is_err());
+}
+
+#[test]
+fn encode_rejects_what_the_layout_forbids() {
+    let mut core = core_of(
+        &ConferenceCreateRequest::decode(&request_dump())
+            .unwrap()
+            .blocks,
+    )
+    .clone();
+    // serverSelectedProtocol present but its predecessors cleared.
+    core.optional = ClientCoreOptional {
+        server_selected_protocol: Some(0),
+        ..ClientCoreOptional::default()
+    };
+    assert!(encode_client_blocks(&[ClientBlock::Core(core)]).is_err());
+
+    let too_many = ClientNetworkData {
+        channels: vec![
+            ChannelDef {
+                name: *b"x\0\0\0\0\0\0\0",
+                options: 0
+            };
+            32
+        ],
+    };
+    assert!(encode_client_blocks(&[ClientBlock::Network(too_many)]).is_err());
+
+    let bad_random = ServerSecurityData {
+        encryption_method: 2,
+        encryption_level: 2,
+        server_random: vec![0; 31],
+        server_certificate: vec![],
+    };
+    assert!(encode_server_blocks(&[ServerBlock::Security(bad_random)]).is_err());
+
+    let huge = ClientBlock::Unknown(UnknownBlock {
+        block_type: 0xC00A,
+        data: vec![0; 65532],
+    });
+    assert_eq!(
+        encode_client_blocks(&[huge]),
+        Err(Error::TooLong("data block"))
+    );
+    let rsp = ConferenceCreateResponse {
+        node_id: 1000,
+        tag: 1,
+        blocks: vec![],
+    };
+    assert!(rsp.encode().is_err());
+}
+
+#[test]
+fn server_variants_round_trip() {
+    let blocks = vec![
+        ServerBlock::Core(ServerCoreData {
+            version: 0x0008_0005,
+            client_requested_protocols: Some(3),
+            early_capability_flags: Some(8),
+        }),
+        // No encryption: no lengths, no random, no certificate.
+        ServerBlock::Security(ServerSecurityData {
+            encryption_method: 0,
+            encryption_level: 0,
+            server_random: vec![],
+            server_certificate: vec![],
+        }),
+        // Even channel count: no pad.
+        ServerBlock::Network(ServerNetworkData {
+            mcs_channel_id: 1003,
+            channel_ids: vec![1004, 1005],
+        }),
+        // Odd: pad added, block length a multiple of 4.
+        ServerBlock::Network(ServerNetworkData {
+            mcs_channel_id: 1003,
+            channel_ids: vec![1004],
+        }),
+        ServerBlock::Unknown(UnknownBlock {
+            block_type: 0x0C08,
+            data: vec![1, 2, 3, 4],
+        }),
+    ];
+    let enc = encode_server_blocks(&blocks).unwrap();
+    assert_eq!(decode_server_blocks(&enc).unwrap(), blocks);
+    let rsp = ConferenceCreateResponse {
+        node_id: 1002,
+        tag: 7,
+        blocks,
+    };
+    assert_eq!(
+        ConferenceCreateResponse::decode(&rsp.encode().unwrap()).unwrap(),
+        rsp
+    );
+}
+
+#[test]
+fn full_optional_tail_round_trips() {
+    let mut req = ConferenceCreateRequest::decode(&request_dump()).unwrap();
+    let ClientBlock::Core(c) = &mut req.blocks[0] else {
+        panic!()
+    };
+    c.optional.desktop_physical_width = Some(300);
+    c.optional.desktop_physical_height = Some(200);
+    c.optional.desktop_orientation = Some(90);
+    c.optional.desktop_scale_factor = Some(100);
+    c.optional.device_scale_factor = Some(180);
+    let enc = req.encode().unwrap();
+    assert_eq!(ConferenceCreateRequest::decode(&enc).unwrap(), req);
+}
+
+#[test]
+fn per_length_limits() {
+    // The two-octet PER determinant stops at 16383; the outer length here would exceed it.
+    let big = ConferenceCreateRequest {
+        blocks: vec![ClientBlock::Unknown(UnknownBlock {
+            block_type: 0xC00C,
+            data: vec![0; 16379],
+        })],
+    };
+    assert_eq!(big.encode(), Err(Error::TooLong("PER length")));
+    // 124 octets of body: blocks length 128 needs the two-octet form.
+    let small = ConferenceCreateRequest {
+        blocks: vec![ClientBlock::Unknown(UnknownBlock {
+            block_type: 0xC00C,
+            data: vec![0; 124],
+        })],
+    };
+    let enc = small.encode().unwrap();
+    assert_eq!(&enc[21..23], &[0x80, 0x80]);
+    assert_eq!(ConferenceCreateRequest::decode(&enc).unwrap(), small);
+}
