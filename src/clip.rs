@@ -230,7 +230,7 @@ pub enum FormatList {
 }
 
 /// A decoded clipboard PDU (the header plus its body).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ClipPdu {
     /// Server Monitor Ready (2.2.2.2).
     MonitorReady,
@@ -1019,5 +1019,57 @@ impl ClipPdu {
         put_header(&mut out, msg_type, flags, body.len())?;
         out.extend_from_slice(&body);
         Ok(out)
+    }
+}
+
+/// `Debug` shows the structure and the length of any payload, never its octets: format data, file
+/// contents and unknown bodies are clipboard content.
+impl core::fmt::Debug for ClipPdu {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::MonitorReady => f.write_str("MonitorReady"),
+            Self::Capabilities(c) => f.debug_tuple("Capabilities").field(c).finish(),
+            Self::TempDirectory(d) => f.debug_tuple("TempDirectory").field(d).finish(),
+            Self::FormatList(l) => f.debug_tuple("FormatList").field(l).finish(),
+            Self::FormatListResponse(s) => f.debug_tuple("FormatListResponse").field(s).finish(),
+            Self::FormatDataRequest { format_id } => f
+                .debug_struct("FormatDataRequest")
+                .field("format_id", format_id)
+                .finish(),
+            Self::FormatDataResponse { status, data } => f
+                .debug_struct("FormatDataResponse")
+                .field("status", status)
+                .field("data_len", &data.len())
+                .finish(),
+            Self::LockClipData { clip_data_id } => f
+                .debug_struct("LockClipData")
+                .field("clip_data_id", clip_data_id)
+                .finish(),
+            Self::UnlockClipData { clip_data_id } => f
+                .debug_struct("UnlockClipData")
+                .field("clip_data_id", clip_data_id)
+                .finish(),
+            Self::FileContentsRequest(r) => f.debug_tuple("FileContentsRequest").field(r).finish(),
+            Self::FileContentsResponse {
+                status,
+                stream_id,
+                data,
+            } => f
+                .debug_struct("FileContentsResponse")
+                .field("status", status)
+                .field("stream_id", stream_id)
+                .field("data_len", &data.len())
+                .finish(),
+            Self::Opaque {
+                msg_type,
+                flags,
+                data,
+            } => f
+                .debug_struct("Opaque")
+                .field("msg_type", msg_type)
+                .field("flags", flags)
+                .field("data_len", &data.len())
+                .finish(),
+        }
     }
 }

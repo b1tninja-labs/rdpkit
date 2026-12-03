@@ -1,0 +1,806 @@
+//! Row `rdp.clipboard.session`. The initialization sequence is driven with the octets of the
+//! MS-RDPECLIP 4.1.1 to 4.1.6 dumps, the paste with 4.4.1 and 4.4.2; everything else is
+//! constructed.
+
+use rdpkit::Error;
+use rdpkit::clip::{
+    CB_CAN_LOCK_CLIPDATA, CB_STREAM_FILECLIP_ENABLED, CB_USE_LONG_FORMAT_NAMES, ClipPdu,
+    FileContentsOp, FileContentsRequest, FormatList, LongFormatName, ResponseStatus,
+};
+use rdpkit::clip_session::{
+    ClipError, ClipSession, Event, Output, Policy, Role, encode_for_channel,
+};
+
+fn hex(s: &str) -> Vec<u8> {
+    s.split_whitespace()
+        .map(|b| u8::from_str_radix(b, 16).unwrap())
+        .collect()
+}
+
+fn fmt(id: u32, name: &str) -> LongFormatName {
+    LongFormatName {
+        format_id: id,
+        name: name.into(),
+    }
+}
+
+const ALL: u32 = CB_USE_LONG_FORMAT_NAMES | CB_STREAM_FILECLIP_ENABLED | CB_CAN_LOCK_CLIPDATA;
+
+fn policy(flags: u32) -> Policy {
+    Policy {
+        general_flags: flags,
+        ..Policy::default()
+    }
+}
+
+/// Run the initialization sequence between a client and a server and return both, active, with
+/// the server's view of the client's list already consumed.
+fn connected(client_flags: u32, server_flags: u32) -> (ClipSession, ClipSession) {
+    let mut client = ClipSession::new(Role::Client, policy(client_flags)).unwrap();
+    let mut server = ClipSession::new(Role::Server, policy(server_flags)).unwrap();
+    assert_eq!(client.start().unwrap(), Vec::<ClipPdu>::new());
+    let mut to_client = server.start().unwrap();
+    let mut to_server = Vec::new();
+    for pdu in to_client.drain(..) {
+        to_server.extend(client.receive(pdu).unwrap().send);
+    }
+    for pdu in to_server {
+        let out = server.receive(pdu).unwrap();
+        for r in out.send {
+            client.receive(r).unwrap();
+        }
+    }
+    (client, server)
+}
+
+/// Deliver the PDUs one party sent to the other; return what the receiver answers and sees.
+fn deliver(to: &mut ClipSession, pdus: impl IntoIterator<Item = ClipPdu>) -> Output {
+    let mut all = Output::default();
+    for p in pdus {
+        let o = to.receive(p).unwrap();
+        all.send.extend(o.send);
+        all.events.extend(o.events);
+    }
+    all
+}
+
+#[test]
+fn client_session_runs_init_copy_and_paste() {
+    // 4.1.1 / 4.1.3 carry the same octets (flags 0x0e): the server's and the client's capabilities.
+    let caps = hex("07 00 00 00 10 00 00 00 01 00 00 00 01 00 0c 00 02 00 00 00 0e 00 00 00");
+    let list_dump = hex("02 00 00 00 24 00 00 00 04 c0 00 00 4e 00 61 00
+         74 00 69 00 76 00 65 00 00 00 03 00 00 00 00 00
+         08 00 00 00 00 00 11 00 00 00 00 00");
+    let temp_path = "C:\\DOCUME~1\\ELTONS~1.NTD\\LOCALS~1\\Temp\\cdepotslhrdp_1\\_TSABD.tmp";
+    let mut p = policy(0x0e);
+    p.temp_dir = Some(temp_path.into());
+    p.initial_formats = vec![fmt(0xc004, "Native"), fmt(3, ""), fmt(8, ""), fmt(0x11, "")];
+    let mut client = ClipSession::new(Role::Client, p).unwrap();
+
+    // 1.3.2.1 steps 1 and 2: server capabilities, Monitor Ready (4.1.2).
+    let out = client.receive_bytes(&caps).unwrap();
+    assert_eq!(out.events, vec![Event::PeerCapabilities { flags: 0x0e }]);
+    assert_eq!(out.send, Vec::<ClipPdu>::new());
+    let out = client
+        .receive_bytes(&hex("01 00 00 00 00 00 00 00"))
+        .unwrap();
+    assert!(client.is_active());
+    // Steps 3 to 5: capabilities (4.1.3), temporary directory (4.1.4), Format List (4.1.5).
+    let sent: Vec<Vec<u8>> = out.send.iter().map(|p| p.encode().unwrap()).collect();
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[0], caps);
+    assert_eq!(&sent[1][..8], &hex("06 00 00 00 08 02 00 00")[..]);
+    assert_eq!(sent[1].len(), 8 + 520);
+    assert_eq!(sent[2], list_dump);
+    // Step 6: Format List Response (4.1.6).
+    let out = client
+        .receive_bytes(&hex("03 00 01 00 00 00 00 00"))
+        .unwrap();
+    assert_eq!(
+        out.events,
+        vec![Event::FormatListAnswered { accepted: true }]
+    );
+
+    // Paste (4.4.1, 4.4.2): the server announces format 0x0d, the client asks for it.
+    let list = ClipPdu::FormatList(FormatList::Long(vec![fmt(0x0d, "")]));
+    let out = client.receive(list).unwrap();
+    assert_eq!(
+        out.send,
+        vec![ClipPdu::FormatListResponse(ResponseStatus::Ok)]
+    );
+    let req = client.request_data(0x0d).unwrap();
+    assert_eq!(
+        req.encode().unwrap(),
+        hex("04 00 00 00 04 00 00 00 0d 00 00 00")
+    );
+    let response = hex("05 00 01 00 18 00 00 00 68 00 65 00 6c 00 6c 00
+         6f 00 20 00 77 00 6f 00 72 00 6c 00 64 00 00 00");
+    let out = client.receive_bytes(&response).unwrap();
+    assert!(matches!(
+        &out.events[..],
+        [Event::Data { format_id: 0x0d, data }] if data.as_bytes() == &response[8..]
+    ));
+}
+
+#[test]
+fn server_start_sends_caps_then_monitor_ready() {
+    let mut s = ClipSession::new(Role::Server, policy(ALL)).unwrap();
+    assert!(matches!(
+        s.receive(ClipPdu::MonitorReady),
+        Err(ClipError::Unexpected(_))
+    ));
+    let sent = s.start().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert!(matches!(&sent[0], ClipPdu::Capabilities(c) if c.general_flags() == ALL));
+    assert_eq!(sent[1], ClipPdu::MonitorReady);
+    assert!(matches!(s.start(), Err(ClipError::Unexpected(_))));
+}
+
+#[test]
+fn client_claims_only_what_the_server_offered() {
+    let mut c = ClipSession::new(Role::Client, policy(ALL)).unwrap();
+    c.receive(ClipPdu::Capabilities(rdpkit::clip::ClipCaps {
+        sets: vec![rdpkit::clip::CapabilitySet::General {
+            version: 2,
+            general_flags: CB_USE_LONG_FORMAT_NAMES,
+        }],
+    }))
+    .unwrap();
+    let out = c.receive(ClipPdu::MonitorReady).unwrap();
+    assert!(
+        matches!(&out.send[0], ClipPdu::Capabilities(k) if k.general_flags() == CB_USE_LONG_FORMAT_NAMES)
+    );
+    assert_eq!(c.local_flags(), CB_USE_LONG_FORMAT_NAMES);
+}
+
+#[test]
+fn client_without_server_caps_sends_none_and_uses_short_names() {
+    let mut p = policy(ALL);
+    p.initial_formats = vec![fmt(0xc004, "Native")];
+    let mut c = ClipSession::new(Role::Client, p).unwrap();
+    let out = c.receive(ClipPdu::MonitorReady).unwrap();
+    assert_eq!(out.send.len(), 1);
+    assert!(matches!(
+        &out.send[0],
+        ClipPdu::FormatList(FormatList::Short { ascii: false, formats }) if formats.len() == 1
+    ));
+}
+
+#[test]
+fn copy_and_paste_both_ways() {
+    let (mut client, mut server) = connected(ALL, ALL);
+    // Client copies, server pastes.
+    let list = client
+        .local_copy(&[fmt(13, ""), fmt(0xc004, "Native")])
+        .unwrap();
+    let out = deliver(&mut server, [list]);
+    assert_eq!(
+        out.send,
+        vec![ClipPdu::FormatListResponse(ResponseStatus::Ok)]
+    );
+    assert!(
+        matches!(&out.events[0], Event::RemoteFormats(v) if v.len() == 2 && v[1].name == "Native")
+    );
+    deliver(&mut client, out.send);
+    let req = server.request_data(13).unwrap();
+    let out = deliver(&mut client, [req]);
+    assert_eq!(out.events, vec![Event::DataRequested { format_id: 13 }]);
+    let resp = client.respond_data(13, Some(b"hi".to_vec())).unwrap();
+    let out = deliver(&mut server, [resp]);
+    assert!(
+        matches!(&out.events[0], Event::Data { format_id: 13, data } if data.as_bytes() == b"hi")
+    );
+
+    // Server copies, client pastes; the answer is a failure.
+    let list = server.local_copy(&[fmt(1, "")]).unwrap();
+    let out = deliver(&mut client, [list]);
+    deliver(&mut server, out.send);
+    let req = client.request_data(1).unwrap();
+    deliver(&mut server, [req]);
+    let resp = server.respond_data(1, None).unwrap();
+    let out = deliver(&mut client, [resp]);
+    assert_eq!(out.events, vec![Event::DataFailed { format_id: 1 }]);
+}
+
+#[test]
+fn data_responses_pair_in_request_order() {
+    let (mut client, mut server) = connected(ALL, ALL);
+    let l = client.local_copy(&[fmt(1, ""), fmt(2, "")]).unwrap();
+    let r = deliver(&mut server, [l]).send;
+    deliver(&mut client, r);
+    let a = server.request_data(1).unwrap();
+    let b = server.request_data(2).unwrap();
+    deliver(&mut client, [a, b]);
+    // Out of order is refused and consumes nothing.
+    assert_eq!(
+        client.respond_data(2, Some(vec![])),
+        Err(ClipError::NotAvailable("not the oldest pending request"))
+    );
+    let r1 = client.respond_data(1, Some(vec![1])).unwrap();
+    let r2 = client.respond_data(2, Some(vec![2])).unwrap();
+    let out = deliver(&mut server, [r1, r2]);
+    assert!(matches!(&out.events[0], Event::Data { format_id: 1, .. }));
+    assert!(matches!(&out.events[1], Event::Data { format_id: 2, .. }));
+}
+
+#[test]
+fn unsolicited_and_out_of_order_pdus_are_errors() {
+    // Before Monitor Ready a client takes only capabilities.
+    let mut c = ClipSession::new(Role::Client, policy(ALL)).unwrap();
+    for pdu in [
+        ClipPdu::FormatListResponse(ResponseStatus::Ok),
+        ClipPdu::FormatList(FormatList::Long(vec![])),
+        ClipPdu::FormatDataRequest { format_id: 1 },
+        ClipPdu::LockClipData { clip_data_id: 1 },
+    ] {
+        assert!(matches!(c.receive(pdu), Err(ClipError::Unexpected(_))));
+    }
+    assert!(matches!(c.local_copy(&[]), Err(ClipError::Unexpected(_))));
+    // A client never takes Temporary Directory, a server never Monitor Ready.
+    assert!(matches!(
+        c.receive(ClipPdu::TempDirectory("x".into())),
+        Err(ClipError::Unexpected(_))
+    ));
+    let (mut client, mut server) = connected(ALL, ALL);
+    assert!(matches!(
+        server.receive(ClipPdu::MonitorReady),
+        Err(ClipError::Unexpected(_))
+    ));
+    // Responses with no request.
+    for pdu in [
+        ClipPdu::FormatListResponse(ResponseStatus::Ok),
+        ClipPdu::FormatDataResponse {
+            status: ResponseStatus::Ok,
+            data: b"secret".to_vec(),
+        },
+        ClipPdu::FileContentsResponse {
+            status: ResponseStatus::Ok,
+            stream_id: 9,
+            data: vec![0; 8],
+        },
+    ] {
+        let err = client.receive(pdu).unwrap_err();
+        assert!(matches!(err, ClipError::Unsolicited(_)), "{err}");
+    }
+    // Capabilities twice, opaque types, a request for a format never announced.
+    assert!(matches!(
+        client.receive(ClipPdu::Capabilities(rdpkit::clip::ClipCaps::default())),
+        Err(ClipError::Unexpected(_))
+    ));
+    assert!(matches!(
+        client.receive(ClipPdu::Opaque {
+            msg_type: 0x0c,
+            flags: 0,
+            data: vec![]
+        }),
+        Err(ClipError::Unexpected(_))
+    ));
+    assert_eq!(
+        server.request_data(77),
+        Err(ClipError::NotAvailable("format not in the peer's list"))
+    );
+    // The session is still usable after all of that.
+    let l = client.local_copy(&[fmt(1, "")]).unwrap();
+    let out = deliver(&mut server, [l]);
+    assert!(matches!(out.events[0], Event::RemoteFormats(_)));
+}
+
+#[test]
+fn a_response_is_not_accepted_twice() {
+    let (mut client, mut server) = connected(ALL, ALL);
+    let l = client.local_copy(&[fmt(1, "")]).unwrap();
+    let r = deliver(&mut server, [l]).send;
+    deliver(&mut client, r);
+    let q = server.request_data(1).unwrap();
+    deliver(&mut client, [q]);
+    let resp = client.respond_data(1, Some(vec![1, 2, 3])).unwrap();
+    deliver(&mut server, [resp.clone()]);
+    assert!(matches!(
+        server.receive(resp),
+        Err(ClipError::Unsolicited(_))
+    ));
+}
+
+#[test]
+fn refused_format_list_fails_later_requests() {
+    let (mut client, mut server) = connected(ALL, ALL);
+    // The server refuses the client's list (policy), so it answers with failure.
+    let mut p = policy(ALL);
+    p.accept_remote_formats = false;
+    let mut picky = ClipSession::new(Role::Server, p).unwrap();
+    picky.start().unwrap();
+    let l = client.local_copy(&[fmt(1, "")]).unwrap();
+    let out = deliver(&mut picky, [l]);
+    assert_eq!(
+        out.send,
+        vec![ClipPdu::FormatListResponse(ResponseStatus::Fail)]
+    );
+    assert!(matches!(out.events[0], Event::Refused(_)));
+    assert!(matches!(
+        picky.request_data(1),
+        Err(ClipError::NotAvailable(_))
+    ));
+    // The client sees the failure and answers the server's later request with failure itself.
+    let out = deliver(&mut client, out.send);
+    assert_eq!(
+        out.events,
+        vec![Event::FormatListAnswered { accepted: false }]
+    );
+    // (`server` is the connected pair's server; the picky one stands in for the refusing peer.)
+    let _ = &mut server;
+    let out = deliver(&mut client, [ClipPdu::FormatDataRequest { format_id: 1 }]);
+    assert!(matches!(
+        &out.send[0],
+        ClipPdu::FormatDataResponse { status: ResponseStatus::Fail, data } if data.is_empty()
+    ));
+}
+
+#[test]
+fn request_for_a_format_not_in_our_list_is_answered_with_failure() {
+    let (mut client, _server) = connected(ALL, ALL);
+    let out = deliver(
+        &mut client,
+        [ClipPdu::FormatDataRequest { format_id: 424_242 }],
+    );
+    assert!(matches!(
+        &out.send[0],
+        ClipPdu::FormatDataResponse {
+            status: ResponseStatus::Fail,
+            ..
+        }
+    ));
+    assert!(matches!(out.events[0], Event::Refused(_)));
+}
+
+#[test]
+fn caps_are_enforced() {
+    // Format count: received list over the cap is refused with a failure response.
+    let mut p = policy(ALL);
+    p.max_formats = 2;
+    assert!(
+        ClipSession::new(Role::Client, {
+            let mut q = p.clone();
+            q.initial_formats = vec![fmt(1, ""), fmt(2, ""), fmt(3, "")];
+            q
+        })
+        .is_err()
+    );
+    let mut server = ClipSession::new(Role::Server, p).unwrap();
+    server.start().unwrap();
+    let list = ClipPdu::FormatList(FormatList::Long(vec![fmt(1, ""), fmt(2, ""), fmt(3, "")]));
+    let out = server.receive(list).unwrap();
+    assert_eq!(
+        out.send,
+        vec![ClipPdu::FormatListResponse(ResponseStatus::Fail)]
+    );
+    assert!(matches!(
+        server.local_copy(&[fmt(1, ""), fmt(2, ""), fmt(3, "")]),
+        Err(ClipError::LimitExceeded(_))
+    ));
+
+    // Outstanding requests and response size, on the requesting side.
+    let mut p = policy(ALL);
+    p.max_outstanding = 2;
+    p.max_format_data = 4;
+    let mut client = ClipSession::new(Role::Client, p).unwrap();
+    client.receive(ClipPdu::MonitorReady).unwrap();
+    client
+        .receive(ClipPdu::FormatList(FormatList::Long(vec![fmt(1, "")])))
+        .unwrap();
+    client.request_data(1).unwrap();
+    client.request_data(1).unwrap();
+    assert!(matches!(
+        client.request_data(1),
+        Err(ClipError::LimitExceeded(_))
+    ));
+    let too_big = |n| ClipPdu::FormatDataResponse {
+        status: ResponseStatus::Ok,
+        data: vec![0; n],
+    };
+    assert!(matches!(
+        client.receive(too_big(5)),
+        Err(ClipError::LimitExceeded(_))
+    ));
+    // The over-size response consumed its request; the next one is accepted at the cap.
+    let out = client.receive(too_big(4)).unwrap();
+    assert!(matches!(out.events[0], Event::Data { .. }));
+    assert!(matches!(
+        client.receive(too_big(0)),
+        Err(ClipError::Unsolicited(_))
+    ));
+
+    // Outstanding requests from the peer, and our own response size.
+    let mut p = policy(ALL);
+    p.max_outstanding = 1;
+    p.max_format_data = 3;
+    let mut s = ClipSession::new(Role::Server, p).unwrap();
+    s.start().unwrap();
+    s.local_copy(&[fmt(1, "")]).unwrap();
+    s.receive(ClipPdu::FormatListResponse(ResponseStatus::Ok))
+        .unwrap();
+    s.receive(ClipPdu::FormatDataRequest { format_id: 1 })
+        .unwrap();
+    assert!(matches!(
+        s.receive(ClipPdu::FormatDataRequest { format_id: 1 }),
+        Err(ClipError::LimitExceeded(_))
+    ));
+    assert!(matches!(
+        s.respond_data(1, Some(vec![0; 4])),
+        Err(ClipError::LimitExceeded(_))
+    ));
+    s.respond_data(1, Some(vec![0; 3])).unwrap();
+}
+
+#[test]
+fn lock_and_unlock_bookkeeping_and_gating() {
+    // Neither side advertised locking: sending and receiving are both refused.
+    let (mut c0, _) = connected(CB_USE_LONG_FORMAT_NAMES, CB_USE_LONG_FORMAT_NAMES);
+    deliver(
+        &mut c0,
+        [ClipPdu::FormatList(FormatList::Long(vec![fmt(1, "")]))],
+    );
+    assert!(matches!(c0.lock(1), Err(ClipError::NotAllowed(_))));
+    assert!(matches!(
+        c0.receive(ClipPdu::LockClipData { clip_data_id: 1 }),
+        Err(ClipError::NotAllowed(_))
+    ));
+
+    let (mut client, mut server) = connected(ALL, ALL);
+    // Locking needs a remote list first.
+    assert!(matches!(client.lock(7), Err(ClipError::NotAvailable(_))));
+    let l = server.local_copy(&[fmt(1, "")]).unwrap();
+    let r = deliver(&mut client, [l]).send;
+    deliver(&mut server, r);
+    let lock = client.lock(7).unwrap();
+    assert!(matches!(client.lock(7), Err(ClipError::Duplicate(_))));
+    let out = deliver(&mut server, [lock.clone()]);
+    assert_eq!(out.events, vec![Event::Locked { clip_data_id: 7 }]);
+    assert!(matches!(server.receive(lock), Err(ClipError::Duplicate(_))));
+    // Unlock of an id never locked: ignored when received (3.1.5.3.4), refused when sent.
+    let out = deliver(&mut server, [ClipPdu::UnlockClipData { clip_data_id: 99 }]);
+    assert_eq!(out, Output::default());
+    assert!(matches!(client.unlock(99), Err(ClipError::NotAvailable(_))));
+    let un = client.unlock(7).unwrap();
+    let out = deliver(&mut server, [un.clone()]);
+    assert_eq!(out.events, vec![Event::Unlocked { clip_data_id: 7 }]);
+    assert_eq!(deliver(&mut server, [un]).events, Vec::<Event>::new());
+    // Lock cap.
+    let mut p = policy(ALL);
+    p.max_locks = 1;
+    let mut s = ClipSession::new(Role::Server, p).unwrap();
+    s.start().unwrap();
+    s.receive(ClipPdu::Capabilities(rdpkit::clip::ClipCaps {
+        sets: vec![rdpkit::clip::CapabilitySet::General {
+            version: 2,
+            general_flags: ALL,
+        }],
+    }))
+    .unwrap();
+    s.receive(ClipPdu::LockClipData { clip_data_id: 1 })
+        .unwrap();
+    assert!(matches!(
+        s.receive(ClipPdu::LockClipData { clip_data_id: 2 }),
+        Err(ClipError::LimitExceeded(_))
+    ));
+}
+
+fn range(stream_id: u32, length: u32, clip: Option<u32>) -> FileContentsRequest {
+    FileContentsRequest {
+        stream_id,
+        index: 0,
+        op: FileContentsOp::Range { offset: 0, length },
+        clip_data_id: clip,
+    }
+}
+
+#[test]
+fn file_contents_pair_by_stream_id() {
+    let (mut client, mut server) = connected(ALL, ALL);
+    let l = server.local_copy(&[fmt(1, "")]).unwrap();
+    let r = deliver(&mut client, [l]).send;
+    deliver(&mut server, r);
+    // A clipDataId must be one we locked.
+    assert!(matches!(
+        client.request_file_contents(range(1, 4, Some(5))),
+        Err(ClipError::NotAvailable(_))
+    ));
+    let lock = client.lock(5).unwrap();
+    deliver(&mut server, [lock]);
+    let size = FileContentsRequest {
+        stream_id: 1,
+        index: 0,
+        op: FileContentsOp::Size,
+        clip_data_id: Some(5),
+    };
+    let q1 = client.request_file_contents(size).unwrap();
+    let q2 = client.request_file_contents(range(2, 4, Some(5))).unwrap();
+    assert!(matches!(
+        client.request_file_contents(range(2, 4, None)),
+        Err(ClipError::Duplicate(_))
+    ));
+    let out = deliver(&mut server, [q1, q2]);
+    assert_eq!(out.events.len(), 2);
+    // Answered out of order, as streamId allows.
+    assert!(matches!(
+        server.respond_file_size(2, 1),
+        Err(ClipError::Invalid(_))
+    ));
+    assert!(matches!(
+        server.respond_file_contents(2, Some(vec![0; 5])),
+        Err(ClipError::Invalid(_))
+    ));
+    let a2 = server
+        .respond_file_contents(2, Some(b"abcd".to_vec()))
+        .unwrap();
+    let a1 = server.respond_file_size(1, 0x2c).unwrap();
+    let out = deliver(&mut client, [a2, a1]);
+    assert!(
+        matches!(&out.events[0], Event::FileData { stream_id: 2, data } if data.as_bytes() == b"abcd")
+    );
+    assert_eq!(
+        out.events[1],
+        Event::FileSize {
+            stream_id: 1,
+            size: 0x2c
+        }
+    );
+    // Nothing left to answer.
+    assert!(matches!(
+        server.respond_file_size(1, 0),
+        Err(ClipError::Unsolicited(_))
+    ));
+    // Unlocked id: the peer fails the request itself.
+    let q = client.request_file_contents(range(3, 1, Some(5))).unwrap();
+    let un = client.unlock(5).unwrap();
+    deliver(&mut server, [un]);
+    let out = deliver(&mut server, [q]);
+    assert!(matches!(
+        &out.send[0],
+        ClipPdu::FileContentsResponse {
+            status: ResponseStatus::Fail,
+            stream_id: 3,
+            ..
+        }
+    ));
+    let out = deliver(&mut client, out.send);
+    assert_eq!(out.events, vec![Event::FileFailed { stream_id: 3 }]);
+}
+
+#[test]
+fn file_responses_are_checked_against_their_request() {
+    let (mut client, mut server) = connected(ALL, ALL);
+    let l = server.local_copy(&[fmt(1, "")]).unwrap();
+    let r = deliver(&mut client, [l]).send;
+    deliver(&mut server, r);
+    let ok = |stream_id, data: Vec<u8>| ClipPdu::FileContentsResponse {
+        status: ResponseStatus::Ok,
+        stream_id,
+        data,
+    };
+    client.request_file_contents(range(1, 4, None)).unwrap();
+    // More than requested.
+    assert!(matches!(
+        client.receive(ok(1, vec![0; 5])),
+        Err(ClipError::Invalid(_))
+    ));
+    // A size response of the wrong width.
+    let size = FileContentsRequest {
+        stream_id: 2,
+        index: 0,
+        op: FileContentsOp::Size,
+        clip_data_id: None,
+    };
+    client.request_file_contents(size).unwrap();
+    assert!(matches!(
+        client.receive(ok(2, vec![0; 4])),
+        Err(ClipError::Invalid(_))
+    ));
+    // Range data over the policy cap.
+    let mut p = policy(ALL);
+    p.max_file_data = 2;
+    let mut c = ClipSession::new(Role::Client, p).unwrap();
+    c.receive(ClipPdu::Capabilities(rdpkit::clip::ClipCaps {
+        sets: vec![rdpkit::clip::CapabilitySet::General {
+            version: 2,
+            general_flags: ALL,
+        }],
+    }))
+    .unwrap();
+    c.receive(ClipPdu::MonitorReady).unwrap();
+    c.receive(ClipPdu::FormatList(FormatList::Long(vec![fmt(1, "")])))
+        .unwrap();
+    c.request_file_contents(range(1, 100, None)).unwrap();
+    assert!(matches!(
+        c.receive(ok(1, vec![0; 3])),
+        Err(ClipError::LimitExceeded(_))
+    ));
+}
+
+#[test]
+fn file_requests_need_the_stream_capability() {
+    let (mut client, mut server) = connected(CB_USE_LONG_FORMAT_NAMES, CB_USE_LONG_FORMAT_NAMES);
+    let l = server.local_copy(&[fmt(1, "")]).unwrap();
+    let r = deliver(&mut client, [l]).send;
+    deliver(&mut server, r);
+    assert!(matches!(
+        client.request_file_contents(range(1, 4, None)),
+        Err(ClipError::NotAllowed(_))
+    ));
+    assert!(matches!(
+        server.receive(ClipPdu::FileContentsRequest(range(1, 4, None))),
+        Err(ClipError::NotAllowed(_))
+    ));
+    // A range at 2^31 needs the huge-file flag even with streaming.
+    let (mut c2, mut s2) = connected(ALL, ALL);
+    let l = s2.local_copy(&[fmt(1, "")]).unwrap();
+    let r = deliver(&mut c2, [l]).send;
+    deliver(&mut s2, r);
+    let far = FileContentsRequest {
+        stream_id: 1,
+        index: 0,
+        op: FileContentsOp::Range {
+            offset: 0x8000_0000,
+            length: 1,
+        },
+        clip_data_id: None,
+    };
+    assert!(matches!(
+        c2.request_file_contents(far),
+        Err(ClipError::NotAllowed(_))
+    ));
+}
+
+#[test]
+fn temp_directory_reaches_the_server_once() {
+    let mut s = ClipSession::new(Role::Server, policy(ALL)).unwrap();
+    s.start().unwrap();
+    let out = s.receive(ClipPdu::TempDirectory("C:\\t".into())).unwrap();
+    assert_eq!(out.events, vec![Event::TempDirectory("C:\\t".into())]);
+    assert!(matches!(
+        s.receive(ClipPdu::TempDirectory("C:\\u".into())),
+        Err(ClipError::Unexpected(_))
+    ));
+    // Capabilities after the first Format List are too late.
+    s.receive(ClipPdu::FormatList(FormatList::Long(vec![])))
+        .unwrap();
+    assert!(matches!(
+        s.receive(ClipPdu::Capabilities(rdpkit::clip::ClipCaps::default())),
+        Err(ClipError::Unexpected(_))
+    ));
+}
+
+#[test]
+fn debug_output_never_shows_clipboard_bytes() {
+    let secret = b"hunter2-clipboard".to_vec();
+    let pdus = [
+        ClipPdu::FormatDataResponse {
+            status: ResponseStatus::Ok,
+            data: secret.clone(),
+        },
+        ClipPdu::FileContentsResponse {
+            status: ResponseStatus::Ok,
+            stream_id: 1,
+            data: secret.clone(),
+        },
+        ClipPdu::Opaque {
+            msg_type: 0x0c,
+            flags: 0,
+            data: secret.clone(),
+        },
+    ];
+    for p in &pdus {
+        let s = format!("{p:?}");
+        assert!(!s.contains("104") && !s.contains("hunter"), "{s}");
+        assert!(s.contains("data_len"), "{s}");
+    }
+    let (mut c, _s) = connected(ALL, ALL);
+    deliver(
+        &mut c,
+        [ClipPdu::FormatList(FormatList::Long(vec![fmt(1, "")]))],
+    );
+    c.request_data(1).unwrap();
+    let out = c.receive(pdus[0].clone()).unwrap();
+    let s = format!("{out:?}");
+    assert!(
+        s.contains("redacted") && !s.contains("hunter") && !s.contains("104"),
+        "{s}"
+    );
+    // Errors carry static text only.
+    let e = c.receive(pdus[0].clone()).unwrap_err();
+    assert!(!format!("{e} {e:?}").contains("hunter"));
+}
+
+#[test]
+fn malformed_input_never_panics() {
+    let valid: Vec<Vec<u8>> = [
+        ClipPdu::MonitorReady,
+        ClipPdu::FormatList(FormatList::Long(vec![fmt(1, "a"), fmt(2, "")])),
+        ClipPdu::FormatListResponse(ResponseStatus::Ok),
+        ClipPdu::FormatDataRequest { format_id: 1 },
+        ClipPdu::FormatDataResponse {
+            status: ResponseStatus::Ok,
+            data: vec![1, 2, 3],
+        },
+        ClipPdu::LockClipData { clip_data_id: 1 },
+        ClipPdu::FileContentsRequest(range(1, 4, Some(1))),
+        ClipPdu::FileContentsResponse {
+            status: ResponseStatus::Ok,
+            stream_id: 1,
+            data: vec![0; 8],
+        },
+        ClipPdu::TempDirectory("C:\\x".into()),
+    ]
+    .iter()
+    .map(|p| p.encode().unwrap())
+    .collect();
+    let mut seed = 0x1234_5678_u32;
+    let mut next = move || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        seed >> 8
+    };
+    for role in [Role::Client, Role::Server] {
+        for base in &valid {
+            for cut in 0..=base.len() {
+                feed(role, &base[..cut]);
+            }
+            for _ in 0..200 {
+                let mut m = base.clone();
+                let i = (next() as usize) % m.len();
+                m[i] = (next() & 0xff) as u8;
+                feed(role, &m);
+            }
+        }
+        for _ in 0..500 {
+            let n = (next() % 64) as usize;
+            let junk: Vec<u8> = (0..n).map(|_| (next() & 0xff) as u8).collect();
+            feed(role, &junk);
+        }
+    }
+}
+
+fn feed(role: Role, bytes: &[u8]) {
+    // Fresh, started, and fully connected sessions all see the same input.
+    let mut a = ClipSession::new(role, policy(ALL)).unwrap();
+    let _ = a.receive_bytes(bytes);
+    let _ = a.start();
+    let _ = a.receive_bytes(bytes);
+    let (mut c, mut s) = connected(ALL, ALL);
+    let x = if role == Role::Client { &mut c } else { &mut s };
+    let _ = x.receive_bytes(bytes);
+    let _ = x.receive_bytes(bytes);
+}
+
+#[test]
+fn truncated_bytes_report_a_codec_error() {
+    let mut c = ClipSession::new(Role::Client, policy(ALL)).unwrap();
+    assert_eq!(
+        c.receive_bytes(&[1, 0, 0]),
+        Err(ClipError::Codec(Error::Truncated))
+    );
+}
+
+#[test]
+fn encode_for_channel_chunks_a_large_response() {
+    let pdu = ClipPdu::FormatDataResponse {
+        status: ResponseStatus::Ok,
+        data: vec![7; 5000],
+    };
+    let chunks = encode_for_channel(&pdu, 1600).unwrap();
+    assert_eq!(chunks.len(), 4);
+    assert!(encode_for_channel(&pdu, 0).is_err());
+}
+
+// Open obligations, kept as stubs (ROADMAP.md): the specification states them and the session
+// does not model them.
+
+#[test]
+#[ignore = "not implemented: Clipboard Format ID Map for fixed ids 3 (metafile) and 9 (palette), 3.1.5.4.1"]
+fn format_id_map_applies_fixed_ids_for_metafile_and_palette() {}
+
+#[test]
+#[ignore = "not implemented: a File Contents range checked against the size learned from a file list, 3.1.5.4.5"]
+fn file_range_is_checked_against_the_known_file_size() {}
+
+#[test]
+#[ignore = "not implemented: CB_FILECLIP_NO_FILE_PATHS applied to descriptor names, 2.2.2.1.1.1"]
+fn no_file_paths_flag_is_applied_to_descriptors() {}

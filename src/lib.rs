@@ -31,7 +31,7 @@
 //!   (RDP 8.0 bulk decompression) and [`egfx`] (the graphics pipeline PDUs). [`input`] carries
 //!   what the client sends, and [`touch`] the touch and pen extension of it.
 //! * **Channels:** [`channel`] (static virtual channels), [`dvc`] (dynamic virtual channels)
-//!   and the redirections carried on them: [`clip`], [`disp`] (display control), [`touch`],
+//!   and the redirections carried on them: [`clip`] (with [`clip_session`], its state machine), [`disp`] (display control), [`touch`],
 //!   [`webauthn`] and [`usb`].
 //! * **Authentication:** [`credssp`] (the `TSRequest` and the NTLM messages), [`spnego`] (the
 //!   optional wrapper) and [`kerberos`] (a sans-I/O Kerberos 5 client, usable as the `CredSSP`
@@ -55,7 +55,7 @@
 //! | Session driver | [`session`] |
 //! | Updates | [`fastpath`], [`update`], [`orders`], [`display`], [`input`], [`touch`] |
 //! | Codecs | [`nscodec`], [`rfx`], [`progressive`], [`clearcodec`], [`bulk`], [`egfx`] |
-//! | Channels | [`channel`], [`dvc`], [`clip`], [`disp`], [`webauthn`], [`usb`] |
+//! | Channels | [`channel`], [`dvc`], [`clip`], [`clip_session`], [`disp`], [`webauthn`], [`usb`] |
 //! | Authentication | [`credssp`], [`spnego`], [`kerberos`] |
 //! | Support | [`provenance`], [`screen`], [`trace`] |
 //!
@@ -169,6 +169,7 @@ pub mod caps;
 pub mod channel;
 pub mod clearcodec;
 pub mod clip;
+pub mod clip_session;
 pub mod credssp;
 pub mod credssp_server;
 pub mod disp;

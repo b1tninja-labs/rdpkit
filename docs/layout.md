@@ -22,7 +22,7 @@ The list grows with the matrix; the crate documentation in `src/lib.rs` is the m
 | Session driver | `session` |
 | Updates | `fastpath`, `update`, `orders`, `display`, `input`, `touch` |
 | Codecs | `nscodec`, `rfx`, `progressive`, `clearcodec`, `bulk`, `egfx` |
-| Channels | `channel`, `dvc`, `dvc_manager`, `clip`, `disp`, `webauthn`, `usb` |
+| Channels | `channel`, `dvc`, `dvc_manager`, `clip`, `clip_session`, `disp`, `webauthn`, `usb` |
 | Authentication | `credssp`, `credssp_server`, `spnego`, `kerberos` |
 | Support | `error` (private; `Error` is re-exported), `provenance`, `screen` |
 
@@ -51,6 +51,7 @@ notes file is added):
 - `caps.md`: capability sets (`caps`), typed and opaque.
 - `clearcodec.md`: RDP 8.0 bulk decompression and ClearCodec.
 - `clip.md`: the MS-RDPECLIP clipboard PDUs (`clip`).
+- `clip-session.md`: the clipboard channel state machine, which transitions the text states and which are chosen (`clip_session`).
 - `credssp.md`: CredSSP `TSRequest` and the NTLMv2 client, and the no-credential-leak rule (`credssp`).
 - `credssp-server.md`: the CredSSP server side: NTLM, SPNEGO with mechanism fallback, Kerberos AP-REQ acceptance (`credssp_server`).
 - `disp.md`: display control (MS-RDPEDISP, `disp`).
