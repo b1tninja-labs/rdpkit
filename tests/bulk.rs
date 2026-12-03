@@ -432,13 +432,9 @@ fn rdp61_level1_spec_example_two_packets() {
 }
 
 #[test]
-fn rdp61_packet_level2_compression_is_unsupported_and_flags_are_checked() {
+fn rdp61_packet_flags_are_checked() {
     let mut d = Rdp61Level1Decompressor::new();
     let mut o = Vec::new();
-    assert!(matches!(
-        d.decompress_packet(&L1_PACKET_B, &mut o),
-        Err(Error::Unsupported(_))
-    ));
     // Level 2 present but not compressing: the level-1 data is used as is.
     let mut p = L1_PACKET_A;
     p[1] = 0x00;
@@ -493,5 +489,755 @@ fn rdp61_at_front_resets_the_offset() {
 }
 
 #[test]
-#[ignore = "not implemented: RDP 4.0/5.0 (MPPC; MS-RDPBCGR 3.1.8.4 holds only figures) and RDP 6.0 (NCRUSH: tables read, stream bit order, copy-offset base and OffsetCache update rule not stated); RDP 6.1 level 1 and the EGFX wiring are built"]
-fn rdp4_to_rdp61_bulk_compression_and_egfx_wiring() {}
+#[ignore = "not implemented: RDP 6.0 stream packing is not settled by the specification pages (docs/notes/bulk.md); MPPC, the level-2 chain and the RDP 6.0 decoder are built; un-ignore when the row is flipped"]
+fn rdp4_to_rdp61_bulk_compression_and_egfx_wiring() {
+    // The MPPC stream of MS-RDPBCGR 3.1.8.2.3 (the specification's tuple stream, bit-encoded with the
+    // tables of 3.1.8.4.1), then the RDP 6.1 chain with a level-2 stage; the RDP 8.0 wiring into
+    // `egfx` is `egfx::compressed_multipart_matches_into_earlier_segments_example_4`. The RDP 6.0 bit
+    // packing is not settled by the specification pages (see `docs/notes/bulk.md`).
+    mppc_for_whom_the_bell_tolls_example();
+    rdp61_level2_stage_is_decoded_under_level1();
+}
+
+// ---- RDP 4.0 and 5.0 (MPPC; MS-RDPBCGR 3.1.8.2, 3.1.8.2.3, 3.1.8.4) ----
+//
+// The encodings quoted in 3.1.8.4.1.1, 3.1.8.4.1.2.1 and 3.1.8.4.1.2.2 and the "for whom the bell
+// tolls" tuple stream of 3.1.8.2.3 are the specification's; the bit strings of whole streams are built
+// by the small encoders below from the tables of 3.1.8.4 (DERIVED).
+
+use rdpkit::bulk::{
+    MppcDecompressor, MppcKind, PACKET_AT_FRONT, PACKET_COMPR_TYPE_RDP6, PACKET_COMPRESSED,
+    PACKET_FLUSHED, RDP6_HISTORY_SIZE, Rdp6BitOrder, Rdp6Decompressor,
+};
+
+/// Pack a string of `0` and `1` into octets, most significant bit first, zero padded.
+fn pack_msb(bits: &str) -> Vec<u8> {
+    let mut v = vec![0u8; bits.len().div_ceil(8)];
+    for (i, c) in bits.bytes().enumerate() {
+        if c == b'1' {
+            v[i / 8] |= 0x80 >> (i % 8);
+        }
+    }
+    v
+}
+
+fn b(v: usize, n: usize) -> String {
+    format!("{v:0n$b}")
+}
+
+fn m_lit(c: u8) -> String {
+    if c < 0x80 {
+        format!("0{}", b(usize::from(c), 7))
+    } else {
+        format!("10{}", b(usize::from(c & 0x7F), 7))
+    }
+}
+
+fn m_offset(o: usize, wide: bool) -> String {
+    match (wide, o) {
+        (_, 0..=63) => format!("{}{}", if wide { "11111" } else { "1111" }, b(o, 6)),
+        (_, 64..=319) => format!("{}{}", if wide { "11110" } else { "1110" }, b(o - 64, 8)),
+        (false, _) => format!("110{}", b(o - 320, 13)),
+        (true, 320..=2367) => format!("1110{}", b(o - 320, 11)),
+        (true, _) => format!("110{}", b(o - 2368, 16)),
+    }
+}
+
+fn m_len(l: usize) -> String {
+    if l == 3 {
+        return "0".into();
+    }
+    let k = (usize::BITS - l.leading_zeros()) as usize - 2;
+    format!("{}0{}", "1".repeat(k), b(l - (1 << (k + 1)), k + 1))
+}
+
+fn m_copy(o: usize, l: usize, wide: bool) -> String {
+    m_offset(o, wide) + &m_len(l)
+}
+
+fn m_lits(s: &[u8]) -> String {
+    s.iter().map(|&c| m_lit(c)).collect()
+}
+
+const FRONT_COMPRESSED_8K: u8 = PACKET_AT_FRONT | PACKET_COMPRESSED;
+const COMPRESSED_64K: u8 = PACKET_COMPRESSED | 0x01;
+
+#[test]
+fn mppc_encodings_quoted_by_the_specification() {
+    // 3.1.8.4.1.1
+    assert_eq!(m_lit(0x56), "01010110");
+    assert_eq!(m_lit(0xE7), "101100111");
+    // 3.1.8.4.1.2.1
+    assert_eq!(m_offset(3, false), "1111000011");
+    assert_eq!(m_offset(128, false), "111001000000");
+    assert_eq!(m_offset(1024, false), "1100001011000000");
+    // 3.1.8.4.1.2.2
+    assert_eq!(m_len(15), "110111");
+    assert_eq!(m_len(120), "111110111000");
+    assert_eq!(m_len(4097), "111111111110000000000001");
+}
+
+#[test]
+fn mppc_for_whom_the_bell_tolls_example() {
+    // MS-RDPBCGR 3.1.8.2.3: for.whom.the.bell.tolls,<16,15>.<40,4><19,3>e!
+    let mut s = m_lits(b"for.whom.the.bell.tolls,");
+    s += &m_copy(16, 15, false);
+    s += &m_lit(b'.');
+    s += &m_copy(40, 4, false);
+    s += &m_copy(19, 3, false);
+    s += &m_lits(b"e!");
+    let mut d = MppcDecompressor::new(MppcKind::Rdp4);
+    let mut out = Vec::new();
+    d.decompress(FRONT_COMPRESSED_8K, &pack_msb(&s), &mut out)
+        .unwrap();
+    assert_eq!(out, b"for.whom.the.bell.tolls,.the.bell.tolls.for.thee!");
+    assert_eq!(d.history_offset(), 49);
+}
+
+#[test]
+fn mppc_replicating_copy_example() {
+    // MS-RDPBCGR 3.1.8.2: Xcd<2,4>YZ decompresses to XcdcdcdYZ.
+    let s = m_lits(b"Xcd") + &m_copy(2, 4, false) + &m_lits(b"YZ");
+    let mut d = MppcDecompressor::new(MppcKind::Rdp4);
+    let mut out = Vec::new();
+    d.decompress(FRONT_COMPRESSED_8K, &pack_msb(&s), &mut out)
+        .unwrap();
+    assert_eq!(out, b"XcdcdcdYZ");
+}
+
+/// DERIVED: a pseudo-random but reproducible text for the long-range tests.
+fn text(n: usize) -> Vec<u8> {
+    let mut x = 0x2545_F491u32;
+    (0..n)
+        .map(|_| {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            u8::try_from(x >> 24).unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn mppc_every_offset_and_length_class_round_trips() {
+    // DERIVED: both history sizes, the first and last value of every class of 3.1.8.4.1.2 and
+    // 3.1.8.4.2.2, checked against a model of the history.
+    for (kind, wide, size, flags) in [
+        (MppcKind::Rdp4, false, 8192usize, FRONT_COMPRESSED_8K),
+        (MppcKind::Rdp5, true, 65536usize, COMPRESSED_64K),
+    ] {
+        let offsets: &[usize] = if wide {
+            &[1, 63, 64, 319, 320, 2367, 2368, 30_000]
+        } else {
+            &[1, 63, 64, 319, 320, 8000]
+        };
+        let max_ones = if wide { 15 } else { 12 };
+        let lens: Vec<usize> = std::iter::once(3)
+            .chain((1..=max_ones).flat_map(|k| [1usize << (k + 1), (2usize << (k + 1)) - 1]))
+            .filter(|&l| l <= size / 4)
+            .collect();
+        for &o in offsets {
+            for &l in &lens {
+                let prime = text(o.max(8));
+                if prime.len() + l > size {
+                    continue;
+                }
+                let mut s = m_lits(&prime);
+                s += &m_copy(o, l, wide);
+                let mut expect = prime.clone();
+                for _ in 0..l {
+                    expect.push(expect[expect.len() - o]);
+                }
+                let mut d = MppcDecompressor::new(kind);
+                let mut out = Vec::new();
+                d.decompress(flags, &pack_msb(&s), &mut out).unwrap();
+                assert_eq!(out, expect, "{kind:?} offset {o} length {l}");
+            }
+        }
+    }
+}
+
+#[test]
+fn mppc_history_persists_between_packets_and_flags_apply() {
+    let mut d = MppcDecompressor::new(MppcKind::Rdp5);
+    let mut out = Vec::new();
+    d.decompress(
+        COMPRESSED_64K | PACKET_AT_FRONT,
+        &pack_msb(&m_lits(b"hello world")),
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(d.history_offset(), 11);
+    // A match into the previous packet.
+    let mut out2 = Vec::new();
+    d.decompress(COMPRESSED_64K, &pack_msb(&m_copy(11, 5, true)), &mut out2)
+        .unwrap();
+    assert_eq!(out2, b"hello");
+    assert_eq!(d.history_offset(), 16);
+    // An uncompressed packet is copied and does not enter the history.
+    let mut raw = Vec::new();
+    d.decompress(0x01, b"xyz", &mut raw).unwrap();
+    assert_eq!(raw, b"xyz");
+    assert_eq!(d.history_offset(), 16);
+    // PACKET_AT_FRONT restarts at 0 and keeps the data (offset 6 reaches the old "hello world").
+    let mut out3 = Vec::new();
+    d.decompress(
+        COMPRESSED_64K | PACKET_AT_FRONT,
+        &pack_msb(&m_lits(b"ab")),
+        &mut out3,
+    )
+    .unwrap();
+    assert_eq!(d.history_offset(), 2);
+    // PACKET_FLUSHED resets the offset to 0 even without PACKET_AT_FRONT.
+    let mut out4 = Vec::new();
+    d.decompress(
+        COMPRESSED_64K | PACKET_FLUSHED,
+        &pack_msb(&m_lits(b"ab")),
+        &mut out4,
+    )
+    .unwrap();
+    assert_eq!(out4, b"ab");
+    assert_eq!(d.history_offset(), 2);
+}
+
+#[test]
+fn mppc_rejects_invalid_streams() {
+    let run = |kind: MppcKind, flags: u8, s: String| {
+        MppcDecompressor::new(kind).decompress(flags, &pack_msb(&s), &mut Vec::new())
+    };
+    let wide = MppcKind::Rdp5;
+    // Copy-offset 0, and a source before the start of the history.
+    assert!(matches!(
+        run(wide, COMPRESSED_64K, m_copy(0, 3, true)),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        run(wide, COMPRESSED_64K, m_lits(b"ab") + &m_copy(3, 3, true)),
+        Err(Error::Invalid(_))
+    ));
+    // Output past the end of the 8K history.
+    let long = m_lits(&[7u8; 8190]) + &m_copy(1, 3, false);
+    assert!(matches!(
+        run(MppcKind::Rdp4, FRONT_COMPRESSED_8K, long),
+        Err(Error::Invalid(_))
+    ));
+    // A length prefix longer than the table has (12 ones for 8K, 15 for 64K).
+    let lits = m_lits(b"abc");
+    assert!(matches!(
+        run(
+            MppcKind::Rdp4,
+            FRONT_COMPRESSED_8K,
+            lits.clone() + &m_offset(1, false) + &"1".repeat(13)
+        ),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        run(
+            wide,
+            COMPRESSED_64K,
+            lits.clone() + &m_offset(1, true) + &"1".repeat(16)
+        ),
+        Err(Error::Invalid(_))
+    ));
+    // Bits that end inside a symbol (with at least eight left, so it is not padding).
+    assert_eq!(
+        run(wide, COMPRESSED_64K, lits.clone() + "11111000"),
+        Err(Error::Truncated)
+    );
+    // The wrong compression type for this decompressor.
+    assert!(matches!(
+        run(wide, PACKET_COMPRESSED, lits),
+        Err(Error::Invalid(_))
+    ));
+    // Padding of fewer than eight bits is not a symbol.
+    let mut out = Vec::new();
+    MppcDecompressor::new(wide)
+        .decompress(COMPRESSED_64K, &pack_msb(&m_lit(0xE7)), &mut out)
+        .unwrap();
+    assert_eq!(out, [0xE7]);
+}
+
+// ---- RDP 6.1 level 1 with the level-2 stage (RDP 5.0) under it ----
+
+#[test]
+fn rdp61_level2_stage_is_decoded_under_level1() {
+    // The level-1 data of the 4.7 example packet B (verbatim), level-2 compressed here with the
+    // 64K encoder above (DERIVED): literals, then one copy of the zero run.
+    let l1 = &L1_PACKET_B[2..];
+    let mut s = m_lits(&l1[..14]);
+    s += &m_copy(1, 4, true);
+    s += &m_lits(&l1[18..]);
+    let mut d = Rdp61Level1Decompressor::new();
+    let mut a = Vec::new();
+    // Packet A: level 2 only flushes; its literals pass through.
+    d.decompress_packet(&L1_PACKET_A, &mut a).unwrap();
+    assert_eq!(a, b"abcdefghij");
+    let mut packet = vec![0x11, 0x21];
+    packet.extend(pack_msb(&s));
+    let mut out = Vec::new();
+    d.decompress_packet(&packet, &mut out).unwrap();
+    assert_eq!(out, b"klmnodefghijklabcdu");
+    assert_eq!(d.history_offset(), 29);
+    // A level-2 copy that reaches before the level-2 history is an error from the chain.
+    let mut bad = vec![0x11, 0x21];
+    bad.extend(pack_msb(&m_copy(60_000, 3, true)));
+    assert!(matches!(
+        d.decompress_packet(&bad, &mut Vec::new()),
+        Err(Error::Invalid(_))
+    ));
+    // Level-2 type 8K inside the chain is refused.
+    let mut wrong = vec![0x11, 0x20];
+    wrong.extend(pack_msb(&m_lits(b"a")));
+    assert!(matches!(
+        d.decompress_packet(&wrong, &mut Vec::new()),
+        Err(Error::Invalid(_))
+    ));
+}
+
+// ---- RDP 6.0 (NCRUSH; MS-RDPEGDI 3.1.8.1) ----
+//
+// Tables: the length and code tables 1, 2, 4 and 5 and the lookup tables 3 and 6 of 3.1.8.1.4, as
+// printed there. The packing of the stream is not settled by the specification pages, so every stream
+// test runs in both `Rdp6BitOrder`s from one logical bit sequence (DERIVED encoder below).
+
+const LEC_LENGTHS: [u8; 293] = [
+    6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 9, 8, 9, 9, 9, 9, 8, 8, 9, 9, 9, 9, 9, 9,
+    8, 9, 9, 10, 9, 9, 9, 9, 9, 9, 9, 10, 9, 10, 10, 10, 9, 9, 10, 9, 10, 9, 10, 9, 9, 9, 10, 10,
+    9, 10, 9, 9, 8, 9, 9, 9, 9, 10, 10, 10, 9, 9, 10, 10, 10, 10, 10, 10, 9, 9, 10, 10, 10, 10, 10,
+    10, 10, 9, 10, 10, 10, 10, 10, 10, 8, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10,
+    10, 9, 10, 10, 10, 10, 10, 10, 10, 9, 10, 10, 10, 10, 10, 10, 9, 7, 9, 9, 10, 9, 10, 10, 10, 9,
+    10, 10, 10, 10, 10, 10, 10, 9, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10,
+    10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 13, 10, 10, 10, 10, 10, 10, 11, 10, 10, 10, 10, 10, 10,
+    10, 10, 10, 10, 10, 10, 10, 9, 10, 10, 10, 10, 10, 9, 10, 10, 10, 10, 10, 9, 10, 10, 10, 9, 10,
+    10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 9, 10, 10, 10, 10, 10, 10, 10, 10, 10,
+    10, 10, 10, 10, 9, 10, 8, 9, 9, 10, 9, 10, 10, 10, 9, 10, 10, 10, 9, 9, 8, 7, 13, 13, 7, 7, 10,
+    7, 7, 6, 6, 6, 6, 5, 6, 6, 6, 5, 6, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 8, 5, 6, 7, 7,
+];
+
+const L_LENGTHS: [u8; 32] = [
+    4, 2, 3, 4, 3, 4, 4, 5, 4, 5, 5, 6, 6, 7, 7, 8, 7, 8, 8, 9, 9, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
+];
+
+const COPY_OFFSET_BITS: [u8; 32] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13, 14, 14,
+];
+
+const COPY_OFFSET_BASE: [u32; 32] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577, 32769, 49153,
+];
+
+const LOM_BITS: [u8; 28] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 6, 6, 8, 8,
+];
+
+const LOM_BASE: [u32; 28] = [
+    2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 16, 18, 22, 26, 30, 34, 42, 50, 58, 66, 82, 98, 114, 130,
+    194, 258, 514,
+];
+const LEC_CODES: [u16; 293] = [
+    0x0004, 0x0024, 0x0014, 0x0011, 0x0051, 0x0031, 0x0071, 0x0009, 0x0049, 0x0029, 0x0069, 0x0015,
+    0x0095, 0x0055, 0x00d5, 0x0035, 0x00b5, 0x0075, 0x001d, 0x00f5, 0x011d, 0x009d, 0x019d, 0x005d,
+    0x000d, 0x008d, 0x015d, 0x00dd, 0x01dd, 0x003d, 0x013d, 0x00bd, 0x004d, 0x01bd, 0x007d, 0x006b,
+    0x017d, 0x00fd, 0x01fd, 0x0003, 0x0103, 0x0083, 0x0183, 0x026b, 0x0043, 0x016b, 0x036b, 0x00eb,
+    0x0143, 0x00c3, 0x02eb, 0x01c3, 0x01eb, 0x0023, 0x03eb, 0x0123, 0x00a3, 0x01a3, 0x001b, 0x021b,
+    0x0063, 0x011b, 0x0163, 0x00e3, 0x00cd, 0x01e3, 0x0013, 0x0113, 0x0093, 0x031b, 0x009b, 0x029b,
+    0x0193, 0x0053, 0x019b, 0x039b, 0x005b, 0x025b, 0x015b, 0x035b, 0x0153, 0x00d3, 0x00db, 0x02db,
+    0x01db, 0x03db, 0x003b, 0x023b, 0x013b, 0x01d3, 0x033b, 0x00bb, 0x02bb, 0x01bb, 0x03bb, 0x007b,
+    0x002d, 0x027b, 0x017b, 0x037b, 0x00fb, 0x02fb, 0x01fb, 0x03fb, 0x0007, 0x0207, 0x0107, 0x0307,
+    0x0087, 0x0287, 0x0187, 0x0387, 0x0033, 0x0047, 0x0247, 0x0147, 0x0347, 0x00c7, 0x02c7, 0x01c7,
+    0x0133, 0x03c7, 0x0027, 0x0227, 0x0127, 0x0327, 0x00a7, 0x00b3, 0x0019, 0x01b3, 0x0073, 0x02a7,
+    0x0173, 0x01a7, 0x03a7, 0x0067, 0x00f3, 0x0267, 0x0167, 0x0367, 0x00e7, 0x02e7, 0x01e7, 0x03e7,
+    0x01f3, 0x0017, 0x0217, 0x0117, 0x0317, 0x0097, 0x0297, 0x0197, 0x0397, 0x0057, 0x0257, 0x0157,
+    0x0357, 0x00d7, 0x02d7, 0x01d7, 0x03d7, 0x0037, 0x0237, 0x0137, 0x0337, 0x00b7, 0x02b7, 0x01b7,
+    0x03b7, 0x0077, 0x0277, 0x07ff, 0x0177, 0x0377, 0x00f7, 0x02f7, 0x01f7, 0x03f7, 0x03ff, 0x000f,
+    0x020f, 0x010f, 0x030f, 0x008f, 0x028f, 0x018f, 0x038f, 0x004f, 0x024f, 0x014f, 0x034f, 0x00cf,
+    0x000b, 0x02cf, 0x01cf, 0x03cf, 0x002f, 0x022f, 0x010b, 0x012f, 0x032f, 0x00af, 0x02af, 0x01af,
+    0x008b, 0x03af, 0x006f, 0x026f, 0x018b, 0x016f, 0x036f, 0x00ef, 0x02ef, 0x01ef, 0x03ef, 0x001f,
+    0x021f, 0x011f, 0x031f, 0x009f, 0x029f, 0x019f, 0x039f, 0x005f, 0x004b, 0x025f, 0x015f, 0x035f,
+    0x00df, 0x02df, 0x01df, 0x03df, 0x003f, 0x023f, 0x013f, 0x033f, 0x00bf, 0x02bf, 0x014b, 0x01bf,
+    0x00ad, 0x00cb, 0x01cb, 0x03bf, 0x002b, 0x007f, 0x027f, 0x017f, 0x012b, 0x037f, 0x00ff, 0x02ff,
+    0x00ab, 0x01ab, 0x006d, 0x0059, 0x17ff, 0x0fff, 0x0039, 0x0079, 0x01ff, 0x0005, 0x0045, 0x0034,
+    0x000c, 0x002c, 0x001c, 0x0000, 0x003c, 0x0002, 0x0022, 0x0010, 0x0012, 0x0008, 0x0032, 0x000a,
+    0x002a, 0x001a, 0x003a, 0x0006, 0x0026, 0x0016, 0x0036, 0x000e, 0x002e, 0x001e, 0x003e, 0x0001,
+    0x00ed, 0x0018, 0x0021, 0x0025, 0x0065,
+];
+
+const L_CODES: [u16; 32] = [
+    0x0001, 0x0000, 0x0002, 0x0009, 0x0006, 0x0005, 0x000d, 0x000b, 0x0003, 0x001b, 0x0007, 0x0017,
+    0x0037, 0x000f, 0x004f, 0x006f, 0x002f, 0x00ef, 0x001f, 0x005f, 0x015f, 0x009f, 0x00df, 0x01df,
+    0x003f, 0x013f, 0x00bf, 0x01bf, 0x007f, 0x017f, 0x00ff, 0x01ff,
+];
+
+#[derive(Default)]
+struct Enc {
+    bits: Vec<bool>,
+    cache: [usize; 4],
+    model: Vec<u8>,
+}
+
+impl Enc {
+    fn huff(&mut self, code: u16, len: u8) {
+        // The first bit on the stream is the least significant bit of the table value; this is the
+        // only reading in which the table is prefix free.
+        for i in 0..len {
+            self.bits.push((code >> i) & 1 == 1);
+        }
+    }
+
+    /// An extra-bit field; `n` bits of `v`, first bit as the order says (`lsb_first`).
+    fn extra(&mut self, v: u32, n: u8, lsb_first: bool) {
+        for i in 0..n {
+            let k = if lsb_first { i } else { n - 1 - i };
+            self.bits.push((v >> k) & 1 == 1);
+        }
+    }
+
+    fn lit(&mut self, c: u8) {
+        self.huff(LEC_CODES[usize::from(c)], LEC_LENGTHS[usize::from(c)]);
+        self.model.push(c);
+    }
+
+    fn lits(&mut self, s: &[u8]) {
+        for &c in s {
+            self.lit(c);
+        }
+    }
+
+    fn eos(&mut self) {
+        self.huff(LEC_CODES[256], LEC_LENGTHS[256]);
+    }
+
+    /// Figure 8: a copy-tuple through the offset cache.
+    fn copy(&mut self, distance: usize, len: usize, lsb_first: bool) {
+        if let Some(i) = self.cache.iter().position(|&c| c == distance) {
+            self.cache.swap(0, i);
+            let sym = 289 + i;
+            self.huff(LEC_CODES[sym], LEC_LENGTHS[sym]);
+        } else {
+            self.cache = [distance, self.cache[0], self.cache[1], self.cache[2]];
+            let i = COPY_OFFSET_BASE
+                .iter()
+                .rposition(|&base| base as usize <= distance + 1)
+                .unwrap();
+            let sym = 257 + i;
+            self.huff(LEC_CODES[sym], LEC_LENGTHS[sym]);
+            let e = u32::try_from(distance + 1).unwrap() - COPY_OFFSET_BASE[i];
+            self.extra(e, COPY_OFFSET_BITS[i], lsb_first);
+        }
+        let l = LOM_BASE
+            .iter()
+            .rposition(|&base| base as usize <= len)
+            .unwrap();
+        self.huff(L_CODES[l], L_LENGTHS[l]);
+        let e = u32::try_from(len).unwrap() - LOM_BASE[l];
+        self.extra(e, LOM_BITS[l], lsb_first);
+        for _ in 0..len {
+            let c = self
+                .model
+                .len()
+                .checked_sub(distance)
+                .map_or(0, |i| self.model[i]);
+            self.model.push(c);
+        }
+    }
+
+    fn pack(&self, order: Rdp6BitOrder) -> Vec<u8> {
+        let mut v = vec![0u8; self.bits.len().div_ceil(8)];
+        for (k, &bit) in self.bits.iter().enumerate() {
+            if bit {
+                v[k / 8] |= match order {
+                    Rdp6BitOrder::LsbFirst => 1 << (k % 8),
+                    Rdp6BitOrder::MsbFirst => 0x80 >> (k % 8),
+                };
+            }
+        }
+        v
+    }
+}
+
+const ORDERS: [(Rdp6BitOrder, bool); 2] = [
+    (Rdp6BitOrder::LsbFirst, true),
+    (Rdp6BitOrder::MsbFirst, false),
+];
+const RDP6_FLAGS: u8 = PACKET_COMPRESSED | PACKET_COMPR_TYPE_RDP6;
+
+/// Encode with `f` and decode in both orders; return the decoder of the last run after asserting that
+/// both agree with the model.
+fn ncrush_round_trip(f: impl Fn(&mut Enc, bool)) -> Rdp6Decompressor {
+    let mut last = None;
+    for (order, lsb) in ORDERS {
+        let mut e = Enc::default();
+        f(&mut e, lsb);
+        let mut d = Rdp6Decompressor::new(order);
+        let mut out = Vec::new();
+        d.decompress(RDP6_FLAGS, &e.pack(order), &mut out).unwrap();
+        assert_eq!(out, e.model, "{order:?}");
+        last = Some(d);
+    }
+    last.unwrap()
+}
+
+#[test]
+fn ncrush_spec_examples_of_offset_and_length_coding() {
+    // 3.1.8.1.4.3.1.1: copy-offset 8 is index 6, code 0x0034 in 6 bits, extra bits 0; 11 gives 3.
+    let idx = |cp: usize| {
+        COPY_OFFSET_BASE
+            .iter()
+            .rposition(|&base| base as usize <= cp + 1)
+            .unwrap()
+    };
+    assert_eq!(idx(8) + 257, 263);
+    assert_eq!((LEC_CODES[263], LEC_LENGTHS[263]), (0x0034, 6));
+    assert_eq!(COPY_OFFSET_BITS[6], 2);
+    assert_eq!(9 - COPY_OFFSET_BASE[6], 0);
+    assert_eq!(idx(11), 6);
+    assert_eq!(12 - COPY_OFFSET_BASE[6], 3);
+    // 3.1.8.1.4.3.2.1: length 2 is index 0 (0x0001, 4 bits); 117 is index 23 (0x01df, 9 bits), extra 3.
+    let li = |l: usize| {
+        LOM_BASE
+            .iter()
+            .rposition(|&base| base as usize <= l)
+            .unwrap()
+    };
+    assert_eq!(li(2), 0);
+    assert_eq!((L_CODES[0], L_LENGTHS[0]), (0x0001, 4));
+    assert_eq!(li(117), 23);
+    assert_eq!((L_CODES[23], L_LENGTHS[23]), (0x01df, 9));
+    assert_eq!(117 - LOM_BASE[23], 3);
+    // The two code examples of 3.1.8.1.4.1: index 0 is 6 bits, index 131 is 10 bits (0x02a7).
+    assert_eq!((LEC_CODES[0], LEC_LENGTHS[0]), (0x0004, 6));
+    assert_eq!((LEC_CODES[131], LEC_LENGTHS[131]), (0x02a7, 10));
+}
+
+#[test]
+fn ncrush_decodes_the_decoding_examples_of_the_specification() {
+    // 3.1.8.1.4.4.1.1: code 263 then 2 extra bits of value 0 / 3 gives CopyOffset 8 / 11, then the
+    // length codes of 3.1.8.1.4.4.2.1: length 2, and length 117.
+    for (extra, distance) in [(0u32, 8usize), (3, 11)] {
+        for (order, lsb) in ORDERS {
+            let mut e = Enc::default();
+            e.lits(&text(distance));
+            e.huff(LEC_CODES[263], LEC_LENGTHS[263]);
+            e.extra(extra, 2, lsb);
+            e.huff(L_CODES[0], L_LENGTHS[0]);
+            e.eos();
+            let mut d = Rdp6Decompressor::new(order);
+            let mut out = Vec::new();
+            d.decompress(RDP6_FLAGS, &e.pack(order), &mut out).unwrap();
+            assert_eq!(out.len(), distance + 2);
+            assert_eq!(&out[distance..], &out[..2]);
+            assert_eq!(d.offset_cache()[0], distance);
+        }
+    }
+    ncrush_round_trip(|e, lsb| {
+        e.lits(b"ab");
+        e.copy(2, 117, lsb);
+        e.eos();
+    });
+}
+
+#[test]
+fn ncrush_every_huffman_symbol_decodes_to_itself() {
+    // All 256 literals, then EOS: the decoder's tables equal the specification's in every entry.
+    let all: Vec<u8> = (0..=255).collect();
+    ncrush_round_trip(|e, _| {
+        e.lits(&all);
+        e.eos();
+    });
+    // Every copy-offset code 257 to 288 at the first and last distance it names, and every
+    // length-of-match code 0 to 27 at the first and last length it names.
+    ncrush_round_trip(|e, lsb| {
+        e.lits(&text(50_000));
+        for i in 0..32 {
+            let lo = COPY_OFFSET_BASE[i] as usize - 1;
+            let hi = lo + (1usize << COPY_OFFSET_BITS[i]) - 1;
+            for d in [lo, hi] {
+                if (1..=50_000).contains(&d) {
+                    e.copy(d, 2, lsb);
+                }
+            }
+        }
+        for l in 0..28 {
+            let lo = LOM_BASE[l] as usize;
+            let hi = lo + (1usize << LOM_BITS[l]) - 1;
+            e.copy(1, lo, lsb);
+            e.copy(2, hi, lsb);
+        }
+        e.eos();
+    });
+}
+
+#[test]
+fn ncrush_offset_cache_insert_and_swap() {
+    let mut e = Enc::default();
+    e.lits(&text(40));
+    for d in [5, 6, 7, 8] {
+        e.copy(d, 3, true);
+    }
+    assert_eq!(e.cache, [8, 7, 6, 5]);
+    // A fifth distance pushes the oldest out; a hit on index 2 swaps with the head.
+    e.copy(9, 3, true);
+    assert_eq!(e.cache, [9, 8, 7, 6]);
+    e.copy(7, 4, true);
+    assert_eq!(e.cache, [7, 8, 9, 6]);
+    e.copy(6, 2, true);
+    assert_eq!(e.cache, [6, 8, 9, 7]);
+    e.eos();
+    let expect = e.cache;
+    let model = e.model.clone();
+    for (order, lsb) in ORDERS {
+        let mut f = Enc::default();
+        f.lits(&text(40));
+        for (d, l) in [(5, 3), (6, 3), (7, 3), (8, 3), (9, 3), (7, 4), (6, 2)] {
+            f.copy(d, l, lsb);
+        }
+        f.eos();
+        let mut d = Rdp6Decompressor::new(order);
+        let mut out = Vec::new();
+        d.decompress(RDP6_FLAGS, &f.pack(order), &mut out).unwrap();
+        assert_eq!(out, model);
+        assert_eq!(d.offset_cache(), expect);
+    }
+}
+
+#[test]
+fn ncrush_flags_flush_slide_back_and_uncompressed() {
+    let data = text(RDP6_HISTORY_SIZE);
+    let mut e = Enc::default();
+    e.lits(&data);
+    e.eos();
+    let mut d = Rdp6Decompressor::new(Rdp6BitOrder::LsbFirst);
+    let mut out = Vec::new();
+    d.decompress(RDP6_FLAGS, &e.pack(Rdp6BitOrder::LsbFirst), &mut out)
+        .unwrap();
+    assert_eq!(out, data);
+    assert_eq!(d.history_offset(), RDP6_HISTORY_SIZE);
+    // Slide back: the upper half becomes the lower half and the offset is 32768, so distance 32768
+    // reads the first octets of the old upper half.
+    let mut f = Enc::default();
+    f.copy(32768, 4, true);
+    f.eos();
+    let mut out2 = Vec::new();
+    d.decompress(
+        RDP6_FLAGS | PACKET_AT_FRONT,
+        &f.pack(Rdp6BitOrder::LsbFirst),
+        &mut out2,
+    )
+    .unwrap();
+    assert_eq!(out2, &data[32768..32772]);
+    assert_eq!(d.history_offset(), 32772);
+    assert_eq!(d.offset_cache()[0], 32768);
+    // An uncompressed packet is copied and does not enter the history.
+    let mut raw = Vec::new();
+    d.decompress(PACKET_COMPR_TYPE_RDP6, b"abc", &mut raw)
+        .unwrap();
+    assert_eq!(raw, b"abc");
+    assert_eq!(d.history_offset(), 32772);
+    // A flush zeroes the history and empties the cache.
+    let mut g = Enc::default();
+    g.lits(b"x");
+    g.copy(1, 2, true);
+    g.eos();
+    let mut out3 = Vec::new();
+    d.decompress(
+        RDP6_FLAGS | PACKET_FLUSHED,
+        &g.pack(Rdp6BitOrder::LsbFirst),
+        &mut out3,
+    )
+    .unwrap();
+    assert_eq!(out3, b"xxx");
+    assert_eq!(d.history_offset(), 3);
+    assert_eq!(d.offset_cache(), [1, 0, 0, 0]);
+}
+
+#[test]
+fn ncrush_rejects_invalid_streams() {
+    let run = |f: &dyn Fn(&mut Enc), flags: u8| {
+        let mut e = Enc::default();
+        f(&mut e);
+        Rdp6Decompressor::new(Rdp6BitOrder::LsbFirst).decompress(
+            flags,
+            &e.pack(Rdp6BitOrder::LsbFirst),
+            &mut Vec::new(),
+        )
+    };
+    // No end-of-stream code before the bits end.
+    assert_eq!(run(&|e| e.lits(b"abc"), RDP6_FLAGS), Err(Error::Truncated));
+    // A copy-offset of 0 (code 257 with base 1), and a reference to an empty cache slot.
+    assert!(matches!(
+        run(
+            &|e| {
+                e.lits(b"abc");
+                e.huff(LEC_CODES[257], LEC_LENGTHS[257]);
+                e.huff(L_CODES[0], L_LENGTHS[0]);
+                e.eos();
+            },
+            RDP6_FLAGS
+        ),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        run(
+            &|e| {
+                e.lits(b"abc");
+                e.huff(LEC_CODES[289], LEC_LENGTHS[289]);
+                e.huff(L_CODES[0], L_LENGTHS[0]);
+                e.eos();
+            },
+            RDP6_FLAGS
+        ),
+        Err(Error::Invalid(_))
+    ));
+    // A distance before the start of the history.
+    assert!(matches!(
+        run(
+            &|e| {
+                e.lits(b"abc");
+                e.copy(4, 2, true);
+                e.eos();
+            },
+            RDP6_FLAGS
+        ),
+        Err(Error::Invalid(_))
+    ));
+    // Output past the end of the history.
+    assert!(matches!(
+        run(
+            &|e| {
+                e.lits(&text(RDP6_HISTORY_SIZE - 1));
+                e.copy(1, 2, true);
+                e.eos();
+            },
+            RDP6_FLAGS
+        ),
+        Err(Error::Invalid(_))
+    ));
+    // The wrong type, and the length codes 28 to 31 of the inconsistent rows.
+    assert!(matches!(
+        run(&|e| e.eos(), PACKET_COMPRESSED | 0x01),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        run(
+            &|e| {
+                e.lits(b"abc");
+                e.huff(LEC_CODES[257 + 1], LEC_LENGTHS[257 + 1]);
+                e.huff(L_CODES[28], L_LENGTHS[28]);
+                e.eos();
+            },
+            RDP6_FLAGS
+        ),
+        Err(Error::Unsupported(_))
+    ));
+    // The stream packed the other way round is not the same stream.
+    let mut e = Enc::default();
+    e.lits(b"hello, world");
+    e.eos();
+    let mut out = Vec::new();
+    let wrong = Rdp6Decompressor::new(Rdp6BitOrder::MsbFirst).decompress(
+        RDP6_FLAGS,
+        &e.pack(Rdp6BitOrder::LsbFirst),
+        &mut out,
+    );
+    assert!(wrong.is_err() || out != b"hello, world");
+}

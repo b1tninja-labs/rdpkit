@@ -4,9 +4,10 @@
 //! [`Rdp8Decompressor`] per channel: it carries the history that matches reach back into, across segments
 //! and across wrapper messages.
 //!
-//! Not built: the RDP 4.0, 5.0 (MS-RDPBCGR 3.1.8), 6.0 and 6.1 (MS-RDPEGDI 3.1.8) compressors, whose
-//! code tables sit in figures the specification tool does not return; see `docs/notes/clearcodec.md`. No
-//! encoder is built either.
+//! Also here: the RDP 4.0 and 5.0 MPPC decompressors ([`MppcDecompressor`], MS-RDPBCGR 3.1.8), the RDP 6.0
+//! decompressor ([`Rdp6Decompressor`], MS-RDPEGDI 3.1.8.1) and the RDP 6.1 two-level chain
+//! ([`Rdp61Level1Decompressor`]). The RDP 6.0 bit packing is chosen by the caller ([`Rdp6BitOrder`]); see
+//! `docs/notes/bulk.md`. No encoder is built.
 
 use alloc::vec::Vec;
 
@@ -18,7 +19,8 @@ pub const HISTORY_SIZE: usize = 2_500_000;
 /// A compressed segment MUST NOT translate to more than this many octets (3.1.9.1.2.4).
 pub const MAX_SEGMENT_OUTPUT: usize = 65_535;
 
-const PACKET_COMPRESSED: u8 = 0x20;
+/// `PACKET_COMPRESSED`: the data is compressed (MS-RDPBCGR 3.1.8.2.1).
+pub const PACKET_COMPRESSED: u8 = 0x20;
 const PACKET_COMPR_TYPE_MASK: u8 = 0x0F;
 const PACKET_COMPR_TYPE_RDP8: u8 = 0x04;
 const SEGMENTED_SINGLE: u8 = 0xE0;
@@ -372,14 +374,14 @@ pub const L1_INNER_COMPRESSION: u8 = 0x10;
 
 /// The RDP 6.1 level-1 decompressor (MS-RDPEGDI 2.2.2.4.1, 2.2.2.4.1.1, 3.1.8.2.1, 3.1.8.2.3).
 ///
-/// Only the level-1 stage is built: the level-2 stage is RDP 5.0 bulk compression (MS-RDPBCGR
-/// 3.1.8.4.2), whose code tables could not be read. [`Self::decompress_packet`] therefore refuses a
-/// packet whose level-2 stage has `PACKET_COMPRESSED` set; the caller can run its own level 2 and hand
-/// the result to [`Self::decompress`].
+/// [`Self::decompress_packet`] chains the level-2 stage (RDP 5.0 bulk compression, a 64 KB
+/// [`MppcDecompressor`]) under the level-1 stage when `L1_INNER_COMPRESSION` is set; [`Self::decompress`]
+/// takes level-1 data that is already level-2 decoded.
 #[derive(Debug, Clone)]
 pub struct Rdp61Level1Decompressor {
     history: Vec<u8>,
     offset: usize,
+    level2: MppcDecompressor,
 }
 
 impl Default for Rdp61Level1Decompressor {
@@ -395,6 +397,7 @@ impl Rdp61Level1Decompressor {
         Self {
             history: alloc::vec![0; L1_HISTORY_SIZE],
             offset: 0,
+            level2: MppcDecompressor::new(MppcKind::Rdp5),
         }
     }
 
@@ -409,14 +412,18 @@ impl Rdp61Level1Decompressor {
     ///
     /// # Errors
     ///
-    /// [`Error::Truncated`] for fewer than two octets; [`Error::Unsupported`] when
-    /// `L1_INNER_COMPRESSION` is set and `PACKET_COMPRESSED` (0x20) is set in the level-2 flags (RDP 5.0
-    /// decompression is not built); otherwise as [`Self::decompress`].
+    /// [`Error::Truncated`] for fewer than two octets; with `L1_INNER_COMPRESSION`, the errors of
+    /// [`MppcDecompressor::decompress`] for the level-2 stage (a compressed level-2 packet must be
+    /// type 64K); otherwise as [`Self::decompress`]. The level-2 flags (`PACKET_FLUSHED`,
+    /// `PACKET_AT_FRONT`) apply to the level-2 history even when the packet is not level-2
+    /// compressed.
     pub fn decompress_packet(&mut self, packet: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
         let (&l1, rest) = packet.split_first().ok_or(Error::Truncated)?;
         let (&l2, data) = rest.split_first().ok_or(Error::Truncated)?;
-        if l1 & L1_INNER_COMPRESSION != 0 && l2 & PACKET_COMPRESSED != 0 {
-            return Err(Error::Unsupported("RDP 5.0 level-2 bulk decompression"));
+        if l1 & L1_INNER_COMPRESSION != 0 {
+            let mut inner = Vec::new();
+            self.level2.decompress(l2, data, &mut inner)?;
+            return self.decompress(l1, &inner, out);
         }
         self.decompress(l1, data, out)
     }
@@ -497,6 +504,520 @@ impl Rdp61Level1Decompressor {
         self.history[self.offset..self.offset + raw.len()].copy_from_slice(raw);
         self.offset += raw.len();
         out.extend_from_slice(raw);
+        Ok(())
+    }
+}
+
+// ---- RDP 4.0 and 5.0 (MPPC, MS-RDPBCGR 3.1.8) ----
+
+/// `PACKET_AT_FRONT`: the data goes to the start of the history (MS-RDPBCGR 3.1.8.2.1, 3.1.8.3). For
+/// RDP 6.0 it means a slide back by half the history (MS-RDPEGDI 3.1.8.1.3).
+pub const PACKET_AT_FRONT: u8 = 0x40;
+/// `PACKET_FLUSHED`: reinitialise the history first (MS-RDPBCGR 3.1.8.3).
+pub const PACKET_FLUSHED: u8 = 0x80;
+
+/// Which MPPC form a [`MppcDecompressor`] reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MppcKind {
+    /// RDP 4.0: 8,192-octet history, `PACKET_COMPR_TYPE_8K` (MS-RDPBCGR 3.1.8.4.1).
+    Rdp4,
+    /// RDP 5.0: 65,536-octet history, `PACKET_COMPR_TYPE_64K` (MS-RDPBCGR 3.1.8.4.2).
+    Rdp5,
+}
+
+impl MppcKind {
+    /// Size of the history buffer (MS-RDPBCGR 3.1.8.1).
+    #[must_use]
+    pub const fn history_size(self) -> usize {
+        match self {
+            Self::Rdp4 => 8 * 1024,
+            Self::Rdp5 => 64 * 1024,
+        }
+    }
+
+    /// The compression type value of the flags octet (MS-RDPBCGR 2.2.1.11.1.1).
+    #[must_use]
+    pub const fn type_code(self) -> u8 {
+        match self {
+            Self::Rdp4 => 0x0,
+            Self::Rdp5 => 0x1,
+        }
+    }
+
+    /// Largest number of leading ones of a length-of-match prefix (3.1.8.4.1.2.2, 3.1.8.4.2.2.2).
+    const fn max_length_ones(self) -> u32 {
+        match self {
+            Self::Rdp4 => 11,
+            Self::Rdp5 => 14,
+        }
+    }
+}
+
+/// The RDP 4.0 / 5.0 bulk decompressor (MS-RDPBCGR 3.1.8, 3.1.8.3, 3.1.8.4).
+///
+/// The caller holds one per direction and channel group: it owns the history that copy-tuples reach
+/// back into. The bit stream is read most significant bit first and has no end marker; the output of
+/// one call may not run past the end of the history (a sender restarts at the front with
+/// [`PACKET_AT_FRONT`]), which also bounds it to [`MppcKind::history_size`] octets.
+///
+/// After an [`Error`] the offset is restored but the history may hold part of the failed packet; the
+/// specification names no recovery, so the caller should drop the connection or expect a flush.
+#[derive(Debug, Clone)]
+pub struct MppcDecompressor {
+    kind: MppcKind,
+    history: Vec<u8>,
+    offset: usize,
+}
+
+impl MppcDecompressor {
+    /// A zero-filled history, offset 0 (the whole buffer counts as valid, 3.1.8.1).
+    #[must_use]
+    pub fn new(kind: MppcKind) -> Self {
+        Self {
+            kind,
+            history: alloc::vec![0; kind.history_size()],
+            offset: 0,
+        }
+    }
+
+    /// The form this decompressor reads.
+    #[must_use]
+    pub fn kind(&self) -> MppcKind {
+        self.kind
+    }
+
+    /// The current `HistoryOffset`.
+    #[must_use]
+    pub fn history_offset(&self) -> usize {
+        self.offset
+    }
+
+    /// Decode one packet under the compression `flags` octet (the type in the low four bits, then
+    /// `PACKET_COMPRESSED` 0x20, [`PACKET_AT_FRONT`], [`PACKET_FLUSHED`]); the result is appended to
+    /// `out`.
+    ///
+    /// Order (3.1.8.3): a flush first, then `PACKET_AT_FRONT` resets the offset to 0, then a
+    /// compressed packet is decoded into the history. A packet without `PACKET_COMPRESSED` is copied
+    /// to `out` unchanged and does not enter the history (3.1.8.3 stores only decompressed data).
+    ///
+    /// The stream ends when fewer than eight bits are left: the shortest symbol is a literal of eight
+    /// bits, so what remains is padding (derived, the section states no end rule).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a compression type other than this decompressor's, a copy-offset of 0 or
+    /// one that reaches before the start of the history, output past the end of the history, or a
+    /// length-of-match prefix longer than the table has; [`Error::Truncated`] when the bits end inside
+    /// a symbol.
+    pub fn decompress(&mut self, flags: u8, data: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
+        if flags & PACKET_FLUSHED != 0 {
+            self.history.fill(0);
+            self.offset = 0;
+        }
+        if flags & PACKET_AT_FRONT != 0 {
+            self.offset = 0;
+        }
+        if flags & PACKET_COMPRESSED == 0 {
+            out.extend_from_slice(data);
+            return Ok(());
+        }
+        if flags & PACKET_COMPR_TYPE_MASK != self.kind.type_code() {
+            return Err(Error::Invalid("compression type"));
+        }
+        let start = self.offset;
+        if let Err(e) = self.decode(data) {
+            self.offset = start;
+            return Err(e);
+        }
+        out.extend_from_slice(&self.history[start..self.offset]);
+        Ok(())
+    }
+
+    fn decode(&mut self, data: &[u8]) -> Result<(), Error> {
+        let wide = self.kind == MppcKind::Rdp5;
+        let mut bits = Bits {
+            data,
+            pos: 0,
+            limit: data.len() * 8,
+        };
+        while bits.remaining() >= 8 {
+            if bits.get(1)? == 0 {
+                let c = Self::byte(bits.get(7)?);
+                self.push(c)?;
+                continue;
+            }
+            if bits.get(1)? == 0 {
+                let c = Self::byte(0x80 | bits.get(7)?);
+                self.push(c)?;
+                continue;
+            }
+            // Prefix 11: a copy-offset (3.1.8.4.1.2.1, 3.1.8.4.2.2.1).
+            let classes: &[(u32, u32)] = if wide {
+                &[(16, 2368), (11, 320), (8, 64), (6, 0)]
+            } else {
+                &[(13, 320), (8, 64), (6, 0)]
+            };
+            let mut class = 0;
+            while class + 1 < classes.len() && bits.get(1)? == 1 {
+                class += 1;
+            }
+            let (width, base) = classes[class];
+            let offset = bits.get(width)? + base;
+            let len = self.read_length(&mut bits)?;
+            self.copy(offset as usize, len)?;
+        }
+        Ok(())
+    }
+
+    fn byte(v: u32) -> u8 {
+        // Callers pass at most eight bits.
+        u8::try_from(v & 0xFF).unwrap_or(0)
+    }
+
+    /// The length-of-match code: `0` is 3, otherwise `k` ones, a zero and `k + 1` bits on a base of
+    /// `2^(k + 1)` (3.1.8.4.1.2.2, 3.1.8.4.2.2.2).
+    fn read_length(&self, bits: &mut Bits<'_>) -> Result<usize, Error> {
+        if bits.get(1)? == 0 {
+            return Ok(3);
+        }
+        let mut ones = 1u32;
+        while bits.get(1)? == 1 {
+            ones += 1;
+            if ones > self.kind.max_length_ones() {
+                return Err(Error::Invalid("length-of-match prefix"));
+            }
+        }
+        Ok((1usize << (ones + 1)) + bits.get(ones + 1)? as usize)
+    }
+
+    fn push(&mut self, c: u8) -> Result<(), Error> {
+        let slot = self
+            .history
+            .get_mut(self.offset)
+            .ok_or(Error::Invalid("output beyond the history"))?;
+        *slot = c;
+        self.offset += 1;
+        Ok(())
+    }
+
+    /// A replicating copy (3.1.8.2): the source may overlap what is being written. `distance` counts
+    /// back from the next write position, so 0 is refused and so is a source before the buffer.
+    fn copy(&mut self, distance: usize, len: usize) -> Result<(), Error> {
+        if distance == 0 || distance > self.offset {
+            return Err(Error::Invalid("copy-offset outside the history"));
+        }
+        if len > self.history.len() - self.offset {
+            return Err(Error::Invalid("output beyond the history"));
+        }
+        for _ in 0..len {
+            self.history[self.offset] = self.history[self.offset - distance];
+            self.offset += 1;
+        }
+        Ok(())
+    }
+}
+
+// ---- RDP 6.0 (NCRUSH, MS-RDPEGDI 3.1.8.1) ----
+
+/// Size of the RDP 6.0 history buffer (MS-RDPEGDI 3.1.8.1.1).
+pub const RDP6_HISTORY_SIZE: usize = 65_536;
+
+/// `PACKET_COMPR_TYPE_RDP6` (MS-RDPBCGR 2.2.1.11.1.1).
+pub const PACKET_COMPR_TYPE_RDP6: u8 = 0x2;
+
+/// How the RDP 6.0 bit stream is packed into octets.
+///
+/// MS-RDPEGDI 3.1.8.1.4 says fields go out with "the most significant bit of each byte in the first
+/// position" while its code table holds the bit-reversed canonical codes. The specification pages hold
+/// no complete compressed stream, so the packing cannot be confirmed from them and the caller names
+/// it. In both forms a Huffman code is the canonical code read one bit at a time (the only reading in
+/// which the specification's table is prefix free).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rdp6BitOrder {
+    /// Bit `k` of the stream is bit `k % 8` of octet `k / 8`; extra-bit fields have their first bit
+    /// as the least significant (the form in which a code table of bit-reversed codes is indexed).
+    LsbFirst,
+    /// Bit `k` of the stream is bit `7 - k % 8` of octet `k / 8`; extra-bit fields have their first
+    /// bit as the most significant (the MPPC convention).
+    MsbFirst,
+}
+
+const LEC_EOS: usize = 256;
+
+const LEC_LENGTHS: [u8; 293] = [
+    6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 9, 8, 9, 9, 9, 9, 8, 8, 9, 9, 9, 9, 9, 9,
+    8, 9, 9, 10, 9, 9, 9, 9, 9, 9, 9, 10, 9, 10, 10, 10, 9, 9, 10, 9, 10, 9, 10, 9, 9, 9, 10, 10,
+    9, 10, 9, 9, 8, 9, 9, 9, 9, 10, 10, 10, 9, 9, 10, 10, 10, 10, 10, 10, 9, 9, 10, 10, 10, 10, 10,
+    10, 10, 9, 10, 10, 10, 10, 10, 10, 8, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10,
+    10, 9, 10, 10, 10, 10, 10, 10, 10, 9, 10, 10, 10, 10, 10, 10, 9, 7, 9, 9, 10, 9, 10, 10, 10, 9,
+    10, 10, 10, 10, 10, 10, 10, 9, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10,
+    10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 13, 10, 10, 10, 10, 10, 10, 11, 10, 10, 10, 10, 10, 10,
+    10, 10, 10, 10, 10, 10, 10, 9, 10, 10, 10, 10, 10, 9, 10, 10, 10, 10, 10, 9, 10, 10, 10, 9, 10,
+    10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 9, 10, 10, 10, 10, 10, 10, 10, 10, 10,
+    10, 10, 10, 10, 9, 10, 8, 9, 9, 10, 9, 10, 10, 10, 9, 10, 10, 10, 9, 9, 8, 7, 13, 13, 7, 7, 10,
+    7, 7, 6, 6, 6, 6, 5, 6, 6, 6, 5, 6, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 8, 5, 6, 7, 7,
+];
+
+const L_LENGTHS: [u8; 32] = [
+    4, 2, 3, 4, 3, 4, 4, 5, 4, 5, 5, 6, 6, 7, 7, 8, 7, 8, 8, 9, 9, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
+];
+
+const COPY_OFFSET_BITS: [u8; 32] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13, 14, 14,
+];
+
+const COPY_OFFSET_BASE: [u32; 32] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577, 32769, 49153,
+];
+
+const LOM_BITS: [u8; 28] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 6, 6, 8, 8,
+];
+
+const LOM_BASE: [u32; 28] = [
+    2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 16, 18, 22, 26, 30, 34, 42, 50, 58, 66, 82, 98, 114, 130,
+    194, 258, 514,
+];
+
+/// Canonical Huffman decoding structure built from code lengths (the codes of MS-RDPEGDI 3.1.8.1.4.1
+/// and 3.1.8.1.4.2 are the canonical codes of these lengths, bit-reversed).
+#[derive(Debug, Clone)]
+struct Huffman {
+    first: [u32; 16],
+    count: [u32; 16],
+    index: [u32; 16],
+    sorted: Vec<u16>,
+    max: u8,
+}
+
+impl Huffman {
+    fn new(lengths: &[u8]) -> Self {
+        let mut count = [0u32; 16];
+        for &l in lengths {
+            count[usize::from(l)] += 1;
+        }
+        let max = lengths.iter().copied().max().unwrap_or(0);
+        let mut first = [0u32; 16];
+        let mut index = [0u32; 16];
+        let mut code = 0u32;
+        let mut at = 0u32;
+        for l in 1..=usize::from(max) {
+            first[l] = code;
+            index[l] = at;
+            code = (code + count[l]) << 1;
+            at += count[l];
+        }
+        let mut sorted = Vec::with_capacity(lengths.len());
+        for l in 1..=max {
+            for (sym, &sl) in lengths.iter().enumerate() {
+                if sl == l {
+                    sorted.push(u16::try_from(sym).unwrap_or(0));
+                }
+            }
+        }
+        Self {
+            first,
+            count,
+            index,
+            sorted,
+            max,
+        }
+    }
+
+    fn decode(&self, r: &mut Reader<'_>) -> Result<usize, Error> {
+        let mut code = 0u32;
+        for l in 1..=usize::from(self.max) {
+            code = (code << 1) | r.bit()?;
+            if let Some(delta) = code.checked_sub(self.first[l]) {
+                if delta < self.count[l] {
+                    return Ok(usize::from(self.sorted[(self.index[l] + delta) as usize]));
+                }
+            }
+        }
+        Err(Error::Invalid("huffman code"))
+    }
+}
+
+struct Reader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    order: Rdp6BitOrder,
+}
+
+impl Reader<'_> {
+    fn bit(&mut self) -> Result<u32, Error> {
+        let byte = *self.data.get(self.pos / 8).ok_or(Error::Truncated)?;
+        let shift = match self.order {
+            Rdp6BitOrder::LsbFirst => self.pos % 8,
+            Rdp6BitOrder::MsbFirst => 7 - self.pos % 8,
+        };
+        self.pos += 1;
+        Ok(u32::from((byte >> shift) & 1))
+    }
+
+    fn extra(&mut self, n: u8) -> Result<u32, Error> {
+        let mut v = 0u32;
+        for i in 0..u32::from(n) {
+            let b = self.bit()?;
+            match self.order {
+                Rdp6BitOrder::LsbFirst => v |= b << i,
+                Rdp6BitOrder::MsbFirst => v = (v << 1) | b,
+            }
+        }
+        Ok(v)
+    }
+}
+
+/// The RDP 6.0 bulk decompressor (MS-RDPEGDI 3.1.8.1).
+///
+/// Built from the code tables, the two lookup tables and Figures 8 and 9 (the read of the flow charts
+/// is in `docs/notes/bulk.md`):
+///
+/// - the decoded `CopyOffset` (`base + bits - 1`) is the distance back from the next write position,
+///   by the replicating-copy pseudocode of MS-RDPBCGR 3.1.8.2 (`SrcPtr = HistoryPtr - CopyOffset`)
+///   that 3.1.8.1.2 and 3.1.8.1.3 point to; 0 is refused;
+/// - the `OffsetCache` holds four distances. A copy-offset coded by a literal-table index 257 to 288
+///   enters at the head and the others move back, the last one falling out. Code 289 to 292 names a
+///   cache entry and swaps it with the head (Figure 8, the encoder; Figure 9 shows only the insert);
+///   a cache code is followed by a length-of-match like any other copy;
+/// - the stream ends at code 256 (end of stream);
+/// - `PACKET_FLUSHED` zeroes the history, sets the offset to 0 and empties the cache; `PACKET_AT_FRONT`
+///   slides the history back by half and sets the offset to 32768 (3.1.8.1.1, 3.1.8.1.3).
+///
+/// Not settled by the specification pages: the bit packing ([`Rdp6BitOrder`]), what slide back does to
+/// the cache (it is kept), and length-of-match codes 28 to 31 (the table of 3.1.8.1.4.2 lists 28 and
+/// 29 as 14 bits on base 2 and no row for 30 and 31); they are refused with [`Error::Unsupported`].
+#[derive(Debug, Clone)]
+pub struct Rdp6Decompressor {
+    order: Rdp6BitOrder,
+    history: Vec<u8>,
+    offset: usize,
+    cache: [usize; 4],
+    lec: Huffman,
+    lom: Huffman,
+}
+
+impl Rdp6Decompressor {
+    /// A zero-filled history, offset 0, an empty cache.
+    #[must_use]
+    pub fn new(order: Rdp6BitOrder) -> Self {
+        Self {
+            order,
+            history: alloc::vec![0; RDP6_HISTORY_SIZE],
+            offset: 0,
+            cache: [0; 4],
+            lec: Huffman::new(&LEC_LENGTHS),
+            lom: Huffman::new(&L_LENGTHS),
+        }
+    }
+
+    /// The current `HistoryOffset`.
+    #[must_use]
+    pub fn history_offset(&self) -> usize {
+        self.offset
+    }
+
+    /// The four cached distances, head first; 0 is an empty slot.
+    #[must_use]
+    pub fn offset_cache(&self) -> [usize; 4] {
+        self.cache
+    }
+
+    /// Decode one packet under the compression `flags` octet, as [`MppcDecompressor::decompress`]
+    /// does, with the RDP 6.0 meaning of the flags (see the type documentation). An uncompressed
+    /// packet is copied to `out` unchanged and does not enter the history.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a type other than `PACKET_COMPR_TYPE_RDP6`, an unknown Huffman code, a
+    /// distance of 0 (also an empty cache slot) or one before the start of the history, or output past
+    /// the end of the history; [`Error::Truncated`] when the bits end before the end-of-stream code;
+    /// [`Error::Unsupported`] for length-of-match codes 28 to 31.
+    pub fn decompress(&mut self, flags: u8, data: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
+        if flags & PACKET_FLUSHED != 0 {
+            self.history.fill(0);
+            self.offset = 0;
+            self.cache = [0; 4];
+        }
+        if flags & PACKET_AT_FRONT != 0 {
+            let half = RDP6_HISTORY_SIZE / 2;
+            self.history.copy_within(half.., 0);
+            self.offset = half;
+        }
+        if flags & PACKET_COMPRESSED == 0 {
+            out.extend_from_slice(data);
+            return Ok(());
+        }
+        if flags & PACKET_COMPR_TYPE_MASK != PACKET_COMPR_TYPE_RDP6 {
+            return Err(Error::Invalid("compression type"));
+        }
+        let start = self.offset;
+        let cache = self.cache;
+        if let Err(e) = self.decode(data) {
+            self.offset = start;
+            self.cache = cache;
+            return Err(e);
+        }
+        out.extend_from_slice(&self.history[start..self.offset]);
+        Ok(())
+    }
+
+    fn decode(&mut self, data: &[u8]) -> Result<(), Error> {
+        let mut r = Reader {
+            data,
+            pos: 0,
+            order: self.order,
+        };
+        loop {
+            let sym = self.lec.decode(&mut r)?;
+            let distance = match sym {
+                0..=255 => {
+                    let c = u8::try_from(sym).unwrap_or(0);
+                    let slot = self
+                        .history
+                        .get_mut(self.offset)
+                        .ok_or(Error::Invalid("output beyond the history"))?;
+                    *slot = c;
+                    self.offset += 1;
+                    continue;
+                }
+                LEC_EOS => return Ok(()),
+                257..=288 => {
+                    let i = sym - 257;
+                    let extra = r.extra(COPY_OFFSET_BITS[i])?;
+                    let d = (COPY_OFFSET_BASE[i] + extra - 1) as usize;
+                    self.cache = [d, self.cache[0], self.cache[1], self.cache[2]];
+                    d
+                }
+                _ => {
+                    let i = sym - 289;
+                    let d = self.cache[i];
+                    self.cache.swap(0, i);
+                    d
+                }
+            };
+            let l = self.lom.decode(&mut r)?;
+            if l >= LOM_BITS.len() {
+                return Err(Error::Unsupported("length-of-match code 28 to 31"));
+            }
+            let len = (LOM_BASE[l] + r.extra(LOM_BITS[l])?) as usize;
+            self.copy(distance, len)?;
+        }
+    }
+
+    fn copy(&mut self, distance: usize, len: usize) -> Result<(), Error> {
+        if distance == 0 || distance > self.offset {
+            return Err(Error::Invalid("copy-offset outside the history"));
+        }
+        if len > self.history.len() - self.offset {
+            return Err(Error::Invalid("output beyond the history"));
+        }
+        for _ in 0..len {
+            self.history[self.offset] = self.history[self.offset - distance];
+            self.offset += 1;
+        }
         Ok(())
     }
 }

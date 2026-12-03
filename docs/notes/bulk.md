@@ -78,3 +78,63 @@ whoever updates `docs/sources.md` and `ROADMAP.md`; neither was edited.
 ## Independent review follow-up (2026-12-02, finding D4)
 
 MS-RDPEGFX 3.1.9.1.2.4 says the last octet gives the number of unused bits (0 to 7) and that its five high-order bits are reserved; it does not say they MUST be zero. The sample code of 4.2.1.2 subtracts the whole octet from `8 * (cbEncoded - 1)`, so a trailer above 7 would make it drop more bits than the text allows. Decision: keep `trailer & 7` and ignore the reserved bits (the usual rule for a reserved field), and say so in the source; rejection would refuse a segment the text does not call invalid. Test `trailer_reserved_high_bits_are_ignored` pins it, and also that the low three bits still count.
+
+## Update 2026-12-02: MPPC, RDP 6.0 and the level-2 chain
+
+Where the figures and tables were found. The `openspecs_*` tools and `D:/reference/openspecs/sections.sqlite` carry
+`[image: caption]` placeholders only. The MPPC code tables of MS-RDPBCGR 3.1.8.4.1.1, .1.2.1, .1.2.2, .2.1, .2.2.1 and
+.2.2.2 are text tables in the page JSON under `D:/reference/openspecs/pages/MS-RDPBCGR/` (the earlier reader looked
+for the section 3.1.8.4.1 page itself, which is an empty heading). The RDP 6.0 flow charts (Figure 8 encode, Figure 9
+decode, MS-RDPEGDI 3.1.8.1.4.3 and 3.1.8.1.4.4) are embedded PNGs in `[MS-RDPEGDI].pdf` inside
+`D:/reference/msos/zips/windows.zip` (PDF pages 134 and 137, extracted with pypdf and viewed). The pages
+`MS-RDPEGDI/3.1.8.1.4.*.json` hold the Huffman and lookup tables.
+
+| Source | Status | Facts taken |
+| --- | --- | --- |
+| MS-RDPBCGR 3.1.8.4.1.1, 3.1.8.4.1.2.1, 3.1.8.4.1.2.2, 3.1.8.4.2.1, 3.1.8.4.2.2.1, 3.1.8.4.2.2.2 | read (page JSON) | literal, copy-offset and length-of-match prefix codes of RDP 4.0 (8K) and RDP 5.0 (64K), the examples quoted in the tests |
+| MS-RDPBCGR 3.1.8.2, 3.1.8.2.3, 3.1.8.3 | read | copy-offset counts back from HistoryPtr (`SrcPtr = HistoryPtr - CopyOffset`), replicating copy (`Xcd<2,4>YZ`), the tuple stream `for.whom...<16,15>.<40,4><19,3>e!`, flag order |
+| MS-RDPEGDI 3.1.8.1.4.1 to .4.4.2.1, Figures 8 and 9 | read (tables as text, figures as images) | Tables 1 to 6, encode and decode algorithms, offset-cache flow |
+| MS-RDPEGDI 2.2.2.4.1 | read | level-2 flags and the chain |
+
+### Built
+
+- `bulk::MppcDecompressor` (`MppcKind::Rdp4` and `Rdp5`): caller-held history, flags `PACKET_FLUSHED`, `PACKET_AT_FRONT`,
+  `PACKET_COMPRESSED`, output bounded by the history, copy-offset 0 or reaching before the buffer refused. Bit order is
+  most significant bit first (the examples print the stream in order). The stream has no end marker; decoding stops when
+  fewer than eight bits remain, which is derived (the shortest symbol is eight bits) and not stated.
+- `bulk::Rdp61Level1Decompressor::decompress_packet` now runs the level-2 stage (a 64K `MppcDecompressor`) when
+  `L1_INNER_COMPRESSION` is set, so a level-2 compressed packet is no longer `Unsupported`. The level-2 history is kept
+  across packets. A packet whose level-2 stage is not compressed passes through (its flush and front flags still apply).
+- `bulk::Rdp6Decompressor` (NCRUSH) with `Rdp6BitOrder`.
+
+### The three rules the earlier reader could not find
+
+1. Copy-offset: the decoded `CopyOffset` is the distance, not distance minus 1. MS-RDPBCGR 3.1.8.2 gives
+   `SrcPtr = HistoryPtr - CopyOffset`, 3.1.8.1.2 and 3.1.8.1.3 of MS-RDPEGDI say the RDP 6.0 coding follows those
+   principles, and the 3.1.8.2 text example `<16,15>` at HistoryPtr 24 reads from 8. The decoder refuses 0. No RDP 6.0
+   compressed stream exists in the pages to confirm it end to end.
+2. OffsetCache (Figure 8): a copy-offset not in the cache shifts all entries back one slot and goes to the head; a hit
+   swaps the matched entry with the head and is coded 289 plus its index. Figure 9 shows a decoder that stores a decoded
+   offset in the cache and, for codes 289 to 292, takes the entry at index value minus 289; it does not draw the swap.
+   The decoder applies the encoder's swap (the two ends must hold the same cache). A cache hit is followed by a
+   length-of-match code like any copy (both figures). Unverified against a real peer.
+3. Bit order: NOT resolved. Reading the printed tables as strings in print order is not prefix free (231 violations for
+   Table 2, 50 for Table 5); reading each table value least significant bit first is prefix free and equals the canonical
+   code of the table's lengths, so on the wire the first bit of a Huffman code is the least significant bit of the
+   table value. What the pages do not say is whether the octets are filled from bit 0 or bit 7 and whether the extra-bit
+   fields have their first bit as the least or most significant. 3.1.8.1.4 says "most significant bit of each byte in the
+   first position". `Rdp6BitOrder::LsbFirst` and `MsbFirst` implement the two readings and the caller must name one; the
+   tests run every stream in both from one logical bit sequence. No default is offered. Confirm with a real RDP 6.0
+   server capture before the ROADMAP row is flipped.
+
+### Also unresolved
+
+- Slide back (`PACKET_AT_FRONT` for RDP 6.0): the text says the history slides back by half and the offset becomes
+  32768; it does not say that the upper half is moved to the lower half. That is what the decoder does (`copy_within`),
+  and the offset cache is kept. Unverified.
+- Length-of-match codes 28 to 31 are refused with `Unsupported`: Table 6 lists rows 28 and 29 as 14 bits with base 2,
+  and has no rows 30 and 31 (already listed above as a specification inconsistency).
+- Whether an uncompressed packet (no `PACKET_COMPRESSED`) enters the history: 3.1.8.3 stores only decompressed data, and
+  that is what is built. 3.1.8.1 says the sender inserts all data it compresses.
+- No RDP 4.0 or 5.0 bit stream from a real peer; the verbatim vectors are the tuple stream and the encodings in the
+  text. Whole bit strings in the tests are DERIVED from the tables.
