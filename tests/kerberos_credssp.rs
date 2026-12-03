@@ -20,8 +20,8 @@ use rdpkit::kerberos::{
     usage,
 };
 use rdpkit::spnego::{
-    NegState, NegTokenResp, NegotiationToken, OID_KERBEROS_V5, decode_initial_context_token,
-    decode_negotiation_token,
+    NegState, NegTokenResp, NegotiationToken, OID_KERBEROS_V5, OID_NTLM,
+    decode_initial_context_token, decode_negotiation_token,
 };
 
 /// A checksum (type and body, or none) and the error text it must provoke.
@@ -516,9 +516,10 @@ fn kerberos_credssp_other_acceptor_answers_fail() {
         r.response_token = Some(gss_frame(OID_MS_KERBEROS_V5, TOK_ERROR, &[0x7e, 0x00]).unwrap());
     });
     expect_failure(&mut c, &bad, "KRB-ERROR");
-    // The acceptor answers with the other Kerberos OID: fallback is not built.
+    // The acceptor answers with another mechanism: fallback is not built. (The other Kerberos OID
+    // is accepted, MS-SPNG 3.2.5; see kerberos_credssp_accepts_either_kerberos_oid_in_supported_mech.)
     let (_fx, mut c, _a, r1) = after_start(6);
-    let bad = with_resp(&r1, |r| r.supported_mech = Some(OID_KERBEROS_V5.to_vec()));
+    let bad = with_resp(&r1, |r| r.supported_mech = Some(OID_NTLM.to_vec()));
     expect_failure(&mut c, &bad, "Unsupported");
     // Wrong negState.
     let (_fx, mut c, _a, r1) = after_start(6);
@@ -833,7 +834,7 @@ fn kerberos_credssp_mic_is_still_required_where_rfc4178_requires_it() {
     let bad = with_resp(&r1, |r| {
         r.neg_state = Some(NegState::AcceptCompleted);
         r.mech_list_mic = None;
-        r.supported_mech = Some(OID_KERBEROS_V5.to_vec());
+        r.supported_mech = Some(OID_NTLM.to_vec());
     });
     expect_failure(&mut c, &bad, "Unsupported");
     // accept-completed without a MIC but with no responseToken is not an AP-REP.
@@ -958,4 +959,97 @@ fn kerberos_credssp_identical_confounders_are_refused_in_debug_builds() {
     };
     let r = std::panic::catch_unwind(move || client(6, cfg).start());
     assert!(r.is_err(), "debug_assert on equal confounders");
+}
+
+#[test]
+fn kerberos_credssp_accepts_either_kerberos_oid_in_supported_mech() {
+    // MS-SPNG 3.2.5 and RFC 4178 Appendix C: the acceptor may name either Kerberos OID. Whatever
+    // the client chose, both are the same mechanism, and the exchange completes.
+    for chosen in [KerberosOid::Microsoft, KerberosOid::Standard] {
+        for answer in [OID_KERBEROS_V5, OID_MS_KERBEROS_V5] {
+            let fx = Fixture::new(ETYPE_AES256_CTS_HMAC_SHA1_96, true);
+            let mut c = client(6, fx.config(chosen));
+            let mut a = Acceptor::new(&fx, true);
+            let first = c.start().unwrap();
+            let r1 = with_resp(&a.step1(&first, 6), |r| {
+                r.supported_mech = Some(answer.to_vec());
+            });
+            let second = c.receive(&r1.encode().unwrap()).unwrap();
+            let r2 = a.step2(&second).encode().unwrap();
+            c.receive(&r2).unwrap();
+            assert!(c.is_complete());
+        }
+    }
+}
+
+#[test]
+fn kerberos_credssp_exposes_a_krb_error_for_a_caller_driven_retry() {
+    use rdpkit::kerberos::{ErrorKind, KRB_AP_ERR_SKEW, KerbErrorData, KrbError};
+    let (_fx, mut c, _a, r1) = after_start(6);
+    assert!(c.kerberos_error().is_none());
+    let err = KrbError {
+        ctime: None,
+        cusec: None,
+        stime: KerberosTime::from_unix(1_780_315_300).unwrap(),
+        susec: 77,
+        error_code: KRB_AP_ERR_SKEW,
+        crealm: None,
+        cname: None,
+        realm: "EXAMPLE.COM".into(),
+        sname: PrincipalName::new(name_type::SRV_HST, &["TERMSRV", "srv.example.com"]),
+        e_text: None,
+        e_data: Some(
+            KerbErrorData {
+                data_type: 2,
+                data_value: None,
+            }
+            .encode()
+            .unwrap(),
+        ),
+    };
+    let bad = with_resp(&r1, |r| {
+        r.response_token =
+            Some(gss_frame(OID_MS_KERBEROS_V5, TOK_ERROR, &err.encode().unwrap()).unwrap());
+    });
+    expect_failure(&mut c, &bad, "KRB-ERROR");
+    let got = c.kerberos_error().expect("the error is kept");
+    assert_eq!(
+        got.classify().unwrap(),
+        ErrorKind::ClockSkew {
+            server_time: KerberosTime::from_unix(1_780_315_300).unwrap(),
+            server_usec: 77,
+            recovery_offered: true
+        }
+    );
+    assert_eq!(
+        got.skew_retry_time(),
+        Some((KerberosTime::from_unix(1_780_315_300).unwrap(), 77))
+    );
+}
+
+#[test]
+fn kerberos_credssp_wrap_style_is_switchable_and_every_style_completes() {
+    use rdpkit::kerberos::WrapStyle;
+    for style in [
+        WrapStyle::MsKile,
+        WrapStyle::Rfc4121Plain,
+        WrapStyle::MsKileLiteral,
+    ] {
+        let fx = Fixture::new(ETYPE_AES256_CTS_HMAC_SHA1_96, true);
+        let mut c = client(6, fx.config(KerberosOid::Microsoft)).with_kerberos_wrap_style(style);
+        let mut a = Acceptor::new(&fx, true);
+        let first = c.start().unwrap();
+        let r1 = a.step1(&first, 6).encode().unwrap();
+        let second = c.receive(&r1).unwrap();
+        let ec_rrc = TsRequest::decode(&second).unwrap().pub_key_auth.unwrap()[4..8].to_vec();
+        let want: [u8; 4] = if style == WrapStyle::Rfc4121Plain {
+            [0, 0, 0, 0]
+        } else {
+            [0, 16, 0, 28]
+        };
+        assert_eq!(ec_rrc, want, "{style:?}");
+        let r2 = a.step2(&second).encode().unwrap();
+        let third = c.receive(&r2).unwrap();
+        a.step3(&third);
+    }
 }

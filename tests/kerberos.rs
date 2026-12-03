@@ -1239,7 +1239,7 @@ fn parse_encrypted_data(der: &[u8]) -> EncryptedData {
         let (_, value, _) = tlv(inner);
         match tag {
             0xa0 => etype = i32::from(value[value.len() - 1]),
-            0xa1 => kvno = Some(u32::from(value[value.len() - 1])),
+            0xa1 => kvno = Some(i32::from(value[value.len() - 1])),
             0xa2 => cipher = value.to_vec(),
             _ => panic!("unexpected field"),
         }
@@ -2325,4 +2325,556 @@ fn kerberos_plaintext_wrapper_is_redacted_and_opens_with_into_vec() {
     // RFC 4757 7.1 context flags.
     assert_eq!(gss_flag::IDENTIFY, 0x2000);
     assert_eq!(gss_flag::EXTENDED_ERROR, 0x4000);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Interoperability changes (docs/notes/kerberos-interop.md section 4)
+// ---------------------------------------------------------------------------------------------
+
+use rdpkit::kerberos::{
+    ApOptionsAd, ApReqOptions, ErrorKind, KDC_ERR_PREAUTH_FAILED, KDC_ERR_WRONG_REALM,
+    KERB_AP_ERR_TYPE_SKEW_RECOVERY, KERB_ERR_TYPE_EXTENDED, KRB_AP_ERR_SKEW, KerbErrorData,
+    KerbExtError, PA_PAC_REQUEST, Usage9Outcome, WrapStyle, ap_options_authorization_data,
+    build_ap_req_with, names_eq, principals_eq, process_tgs_rep_probing_usage9,
+};
+
+#[test]
+fn kerberos_string_to_key_ms_kile_4_4_aes128_with_1000_iterations() {
+    // MS-KILE 4.4 (specification vector): a password of 120 U+FFFF (240 octets of ff read as
+    // UTF-16LE, 360 octets as UTF-8), the salt DOMAIN.COMhostclient.domain.com, 1000 iterations.
+    // The page prints the count as eight octets; RFC 3962 4 makes the parameter four, so the low
+    // four octets are given.
+    let password: String = "\u{ffff}".repeat(120);
+    let salt = b"DOMAIN.COMhostclient.domain.com";
+    assert_eq!(password.len(), 360);
+    let tkey = crypto::pbkdf2_hmac_sha1(password.as_bytes(), salt, 1000, 16);
+    assert_eq!(to_hex(&tkey), "c7730daa23521bc16ab83cbee3b37f41");
+    let key = string_to_key(
+        ETYPE_AES128_CTS_HMAC_SHA1_96,
+        password.as_bytes(),
+        salt,
+        Some(&[0, 0, 0x03, 0xe8]),
+    )
+    .unwrap();
+    assert_eq!(
+        to_hex(key.expose_value()),
+        "b82ee122531c2d94821ac755bccb5879"
+    );
+}
+
+fn tlv_bytes(tag: u8, body: &[u8]) -> Vec<u8> {
+    assert!(body.len() < 128);
+    let mut v = vec![tag, u8::try_from(body.len()).unwrap()];
+    v.extend_from_slice(body);
+    v
+}
+
+/// A `Ticket` whose `kvno` field holds exactly `kvno_int` (a DER INTEGER body), built by hand.
+fn ticket_with_kvno_body(kvno_int: &[u8]) -> Vec<u8> {
+    let enc = tlv_bytes(
+        0x30,
+        &[
+            tlv_bytes(0xa0, &tlv_bytes(2, &[0x12])),
+            tlv_bytes(0xa1, &tlv_bytes(2, kvno_int)),
+            tlv_bytes(0xa2, &tlv_bytes(4, &[1, 2, 3])),
+        ]
+        .concat(),
+    );
+    let sname = tlv_bytes(
+        0x30,
+        &[
+            tlv_bytes(0xa0, &tlv_bytes(2, &[2])),
+            tlv_bytes(0xa1, &tlv_bytes(0x30, &tlv_bytes(0x1b, b"krbtgt"))),
+        ]
+        .concat(),
+    );
+    let body = tlv_bytes(
+        0x30,
+        &[
+            tlv_bytes(0xa0, &tlv_bytes(2, &[5])),
+            tlv_bytes(0xa1, &tlv_bytes(0x1b, b"EXAMPLE.COM")),
+            tlv_bytes(0xa2, &sname),
+            tlv_bytes(0xa3, &enc),
+        ]
+        .concat(),
+    );
+    tlv_bytes(0x61, &body)
+}
+
+#[test]
+fn kerberos_kvno_is_signed_32_bit_ms_kile_3_1_5_8() {
+    // A negative key version number (an RODC id in the high 16 bits) decodes and round-trips.
+    let der = ticket_with_kvno_body(&[0xfe, 0x00, 0x00, 0x05]);
+    let t1 = Ticket::decode(&der).unwrap();
+    assert_eq!(t1.enc_part.kvno, Some(i32::from_be_bytes([0xfe, 0, 0, 5])));
+    assert_eq!(t1.encode().unwrap(), der);
+    for (body, want) in [
+        (vec![0x80, 0, 0, 0], i32::MIN),
+        (vec![0x7f, 0xff, 0xff, 0xff], i32::MAX),
+        (vec![0xfe], -2),
+    ] {
+        let tk = Ticket::decode(&ticket_with_kvno_body(&body)).unwrap();
+        assert_eq!(tk.enc_part.kvno, Some(want));
+    }
+    // RFC 4120 UInt32 above 2^31 is read as the same 32 bits; beyond 32 bits is refused.
+    let tk = Ticket::decode(&ticket_with_kvno_body(&[0, 0xff, 0xff, 0xff, 0xfe])).unwrap();
+    assert_eq!(tk.enc_part.kvno, Some(-2));
+    assert!(Ticket::decode(&ticket_with_kvno_body(&[1, 0, 0, 0, 0])).is_err());
+    assert!(Ticket::decode(&ticket_with_kvno_body(&[0x80, 0, 0, 0, 0])).is_err());
+}
+
+#[test]
+fn kerberos_ticket_der_is_kept_and_forwarded_verbatim() {
+    // The UInt32 reading above re-encodes differently; the raw DER is what must go on the wire.
+    let raw = ticket_with_kvno_body(&[0, 0xff, 0xff, 0xff, 0xfe]);
+    let decoded = Ticket::decode(&raw).unwrap();
+    assert_ne!(decoded.encode().unwrap(), raw, "re-encoding changes it");
+    let kdc = Kdc::new(ETYPE_AES128_CTS_HMAC_SHA1_96);
+    let svc = service_ticket(&kdc, 17);
+    let params = ApReqParams {
+        ticket: &decoded,
+        session_key: &svc.session_key,
+        crealm: &svc.crealm,
+        cname: &svc.cname,
+        ctime: t(NOW),
+        cusec: 1,
+        subkey: None,
+        seq_number: 9,
+        gss_flags: gss_flag::INTEG | gss_flag::CONF,
+        channel_bindings: [0; 16],
+        mutual_required: true,
+    };
+    let plain = build_ap_req(&params, &conf_for(17, 1)).unwrap();
+    let verbatim = build_ap_req_with(
+        &params,
+        &conf_for(17, 1),
+        &ApReqOptions {
+            ticket_der: Some(&raw),
+            ..ApReqOptions::default()
+        },
+    )
+    .unwrap();
+    let contains = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+    assert!(contains(&verbatim, &raw));
+    assert!(!contains(&plain, &raw));
+    // A malformed ticket is refused.
+    assert!(
+        build_ap_req_with(
+            &params,
+            &conf_for(17, 1),
+            &ApReqOptions {
+                ticket_der: Some(&raw[..raw.len() - 1]),
+                ..ApReqOptions::default()
+            }
+        )
+        .is_err()
+    );
+    // A grant from a real AS exchange carries the ticket as sent.
+    let tgt = run_as(&kdc, vec![ETYPE_AES128_CTS_HMAC_SHA1_96]);
+    assert_eq!(tgt.ticket_der, tgt.ticket.encode().unwrap());
+    assert_ne!(tgt.ticket_der.len(), 0);
+}
+
+#[test]
+fn kerberos_names_compare_case_insensitively_ms_kile_3_1_5_7() {
+    assert!(names_eq("EXAMPLE.COM", "example.com"));
+    assert!(names_eq("Alice", "aLICE"));
+    assert!(names_eq("\u{c9}COLE", "\u{e9}cole"));
+    assert!(!names_eq("example.com", "example.org"));
+    assert!(!names_eq("a", "ab"));
+    // No normalization: precomposed and decomposed forms differ.
+    assert!(!names_eq("\u{e9}", "e\u{301}"));
+    // Outside the Basic Multilingual Plane nothing is folded.
+    assert!(!names_eq("\u{10400}", "\u{10428}"));
+    let a = PrincipalName::new(name_type::SRV_HST, &["TERMSRV", "Srv.Example.COM"]);
+    let b = PrincipalName::new(name_type::SRV_HST, &["termsrv", "srv.example.com"]);
+    assert!(principals_eq(&a, &b));
+    assert!(!principals_eq(
+        &a,
+        &PrincipalName::new(name_type::PRINCIPAL, &["termsrv", "srv.example.com"])
+    ));
+    assert!(!principals_eq(
+        &a,
+        &PrincipalName::new(name_type::SRV_HST, &["termsrv"])
+    ));
+}
+
+#[test]
+fn kerberos_as_rep_accepts_a_reply_that_changes_only_the_case_of_names() {
+    let kdc = Kdc::new(ETYPE_AES256_CTS_HMAC_SHA1_96);
+    let mut params = AsParams::for_tgt("alice", REALM, t("20260601220000Z"), 0x0bad_cafe);
+    params.kdc_options = flag::FORWARDABLE | flag::RENEWABLE_OK; // no canonicalize: names are compared
+    let mut c = AsClient::new(params, ClientSecret::password(PASSWORD)).unwrap();
+    c.process_error(&kdc.preauth_required()).unwrap();
+    let req = c.build_as_req_preauth(t(NOW), 5, &conf_for(18, 3)).unwrap();
+    let good = kdc.answer_as(&req);
+    let mut rep = KdcRep::decode(&good).unwrap();
+    rep.crealm = rep.crealm.to_lowercase();
+    rep.cname = PrincipalName::new(name_type::PRINCIPAL, &["ALICE"]);
+    let shouted = rep.encode().unwrap();
+    assert!(matches!(
+        c.process_as_rep(&shouted).unwrap(),
+        Reply::Granted(_)
+    ));
+    // A different name is still refused.
+    rep.cname = PrincipalName::new(name_type::PRINCIPAL, &["mallory"]);
+    assert!(c.process_as_rep(&rep.encode().unwrap()).is_err());
+}
+
+#[test]
+fn kerberos_krb_error_kerb_error_data_exact_bytes_derived() {
+    // DERIVED (MS-KILE 2.2.2): data-type 2, no data-value.
+    let skew = KerbErrorData {
+        data_type: KERB_AP_ERR_TYPE_SKEW_RECOVERY,
+        data_value: None,
+    };
+    assert_eq!(skew.encode().unwrap(), hex("30 05 a1 03 02 01 02"));
+    assert_eq!(
+        KerbErrorData::decode(&skew.encode().unwrap()).unwrap(),
+        skew
+    );
+    let ext = KerbExtError {
+        status: 0xc000_006d,
+        reserved: 0,
+        flags: 1,
+    };
+    let d = KerbErrorData {
+        data_type: KERB_ERR_TYPE_EXTENDED,
+        data_value: Some(ext.encode().to_vec()),
+    };
+    assert_eq!(KerbErrorData::decode(&d.encode().unwrap()).unwrap(), d);
+    assert_eq!(KerbExtError::decode(&ext.encode()).unwrap(), ext);
+    assert!(KerbExtError::decode(&[0; 11]).is_err());
+    assert!(KerbErrorData::decode(&hex("30 05 a1 03 02 01")).is_err());
+    assert!(KerbErrorData::decode(&[]).is_err());
+}
+
+#[test]
+fn kerberos_krb_error_classification_never_acts() {
+    let kdc = Kdc::new(ETYPE_AES256_CTS_HMAC_SHA1_96);
+    let decode = |b: Vec<u8>| KrbError::decode(&b).unwrap();
+
+    // KDC_ERR_PREAUTH_REQUIRED: the methods and the ETYPE-INFO2 hint.
+    let e = decode(kdc.preauth_required());
+    let ErrorKind::PreauthRequired {
+        etype_info,
+        methods,
+    } = e.classify().unwrap()
+    else {
+        panic!("not PreauthRequired")
+    };
+    assert_eq!(etype_info.len(), 1);
+    assert_eq!(etype_info[0].etype, ETYPE_AES256_CTS_HMAC_SHA1_96);
+    assert!(methods.contains(&PA_ETYPE_INFO2));
+    // Malformed METHOD-DATA is an error, not a panic.
+    let bad = decode(kdc.error(KDC_ERR_PREAUTH_REQUIRED, Some(vec![1, 2, 3])));
+    assert!(bad.classify().is_err());
+    // No e-data at all: an empty hint list.
+    let none = decode(kdc.error(KDC_ERR_PREAUTH_REQUIRED, None));
+    assert_eq!(
+        none.classify().unwrap(),
+        ErrorKind::PreauthRequired {
+            etype_info: vec![],
+            methods: vec![]
+        }
+    );
+
+    // KDC_ERR_PREAUTH_FAILED is reported as such (lockout hazard: the caller must not retry).
+    assert_eq!(
+        decode(kdc.error(KDC_ERR_PREAUTH_FAILED, None))
+            .classify()
+            .unwrap(),
+        ErrorKind::PreauthFailed
+    );
+
+    // KRB_AP_ERR_SKEW with skew recovery: the server time for a caller-driven retry.
+    let rec = KerbErrorData {
+        data_type: KERB_AP_ERR_TYPE_SKEW_RECOVERY,
+        data_value: None,
+    }
+    .encode()
+    .unwrap();
+    let e = decode(kdc.error(KRB_AP_ERR_SKEW, Some(rec)));
+    assert_eq!(
+        e.classify().unwrap(),
+        ErrorKind::ClockSkew {
+            server_time: t(NOW),
+            server_usec: 0,
+            recovery_offered: true
+        }
+    );
+    assert_eq!(e.skew_retry_time(), Some((t(NOW), 0)));
+    // Without the KERB-ERROR-DATA, MS-KILE 3.2.5.8 gives no retry.
+    let e = decode(kdc.error(KRB_AP_ERR_SKEW, None));
+    assert_eq!(e.skew_retry_time(), None);
+    assert!(matches!(
+        e.classify().unwrap(),
+        ErrorKind::ClockSkew {
+            recovery_offered: false,
+            ..
+        }
+    ));
+    // Garbage e-data on a skew error is not an error and not a recovery.
+    let e = decode(kdc.error(KRB_AP_ERR_SKEW, Some(vec![9, 9])));
+    assert_eq!(e.skew_retry_time(), None);
+
+    // KDC_ERR_WRONG_REALM: crealm is the referral.
+    let mut e = decode(kdc.error(KDC_ERR_WRONG_REALM, None));
+    e.crealm = Some("CORP.EXAMPLE.COM".into());
+    assert_eq!(
+        KrbError::decode(&e.encode().unwrap())
+            .unwrap()
+            .classify()
+            .unwrap(),
+        ErrorKind::WrongRealm {
+            crealm: Some("CORP.EXAMPLE.COM".into()),
+            realm: REALM.into()
+        }
+    );
+    assert_eq!(
+        decode(kdc.error(99, None)).classify().unwrap(),
+        ErrorKind::Other(99)
+    );
+
+    // Extended error.
+    let ext = KerbExtError {
+        status: 0xc000_0133,
+        reserved: 0,
+        flags: 1,
+    };
+    let d = KerbErrorData {
+        data_type: KERB_ERR_TYPE_EXTENDED,
+        data_value: Some(ext.encode().to_vec()),
+    }
+    .encode()
+    .unwrap();
+    let e = decode(kdc.error(KRB_AP_ERR_SKEW, Some(d)));
+    assert_eq!(e.kerb_ext_error().unwrap(), Some(ext));
+    assert_eq!(e.skew_retry_time(), None);
+}
+
+#[test]
+fn kerberos_pa_pac_request_exact_bytes_derived() {
+    // DERIVED (MS-KILE 2.2.3 and 3.1.5.1): KERB-PA-PAC-REQUEST, include-pac TRUE, as PA-DATA 128.
+    let p = PaData::pac_request(true).unwrap();
+    assert_eq!(p.padata_type, PA_PAC_REQUEST);
+    assert_eq!(p.padata_value, hex("30 05 a0 03 01 01 ff"));
+    assert_eq!(
+        PaData::pac_request(false).unwrap().padata_value,
+        hex("30 05 a0 03 01 01 00")
+    );
+    // Both AS-REQs carry it only when asked, the timestamp first.
+    let kdc = Kdc::new(ETYPE_AES256_CTS_HMAC_SHA1_96);
+    let params = AsParams::for_tgt("alice", REALM, t("20260601220000Z"), 1);
+    let plain = AsClient::new(params.clone(), ClientSecret::password(PASSWORD)).unwrap();
+    assert_eq!(
+        KdcReq::decode(&plain.build_as_req().unwrap())
+            .unwrap()
+            .padata
+            .len(),
+        0
+    );
+    let mut c = AsClient::new(params, ClientSecret::password(PASSWORD))
+        .unwrap()
+        .with_pac_request(true);
+    let first = KdcReq::decode(&c.build_as_req().unwrap()).unwrap();
+    assert_eq!(first.padata, vec![p.clone()]);
+    c.process_error(&kdc.preauth_required()).unwrap();
+    let second =
+        KdcReq::decode(&c.build_as_req_preauth(t(NOW), 5, &conf_for(18, 3)).unwrap()).unwrap();
+    assert_eq!(second.padata.len(), 2);
+    assert_eq!(second.padata[0].padata_type, PA_ENC_TIMESTAMP);
+    assert_eq!(second.padata[1], p);
+}
+
+#[test]
+fn kerberos_ap_options_authorization_data_exact_bytes_derived() {
+    // DERIVED (MS-KILE 3.2.5.8): AD-IF-RELEVANT holding AD-AUTH-DATA-AP-OPTIONS (143) with
+    // KERB_AP_OPTIONS_CBT (0x4000, four little-endian octets).
+    let ad = ap_options_authorization_data(0x4000).unwrap();
+    assert_eq!(ad.len(), 1);
+    assert_eq!(ad[0].ad_type, 1);
+    assert_eq!(
+        ad[0].ad_data,
+        hex("30 10 30 0e a0 04 02 02 00 8f a1 06 04 04 00 40 00 00")
+    );
+    let kdc = Kdc::new(ETYPE_AES128_CTS_HMAC_SHA1_96);
+    let svc = service_ticket(&kdc, 17);
+    let mut params = ApReqParams {
+        ticket: &svc.ticket,
+        session_key: &svc.session_key,
+        crealm: &svc.crealm,
+        cname: &svc.cname,
+        ctime: t(NOW),
+        cusec: 1,
+        subkey: None,
+        seq_number: 9,
+        gss_flags: gss_flag::INTEG | gss_flag::CONF,
+        channel_bindings: [0xab; 16],
+        mutual_required: false,
+    };
+    let authz = |p: &ApReqParams<'_>, o: &ApReqOptions<'_>| {
+        let ap = ApReq::decode(&build_ap_req_with(p, &conf_for(17, 1), o).unwrap()).unwrap();
+        Authenticator::decode(
+            &svc.session_key
+                .decrypt(11, &ap.authenticator.cipher)
+                .unwrap(),
+        )
+        .unwrap()
+        .authorization_data
+    };
+    // Channel bindings supplied: the CBT element, and the whole field is the derived DER.
+    let got = authz(&params, &ApReqOptions::default()).expect("CBT element");
+    assert_eq!(got, ad);
+    let ad_der = Authenticator {
+        crealm: "R".into(),
+        cname: PrincipalName::new(1, &["a"]),
+        cksum: None,
+        cusec: 0,
+        ctime: t(NOW),
+        subkey: None,
+        seq_number: None,
+        authorization_data: Some(got),
+    }
+    .encode()
+    .unwrap();
+    let want = hex(
+        "a8 1f 30 1d 30 1b a0 03 02 01 01 a1 14 04 12 30 10 30 0e a0 04 02 02 00 8f a1 06 04 04 00 40 00 00",
+    );
+    assert!(ad_der.windows(want.len()).any(|w| w == want.as_slice()));
+    // No channel bindings: none. Omit and explicit flags are honoured.
+    params.channel_bindings = [0; 16];
+    assert_eq!(authz(&params, &ApReqOptions::default()), None);
+    params.channel_bindings = [0xab; 16];
+    let omit = ApReqOptions {
+        ap_options_ad: ApOptionsAd::Omit,
+        ..ApReqOptions::default()
+    };
+    assert_eq!(authz(&params, &omit), None);
+    let both = ApReqOptions {
+        ap_options_ad: ApOptionsAd::Flags(0xc000),
+        ..ApReqOptions::default()
+    };
+    assert_eq!(
+        authz(&params, &both).unwrap(),
+        ap_options_authorization_data(0xc000).unwrap()
+    );
+}
+
+#[test]
+fn kerberos_gss_wrap_styles_are_all_accepted_by_the_receiver() {
+    // The sender style is a switch; the receiver tries RRC and RRC + EC and lets the integrity
+    // check decide, so every style opens.
+    for etype in [18, 17] {
+        for style in [
+            WrapStyle::MsKile,
+            WrapStyle::Rfc4121Plain,
+            WrapStyle::MsKileLiteral,
+        ] {
+            for seal in [true, false] {
+                let key = key_of(etype, 150);
+                let mut ini = GssContext::new(key.clone(), true, false, 100, 200)
+                    .unwrap()
+                    .with_wrap_style(style);
+                let mut acc = GssContext::new(key, false, false, 200, 100).unwrap();
+                for len in [0usize, 1, 15, 16, 17, 100] {
+                    let msg: Vec<u8> = (0..len).map(|i| u8::try_from(i).unwrap() ^ 0x5c).collect();
+                    let w = ini.wrap(&msg, seal, &conf_for(etype, 12)).unwrap();
+                    assert_eq!(
+                        acc.unwrap(&w).unwrap(),
+                        msg,
+                        "{etype} {style:?} {seal} {len}"
+                    );
+                    // A flipped bit is refused under either reading and consumes nothing.
+                    let mut bad = ini.wrap(&msg, seal, &conf_for(etype, 12)).unwrap();
+                    let good = bad.clone();
+                    let n = bad.len();
+                    bad[n - 1] ^= 1;
+                    assert!(acc.unwrap(&bad).is_err());
+                    assert_eq!(acc.unwrap(&good).unwrap(), msg);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn kerberos_gss_wrap_style_headers_and_rotation() {
+    let key = key_of(18, 150);
+    let tok = |style: WrapStyle, seal: bool| {
+        let mut c = GssContext::new(key.clone(), true, false, 1, 1)
+            .unwrap()
+            .with_wrap_style(style);
+        c.wrap(b"0123456789", seal, &conf_for(18, 1)).unwrap()
+    };
+    assert_eq!(tok(WrapStyle::MsKile, true)[4..8], hex("00 10 00 1c"));
+    assert_eq!(tok(WrapStyle::Rfc4121Plain, true)[4..8], hex("00 00 00 00"));
+    assert_eq!(
+        tok(WrapStyle::MsKileLiteral, true)[4..8],
+        hex("00 10 00 1c")
+    );
+    assert_eq!(tok(WrapStyle::MsKile, false)[4..8], hex("00 0c 00 0c"));
+    assert_eq!(
+        tok(WrapStyle::Rfc4121Plain, false)[4..8],
+        hex("00 0c 00 00")
+    );
+    // Same key, sequence number and confounder: the literal style's body is MsKile's body
+    // unrotated and rotated again by RRC + EC = 44.
+    let a = tok(WrapStyle::MsKile, true);
+    let b = tok(WrapStyle::MsKileLiteral, true);
+    assert_eq!(a.len(), b.len());
+    assert_ne!(a[16..], b[16..]);
+    let body_a = &a[16..];
+    let n = body_a.len();
+    let mut plain = body_a[28..].to_vec();
+    plain.extend_from_slice(&body_a[..28]);
+    let mut expect = plain[n - 44..].to_vec();
+    expect.extend_from_slice(&plain[..n - 44]);
+    assert_eq!(&b[16..], expect.as_slice());
+}
+
+#[test]
+fn kerberos_tgs_rep_usage9_trial_reports_which_reading_opened_it() {
+    let kdc = Kdc::new(ETYPE_RC4_HMAC);
+    let tgt = run_as(&kdc, vec![ETYPE_RC4_HMAC]);
+    // The test KDC encrypts under the reading of its own key: the RFC text (T=8).
+    let kdc_reading = Rc4Usage9::Rfc4757Text;
+    for client_prefers in [Rc4Usage9::Rfc4757Text, Rc4Usage9::Erratum2562] {
+        let subkey = key_of(ETYPE_RC4_HMAC, 120).with_rc4_usage9(client_prefers);
+        let mut p = tgs_params(&kdc, Some(subkey));
+        p.etypes = vec![ETYPE_RC4_HMAC];
+        let req = build_tgs_req(&tgt, &p, &conf_for(ETYPE_RC4_HMAC, 8)).unwrap();
+        let rep = kdc.answer_tgs(&req, true);
+        let (r, which) = process_tgs_rep_probing_usage9(&rep, &tgt, &p).unwrap();
+        assert!(matches!(r, Reply::Granted(_)));
+        assert_eq!(
+            which,
+            Usage9Outcome::Opened(kdc_reading),
+            "{client_prefers:?}"
+        );
+        // The plain helper with the wrong preference refuses: the default is unchanged.
+        assert_eq!(
+            process_tgs_rep_for(&rep, &tgt, &p).is_ok(),
+            client_prefers == kdc_reading
+        );
+    }
+    // No subkey, or an AES key: no trial.
+    let kdc = Kdc::new(ETYPE_AES256_CTS_HMAC_SHA1_96);
+    let tgt = run_as(&kdc, vec![ETYPE_AES256_CTS_HMAC_SHA1_96]);
+    let mut p = tgs_params(&kdc, None);
+    p.etypes = vec![ETYPE_AES256_CTS_HMAC_SHA1_96];
+    let req = build_tgs_req(&tgt, &p, &conf_for(18, 8)).unwrap();
+    let rep = kdc.answer_tgs(&req, false);
+    let (_, which) = process_tgs_rep_probing_usage9(&rep, &tgt, &p).unwrap();
+    assert_eq!(which, Usage9Outcome::NotApplicable);
+    // A tampered reply opens under neither reading and is refused.
+    let kdc = Kdc::new(ETYPE_RC4_HMAC);
+    let tgt = run_as(&kdc, vec![ETYPE_RC4_HMAC]);
+    let mut p = tgs_params(&kdc, Some(key_of(ETYPE_RC4_HMAC, 120)));
+    p.etypes = vec![ETYPE_RC4_HMAC];
+    let req = build_tgs_req(&tgt, &p, &conf_for(ETYPE_RC4_HMAC, 8)).unwrap();
+    let mut rep = kdc.answer_tgs(&req, true);
+    let n = rep.len();
+    rep[n - 1] ^= 0x40;
+    assert!(process_tgs_rep_probing_usage9(&rep, &tgt, &p).is_err());
 }

@@ -220,3 +220,7 @@ of step); restored.
 - The Kerberos server (acceptor) side of CredSSP and SPNEGO, mechanism fallback (an acceptor that picks NTLM after the client offered Kerberos, or the reverse), KDC exchanges inside `CredSsp`, ticket delegation (`TSRemoteGuardCreds`). The matrix stub `credssp::kerberos_and_credssp_server_side` stays `#[ignore]` for those.
 - NTLM v1 authentication, anonymous NTLM, connectionless (datagram) signing, the smart-card and remote-guard credential bodies, a client that retries after `errorCode` with a lower version.
 - The server side of CredSSP (only `NtlmSession`'s server role exists, used by the tests).
+
+## Interop changes of 2026-12-02
+
+`supportedMech` in the first acceptor reply may be either Kerberos OID (MS-SPNG 3.2.5; RFC 4178 Appendix C); other values stay unsupported. `CredSsp::with_kerberos_wrap_style` and `CredSsp::kerberos_error` were added. See `kerberos.md`.

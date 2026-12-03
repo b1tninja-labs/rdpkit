@@ -36,9 +36,9 @@ use core::fmt;
 
 use crate::Error;
 use crate::kerberos::{
-    ApReq, Authenticator, CKSUM_GSS, EncryptionKey, GssContext, KerberosTime, OID_MS_KERBEROS_V5,
-    Reply, TOK_AP_REP, TOK_AP_REQ, TOK_ERROR, flag as krb_flag, gss_flag, gss_frame, gss_unframe,
-    process_ap_rep, usage as krb_usage,
+    ApReq, Authenticator, CKSUM_GSS, EncryptionKey, GssContext, KerberosTime, KrbError,
+    OID_MS_KERBEROS_V5, Reply, TOK_AP_REP, TOK_AP_REQ, TOK_ERROR, WrapStyle, flag as krb_flag,
+    gss_flag, gss_frame, gss_unframe, process_ap_rep, usage as krb_usage,
 };
 use crate::spnego::{
     NegState, NegTokenInit, NegTokenResp, NegotiationToken, OID_KERBEROS_V5, OID_NTLM,
@@ -2590,7 +2590,8 @@ pub struct KerberosConfig {
     pub cusec: u32,
     /// The authenticator's `seq-number`: the first sequence number of this side's tokens.
     pub seq_number: u32,
-    /// The OID the optimistic token is framed with.
+    /// The OID the optimistic token is framed with. The acceptor's `supportedMech` may be either
+    /// Kerberos OID.
     pub oid: KerberosOid,
     /// Randomness: 16 octets for each of the two sealed tokens, `pubKeyAuth` then `authInfo`.
     ///
@@ -2670,6 +2671,8 @@ impl KerberosConfig {
 struct KrbClient {
     config: KerberosConfig,
     ctx: Option<GssContext>,
+    style: WrapStyle,
+    error: Option<KrbError>,
 }
 
 impl fmt::Debug for KrbClient {
@@ -2677,6 +2680,8 @@ impl fmt::Debug for KrbClient {
         f.debug_struct("KrbClient")
             .field("config", &self.config)
             .field("ctx", &self.ctx)
+            .field("style", &self.style)
+            .field("error", &self.error)
             .finish()
     }
 }
@@ -2811,9 +2816,39 @@ impl CredSsp {
     pub fn with_kerberos(mut self, config: KerberosConfig) -> Self {
         if self.state == CsState::Start {
             self.spnego = true;
-            self.krb = Some(KrbClient { config, ctx: None });
+            self.krb = Some(KrbClient {
+                config,
+                ctx: None,
+                style: WrapStyle::default(),
+                error: None,
+            });
         }
         self
+    }
+
+    /// How the Kerberos mechanism rotates the sealed tokens it sends ([`WrapStyle`]); the default
+    /// is the RFC 4121 reading of the `RRC` field with MS-KILE's numbers. Call after
+    /// [`CredSsp::with_kerberos`] and before [`CredSsp::start`]. Only a live peer settles which
+    /// style a Windows acceptor reads; received tokens are accepted under either reading. This is a
+    /// method rather than a [`KerberosConfig`] field so that existing struct literals keep compiling.
+    #[must_use]
+    pub fn with_kerberos_wrap_style(mut self, style: WrapStyle) -> Self {
+        if self.state == CsState::Start {
+            if let Some(k) = self.krb.as_mut() {
+                k.style = style;
+            }
+        }
+        self
+    }
+
+    /// The `KRB-ERROR` the acceptor sent instead of an AP-REP, if it did. Classify it with
+    /// [`KrbError::classify`]; for `KRB_AP_ERR_SKEW` with skew recovery offered,
+    /// [`KrbError::skew_retry_time`] gives the time for a new AP-REQ (MS-KILE 3.2.5.8). The
+    /// exchange has failed and does not recover: a retry is a new [`CredSsp`] with a new
+    /// authenticator, and is the caller's decision.
+    #[must_use]
+    pub fn kerberos_error(&self) -> Option<&KrbError> {
+        self.krb.as_ref().and_then(|k| k.error.as_ref())
     }
 
     /// Set the NTLM client policy (see [`NtlmPolicy`]; [`NtlmPolicy::strict`] refuses a server
@@ -3056,8 +3091,14 @@ impl CredSsp {
         }
         let completed = resp.neg_state == Some(NegState::AcceptCompleted);
         let krb = self.krb.as_mut().ok_or(Error::Invalid("CredSSP state"))?;
-        let chosen = krb.config.oid.content();
-        if resp.supported_mech.as_deref().is_some_and(|m| m != chosen) {
+        // MS-SPNG 3.2.5: an acceptor that accepts the optimistic token of the 48018 OID answers with
+        // that OID; RFC 4178 Appendix C names it the legacy-Windows form. Either Kerberos OID is the
+        // same mechanism here; anything else is a fallback, which is not built.
+        if resp
+            .supported_mech
+            .as_deref()
+            .is_some_and(|m| m != OID_KERBEROS_V5 && m != OID_MS_KERBEROS_V5)
+        {
             return Err(Error::Unsupported("SPNEGO mechanism fallback"));
         }
         let rt = resp
@@ -3068,6 +3109,7 @@ impl CredSsp {
             return Err(Error::Invalid("AP-REP mechanism"));
         }
         if g.tok_id == TOK_ERROR {
+            krb.error = KrbError::decode(&g.message).ok();
             return Err(Error::Invalid("acceptor sent a KRB-ERROR"));
         }
         if g.tok_id != TOK_AP_REP {
@@ -3093,7 +3135,8 @@ impl CredSsp {
             acceptor_subkey,
             u64::from(cfg.seq_number),
             u64::from(acc_seq),
-        )?;
+        )?
+        .with_wrap_style(krb.style);
         // RFC 4178 section 5 case b: a MIC that is present must verify (I, II), and then ours is
         // sent back. With none, accept-completed is case III (the exchange is optional because the
         // preferred mechanism was chosen, the legacy Windows form of MS-SPNG note 8) and nothing

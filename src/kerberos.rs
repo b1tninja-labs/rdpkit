@@ -14,7 +14,8 @@
 //! * The client exchanges: [`AsClient`] (AS-REQ, KRB-ERROR with pre-authentication hints, AS-REP),
 //!   [`build_tgs_req`] and [`process_tgs_rep`], [`build_ap_req`] and [`process_ap_rep`], with the
 //!   GSS-API framing and the RFC 4121 authenticator checksum.
-//! * [`GssContext`]: RFC 4121 per-message tokens (MIC and Wrap) over the AES encryption types.
+//! * [`GssContext`]: RFC 4121 per-message tokens (MIC and Wrap) over the AES encryption types, and
+//!   the RFC 4757 section 7 tokens (with the verified errata) over RC4-HMAC session keys.
 //!
 //! Time, nonces and confounders are inputs; nothing here reads a clock or a random source.
 //!
@@ -23,8 +24,17 @@
 //! error type is the crate's [`Error`], whose payloads are `&'static str`, so no error path can
 //! carry a password or a key.
 //!
-//! Not here: sockets, KDC discovery, MS-KKDCP, PKINIT, referrals, delegation (KRB-CRED), the
-//! RFC 4757 GSS tokens for RC4 session keys, the server side. See `docs/notes/kerberos.md`.
+//! Not here: sockets, KDC discovery, MS-KKDCP, PKINIT, referral loops, delegation (KRB-CRED), the
+//! server side, and any retry: a `KRB-ERROR` is decoded and classified ([`KrbError::classify`]) and
+//! the caller decides. See `docs/notes/kerberos.md` and `docs/notes/kerberos-interop.md`.
+//!
+//! # Account lockout
+//!
+//! A pre-authenticated AS-REQ built from a wrong password or a wrong salt makes a Windows KDC answer
+//! `KDC_ERR_PREAUTH_FAILED` and is recalled (not read in any specification here) to count as a bad
+//! password attempt toward account lockout. Nothing in this module retries: do not resend a failed
+//! pre-authentication with the same secret, do not loop over guessed salts or encryption types, and
+//! treat [`ErrorKind::PreauthFailed`] as final until the user has supplied a different secret.
 
 use alloc::string::String;
 use alloc::vec;
@@ -678,6 +688,17 @@ pub enum Rc4Usage9 {
     Erratum2562,
 }
 
+impl Rc4Usage9 {
+    /// The other reading.
+    #[must_use]
+    pub const fn other(self) -> Self {
+        match self {
+            Self::Rfc4757Text => Self::Erratum2562,
+            Self::Erratum2562 => Self::Rfc4757Text,
+        }
+    }
+}
+
 /// Decrypted octets: wiped when dropped, and never shown by `Debug`.
 ///
 /// Derefs to `&[u8]`; [`Plaintext::into_vec`] hands the octets over, after which the caller is
@@ -1013,6 +1034,42 @@ pub fn default_salt(realm: &str, name: &PrincipalName) -> Vec<u8> {
     s
 }
 
+/// One character folded for the comparison of names. MS-KILE 3.1.5.7: name comparisons for users
+/// and domains MUST NOT be case sensitive, names are UTF-8, normalization MUST NOT be performed and
+/// surrogates MUST NOT be supported. Read here as: a character in the Basic Multilingual Plane
+/// is compared by its single-character lower-case mapping (or itself when the mapping is not a single
+/// character), and a character outside it is compared exactly. This is a reading of the sentence,
+/// not a table taken from a Windows system.
+fn fold_char(c: char) -> char {
+    if u32::from(c) > 0xffff {
+        return c;
+    }
+    let mut lower = c.to_lowercase();
+    match (lower.next(), lower.next()) {
+        (Some(x), None) => x,
+        _ => c,
+    }
+}
+
+/// Realm names (and any other `KerberosString`) equal under MS-KILE 3.1.5.7: case-insensitive, no
+/// normalization.
+#[must_use]
+pub fn names_eq(a: &str, b: &str) -> bool {
+    a.chars().map(fold_char).eq(b.chars().map(fold_char))
+}
+
+/// Principal names equal under MS-KILE 3.1.5.7: the same `name-type` and the same number of
+/// components, each compared case-insensitively by [`names_eq`].
+#[must_use]
+pub fn principals_eq(a: &PrincipalName, b: &PrincipalName) -> bool {
+    a.name_type == b.name_type
+        && a.name_string.len() == b.name_string.len()
+        && a.name_string
+            .iter()
+            .zip(&b.name_string)
+            .all(|(x, y)| names_eq(x, y))
+}
+
 // ---------------------------------------------------------------------------------------------
 // DER helpers
 // ---------------------------------------------------------------------------------------------
@@ -1188,6 +1245,14 @@ fn int32(inner: &[u8]) -> Result<i32, Error> {
 
 fn uint32(inner: &[u8]) -> Result<u32, Error> {
     u32::try_from(int64(inner)?).map_err(|_| Error::Invalid("UInt32 range"))
+}
+
+/// A key version number: `Int32` (MS-KILE 3.1.5.8), or `UInt32` (RFC 4120) read as the same 32 bits.
+fn kvno(inner: &[u8]) -> Result<i32, Error> {
+    let v = int64(inner)?;
+    i32::try_from(v)
+        .or_else(|_| u32::try_from(v).map(|u| i32::from_ne_bytes(u.to_ne_bytes())))
+        .map_err(|_| Error::Invalid("kvno range"))
 }
 
 fn micros(inner: &[u8]) -> Result<u32, Error> {
@@ -1469,8 +1534,13 @@ impl PrincipalName {
 pub struct EncryptedData {
     /// `etype`.
     pub etype: i32,
-    /// `kvno`.
-    pub kvno: Option<u32>,
+    /// `kvno`, a signed 32-bit integer: MS-KILE 3.1.5.8 says key version numbers are encoded and
+    /// decoded as signed 32-bit integers, and that the 16 most significant bits identify a read-only
+    /// domain controller, so a negative value is ordinary. RFC 4120 declares `UInt32`; on decoding,
+    /// a value from 2^31 up to 2^32 - 1 is accepted and read as the same 32 bits, which makes it
+    /// negative here (it then encodes as the negative number, so keep the original DER of a ticket
+    /// that must be forwarded: [`TicketGrant::ticket_der`]).
+    pub kvno: Option<i32>,
     /// `cipher`.
     pub cipher: Vec<u8>,
 }
@@ -1486,7 +1556,7 @@ impl EncryptedData {
     fn parse(inner: &[u8]) -> Result<Self, Error> {
         let mut f = Fields::new(one(inner, TAG_SEQUENCE, "EncryptedData")?);
         let etype = int32(f.req(0)?)?;
-        let kvno = f.opt(1)?.map(uint32).transpose()?;
+        let kvno = f.opt(1)?.map(kvno).transpose()?;
         let cipher = octets(f.req(2)?)?;
         f.finish(2)?;
         Ok(Self {
@@ -1563,8 +1633,25 @@ pub const PA_ENC_TIMESTAMP: i32 = 2;
 pub const PA_ETYPE_INFO: i32 = 11;
 /// `PA-ETYPE-INFO2`.
 pub const PA_ETYPE_INFO2: i32 = 19;
+/// `PA-PAC-REQUEST` (MS-KILE 3.1.5.1, 2.2.3).
+pub const PA_PAC_REQUEST: i32 = 128;
 
 impl PaData {
+    /// `PA-PAC-REQUEST` (type 128) holding `KERB-PA-PAC-REQUEST` (MS-KILE 2.2.3): `include-pac`
+    /// TRUE asks the KDC to include a PAC in the ticket when none would be, FALSE to remove one.
+    /// MS-KILE 3.1.5.1 says a client "can" send it; a PAC is issued by default without it.
+    ///
+    /// # Errors
+    ///
+    /// Never in practice; the type is shared with the other encoders.
+    pub fn pac_request(include_pac: bool) -> Result<Self, Error> {
+        let boolean = tlv(0x01, &[if include_pac { 0xff } else { 0x00 }])?;
+        Ok(Self {
+            padata_type: PA_PAC_REQUEST,
+            padata_value: der_seq(&[field(0, &boolean)?])?,
+        })
+    }
+
     fn der(&self) -> Result<Vec<u8>, Error> {
         der_seq(&[
             field(1, &der_int(i64::from(self.padata_type))?)?,
@@ -1989,6 +2076,18 @@ impl KdcRep {
     ///
     /// [`Error`] for any deviation from strict DER or the ASN.1 of RFC 4120.
     pub fn decode(buf: &[u8]) -> Result<Self, Error> {
+        Self::decode_with_ticket_der(buf).map(|(rep, _)| rep)
+    }
+
+    /// [`KdcRep::decode`], and the DER of the ticket exactly as it arrived. A client cannot open a
+    /// ticket, so forwarding these octets verbatim (rather than re-encoding the decoded
+    /// [`Ticket`]) is what keeps it byte-identical, whatever the KDC put in it (MS-KILE 3.1.5.8:
+    /// signed key version numbers).
+    ///
+    /// # Errors
+    ///
+    /// As [`KdcRep::decode`].
+    pub fn decode_with_ticket_der(buf: &[u8]) -> Result<(Self, Vec<u8>), Error> {
         if buf.len() > MAX_MESSAGE {
             return Err(Error::TooLong("message"));
         }
@@ -2018,17 +2117,21 @@ impl KdcRep {
         };
         let crealm = string(f.req(3)?)?;
         let cname = PrincipalName::parse(f.req(4)?)?;
-        let ticket = Ticket::parse(one(f.req(5)?, app(1), "Ticket")?)?;
+        let ticket_der = f.req(5)?;
+        let ticket = Ticket::parse(one(ticket_der, app(1), "Ticket")?)?;
         let enc_part = EncryptedData::parse(f.req(6)?)?;
         f.finish(6)?;
-        Ok(Self {
-            exchange,
-            padata,
-            crealm,
-            cname,
-            ticket,
-            enc_part,
-        })
+        Ok((
+            Self {
+                exchange,
+                padata,
+                crealm,
+                cname,
+                ticket,
+                enc_part,
+            },
+            ticket_der.to_vec(),
+        ))
     }
 }
 
@@ -2209,6 +2312,16 @@ pub const KDC_ERR_PREAUTH_FAILED: i32 = 24;
 pub const KDC_ERR_ETYPE_NOSUPP: i32 = 14;
 /// `KRB_AP_ERR_SKEW`.
 pub const KRB_AP_ERR_SKEW: i32 = 37;
+/// `KDC_ERR_C_PRINCIPAL_UNKNOWN`, RFC 4120 7.5.9.
+pub const KDC_ERR_C_PRINCIPAL_UNKNOWN: i32 = 6;
+/// `KDC_ERR_S_PRINCIPAL_UNKNOWN`, RFC 4120 7.5.9.
+pub const KDC_ERR_S_PRINCIPAL_UNKNOWN: i32 = 7;
+/// `KRB_ERR_RESPONSE_TOO_BIG`, RFC 4120 7.5.9: the reply does not fit a UDP datagram; retry over
+/// TCP (MS-KILE 3.1.5.5 says it MUST be supported). This crate does no transport: use TCP only.
+pub const KRB_ERR_RESPONSE_TOO_BIG: i32 = 52;
+/// `KDC_ERR_WRONG_REALM`. RFC 4120 7.5.9 lists 68 as reserved; RFC 6806 7 uses it for a client
+/// referral, with the true realm of the client (or a realm that knows better) in `crealm`.
+pub const KDC_ERR_WRONG_REALM: i32 = 68;
 
 impl KrbError {
     /// DER.
@@ -2287,6 +2400,228 @@ impl KrbError {
             None => Ok(Vec::new()),
         }
     }
+
+    /// `e-data` read as `KERB-ERROR-DATA` (MS-KILE 2.2.2), the shape an application server uses
+    /// for skew recovery and a KDC for extended errors. `None` when there is no `e-data`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error`] if `e-data` is present but is not a `KERB-ERROR-DATA`: for most error codes it
+    /// is `METHOD-DATA` or free-form, so call this only where the code says so.
+    pub fn kerb_error_data(&self) -> Result<Option<KerbErrorData>, Error> {
+        self.e_data
+            .as_deref()
+            .map(KerbErrorData::decode)
+            .transpose()
+    }
+
+    /// The `KERB-EXT-ERROR` (MS-KILE 2.2.1) of a `KERB-ERROR-DATA` of type
+    /// [`KERB_ERR_TYPE_EXTENDED`], if `e-data` is one. Only a client that set
+    /// `GSS_C_EXTENDED_ERROR_FLAG` can expect one.
+    ///
+    /// # Errors
+    ///
+    /// [`Error`] if `e-data` is present but malformed, or the extended error is not 12 octets.
+    pub fn kerb_ext_error(&self) -> Result<Option<KerbExtError>, Error> {
+        match self.kerb_error_data()? {
+            Some(d) if d.data_type == KERB_ERR_TYPE_EXTENDED => {
+                let v = d
+                    .data_value
+                    .ok_or(Error::Invalid("KERB-EXT-ERROR missing"))?;
+                KerbExtError::decode(&v).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Say what the error means for the caller, as far as the specifications define the
+    /// structure. Nothing is retried; see [`ErrorKind`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error`] if the `e-data` of a `KDC_ERR_PREAUTH_REQUIRED` is not well-formed `METHOD-DATA`.
+    pub fn classify(&self) -> Result<ErrorKind, Error> {
+        Ok(match self.error_code {
+            KDC_ERR_PREAUTH_REQUIRED => {
+                let padata = match &self.e_data {
+                    Some(d) => decode_method_data(d)?,
+                    None => Vec::new(),
+                };
+                ErrorKind::PreauthRequired {
+                    etype_info: etype_info_from(&padata)?,
+                    methods: padata.iter().map(|p| p.padata_type).collect(),
+                }
+            }
+            KDC_ERR_PREAUTH_FAILED => ErrorKind::PreauthFailed,
+            KRB_AP_ERR_SKEW => ErrorKind::ClockSkew {
+                server_time: self.stime,
+                server_usec: self.susec,
+                recovery_offered: matches!(
+                    self.kerb_error_data(),
+                    Ok(Some(d)) if d.data_type == KERB_AP_ERR_TYPE_SKEW_RECOVERY
+                ),
+            },
+            KDC_ERR_WRONG_REALM => ErrorKind::WrongRealm {
+                crealm: self.crealm.clone(),
+                realm: self.realm.clone(),
+            },
+            other => ErrorKind::Other(other),
+        })
+    }
+
+    /// The time to build a new authenticator with after `KRB_AP_ERR_SKEW`, but only when the
+    /// error carries a `KERB-ERROR-DATA` of type [`KERB_AP_ERR_TYPE_SKEW_RECOVERY`], which is the
+    /// case in which MS-KILE 3.2.5.8 has a client retry the AP-REQ with the time of the
+    /// `KRB-ERROR`. Whether to retry, once, is the caller's decision.
+    #[must_use]
+    pub fn skew_retry_time(&self) -> Option<(KerberosTime, u32)> {
+        match self.classify() {
+            Ok(ErrorKind::ClockSkew {
+                server_time,
+                server_usec,
+                recovery_offered: true,
+            }) => Some((server_time, server_usec)),
+            _ => None,
+        }
+    }
+}
+
+/// `KERB-ERROR-DATA.data-type` for clock skew recovery (MS-KILE 2.2.2,
+/// `KERB_AP_ERR_TYPE_SKEW_RECOVERY`).
+pub const KERB_AP_ERR_TYPE_SKEW_RECOVERY: i32 = 2;
+/// `KERB-ERROR-DATA.data-type` for extended errors (MS-KILE 2.2.2, `KERB_ERR_TYPE_EXTENDED`).
+pub const KERB_ERR_TYPE_EXTENDED: i32 = 3;
+
+/// `KERB-ERROR-DATA` (MS-KILE 2.2.2), the `e-data` of some `KRB-ERROR`s.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KerbErrorData {
+    /// `data-type` ([`KERB_AP_ERR_TYPE_SKEW_RECOVERY`] or [`KERB_ERR_TYPE_EXTENDED`]).
+    pub data_type: i32,
+    /// `data-value`: NULL (absent) for skew recovery, a `KERB-EXT-ERROR` for extended errors.
+    pub data_value: Option<Vec<u8>>,
+}
+
+impl KerbErrorData {
+    /// DER.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLong`] when a field exceeds this module's bounds.
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        let mut p = vec![field(1, &der_int(i64::from(self.data_type))?)?];
+        push_opt(&mut p, 2, self.data_value.as_deref().map(der_octets))?;
+        der_seq(&p)
+    }
+
+    /// Decode.
+    ///
+    /// # Errors
+    ///
+    /// [`Error`] for any deviation from strict DER or the ASN.1 of MS-KILE 2.2.2.
+    pub fn decode(buf: &[u8]) -> Result<Self, Error> {
+        if buf.len() > MAX_MESSAGE {
+            return Err(Error::TooLong("KERB-ERROR-DATA"));
+        }
+        let mut f = Fields::new(one(buf, TAG_SEQUENCE, "KERB-ERROR-DATA")?);
+        let data_type = int32(f.req(1)?)?;
+        let data_value = f.opt(2)?.map(octets).transpose()?;
+        f.finish(2)?;
+        Ok(Self {
+            data_type,
+            data_value,
+        })
+    }
+}
+
+/// `KERB-EXT-ERROR` (MS-KILE 2.2.1): three 32-bit words. **The octet layout is not stated** (the
+/// page gives a C `typedef` only); little-endian words, 12 octets in all, is the reading here and
+/// is unverified against a KDC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KerbExtError {
+    /// `status`: an NTSTATUS value (MS-ERREF 2.3).
+    pub status: u32,
+    /// `reserved`: zero, ignored on receipt.
+    pub reserved: u32,
+    /// `flags`: 1; other bits SHOULD be ignored on receipt.
+    pub flags: u32,
+}
+
+impl KerbExtError {
+    /// Read the 12 octets.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] unless there are exactly 12.
+    pub fn decode(buf: &[u8]) -> Result<Self, Error> {
+        let b: [u8; 12] = buf
+            .try_into()
+            .map_err(|_| Error::Invalid("KERB-EXT-ERROR"))?;
+        let w = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+        Ok(Self {
+            status: w(0),
+            reserved: w(4),
+            flags: w(8),
+        })
+    }
+
+    /// The 12 octets, little-endian words.
+    #[must_use]
+    pub fn encode(&self) -> [u8; 12] {
+        let mut o = [0u8; 12];
+        o[..4].copy_from_slice(&self.status.to_le_bytes());
+        o[4..8].copy_from_slice(&self.reserved.to_le_bytes());
+        o[8..].copy_from_slice(&self.flags.to_le_bytes());
+        o
+    }
+}
+
+/// What a `KRB-ERROR` means for the caller ([`KrbError::classify`]). **Nothing here retries
+/// anything**: every variant is information for the caller, who owns the decision and the
+/// transport.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ErrorKind {
+    /// `KDC_ERR_PREAUTH_REQUIRED` (RFC 4120 5.2.7.4, 5.9.1): the `METHOD-DATA` of the error. Answer
+    /// with [`AsClient::build_as_req_preauth`] (the client remembers the hints itself when the
+    /// error went through [`AsClient::process_error`]).
+    PreauthRequired {
+        /// The `PA-ETYPE-INFO2` entries, else the `PA-ETYPE-INFO` ones.
+        etype_info: Vec<EtypeInfoEntry>,
+        /// The `padata-type` of every element, in order: which pre-authentication methods the KDC
+        /// listed (`PA_ENC_TIMESTAMP` is 2, `PA-PK-AS-REQ` 16, `PA-FX-FAST` 136, ...).
+        methods: Vec<i32>,
+    },
+    /// `KDC_ERR_PREAUTH_FAILED`: the pre-authentication did not verify, the usual meaning being a
+    /// wrong key. **Do not resend with the same secret.** A Windows account is recalled (not read
+    /// in the specifications here) to count each such failure toward lockout.
+    PreauthFailed,
+    /// `KRB_AP_ERR_SKEW` (RFC 4120 7.5.9): the clocks differ too much. `server_time` and
+    /// `server_usec` are the `stime` and `susec` of the error. `recovery_offered` says the error
+    /// carries a `KERB-ERROR-DATA` of type [`KERB_AP_ERR_TYPE_SKEW_RECOVERY`], the case in which
+    /// MS-KILE 3.2.5.8 has a client retry the AP-REQ with this time
+    /// ([`KrbError::skew_retry_time`]).
+    ClockSkew {
+        /// `stime`.
+        server_time: KerberosTime,
+        /// `susec`.
+        server_usec: u32,
+        /// Whether `e-data` is a skew-recovery `KERB-ERROR-DATA`.
+        recovery_offered: bool,
+    },
+    /// `KDC_ERR_WRONG_REALM` (RFC 6806 7): a client referral. The new AS-REQ goes to the realm in
+    /// `crealm` with the same client name. (RFC 6806 7 also says "the realm field of the Kerberos
+    /// error message", which for an error from that realm's own KDC names the realm that answered
+    /// and cannot be the referral; `crealm` is the reading used here, and both are given.) The
+    /// client MUST NOT use the `cname` of the error; limit the referrals followed (RFC 6806 7
+    /// suggests 5) and accept only realms local policy trusts. Not followed automatically.
+    WrongRealm {
+        /// `crealm` of the error: the referral target.
+        crealm: Option<String>,
+        /// `realm` of the error: the realm that answered.
+        realm: String,
+    },
+    /// Any other error code.
+    Other(i32),
 }
 
 /// One entry of `ETYPE-INFO` or `ETYPE-INFO2`.
@@ -2435,13 +2770,25 @@ impl ApReq {
     ///
     /// [`Error::TooLong`] when a field exceeds this module's bounds.
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        self.encode_with_ticket_der(&self.ticket.encode()?)
+    }
+
+    /// DER with `ticket_der` (a complete `Ticket`, for example [`TicketGrant::ticket_der`]) in place
+    /// of the re-encoded [`ApReq::ticket`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error`] if `ticket_der` is not a well-formed ticket; [`Error::TooLong`] as
+    /// [`ApReq::encode`].
+    pub fn encode_with_ticket_der(&self, ticket_der: &[u8]) -> Result<Vec<u8>, Error> {
+        Ticket::decode(ticket_der)?;
         tlv(
             app(14),
             &der_seq(&[
                 field(0, &der_int(5)?)?,
                 field(1, &der_int(14)?)?,
                 field(2, &der_flags(self.ap_options)?)?,
-                field(3, &self.ticket.encode()?)?,
+                field(3, ticket_der)?,
                 field(4, &self.authenticator.der()?)?,
             ])?,
         )
@@ -2727,6 +3074,10 @@ pub enum Reply<T> {
 pub struct TicketGrant {
     /// The ticket.
     pub ticket: Ticket,
+    /// The DER of the ticket exactly as the KDC sent it (empty if the grant was built by hand).
+    /// [`build_tgs_req`] and [`ApReqOptions::ticket_der`] put it into messages verbatim instead of
+    /// re-encoding [`TicketGrant::ticket`].
+    pub ticket_der: Vec<u8>,
     /// The session key from the encrypted part.
     pub session_key: EncryptionKey,
     /// `crealm`.
@@ -2806,6 +3157,7 @@ pub struct AsClient {
     params: AsParams,
     secret: ClientSecret,
     hints: Vec<EtypeInfoEntry>,
+    pac_request: Option<bool>,
 }
 
 impl AsClient {
@@ -2820,7 +3172,26 @@ impl AsClient {
             params,
             secret,
             hints: Vec::new(),
+            pac_request: None,
         })
+    }
+
+    /// Put `PA-PAC-REQUEST` ([`PaData::pac_request`]) with this `include-pac` value into both
+    /// AS-REQs, after any `PA-ENC-TIMESTAMP` (the order is this crate's choice; no specification
+    /// read fixes it). MS-KILE 3.2.5.5 is recalled, in the interop note, to say the Windows client
+    /// always sends it; a KDC issues a PAC by default, so omitting it (the default here) drops
+    /// nothing.
+    #[must_use]
+    pub fn with_pac_request(mut self, include_pac: bool) -> Self {
+        self.pac_request = Some(include_pac);
+        self
+    }
+
+    fn extra_padata(&self) -> Result<Vec<PaData>, Error> {
+        self.pac_request
+            .map(PaData::pac_request)
+            .into_iter()
+            .collect()
     }
 
     fn body(&self) -> KdcReqBody {
@@ -2848,7 +3219,7 @@ impl AsClient {
     pub fn build_as_req(&self) -> Result<Vec<u8>, Error> {
         KdcReq {
             exchange: Exchange::As,
-            padata: Vec::new(),
+            padata: self.extra_padata()?,
             req_body: self.body(),
         }
         .encode()
@@ -2917,12 +3288,14 @@ impl AsClient {
             kvno: None,
             cipher: key.encrypt(usage::AS_REQ_PA_ENC_TIMESTAMP, confounder, &plain)?,
         };
+        let mut padata = vec![PaData {
+            padata_type: PA_ENC_TIMESTAMP,
+            padata_value: enc.der()?,
+        }];
+        padata.extend(self.extra_padata()?);
         KdcReq {
             exchange: Exchange::As,
-            padata: vec![PaData {
-                padata_type: PA_ENC_TIMESTAMP,
-                padata_value: enc.der()?,
-            }],
+            padata,
             req_body: self.body(),
         }
         .encode()
@@ -2942,7 +3315,7 @@ impl AsClient {
         if is_error(buf) {
             return Ok(Reply::Error(KrbError::decode(buf)?));
         }
-        let rep = KdcRep::decode(buf)?;
+        let (rep, ticket_der) = KdcRep::decode_with_ticket_der(buf)?;
         if rep.exchange != Exchange::As {
             return Err(Error::Invalid("not an AS-REP"));
         }
@@ -2954,15 +3327,27 @@ impl AsClient {
         // option the KDC may change client and server names (RFC 6806 4), so only then are
         // they not compared.
         let canonical = self.params.kdc_options & flag::CANONICALIZE != 0;
-        if !canonical && (rep.crealm != self.params.realm || rep.cname != self.params.cname) {
+        if !canonical
+            && (!names_eq(&rep.crealm, &self.params.realm)
+                || !principals_eq(&rep.cname, &self.params.cname))
+        {
             return Err(Error::Invalid("reply client name differs from the request"));
         }
         let reply_hints = etype_info_from(&rep.padata)?;
         let (salt, s2k) = self.salt_for(etype, &reply_hints);
         let key = self.secret.key_for(etype, &salt, s2k.as_deref())?;
-        let grant = open_kdc_rep(&rep, &key, usage::AS_REP_ENC_PART, self.params.nonce)?;
+        let grant = open_kdc_rep(
+            &rep,
+            &ticket_der,
+            &key,
+            usage::AS_REP_ENC_PART,
+            self.params.nonce,
+        )?;
         // ... and so are sname and srealm.
-        if !canonical && (grant.srealm != self.params.realm || grant.sname != self.params.sname) {
+        if !canonical
+            && (!names_eq(&grant.srealm, &self.params.realm)
+                || !principals_eq(&grant.sname, &self.params.sname))
+        {
             return Err(Error::Invalid("reply server name differs from the request"));
         }
         Ok(Reply::Granted(grant))
@@ -2981,6 +3366,7 @@ fn check_etypes(etypes: &[i32]) -> Result<(), Error> {
 
 fn open_kdc_rep(
     rep: &KdcRep,
+    ticket_der: &[u8],
     key: &EncryptionKey,
     key_usage: u32,
     nonce: u32,
@@ -2992,13 +3378,15 @@ fn open_kdc_rep(
     }
     part.key.enc_type()?;
     // The cleartext ticket names must agree with the authenticated copy in the encrypted part.
-    if rep.ticket.realm != part.srealm || rep.ticket.sname != part.sname {
+    if !names_eq(&rep.ticket.realm, &part.srealm) || !principals_eq(&rep.ticket.sname, &part.sname)
+    {
         return Err(Error::Invalid(
             "ticket names differ from the encrypted part",
         ));
     }
     Ok(TicketGrant {
         ticket: rep.ticket.clone(),
+        ticket_der: ticket_der.to_vec(),
         session_key: part.key,
         crealm: rep.crealm.clone(),
         cname: rep.cname.clone(),
@@ -3101,11 +3489,16 @@ pub fn build_tgs_req(
             cipher: key.encrypt(usage::TGS_REQ_AUTH, confounder, &auth_plain.0)?,
         },
     };
+    let ap_req_der = if tgt.ticket_der.is_empty() {
+        ap_req.encode()?
+    } else {
+        ap_req.encode_with_ticket_der(&tgt.ticket_der)?
+    };
     KdcReq {
         exchange: Exchange::Tgs,
         padata: vec![PaData {
             padata_type: PA_TGS_REQ,
-            padata_value: ap_req.encode()?,
+            padata_value: ap_req_der,
         }],
         req_body: body,
     }
@@ -3132,11 +3525,11 @@ pub fn process_tgs_rep(
     if is_error(buf) {
         return Ok(Reply::Error(KrbError::decode(buf)?));
     }
-    let rep = KdcRep::decode(buf)?;
+    let (rep, ticket_der) = KdcRep::decode_with_ticket_der(buf)?;
     if rep.exchange != Exchange::Tgs {
         return Err(Error::Invalid("not a TGS-REP"));
     }
-    if rep.crealm != tgt.crealm || rep.cname != tgt.cname {
+    if !names_eq(&rep.crealm, &tgt.crealm) || !principals_eq(&rep.cname, &tgt.cname) {
         return Err(Error::Invalid("reply client name differs from the TGT"));
     }
     let (key, key_usage) = match subkey {
@@ -3146,7 +3539,13 @@ pub fn process_tgs_rep(
     if rep.enc_part.etype != key.keytype {
         return Err(Error::Invalid("encryption type"));
     }
-    Ok(Reply::Granted(open_kdc_rep(&rep, key, key_usage, nonce)?))
+    Ok(Reply::Granted(open_kdc_rep(
+        &rep,
+        &ticket_der,
+        key,
+        key_usage,
+        nonce,
+    )?))
 }
 
 /// [`process_tgs_rep`] with the request's own parameters: the nonce and subkey come from `p`,
@@ -3163,11 +3562,59 @@ pub fn process_tgs_rep_for(
 ) -> Result<Reply<TicketGrant>, Error> {
     let reply = process_tgs_rep(buf, tgt, p.subkey.as_ref(), p.nonce)?;
     if let Reply::Granted(g) = &reply {
-        if p.kdc_options & flag::CANONICALIZE == 0 && (g.srealm != p.realm || g.sname != p.sname) {
+        if p.kdc_options & flag::CANONICALIZE == 0
+            && (!names_eq(&g.srealm, &p.realm) || !principals_eq(&g.sname, &p.sname))
+        {
             return Err(Error::Invalid("reply server name differs from the request"));
         }
     }
     Ok(reply)
+}
+
+/// Which reading of RFC 4757 key usage 9 opened a TGS-REP ([`process_tgs_rep_probing_usage9`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Usage9Outcome {
+    /// The request had no authenticator subkey or the key is not RC4-HMAC: usage 9 did not arise
+    /// and no trial was made.
+    NotApplicable,
+    /// The reply opened under this reading. Remember it for the KDC.
+    Opened(Rc4Usage9),
+}
+
+/// [`process_tgs_rep_for`] for a request with an RC4-HMAC authenticator subkey, trying both
+/// readings of key usage 9 (RFC 4757 3 item 9 says `T=8`; verified erratum 2562 says `T=9`), the
+/// one set on the subkey first, and saying which opened the reply. Both are integrity-checked, so a
+/// wrong reading is refused, never mis-decrypted, and trying one then the other costs one extra
+/// decryption on the failure path. The default of the key is not changed. If neither opens it the
+/// error of the first reading is returned.
+///
+/// Which reading a given KDC uses is unverified here; this settles it per connection without a
+/// capture.
+///
+/// # Errors
+///
+/// As [`process_tgs_rep_for`].
+pub fn process_tgs_rep_probing_usage9(
+    buf: &[u8],
+    tgt: &TicketGrant,
+    p: &TgsParams,
+) -> Result<(Reply<TicketGrant>, Usage9Outcome), Error> {
+    let first = process_tgs_rep_for(buf, tgt, p);
+    let Some(sub) = p.subkey.as_ref().filter(|k| k.keytype == ETYPE_RC4_HMAC) else {
+        return first.map(|r| (r, Usage9Outcome::NotApplicable));
+    };
+    match first {
+        Ok(r) => Ok((r, Usage9Outcome::Opened(sub.rc4_usage9))),
+        Err(first_err) => {
+            let other = sub.rc4_usage9.other();
+            let mut q = p.clone();
+            q.subkey = Some(sub.clone().with_rc4_usage9(other));
+            match process_tgs_rep_for(buf, tgt, &q) {
+                Ok(r) => Ok((r, Usage9Outcome::Opened(other))),
+                Err(_) => Err(first_err),
+            }
+        }
+    }
 }
 
 /// GSS-API context flags for the authenticator checksum, RFC 4121 4.1.1.1.
@@ -3219,6 +3666,60 @@ pub struct ApReqParams<'a> {
     pub mutual_required: bool,
 }
 
+/// `AD-IF-RELEVANT`, the `ad-type` that wraps authorization data an acceptor may ignore
+/// (RFC 4120 5.2.6.1).
+pub const AD_IF_RELEVANT: i32 = 1;
+/// `AD-AUTH-DATA-AP-OPTIONS` (MS-KILE 3.2.5.8).
+pub const AD_AUTH_DATA_AP_OPTIONS: i32 = 143;
+/// `KERB_AP_OPTIONS_CBT` (MS-KILE 3.2.5.8): the client expects the application to supply channel
+/// bindings.
+pub const KERB_AP_OPTIONS_CBT: u32 = 0x4000;
+/// `KERB_AP_OPTIONS_UNVERIFIED_TARGET_NAME` (MS-KILE 3.2.5.8).
+pub const KERB_AP_OPTIONS_UNVERIFIED_TARGET_NAME: u32 = 0x8000;
+
+/// The authorization data of MS-KILE 3.2.5.8 that announces channel bindings: one `AD-IF-RELEVANT`
+/// element whose content is an `AD-AUTH-DATA-AP-OPTIONS` (143) element holding `options` as four
+/// little-endian octets. Put it in the authenticator's `authorization-data` (it must be the first
+/// `AD-IF-RELEVANT` element: Windows servers read only the first, MS-KILE note 85). Windows
+/// also sends types 141 and 144 in the same container for non-`krbtgt` servers; they are not built.
+///
+/// # Errors
+///
+/// Never in practice; the type is shared with the other encoders.
+pub fn ap_options_authorization_data(options: u32) -> Result<Vec<AuthorizationDatum>, Error> {
+    let inner = [AuthorizationDatum {
+        ad_type: AD_AUTH_DATA_AP_OPTIONS,
+        ad_data: options.to_le_bytes().to_vec(),
+    }];
+    Ok(vec![AuthorizationDatum {
+        ad_type: AD_IF_RELEVANT,
+        ad_data: der_seq_of(&inner, AuthorizationDatum::der)?,
+    }])
+}
+
+/// What [`build_ap_req_with`] does about `AD-AUTH-DATA-AP-OPTIONS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ApOptionsAd {
+    /// The element with [`KERB_AP_OPTIONS_CBT`] when [`ApReqParams::channel_bindings`] is not all
+    /// zero (channel bindings are supplied), none otherwise (MS-KILE 3.2.5.8).
+    #[default]
+    Auto,
+    /// No such element.
+    Omit,
+    /// The element with exactly these option bits.
+    Flags(u32),
+}
+
+/// Extras of [`build_ap_req_with`] that [`ApReqParams`] cannot carry without a breaking change.
+#[derive(Debug, Clone, Default)]
+pub struct ApReqOptions<'a> {
+    /// The DER of the ticket to embed verbatim ([`TicketGrant::ticket_der`]); `None` re-encodes
+    /// [`ApReqParams::ticket`].
+    pub ticket_der: Option<&'a [u8]>,
+    /// `AD-AUTH-DATA-AP-OPTIONS`.
+    pub ap_options_ad: ApOptionsAd,
+}
+
 /// The authenticator checksum of RFC 4121 4.1.1 without delegation: `Lgth`, `Bnd`, `Flags`.
 #[must_use]
 pub fn gss_checksum_body(channel_bindings: &[u8; 16], gss_flags: u32) -> Vec<u8> {
@@ -3240,7 +3741,23 @@ pub fn gss_checksum_body(channel_bindings: &[u8; 16], gss_flags: u32) -> Vec<u8>
 ///
 /// [`Error::Invalid`] for a wrong confounder length, a bad key, delegation requested, or a bad
 /// parameter.
+///
+/// When `channel_bindings` is not all zero the authenticator also carries `AD-AUTH-DATA-AP-OPTIONS`
+/// with `KERB_AP_OPTIONS_CBT` (MS-KILE 3.2.5.8; see [`ApOptionsAd`]).
 pub fn build_ap_req(p: &ApReqParams<'_>, confounder: &[u8]) -> Result<Vec<u8>, Error> {
+    build_ap_req_with(p, confounder, &ApReqOptions::default())
+}
+
+/// [`build_ap_req`] with the extras of [`ApReqOptions`].
+///
+/// # Errors
+///
+/// As [`build_ap_req`]; [`Error`] if `options.ticket_der` is not a well-formed ticket.
+pub fn build_ap_req_with(
+    p: &ApReqParams<'_>,
+    confounder: &[u8],
+    options: &ApReqOptions<'_>,
+) -> Result<Vec<u8>, Error> {
     if p.gss_flags & gss_flag::DELEG != 0 {
         return Err(Error::Unsupported("delegation"));
     }
@@ -3259,10 +3776,16 @@ pub fn build_ap_req(p: &ApReqParams<'_>, confounder: &[u8]) -> Result<Vec<u8>, E
         ctime: p.ctime,
         subkey: p.subkey.cloned(),
         seq_number: Some(p.seq_number),
-        authorization_data: None,
+        authorization_data: match options.ap_options_ad {
+            ApOptionsAd::Auto if p.channel_bindings != [0; 16] => {
+                Some(ap_options_authorization_data(KERB_AP_OPTIONS_CBT)?)
+            }
+            ApOptionsAd::Auto | ApOptionsAd::Omit => None,
+            ApOptionsAd::Flags(f) => Some(ap_options_authorization_data(f)?),
+        },
     };
     let plain = Scratch(auth.encode()?);
-    ApReq {
+    let ap_req = ApReq {
         ap_options: if p.mutual_required {
             flag::MUTUAL_REQUIRED
         } else {
@@ -3276,8 +3799,11 @@ pub fn build_ap_req(p: &ApReqParams<'_>, confounder: &[u8]) -> Result<Vec<u8>, E
                 .session_key
                 .encrypt(usage::AP_REQ_AUTH, confounder, &plain.0)?,
         },
+    };
+    match options.ticket_der {
+        Some(der) => ap_req.encode_with_ticket_der(der),
+        None => ap_req.encode(),
     }
-    .encode()
 }
 
 /// What an acceptor's AP-REP carries that the initiator needs afterwards.
@@ -3408,6 +3934,24 @@ const SEAL_RRC: u16 = 28;
 /// `RRC` of an unsealed Wrap token this side sends (MS-KILE 3.4.5.4.1).
 const UNSEALED_RRC: u16 = 12;
 
+/// How the sender of a Wrap token rotates it. RFC 4121 4.2.5 makes the `RRC` field the rotation
+/// count; MS-KILE 3.4.5.4.1 says the trailing meta-data is "rotated by RRC+EC bytes, which is
+/// different from RRC alone". The two readings are not reconciled by any page read, and only a live
+/// Windows peer settles which it sends and reads (`docs/notes/kerberos-interop.md` 2.2). The receiver
+/// ([`GssContext::unwrap`]) does not depend on it: it tries both and lets the integrity check decide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WrapStyle {
+    /// The default: MS-KILE's numbers (sealed `EC` 16 and `RRC` 28, unsealed `RRC` 12) with the
+    /// rotation count taken from the `RRC` field as RFC 4121 4.2.5 defines.
+    #[default]
+    MsKile,
+    /// RFC 4121 with nothing added: sealed `EC` 0 and `RRC` 0, unsealed `EC` the checksum length
+    /// and `RRC` 0 (no rotation). Breaks MS-KILE's "EC must not be zero" if Windows enforces it.
+    Rfc4121Plain,
+    /// MS-KILE's numbers, rotated physically by `RRC + EC` (sealed 44) while the field says `RRC`.
+    MsKileLiteral,
+}
+
 /// RFC 4121 per-message tokens (4.2) over an AES key: `GSS_GetMIC`, `GSS_VerifyMIC`, `GSS_Wrap`
 /// and `GSS_Unwrap`. Sequence numbers are checked strictly: a token must carry exactly the next
 /// number. RC4-HMAC session keys use the different RFC 4757 7 tokens, which are not built.
@@ -3417,6 +3961,7 @@ pub struct GssContext {
     acceptor_subkey: bool,
     send_seq: u64,
     recv_seq: u64,
+    style: WrapStyle,
 }
 
 impl fmt::Debug for GssContext {
@@ -3452,9 +3997,18 @@ impl GssContext {
                 acceptor_subkey,
                 send_seq,
                 recv_seq,
+                style: WrapStyle::default(),
             }),
             EncType::Rc4Hmac => Err(Error::Unsupported("GSS tokens for RC4-HMAC")),
         }
+    }
+
+    /// Choose how this side rotates the Wrap tokens it sends; see [`WrapStyle`]. Receiving is
+    /// unaffected.
+    #[must_use]
+    pub fn with_wrap_style(mut self, style: WrapStyle) -> Self {
+        self.style = style;
+        self
     }
 
     fn flags(&self, sealed: bool) -> u8 {
@@ -3580,29 +4134,37 @@ impl GssContext {
             .ok_or(Error::Invalid("sequence number"))?;
         let mut hdr = vec![0x05, 0x04, self.flags(seal), 0xff, 0, 0, 0, 0];
         hdr.extend_from_slice(&seq.to_be_bytes());
-        let (body, rrc) = if seal {
+        let plain_style = self.style == WrapStyle::Rfc4121Plain;
+        let (body, rrc, ec) = if seal {
             // The encrypted copy of the header carries EC but RRC zero (RFC 4121 4.2.4).
-            hdr[4..6].copy_from_slice(&SEAL_EC.to_be_bytes());
+            let ec = if plain_style { 0 } else { SEAL_EC };
+            hdr[4..6].copy_from_slice(&ec.to_be_bytes());
             let mut plain = Scratch(data.to_vec());
-            plain.0.extend_from_slice(&[0; SEAL_EC as usize]);
+            plain.0.extend_from_slice(&vec![0; usize::from(ec)]);
             plain.0.extend_from_slice(&hdr);
             let cipher = self
                 .key
                 .encrypt(self.usage(true, true), confounder, &plain.0)?;
-            (cipher, SEAL_RRC)
+            (cipher, if plain_style { 0 } else { SEAL_RRC }, ec)
         } else {
             let mut input = data.to_vec();
             input.extend_from_slice(&hdr);
             // RFC 4121 2: the Wrap usage values apply even without confidentiality.
             let mac = self.key.checksum(self.usage(true, true), &input)?;
             // EC carries the checksum length when not sealing.
-            hdr[4..6].copy_from_slice(&u16::try_from(mac.len()).unwrap_or(0).to_be_bytes());
+            let ec = u16::try_from(mac.len()).unwrap_or(0);
+            hdr[4..6].copy_from_slice(&ec.to_be_bytes());
             let mut body = data.to_vec();
             body.extend_from_slice(&mac);
-            (body, UNSEALED_RRC)
+            (body, if plain_style { 0 } else { UNSEALED_RRC }, ec)
         };
         hdr[6..8].copy_from_slice(&rrc.to_be_bytes());
-        let r = usize::from(rrc) % body.len();
+        let rotation = if self.style == WrapStyle::MsKileLiteral {
+            usize::from(rrc) + usize::from(ec)
+        } else {
+            usize::from(rrc)
+        };
+        let r = rotation % body.len();
         hdr.extend_from_slice(&body[body.len() - r..]);
         hdr.extend_from_slice(&body[..body.len() - r]);
         self.send_seq = next;
@@ -3651,13 +4213,36 @@ impl GssContext {
         if body.is_empty() {
             return Err(Error::Truncated);
         }
-        // Undo the right rotation: the last RRC octets were moved in front.
-        let r = rrc % body.len();
-        let mut unrotated = Vec::with_capacity(body.len());
-        unrotated.extend_from_slice(&body[r..]);
-        unrotated.extend_from_slice(&body[..r]);
-        let data = if sealed {
-            let plain = self.key.decrypt(self.usage(false, true), &unrotated)?;
+        // Undo the right rotation: the last RRC octets were moved in front (RFC 4121 4.2.5). The
+        // other reading is RRC + EC (MS-KILE 3.4.5.4.1); the integrity check decides between
+        // them, so a token that authenticates under neither is refused with the first error.
+        let first = rrc % body.len();
+        let second = (rrc + ec) % body.len();
+        let attempt = |r: usize| {
+            let mut unrotated = Scratch(Vec::with_capacity(body.len()));
+            unrotated.0.extend_from_slice(&body[r..]);
+            unrotated.0.extend_from_slice(&body[..r]);
+            self.open_body(hdr, &unrotated.0, sealed, ec)
+        };
+        let data = match attempt(first) {
+            Ok(d) => d,
+            Err(err) if second != first => attempt(second).map_err(|_| err)?,
+            Err(err) => return Err(err),
+        };
+        self.check_recv(seq_of_header(hdr))?;
+        Ok(data)
+    }
+
+    /// Decrypt or verify an unrotated Wrap body, without touching the sequence numbers.
+    fn open_body(
+        &self,
+        hdr: &[u8],
+        unrotated: &[u8],
+        sealed: bool,
+        ec: usize,
+    ) -> Result<Vec<u8>, Error> {
+        if sealed {
+            let plain = self.key.decrypt(self.usage(false, true), unrotated)?;
             if plain.0.len() < 16 + ec {
                 return Err(Error::Invalid("Wrap token length"));
             }
@@ -3666,7 +4251,7 @@ impl GssContext {
             if inner[..6] != hdr[..6] || inner[6..8] != [0, 0] || inner[8..] != hdr[8..] {
                 return Err(Error::Invalid("Wrap token header copy"));
             }
-            rest[..rest.len() - ec].to_vec()
+            Ok(rest[..rest.len() - ec].to_vec())
         } else {
             let mac_len = crypto::AES_MAC_LEN;
             if ec != mac_len || unrotated.len() < mac_len {
@@ -3679,10 +4264,8 @@ impl GssContext {
             input.extend_from_slice(&hdr[8..]);
             self.key
                 .verify_checksum(self.usage(false, true), &input, mac)?;
-            data.to_vec()
-        };
-        self.check_recv(seq_of_header(hdr))?;
-        Ok(data)
+            Ok(data.to_vec())
+        }
     }
 }
 

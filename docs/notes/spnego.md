@@ -66,3 +66,7 @@ The CredSSP client can offer Kerberos inside SPNEGO (`CredSsp::with_kerberos`; d
 - `mechTypes` is the chosen Kerberos OID then the other one (1.2.840.48018.1.2.2 and 1.2.840.113554.1.2.2; MS-SPNG 3.1.5.2 and product notes 5 and 10 read). The optimistic `mechToken` is the AP-REQ framed per RFC 4121 4.1 with the chosen OID; the acceptor must answer `supportedMech` with that same OID, else the client fails with `Unsupported` (no fallback).
 - `mechListMIC` is the RFC 4121 MIC token (`GssContext::get_mic`) over the plain `MechTypeList` DER (RFC 4178 5; Late Fallback not offered). With Kerberos the acceptor sends the last mechanism token (RFC 4178 5 case b): the client demands its MIC with `accept-incomplete` or `request-mic`, verifies it, and replies with `accept-completed` and its own MIC; with `accept-completed` the MIC is optional (case b III, MS-SPNG note 8) and, if absent, nothing is sent back (`docs/notes/credssp.md`). The NTLM RC4 handle restoration (MS-SPNG 3.3.5.1) has no Kerberos counterpart.
 - Not built: the acceptor side, fallback to or from NTLM, and anything about `NegTokenInit2` for Kerberos.
+
+## Interop changes of 2026-12-02
+
+No change in `spnego.rs`; the OID acceptance is in `credssp.rs` (see `credssp.md`, `kerberos.md`). MS-SPNG 3.3.5: a later `supportedMech` is ignored, as the closing-token path already did.

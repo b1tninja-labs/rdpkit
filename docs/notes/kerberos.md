@@ -155,3 +155,37 @@ GSS authenticator checksum. AES decryption is verified only by the CTS vectors (
   clock-skew correction from `KRB_AP_ERR_SKEW`.
 - Replay caches and ticket lifetime checks on the client side. The acceptor side exists only in the test.
 - An independent check of AES-256 decryption against a published block vector (FIPS 197 was not readable).
+
+## Interoperability changes of 2026-12-02 (from `kerberos-interop.md` section 4)
+
+Each was re-read first: MS-KILE 3.1.5.7, 3.1.5.8, 3.2.5.8, 2.2.1 to 2.2.3, 3.1.5.1, 3.4.5.4.1, 4.4 and 4.5 (from the
+`[MS-KILE].pdf` in `D:\reference\msos\zips\windows.zip` with `pdftotext`, and the sections database before it was
+re-synced mid-session), MS-SPNG 3.2.5 and 3.3.5, RFC 6806 7, RFC 4120 7.5.9, and the RFC 4757 errata table (rows 1372,
+1646, 1647, 1651, 1674, 1675, 2562, 2628). Mutation checks, each reverted: the receiver's second rotation reading, the
+case fold, the CBT element in `build_ap_req`, and the OID acceptance each made their new test fail.
+
+| Table item | Done | What and where |
+| --- | --- | --- |
+| 1 (receiver, both rotations) | yes | `GssContext::unwrap` tries `RRC` then `RRC + EC` and lets the integrity and header-copy check decide; the sequence number is consumed only on success. `kerberos_gss_wrap_styles_are_all_accepted_by_the_receiver` |
+| 2 (sender switch) | yes | `WrapStyle { MsKile (default, today's bytes), Rfc4121Plain, MsKileLiteral }`, `GssContext::with_wrap_style`, `CredSsp::with_kerberos_wrap_style` (a method, not a `KerberosConfig` field, so existing struct literals still compile). Only a live peer settles which a Windows acceptor reads. `kerberos_gss_wrap_style_headers_and_rotation`, `kerberos_credssp_wrap_style_is_switchable_and_every_style_completes` |
+| 3 (either OID in `supportedMech`) | yes | `credssp.rs` `on_ap_rep` accepts either Kerberos OID, anything else stays `Unsupported`. The closing `NegTokenResp` already ignored `supportedMech` (MS-SPNG 3.3.5). `kerberos_credssp_accepts_either_kerberos_oid_in_supported_mech` |
+| 6 (signed `kvno`, raw ticket DER) | yes | `EncryptedData.kvno` is `Option<i32>` (MS-KILE 3.1.5.8; a UInt32 of 2^31 and up is read as the same 32 bits). `KdcRep::decode_with_ticket_der`, `TicketGrant::ticket_der`, `ApReq::encode_with_ticket_der`, `ApReqOptions::ticket_der`; `build_tgs_req` uses the raw DER. `kerberos_kvno_is_signed_32_bit_ms_kile_3_1_5_8`, `kerberos_ticket_der_is_kept_and_forwarded_verbatim` |
+| 7 (`Rc4Usage9` trial) | yes | `process_tgs_rep_probing_usage9` returns `Usage9Outcome`; the default is unchanged. `kerberos_tgs_rep_usage9_trial_reports_which_reading_opened_it` |
+| 8 (KRB-ERROR) | yes | `KrbError::{classify, kerb_error_data, kerb_ext_error, skew_retry_time}`, `ErrorKind`, `KerbErrorData`, `KerbExtError`, constants 6, 7, 52, 68, `CredSsp::kerberos_error`. Never retries. The `KERB-EXT-ERROR` octet layout (three little-endian words) is unverified: the page gives a C `typedef`. RFC 6806 7 says both "crealm" and "the realm field" for the referral; `crealm` is used and both are exposed. `kerberos_krb_error_*` tests |
+| 9 (case-insensitive names) | yes | `names_eq`, `principals_eq` (BMP characters by single-character lower case, nothing outside the BMP folded, no normalization: a reading of "surrogates MUST NOT be supported"); used in `process_as_rep`, `process_tgs_rep(_for)`, `open_kdc_rep`. `name_type` is still compared exactly |
+| 10 (`PA-PAC-REQUEST`, error constants) | yes | `PaData::pac_request`, `AsClient::with_pac_request` (off by default, after `PA-ENC-TIMESTAMP`). `kerberos_pa_pac_request_exact_bytes_derived` (DERIVED) |
+| 12 (RC4 GSS tokens) | **no** | The specification text and a Python reproduction of MS-KILE 4.5 (all 45 signature octets and the 16 data octets, with salt 13, one continuing MD5, big-endian sequence in the data key, initiator `00 00 00 00` and acceptor `ff ff ff ff`) were read and checked; the Rust implementation was not written before the wrap-up. `GssContext::new` still refuses RC4 keys. The `credssp` confounder for RC4 would be the first 8 of 16 octets |
+| 13 (`AD-AUTH-DATA-AP-OPTIONS`) | yes | `ap_options_authorization_data`, `build_ap_req_with`, `ApOptionsAd`; `build_ap_req` now adds the CBT element when `channel_bindings` is not all zero. `kerberos_ap_options_authorization_data_exact_bytes_derived` (DERIVED) |
+| 14 (vectors) | V1 yes | `kerberos_string_to_key_ms_kile_4_4_aes128_with_1000_iterations`; the 4.5 vector waits for item 12 |
+
+Not done from the table: 4 (default OID; an owner decision), 5 (`SeqPolicy::LearnFirst`), 11 (ticket lifetime check and
+`TgsParams::for_service`), 12 (RC4 tokens), 15 (referral loop), 16 (`KerberosConfig::validate` flags). The 4.5 vector and the
+RC4 mutation check go with item 12.
+
+Existing assertions changed: `kerberos_credssp_other_acceptor_answers_fail` and
+`kerberos_credssp_mic_is_still_required_where_rfc4178_requires_it` now use the NTLM OID, not the other Kerberos OID, as the
+unacceptable `supportedMech`; the test helper `parse_encrypted_data` builds an `i32` `kvno`. No vector was found wrong.
+
+**Account lockout.** A wrong-key `PA-ENC-TIMESTAMP` gives `KDC_ERR_PREAUTH_FAILED` (`ErrorKind::PreauthFailed`), which a
+Windows account is recalled, not read, to count toward lockout. Nothing here retries; the caller must not resend with the
+same secret, guess salts or loop over encryption types.
