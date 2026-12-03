@@ -15,3 +15,7 @@ missing_docs = "warn"
 [lints.clippy]
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
+
+[dev-dependencies]
+# Test-only counting allocator (own code, Apache-2.0, `unsafe` confined to it); see tests/robustness.rs.
+alloc_counter = { path = "testsupport/alloc_counter" }

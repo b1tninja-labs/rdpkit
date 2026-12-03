@@ -20,6 +20,10 @@ use alloc::vec::Vec;
 
 use crate::Error;
 
+/// The most a reassembler reserves up front for an announced message length: the length is the
+/// peer's claim, so the buffer grows with the data that arrives instead.
+const MAX_PREALLOC: usize = 64 * 1024;
+
 /// `CHANNEL_CHUNK_LENGTH`: the largest chunk of channel data when no `VCChunkSize` was agreed
 /// (MS-RDPBCGR 2.2.6.1).
 pub const CHANNEL_CHUNK_LENGTH: usize = 1600;
@@ -213,7 +217,7 @@ impl Reassembler {
                     }
                     return Ok(Some(data.to_vec()));
                 }
-                let mut buf = Vec::with_capacity(total);
+                let mut buf = Vec::with_capacity(total.min(MAX_PREALLOC));
                 buf.extend_from_slice(data);
                 self.partial = Some(Partial { total, buf });
                 Ok(None)

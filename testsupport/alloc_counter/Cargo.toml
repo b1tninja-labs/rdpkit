@@ -1,0 +1,12 @@
+[package]
+name = "alloc_counter"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Test-only counting global allocator for the rdpkit robustness sweep (not part of the codec)."
+license = "Apache-2.0"
+publish = false
+
+# No `[lints]` table: a `GlobalAlloc` implementation is `unsafe`, and the codec crate forbids
+# `unsafe` in every target it owns, tests included. The unsafe code lives here, in a test helper
+# the codec itself never links.

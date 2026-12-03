@@ -717,6 +717,10 @@ pub fn decode_rle_plane(
     if total.div_ceil(PLANAR_MAX_VALUES_PER_OCTET) > src.len() {
         return Err(Error::Truncated);
     }
+    if total == 0 {
+        // No sample is read; without this a zero width and a huge height spin through every row.
+        return Ok((Vec::new(), 0));
+    }
     let mut plane = vec![0u8; total];
     let mut at = 0;
     for y in 0..height {

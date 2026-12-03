@@ -16,6 +16,10 @@ use alloc::vec::Vec;
 
 use crate::Error;
 
+/// The most a reassembler reserves up front for an announced message length: the length is the
+/// peer's claim, so the buffer grows with the data that arrives instead.
+const MAX_PREALLOC: usize = 64 * 1024;
+
 /// The default PDU size bound the specification gives (MS-RDPEDYC 2.2.3.1, 2.2.3.2).
 pub const DVC_MAX_PDU_LEN: usize = 1600;
 
@@ -509,7 +513,7 @@ impl DvcReassembler {
                 if data.len() == total {
                     return Ok(Some(data.clone()));
                 }
-                let mut buf = Vec::with_capacity(total);
+                let mut buf = Vec::with_capacity(total.min(MAX_PREALLOC));
                 buf.extend_from_slice(data);
                 self.partial = Some((total, buf));
                 Ok(None)
