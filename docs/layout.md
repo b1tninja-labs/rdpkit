@@ -16,15 +16,15 @@ The list grows with the matrix; the crate documentation in `src/lib.rs` is the m
 
 | Layer | Modules |
 |---|---|
-| Transport framing | `x224`, `mcs`, `gcc` |
+| Transport framing | `preconnect`, `x224`, `mcs`, `gcc` |
 | Connection PDUs | `share`, `info`, `caps`, `redirect` |
-| Standard RDP Security | `security` |
+| Standard RDP Security | `security`, `x509` |
 | Session driver | `session` |
 | Updates | `fastpath`, `update`, `orders`, `display`, `input`, `touch` |
 | Codecs | `nscodec`, `rfx`, `clearcodec`, `bulk`, `egfx` |
 | Channels | `channel`, `dvc`, `clip`, `disp`, `webauthn`, `usb` |
 | Authentication | `credssp`, `spnego`, `kerberos` |
-| Support | `error` (private; `Error` is re-exported), `provenance` |
+| Support | `error` (private; `Error` is re-exported), `provenance`, `screen` |
 
 ## Tests
 
@@ -41,17 +41,49 @@ never links it. Do not put other helpers there without the same reason.
 ## Notes files
 
 `docs/notes/` is the per-module reading record (what was read, what was not, decisions, open points). Most files are
-named after a module; some cover several modules or a row:
+named after a module; some cover several modules, a row or a research question. `tools/provenance/` holds the scripts
+that reproduce tables and vectors the crate embeds (not part of the crate or CI; see its `README.md`).
 
-- Module notes: `caps`, `clip`, `credssp`, `disp`, `display`, `fastpath`, `gcc`, `info`, `input`, `kerberos`, `mcs`,
-  `nscodec`, `orders`, `redirect`, `rfx`, `security`, `session`, `share`, `spnego`, `touch`, `update`, `usb`,
-  `webauthn`, `x224`.
+Every file in `docs/notes/`, one line each (checked against the directory on 2026-12-02; keep it in step when a
+notes file is added):
+
+- `bulk.md`: bulk compression beyond RDP 8.0 (MPPC, NCRUSH, RDP 6.1) and the EGFX wiring.
+- `caps.md`: capability sets (`caps`), typed and opaque.
+- `clearcodec.md`: RDP 8.0 bulk decompression and ClearCodec.
+- `clip.md`: the MS-RDPECLIP clipboard PDUs (`clip`).
+- `credssp.md`: CredSSP `TSRequest` and the NTLMv2 client, and the no-credential-leak rule (`credssp`).
+- `disp.md`: display control (MS-RDPEDISP, `disp`).
+- `display.md`: the framebuffer, bitmap, planar and interleaved RLE codecs and provenance (`display`, `provenance`).
 - `dvc.md`: static channel framing (`channel`) and the dynamic channel manager (`dvc`).
-- `clearcodec.md`: RDP 8.0 bulk decompression and ClearCodec. `bulk.md`: bulk compression beyond RDP 8.0 and the EGFX
-  wiring. `egfx.md`: the graphics pipeline PDUs.
-- `robustness.md`: the robustness sweep over every public decoder and its allocation bounds.
-- `review-2026-12-02.md`: the independent review, with each finding and what was done about it.
+- `egfx.md`: the graphics pipeline PDUs (`egfx`).
+- `fastpath.md`: fast-path input and output headers and update framing (`fastpath`).
+- `gcc.md`: GCC Conference Create and the client and server data blocks, and the later general-PER reading (`gcc`).
+- `hyperv-transport.md`: research for owner decision D4: reaching a guest over Hyper-V, with the quality of each source; nothing was run.
+- `info.md`: security headers, Security Exchange, Client Info, licensing envelope and the typed MS-RDPELE messages (`info`).
+- `input.md`: slow-path and fast-path input events (`input`).
+- `kerberos-interop.md`: research note on Kerberos interoperability of the CredSSP client with a Windows KDC and acceptor; includes the MS-KILE 4.5 RC4 reproduction.
+- `kerberos.md`: the Kerberos client (`kerberos`): RFC 4120 messages, encryption types, GSS tokens.
+- `mcs.md`: MCS Connect-Initial and Connect-Response and the domain PDUs (`mcs`).
+- `nscodec.md`: the NSCodec decoder (`nscodec`).
+- `orders.md`: drawing orders, decoder and primary-order encoder (`orders`).
+- `preconnect.md`: the MS-RDPEPS pre-connection PDU (`preconnect`).
+- `redirect.md`: redirection, auto-detect, multitransport and heartbeat PDUs (`redirect`).
+- `review-2026-12-02.md`: the independent review rounds, with each finding and what was done about it.
+- `rfx.md`: RemoteFX framing, RLGR, the inverse DWT and the colour step (`rfx`).
 - `roadmap-ids.md`: how a `ROADMAP.md` row id is derived, and how to retire a stale issue after a row is renamed.
+- `roadmap-rows.md`: the matrix check `tests/roadmap_rows.rs` and the rules it enforces.
+- `robustness.md`: the robustness sweep (`tests/robustness.rs`) over every public decoder and its allocation bounds.
+- `screen.md`: screen assembly from session events: canvas, pointer store, dirty rectangle and the unsupported count (`screen`).
+- `security.md`: Standard RDP Security: certificates, RSA, RC4, MACs, DES and Triple DES, the FIPS packet path (`security`).
+- `session.md`: the sans-I/O client `Session` and its stream handling (`session`).
+- `share.md`: share headers, Demand and Confirm Active and finalization (`share`).
+- `spnego.md`: SPNEGO-wrapped NTLM tokens (`spnego`, `CredSsp::with_spnego`).
+- `touch.md`: the MS-RDPEI touch and pen extension and the contact tracker (`touch`).
+- `update.md`: update PDU bodies and error info codes (`update`).
+- `usb.md`: MS-RDPEUSB device channel messages (`usb`).
+- `webauthn.md`: MS-RDPEWA WebAuthn redirection (`webauthn`).
+- `x224.md`: TPKT, X.224 Connection Request and Confirm and the Data TPDU header (`x224`).
+- `x509.md`: X.509 server certificate chains for Standard RDP Security (`x509`).
 
 `provenance` and `error` have no notes file.
 

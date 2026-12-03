@@ -22,7 +22,8 @@
 //!   [`info`] (security headers, Client Info, licensing envelope), [`caps`] (capability sets)
 //!   and [`redirect`] (redirection, auto-detect, multitransport, heartbeat).
 //! * **Standard RDP Security:** [`security`] (the proprietary server certificate, RSA key
-//!   exchange, RC4 and the MACs). Triple DES for FIPS is not built.
+//!   exchange, RC4, the MACs, and Triple DES with the FIPS packet path) and [`x509`] (X.509
+//!   server certificate chains as a library; the `Session` does not use it yet).
 //! * **Session driver:** [`session`], a client state machine that reassembles TPKT frames from
 //!   any split of the stream and drives the basic connection sequence to `Active`.
 //! * **Updates and graphics:** [`fastpath`], [`update`], [`orders`] and [`display`] frame and
@@ -35,7 +36,8 @@
 //! * **Authentication:** [`credssp`] (the `TSRequest` and the NTLM messages), [`spnego`] (the
 //!   optional wrapper) and [`kerberos`] (a sans-I/O Kerberos 5 client, usable as the `CredSSP`
 //!   mechanism through [`credssp`]).
-//! * **Support:** [`provenance`] marks captured screen data as untrusted.
+//! * **Support:** [`provenance`] marks captured screen data as untrusted, and [`screen`] assembles
+//!   `Session` events into a canvas, a pointer store and a dirty rectangle.
 //!
 //! The module list grows as `ROADMAP.md` rows are built; each module's own documentation names
 //! the sections it was checked against and `docs/notes/` says what was read and what was not.

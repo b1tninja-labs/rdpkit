@@ -137,7 +137,7 @@ A section number appears in an Anchor only after it was read; a document name wi
 - The Confirm Active and Demand Active dumps do not round-trip byte for byte, because the typed capability sets drop
   non-zero padding the specification says to ignore.
 - Client Core data past `deviceScaleFactor` is refused as `Unsupported`, so a newer client's block is not silently cut.
-- The Client Info PDU and the security headers are not built; neither is T.124 PER beyond the dumps' fixed pattern.
+- The Client Info PDU, the security headers and the typed licensing messages are built (`info.md`), and the GCC wrapper is read as general T.124 PER (`gcc.md`); the fixed-pattern reading these notes first recorded is superseded.
 
 - Several rows are `[ok]` on vectors that are hand-built or derived, not captured: the framebuffer (test named
   `framebuffer_matches_recorded_session`), the session (server stream assembled from the dumps), the CredSSP NTLM leg
@@ -153,7 +153,7 @@ A section number appears in an Anchor only after it was read; a document name wi
   (`nscodec.md`). The planar codec assumes a bottom-up stream and a floor on the inverse-matrix halves (`display.md`).
 - CredSSP: MS-CSSP's prose orders the binding-hash inputs differently from its pseudo-code (the code follows the
   pseudo-code), and the NLMP 4.2.2.4 and 4.2.3.4 vectors only reproduce with keys the text does not name
-  (`credssp.md`). The client sends bare NTLM tokens, with no SPNEGO wrapper.
+  (`credssp.md`). By default the client sends bare NTLM tokens; `CredSsp::with_spnego` wraps them in SPNEGO and `CredSsp::with_kerberos` runs the Kerberos mechanism (`spnego.md`, `kerberos.md`); neither exchange has met a real peer.
 - EGFX: no annotated dump exists for any command PDU, so byte order for them is unverified (`egfx.md`). USB: the IO
   control codes and URB function numbers are not in MS-RDPEUSB (`usb.md`).
 - RemoteFX: the tileset dump's annotations disagree with its octets (regionFlags 0x0d against 0xcd, tilesDataSize 991
@@ -168,7 +168,7 @@ A section number appears in an Anchor only after it was read; a document name wi
   byte order against what EGFX wants, and ClearCodec's sequence-number rule against the examples (`clearcodec.md`).
 - Drawing orders: three printed dumps (ScrBlt 4.1.7, DrawNineGrid 4.1.21, the OpaqueRect 4.1.5 annotation) are one
   octet short, and several bound and control-byte annotations are misprinted; the decoder follows the field lists
-  (`orders.md`). The encoder and the order-capability negotiation numbers are not built.
+  (`orders.md`). The encoder covers the primary orders only (no secondary or alternate secondary framing writer); the order-capability negotiation indices are built (`orders.md`).
 - Settled by the audit round: the 120 `ErrorInfo` constants match MS-RDPBCGR 2.2.5.1.1 value for value (an earlier
   note said about 135, a miscount); the three drawing-order dumps one octet short lost a trailing octet in the dump
   (ScrBlt, DrawNineGrid) by the stated maximum field lengths, while the OpaqueRect 4.1.5 case cannot be decided from
@@ -190,10 +190,11 @@ A section number appears in an Anchor only after it was read; a document name wi
   width and byte order, the DVC ChannelId and CreationStatus byte order, the USB capability-response header form, and
   the NTLM user-name case mapping.
 - RemoteFX: the inverse DWT matches every dumped value only when the odd step truncates (row pass `trunc((a+b)/2)`, column pass `trunc(a/2) + trunc(b/2)`) although Figure 14 says floor; the colour conversion with the Figure 15 matrix reproduces 3,439 of the 4,096 pixels of 4.2.4.4 and the rest differ by one in a channel, which no arithmetic on the dumped integers reproduces (the dump may come from planes of higher precision); the exported `ycbcr_to_xrgb` is documented as inexact (`rfx.md`).
-- FIPS: DES and Triple DES are extracted mechanically from FIPS 46-3 and pass all 171 rows of SP 800-20 Tables A.1 to A.4; the FIPS packet path has no MS-RDPBCGR dump, so its tests recompute the expected bytes from the crate's own key derivation, and the padding octet, the padlen of an aligned payload, the per-packet IV restart and the EncryptionCount start are readings where the text is silent (`security.md`). The row text 'Triple DES and the FIPS packet path, X.509 certificate chains' predates the split: the X.509 part is the new open row.
-- The `Session` treats licensing and a Demand Active by trying the share decode first; the deactivate-reactivate
-  sequence and MS-RDPELE were not read; Standard RDP Security is wired but its static-channel and fast-path
-  encryption details are inferred from 5.3.6 and 5.3.8 (`session.md`).
+- FIPS: DES and Triple DES are extracted mechanically from FIPS 46-3 and pass all 171 rows of SP 800-20 Tables A.1 to A.4; the FIPS packet path has no MS-RDPBCGR dump, so its tests recompute the expected bytes from the crate's own key derivation, and the padding octet, the padlen of an aligned payload, the per-packet IV restart and the EncryptionCount start are readings where the text is silent (`security.md`). The row text 'Triple DES and the FIPS packet path, X.509 certificate chains' predates the split: Triple DES and the FIPS packet path are built and run in the `Session` (method 0x10 at level 4); the X.509 chain library is built as `x509` (`x509.md`), and only its use inside the `Session`, which still refuses that certificate form, is the open X.509 row.
+- The `Session` treats licensing and a Demand Active by trying the share decode first; reactivation after Deactivate All
+  (MS-RDPBCGR 3.2.5.5.1) and MS-RDPELE (section 2 and the examples 4.1 to 4.7) were read in later passes
+  (`session.md`, `info.md`); Standard RDP Security is wired but its static-channel and fast-path encryption details
+  are inferred from 5.3.6 and 5.3.8 (`session.md`).
 
 ## Follow-ups
 
@@ -201,4 +202,7 @@ A section number appears in an Anchor only after it was read; a document name wi
   `scope_of` rule for a top-level matrix file) and slugs cut at a fixed length, so those ids are by design.
 - The `itu_*` MCP server running on 2026-12-02 did not list X.224 or T.123-T.128; restart it from the merged
   `primarysource` so the citations here can be re-checked with `itu_cite` and carry a span hash.
-- Compare X.224 with ISO/IEC 8073 (`iso:8073@1997`): not compared.
+- Compare X.224 with ISO/IEC 8073 (`iso:8073@1997`): four clauses are compared and identical (`x224.md`); the rest is not compared.
+- The `itu_*` index later reported "built by an older itulib" and refused queries (`x509.md`); T.124, T.125, X.691 and the X.690 rules were read from the pinned PDFs with `pdftotext`, and those citations carry no span hash.
+- Three row texts are stale and, because their first 80 characters are their ids, can only be corrected after that point: the Kerberos client row says "not yet wired into the CredSSP client" (the next row wires it), the `Session` Standard RDP Security row says "FIPS is refused" (`src/session.rs` runs method 0x10 at level 4), and the open X.509 row is now only about using `x509` in the `Session`.
+- The scripts behind the embedded tables and vectors are in `tools/provenance/` (DES tables, SP 800-20 tables, the Kerberos key derivation, the MS-KILE 4.5 RC4 token and the RSA private-operation vectors). The differential harnesses of the RSA, SHA-1, HMAC-SHA1 and RC4 reviews drive a built test binary and the RemoteFX fit is a chain of scratch scripts; neither was copied, so those results cannot be re-run from the repository (`tools/provenance/README.md`).
