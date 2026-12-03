@@ -9,10 +9,19 @@
 extern crate alloc;
 
 pub mod caps;
+pub mod channel;
+pub mod clip;
+pub mod credssp;
+pub mod display;
+pub mod dvc;
 pub mod gcc;
 pub mod input;
 pub mod mcs;
+pub mod provenance;
+pub mod session;
 pub mod share;
+pub mod usb;
+pub mod webauthn;
 pub mod x224;
 
 mod error;
