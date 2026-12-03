@@ -52,6 +52,8 @@ MS-RDPEPS (Session Selection Extension, revision 17.0, 2024-04-23), read in full
 
 FIPS 46-3 (IP, IP-1, E, P, the eight S-boxes, PC-1, PC-2, the shift schedule and the TDEA definition) and SP 800-20 Appendix A Tables A.1 to A.4 read from the pinned PDFs in `D:\reference\nist\corpus` (the `nist_*` tools were stale; tables extracted mechanically from `pdftotext -raw`); SP 800-67 present but not read; MS-RDPBCGR 5.3.6.2 and 2.2.8.1.1.2.3 for the FIPS packet path (`docs/notes/security.md`).
 
+X.509 and screen limits, 2026-12-02: RFC 5280 4.2.1.12, 6.1.1 and 7.1 (a bounded subset of the name rules: ASCII case folding and the PrintableString/UTF8String equivalence), RFC 4518 2.6.1, RFC 8017 3.1 (the public exponent is odd) and 9.2, and MS-RDPEGFX 2.2.2.14 (the desktop size limit); the errata for RFC 5280 7.1 and RFC 4518 2.6.1 were not read (`docs/notes/x509.md`, `docs/notes/screen.md`).
+
 ## Not found
 
 - **No official document of the Enhanced Session transport.** The catalogue's Hyper-V entries were listed by the
