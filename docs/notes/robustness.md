@@ -289,3 +289,11 @@ styles; the usage 9 trial's outcome; the typed licensing round trip.
 
 Release mode: the four `defect_*` tests exist in debug only (`#[cfg(debug_assertions)]`), because a release build
 wraps instead of panicking; the other 87 pass in release (13 s for the file's tests, 31 s with the build).
+
+### Third wave: defects fixed after the sweep (parent note)
+
+The four `defect_rfx_*` tests of the third wave were written against a tree that predated the review fix H2 (the widened
+inverse DWT, Quant validation 6 to 15). After the fix they are ordinary tests (`rfx_inverse_dwt_survives_wire_planes_at_shifts_12_to_14`,
+`rfx_decode_tile_of_a_hostile_stream_returns_in_the_inverse_dwt`, `rfx_decode_subbands_refuses_quant_factor_zero`,
+`rfx_decode_subbands_refuses_quant_factor_above_15`) and pass in debug. The third defect (the Kerberos `Authenticator::encode`
+accepting a `cusec` that `decode` refuses) is still pinned as it is.

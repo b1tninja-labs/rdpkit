@@ -7185,14 +7185,12 @@ fn rfx_inverse_dwt_survives_wire_planes_up_to_shift_11() {
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
-/// defect: remove `should_panic` when fixed. `idwt_1d` adds `i32` samples without a bound: with
+/// Fixed (review H2): `idwt_1d` used to add `i32` samples without a bound; with
 /// quantisation factor 13 to 15 (shift 12 to 14) and `i16` coefficients, the sums of the lifting
 /// steps leave `i32` and a debug build panics (`attempt to add with overflow`, `src/rfx.rs`
 /// `idwt_1d`); a release build wraps. Smallest plane found: every sample `i16::MAX << 13`.
 #[test]
-#[cfg(debug_assertions)] // release builds wrap instead of panicking
-#[should_panic(expected = "overflow")]
-fn defect_rfx_inverse_dwt_overflows_on_planes_the_wire_can_make() {
+fn rfx_inverse_dwt_survives_wire_planes_at_shifts_12_to_14() {
     let bad = rfx_planes_return(&[12, 13, 14]);
     assert!(bad.is_empty(), "{bad:#?}");
 }
@@ -7288,7 +7286,7 @@ fn rfx_decode_tile_hostile_coefficients_at_low_quantisation_and_largest_coordina
     }
 }
 
-/// defect: remove `should_panic` when fixed. A tile whose three components are RLGR1 streams of
+/// Fixed (review H2): a tile whose three components are RLGR1 streams of
 /// 4096 coefficients of magnitude 16 896 (the largest the Golomb-Rice prefix limit allows: 32 ones,
 /// a shift of 10; the stream is `rlgr1_stream`, 21 KB per component), under quantisation factor 11
 /// (14 and 15 overflow for random magnitudes too), takes `decode_tile` into `src/rfx.rs`
@@ -7297,31 +7295,25 @@ fn rfx_decode_tile_hostile_coefficients_at_low_quantisation_and_largest_coordina
 /// range of each factor and nothing about the entropy-coded octets (a message carrying such a tile
 /// was not built end to end here).
 #[test]
-#[cfg(debug_assertions)] // release builds wrap instead of panicking
-#[should_panic(expected = "overflow")]
-fn defect_rfx_decode_tile_of_a_hostile_stream_overflows_in_the_inverse_dwt() {
+fn rfx_decode_tile_of_a_hostile_stream_returns_in_the_inverse_dwt() {
     let r = rfx_decode_hostile(0, 11);
     assert_eq!(r, Ok(4096));
 }
 
-/// defect: remove `should_panic` when fixed. `decode_subbands` takes a `Quant` whose fields are
+/// Fixed (review H2): `decode_subbands` takes a `Quant` whose fields are
 /// public, and `Quant::parse` is the only place the 6 to 15 range is enforced; a caller who builds
 /// one with a factor of 0 gets a `u32` underflow (`factor - 1`) in a debug build.
 #[test]
-#[cfg(debug_assertions)] // release builds wrap instead of panicking
-#[should_panic(expected = "overflow")]
-fn defect_rfx_decode_subbands_quant_factor_zero_overflows() {
+fn rfx_decode_subbands_refuses_quant_factor_zero() {
     let (data, _) = rfx_hostile_tile(0);
-    let _ = rfx::decode_subbands(Rlgr::Rlgr1, &data, &rfx_quant(0));
+    assert!(rfx::decode_subbands(Rlgr::Rlgr1, &data, &rfx_quant(0)).is_err());
 }
 
-/// defect: remove `should_panic` when fixed. A factor of 33 or more shifts an `i32` by 32 or more.
+/// Fixed (review H2): a factor of 33 or more used to shift an `i32` by 32 or more.
 #[test]
-#[cfg(debug_assertions)] // release builds wrap instead of panicking
-#[should_panic(expected = "overflow")]
-fn defect_rfx_decode_subbands_quant_factor_above_32_overflows_the_shift() {
+fn rfx_decode_subbands_refuses_quant_factor_above_15() {
     let (data, _) = rfx_hostile_tile(0);
-    let _ = rfx::decode_subbands(Rlgr::Rlgr1, &data, &rfx_quant(40));
+    assert!(rfx::decode_subbands(Rlgr::Rlgr1, &data, &rfx_quant(40)).is_err());
 }
 
 // ----- bulk: MPPC, RDP 6.0 and RDP 6.1 ---------------------------------------------------------
