@@ -17,6 +17,7 @@
 //! * **Transport framing:** [`x224`] (TPKT, X.224 Connection Request and Confirm, Data TPDU
 //!   header), [`mcs`] (Connect-Initial, Connect-Response and the domain PDUs) and [`gcc`]
 //!   (Conference Create and the client and server data blocks).
+//!   [`preconnect`] is the MS-RDPEPS pre-connection PDU that precedes the Connection Request.
 //! * **Connection PDUs:** [`share`] (share headers, Demand and Confirm Active, finalization),
 //!   [`info`] (security headers, Client Info, licensing envelope), [`caps`] (capability sets)
 //!   and [`redirect`] (redirection, auto-detect, multitransport, heartbeat).
@@ -32,8 +33,8 @@
 //!   and the redirections carried on them: [`clip`], [`disp`] (display control), [`touch`],
 //!   [`webauthn`] and [`usb`].
 //! * **Authentication:** [`credssp`] (the `TSRequest` and the NTLM messages), [`spnego`] (the
-//!   optional wrapper) and [`kerberos`] (a sans-I/O Kerberos 5 client; not yet wired into
-//!   [`credssp`]).
+//!   optional wrapper) and [`kerberos`] (a sans-I/O Kerberos 5 client, usable as the CredSSP
+//!   mechanism through [`credssp`]).
 //! * **Support:** [`provenance`] marks captured screen data as untrusted.
 //!
 //! The module list grows as `ROADMAP.md` rows are built; each module's own documentation names
@@ -45,7 +46,7 @@
 //!
 //! | Layer | Modules |
 //! |---|---|
-//! | Transport framing | [`x224`], [`mcs`], [`gcc`] |
+//! | Transport framing | [`preconnect`], [`x224`], [`mcs`], [`gcc`] |
 //! | Connection PDUs | [`share`], [`info`], [`caps`], [`redirect`] |
 //! | Standard RDP Security | [`security`] |
 //! | Session driver | [`session`] |

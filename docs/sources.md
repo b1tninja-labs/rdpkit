@@ -48,6 +48,8 @@ Figures, 2026-12-02: the `openspecs` tools and `sections.sqlite` still return on
 
 Connection layer with figures, 2026-12-02: T.124 Parts 2 and 3, T.125 clause 7 and 9 and X.691 (clauses 11.5.7, 11.9, 12, 14, 19, 20, 22, 23, 24, 30.5) from the pinned PDFs (the `itu_*` tool server still knows only X.68x/X.690); MS-RDPELE 2 and the examples 4.1 to 4.7 from the page JSON; MS-RDPBCGR 5.3.8 Figures 11 and 12 and 2.2.1.13.1 for the fast-path encrypted layout and the Demand Active header form (`docs/notes/{gcc,mcs,info,fastpath,caps,share}.md`).
 
+MS-RDPEPS (Session Selection Extension, revision 17.0, 2024-04-23), read in full from the page JSON: 1.1 to 1.9, 2.1 to 2.2.1.2, 3.1, 3.2, 4 (all three dumps), 5, 6 (Appendix A footnotes 1 to 10); sections 7 and 8 and any errata not read (`docs/notes/preconnect.md`). Hyper-V transport research with the official Microsoft Learn Hyper-V sockets documentation and the quality of each source: `docs/notes/hyperv-transport.md`.
+
 ## Not found
 
 - **No official document of the Enhanced Session transport.** The catalogue's Hyper-V entries were listed by the
