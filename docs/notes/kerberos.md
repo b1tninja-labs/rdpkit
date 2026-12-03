@@ -158,7 +158,7 @@ GSS authenticator checksum. AES decryption is verified only by the CTS vectors (
 - Delegation (`KRB-CRED`, `GSS_C_DELEG_FLAG` is refused), `KRB-SAFE`, `KRB-PRIV`, `EncTicketPart` (a client cannot open a
   ticket), referral handling, renew, validate, user-to-user, S4U, PKINIT, FAST armor, KDC proxying
   (MS-KKDCP), `PA-PAC-REQUEST` and PAC parsing, `PA-FOR-USER`, KDC discovery, retry and `KDC_ERR_RESPONSE_TOO_BIG` handling,
-  clock-skew correction from `KRB_AP_ERR_SKEW`.
+  clock-skew correction from `KRB_AP_ERR_SKEW` (the acceptor side now sends the recovery data; see `credssp-server.md`).
 - Replay caches and ticket lifetime checks on the client side. The acceptor side exists only in the test.
 - An independent check of AES-256 decryption against a published block vector (FIPS 197 was not readable).
 
@@ -223,3 +223,5 @@ The text of the reviewer's findings H9 to H11 was not in the brief in full; what
 - Error code constants 31 to 36, 40, 44, 45, 50, 51 and 60 (RFC 4120 7.5.9). Flag masks `INVALID` (bit 7) and `TRANSITED_POLICY_CHECKED` (bit 12).
 - Bug fixed: `CredSsp::with_kerberos` passed 16-octet confounders to `GssContext::wrap`, which RC4-HMAC refuses (8 octets, RFC 4757 7.3), so every RC4 exchange failed after the AP-REP. It now slices `KerberosConfig::confounders` by `GssContext::wrap_confounder_len`. Regression: `kerberos_credssp::kerberos_credssp_exchange_with_an_rc4_session_key` (failed with `Invalid("confounder length")` before).
 - `pbkdf2_hmac_sha1` was already bounded on the base commit (`checked_add`, `MAX_PBKDF2_LEN`, `MAX_PBKDF2_ITERATIONS`, the `_limited` form), tested by `pbkdf2_bounds_length_and_iterations`; a test of the plain function's empty-vector refusals was added.
+
+- Acceptor additions of 2026-12-03 (server policy): `KRB_AP_ERR_MODIFIED` (41, RFC 4120 7.5.9, MS-KILE 3.4.5), `KerbErrorData::skew_recovery` (MS-KILE 2.2.2, `data-value` read as absent, unverified against Windows) and `ap_options_from_authorization_data` (the reader that pairs with `ap_options_authorization_data`; first `AD-IF-RELEVANT` only, MS-KILE note 85 as cited in the code). Tests are in `tests/credssp_server.rs`; details and open questions in `credssp-server.md`.

@@ -26,6 +26,11 @@
 //! [`CredSspServer::error_response`] gives the `TSRequest` with `errorCode` that MS-CSSP 3.1.5
 //! step 2 says the server SHOULD send. No error carries a credential: payloads are `&'static str`.
 //!
+//! Policy beyond the MUSTs of the specifications is opt-in and lives in [`NtlmServerPolicy`]
+//! (channel bindings, `MaxLifetime` freshness, target name) and [`KerberosServerPolicy`] (channel
+//! bindings, the integrity error code, the skew-recovery `e-data`), set with
+//! [`CredSspServer::with_ntlm_policy`] and [`CredSspServer::with_kerberos_policy`].
+//!
 //! Self-consistency only: tested against [`crate::credssp::CredSsp`], which shares the primitives
 //! and the readings of the specifications. Nothing was checked against a Windows client.
 
@@ -38,18 +43,20 @@ use core::fmt;
 
 use crate::Error;
 use crate::credssp::{
-    AV_FLAG_MIC_PROVIDED, AuthenticateMessage, AvPair, ChallengeMessage, NegotiateMessage,
-    NtlmSession, Role, STRENGTH_FLAGS, SecretKey, TsCredentials, TsRequest, Version, Wiped, av,
-    client_binding_hash, compute_mic, crypto, encode_av_pairs, flag, parse_av_pairs,
-    public_key_plus_one, server_binding_hash,
+    AV_FLAG_MIC_PROVIDED, AV_FLAG_UNVERIFIED_TARGET_NAME, AuthenticateMessage, AvPair,
+    ChallengeMessage, NegotiateMessage, NtlmSession, Role, STRENGTH_FLAGS, SecretKey,
+    TsCredentials, TsRequest, Version, Wiped, av, channel_bindings_hash, client_binding_hash,
+    compute_mic, crypto, encode_av_pairs, flag, parse_av_pairs, public_key_plus_one,
+    server_binding_hash,
 };
 use crate::kerberos::{
     ApRep, ApReq, Authenticator, CKSUM_GSS, EncApRepPart, EncTicketPart, EncryptedData,
-    EncryptionKey, GssContext, KRB_AP_ERR_BAD_INTEGRITY, KRB_AP_ERR_BADKEYVER, KRB_AP_ERR_BADMATCH,
-    KRB_AP_ERR_INAPP_CKSUM, KRB_AP_ERR_MSG_TYPE, KRB_AP_ERR_NOKEY, KRB_AP_ERR_NOT_US,
-    KRB_AP_ERR_REPEAT, KRB_AP_ERR_SKEW, KRB_AP_ERR_TKT_EXPIRED, KRB_AP_ERR_TKT_NYV,
-    KRB_AP_PATH_NOT_ACCEPTED, KRB_ERR_GENERIC, KerberosTime, KrbError, OID_MS_KERBEROS_V5,
-    PrincipalName, TOK_AP_REP, TOK_AP_REQ, TOK_ERROR, Ticket, TicketTime, WrapStyle,
+    EncryptionKey, GssContext, KERB_AP_OPTIONS_CBT, KRB_AP_ERR_BAD_INTEGRITY, KRB_AP_ERR_BADKEYVER,
+    KRB_AP_ERR_BADMATCH, KRB_AP_ERR_INAPP_CKSUM, KRB_AP_ERR_MODIFIED, KRB_AP_ERR_MSG_TYPE,
+    KRB_AP_ERR_NOKEY, KRB_AP_ERR_NOT_US, KRB_AP_ERR_REPEAT, KRB_AP_ERR_SKEW,
+    KRB_AP_ERR_TKT_EXPIRED, KRB_AP_ERR_TKT_NYV, KRB_AP_PATH_NOT_ACCEPTED, KRB_ERR_GENERIC,
+    KerbErrorData, KerberosTime, KrbError, OID_MS_KERBEROS_V5, PrincipalName, TOK_AP_REP,
+    TOK_AP_REQ, TOK_ERROR, Ticket, TicketTime, WrapStyle, ap_options_from_authorization_data,
     flag as krb_flag, gss_flag, gss_frame, gss_unframe, names_eq, principals_eq, usage,
 };
 use crate::spnego::{
@@ -453,6 +460,106 @@ impl fmt::Debug for KerberosServerConfig {
     }
 }
 
+/// The freshness check of MS-NLMP 3.2.5.1.2 ("more than `MaxLifetime` difference from the server
+/// time", a SHOULD): the server's clock and the permitted difference, both in the units of a
+/// FILETIME (100 ns ticks since 1601).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NtlmFreshness {
+    /// The server's current time as a FILETIME. The crate reads no clock.
+    pub now: u64,
+    /// `MaxLifetime` (MS-NLMP 3.1.1.1). The specification gives no value here (its footnotes,
+    /// not read, may); the policy is the caller's.
+    pub max_lifetime: u64,
+}
+
+/// Policy of the NTLM leg beyond what MS-NLMP 3.2.5.1.2 makes a MUST. The default
+/// ([`NtlmServerPolicy::default`]) is the permissive one: nothing here is checked, which is what
+/// the server did before the policy existed. [`NtlmServerPolicy::strict`] switches on every check
+/// that has the inputs it needs.
+///
+/// Every check runs only after the `NTProofStr` and the MIC have verified, so the data it reads
+/// (the `AV_PAIR`s of the `NTLMv2_CLIENT_CHALLENGE`) is authenticated by the account's key.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NtlmServerPolicy {
+    /// `ServerChannelBindingsUnhashed` (MS-NLMP 3.2.1.2): the octets of the application's
+    /// `gss_channel_bindings_struct` ([`crate::credssp::gss_channel_bindings`]). When set, the
+    /// AUTHENTICATE MUST carry a nonzero `MsvAvChannelBindings` equal to its MD5 (3.2.5.1.2:
+    /// `GSS_S_BAD_BINDINGS` otherwise). MS-CSSP says nothing about channel bindings for the TLS
+    /// certificate, so what to put here is the caller's decision.
+    pub channel_bindings: Option<Vec<u8>>,
+    /// `ApplicationRequiresCBT` (MS-NLMP 3.2.1.2): without `channel_bindings` to compare, a
+    /// nonzero `MsvAvChannelBindings` must still be present.
+    pub require_channel_bindings: bool,
+    /// The `MaxLifetime` check; `None` skips it (the specification says SHOULD).
+    pub freshness: Option<NtlmFreshness>,
+    /// The `MsvAvTargetName` the client must have sent (the service principal name of this
+    /// server). MS-NLMP 3.2.5.1.2 only has the server record the name as
+    /// `ClientSuppliedTargetName`; comparing it is this crate's policy, not a MUST. Compared
+    /// without regard to case.
+    pub expected_target_name: Option<String>,
+    /// With `expected_target_name`: also refuse an AUTHENTICATE with no `MsvAvTargetName`, or one
+    /// flagged by `MsvAvFlags` bit 0x4 (the client says the name came from an untrusted source,
+    /// and 3.2.5.1.2 then has the server discard it). Without this a name that is absent or
+    /// flagged is accepted and only a supplied, unflagged one must match.
+    pub require_target_name: bool,
+}
+
+impl NtlmServerPolicy {
+    /// Every check on: the given channel bindings required, the freshness window, the target name.
+    #[must_use]
+    pub fn strict(
+        channel_bindings: Vec<u8>,
+        freshness: NtlmFreshness,
+        target_name: impl Into<String>,
+    ) -> Self {
+        Self {
+            channel_bindings: Some(channel_bindings),
+            require_channel_bindings: true,
+            freshness: Some(freshness),
+            expected_target_name: Some(target_name.into()),
+            require_target_name: true,
+        }
+    }
+}
+
+/// Policy of the Kerberos leg beyond RFC 4120 3.2.3. [`KerberosServerPolicy::default`] sends the
+/// skew-recovery data (MS-KILE says SHOULD) and checks nothing else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KerberosServerPolicy {
+    /// The octets of the application's `gss_channel_bindings_struct`
+    /// ([`crate::credssp::gss_channel_bindings`]); the authenticator's `Bnd` (RFC 4121 4.1.1.2)
+    /// must then equal their MD5, else the exchange fails with no `KRB-ERROR` (the failure is a
+    /// GSS status, `GSS_S_BAD_BINDINGS`, which has no Kerberos error code). RFC 4121 4.1.1.2 lets
+    /// an acceptor without bindings ignore the initiator's.
+    pub channel_bindings: Option<Vec<u8>>,
+    /// `ApplicationRequiresCBT` (MS-KILE 3.4.1, 3.4.5): refuse an AP-REQ whose `Bnd` is all zero
+    /// and whose authorization data does not carry `KERB_AP_OPTIONS_CBT`. MS-KILE says the server
+    /// "if so configured, SHOULD" do this; the condition is read literally (both parts), so an
+    /// AP-REQ with a zero `Bnd` but the option bit passes.
+    pub require_channel_bindings: bool,
+    /// Send `KRB_AP_ERR_MODIFIED` (RFC 4120 7.5.9, 41) where MS-KILE 3.4.5 names it, for a ticket
+    /// or an authenticator whose decryption failed, instead of `KRB_AP_ERR_BAD_INTEGRITY` (31),
+    /// which RFC 4120 3.2.3 names. Default `false`. Which one a Windows client expects is not
+    /// established (no capture).
+    pub ms_kile_modified_code: bool,
+    /// Put a `KERB-ERROR-DATA` of type skew recovery in the `e-data` of `KRB_AP_ERR_SKEW`
+    /// (MS-KILE 3.4.5; the data tells a KILE client to retry with the `stime` of the error, 3.2.5.8).
+    /// Default `true`. Turn it off where the peer's clock must not be corrected by an
+    /// unauthenticated reply.
+    pub skew_recovery_data: bool,
+}
+
+impl Default for KerberosServerPolicy {
+    fn default() -> Self {
+        Self {
+            channel_bindings: None,
+            require_channel_bindings: false,
+            ms_kile_modified_code: false,
+            skew_recovery_data: true,
+        }
+    }
+}
+
 /// What a [`CredSspServer`] needs from its caller.
 #[derive(Debug)]
 pub struct CredSspServerConfig {
@@ -520,6 +627,10 @@ pub struct CredSspServer {
     public_key: Vec<u8>,
     ntlm: Option<NtlmServerConfig>,
     krb: Option<KerberosServerConfig>,
+    ntlm_policy: NtlmServerPolicy,
+    krb_policy: KerberosServerPolicy,
+    /// `ClientSuppliedTargetName` (MS-NLMP 3.1.1.2), recorded after a verified AUTHENTICATE.
+    client_target_name: Option<String>,
     spnego: bool,
     /// DER of the initiator's `MechTypeList`, the `mechListMIC` input.
     mech_list: Vec<u8>,
@@ -593,6 +704,68 @@ fn utf16le(s: &str) -> Vec<u8> {
 
 const NTLM_LOGON_FAILURE: Error = Error::Invalid("NTLM logon failure");
 
+/// The channel-binding, freshness and target-name rules of MS-NLMP 3.2.5.1.2 (and the policy
+/// knobs of [`NtlmServerPolicy`]) over the `NTLMv2_CLIENT_CHALLENGE` `temp` (28 octets of header,
+/// then the `AV_PAIR`s, already parsed into `pairs`). Returns `ClientSuppliedTargetName`.
+fn ntlm_policy_checks(
+    policy: &NtlmServerPolicy,
+    temp: &[u8],
+    pairs: &[AvPair],
+) -> Result<Option<String>, Error> {
+    let find = |id: u16| {
+        pairs
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.value.as_slice())
+    };
+    // MsvAvChannelBindings: all zero means "no channel bindings" (MS-NLMP 2.2.2.1).
+    let cb = find(av::CHANNEL_BINDINGS).filter(|v| v.iter().any(|b| *b != 0));
+    match (&policy.channel_bindings, cb) {
+        (Some(unhashed), Some(v)) => {
+            if !ct_eq(&crypto::md5(unhashed), v) {
+                return Err(Error::Invalid("NTLM channel bindings"));
+            }
+        }
+        // 3.2.5.1.2: no nonzero pair although the server has bindings is `GSS_S_BAD_BINDINGS`.
+        // (The page's indentation hangs this `Else` under the MD5 comparison; the only reading
+        // that does not refuse a correct hash is this one.)
+        (Some(_), None) => return Err(Error::Invalid("NTLM channel bindings")),
+        (None, None) if policy.require_channel_bindings => {
+            return Err(Error::Invalid("NTLM channel bindings"));
+        }
+        (None, _) => {}
+    }
+    if let Some(f) = policy.freshness {
+        let ts = temp
+            .get(8..16)
+            .and_then(|b| <[u8; 8]>::try_from(b).ok())
+            .map(u64::from_le_bytes)
+            .ok_or(Error::Truncated)?;
+        if ts.abs_diff(f.now) > f.max_lifetime {
+            return Err(Error::Invalid("NTLM timestamp outside MaxLifetime"));
+        }
+    }
+    let flagged = find(av::FLAGS)
+        .and_then(|v| <[u8; 4]>::try_from(v).ok())
+        .is_some_and(|b| u32::from_le_bytes(b) & AV_FLAG_UNVERIFIED_TARGET_NAME != 0);
+    let supplied = match find(av::TARGET_NAME) {
+        Some(v) if !flagged && !v.is_empty() => Some(from_utf16le(v)?),
+        _ => None,
+    };
+    if let Some(expected) = &policy.expected_target_name {
+        match &supplied {
+            Some(n) if n.to_lowercase() != expected.to_lowercase() => {
+                return Err(Error::Invalid("NTLM target name"));
+            }
+            None if policy.require_target_name => {
+                return Err(Error::Invalid("NTLM target name"));
+            }
+            _ => {}
+        }
+    }
+    Ok(supplied)
+}
+
 impl CredSspServer {
     /// A server in its initial state.
     ///
@@ -618,6 +791,9 @@ impl CredSspServer {
             public_key: config.public_key,
             ntlm: config.ntlm,
             krb: config.kerberos,
+            ntlm_policy: NtlmServerPolicy::default(),
+            krb_policy: KerberosServerPolicy::default(),
+            client_target_name: None,
             spnego: false,
             mech_list: Vec::new(),
             mic_required: false,
@@ -632,6 +808,28 @@ impl CredSspServer {
             credentials: None,
             error_token: None,
         })
+    }
+
+    /// Set the NTLM policy ([`NtlmServerPolicy`]; the default checks nothing extra).
+    #[must_use]
+    pub fn with_ntlm_policy(mut self, policy: NtlmServerPolicy) -> Self {
+        self.ntlm_policy = policy;
+        self
+    }
+
+    /// Set the Kerberos policy ([`KerberosServerPolicy`]).
+    #[must_use]
+    pub fn with_kerberos_policy(mut self, policy: KerberosServerPolicy) -> Self {
+        self.krb_policy = policy;
+        self
+    }
+
+    /// `ClientSuppliedTargetName` (MS-NLMP 3.1.1.2) of a verified NTLM AUTHENTICATE: the
+    /// `MsvAvTargetName` the client sent, or `None` when it sent none or flagged it untrusted
+    /// (`MsvAvFlags` bit 0x4, where 3.2.5.1.2 has the server set it to NULL).
+    #[must_use]
+    pub fn client_supplied_target_name(&self) -> Option<&str> {
+        self.client_target_name.as_deref()
     }
 
     /// Whether `authInfo` has been received and decrypted.
@@ -1032,6 +1230,8 @@ impl CredSspServer {
             _ if cfg.timestamp.is_some() => return Err(Error::Invalid("NTLM MIC missing")),
             _ => {}
         }
+        let target = ntlm_policy_checks(&self.ntlm_policy, temp, &client_pairs)?;
+        self.client_target_name = target;
         let session = NtlmSession::new(&exported, auth.flags, Role::Server)?;
         self.identity = Some(PeerIdentity {
             mechanism: Mechanism::Ntlm,
@@ -1084,7 +1284,12 @@ impl CredSspServer {
             realm,
             sname,
             e_text: None,
-            e_data: None,
+            // MS-KILE 3.4.5 and 2.2.2: skew gets a KERB-ERROR-DATA of type skew recovery.
+            e_data: if code == KRB_AP_ERR_SKEW && self.krb_policy.skew_recovery_data {
+                Some(KerbErrorData::skew_recovery().encode()?)
+            } else {
+                None
+            },
         };
         let framed = gss_frame(&self.chosen_oid, TOK_ERROR, &err.encode()?)?;
         let supported_mech = self.first_reply_pending.then(|| self.chosen_oid.clone());
@@ -1109,6 +1314,14 @@ impl CredSspServer {
             .krb
             .as_mut()
             .ok_or(Error::Invalid("Kerberos not offered"))?;
+        let policy = &self.krb_policy;
+        // RFC 4120 3.2.3 says BAD_INTEGRITY for a modified ticket or authenticator; MS-KILE 3.4.5
+        // says MODIFIED. The policy picks.
+        let integrity = if policy.ms_kile_modified_code {
+            KRB_AP_ERR_MODIFIED
+        } else {
+            KRB_AP_ERR_BAD_INTEGRITY
+        };
         let g = gss_unframe(token)?;
         if g.mech != OID_KERBEROS_V5 && g.mech != OID_MS_KERBEROS_V5 {
             return Err(Error::Invalid("AP-REQ mechanism").into());
@@ -1135,23 +1348,23 @@ impl CredSspServer {
             Err(e) => {
                 // The acceptor says which code its refusal is; without one the ticket did not
                 // check out, which RFC 4120 3.2.3 calls an integrity failure.
-                let code = cfg
-                    .acceptor
-                    .failure_code()
-                    .unwrap_or(KRB_AP_ERR_BAD_INTEGRITY);
+                let code = match cfg.acceptor.failure_code() {
+                    Some(KRB_AP_ERR_BAD_INTEGRITY) | None => integrity,
+                    Some(other) => other,
+                };
                 return Err(KrbFailure::coded(code, e));
             }
         };
         let session = &opened.session_key;
         if ap.authenticator.etype != session.keytype {
             return Err(KrbFailure::coded(
-                KRB_AP_ERR_BAD_INTEGRITY,
+                integrity,
                 Error::Invalid("AP-REQ encryption type"),
             ));
         }
         let plain = session
             .decrypt(usage::AP_REQ_AUTH, &ap.authenticator.cipher)
-            .map_err(|e| KrbFailure::coded(KRB_AP_ERR_BAD_INTEGRITY, e))?;
+            .map_err(|e| KrbFailure::coded(integrity, e))?;
         let auth = Authenticator::decode(&plain)?;
         if !names_eq(&auth.crealm, &opened.crealm) || !principals_eq(&auth.cname, &opened.cname) {
             return Err(KrbFailure::coded(
@@ -1184,6 +1397,25 @@ impl CredSspServer {
                 KRB_ERR_GENERIC,
                 Error::Invalid("authenticator GSS flags"),
             ));
+        }
+        // Channel bindings (RFC 4121 4.1.1.2 `Bnd`; MS-KILE 3.4.5 for `ApplicationRequiresCBT`).
+        // `GSS_S_BAD_BINDINGS` has no Kerberos error code, so no `KRB-ERROR` is made.
+        let bnd = &c[4..20];
+        if let Some(unhashed) = &policy.channel_bindings {
+            if !ct_eq(&channel_bindings_hash(unhashed), bnd) {
+                return Err(Error::Invalid("Kerberos channel bindings").into());
+            }
+        } else if policy.require_channel_bindings && bnd.iter().all(|b| *b == 0) {
+            let cbt = auth
+                .authorization_data
+                .as_deref()
+                .map(ap_options_from_authorization_data)
+                .transpose()?
+                .flatten()
+                .is_some_and(|o| o & KERB_AP_OPTIONS_CBT != 0);
+            if !cbt {
+                return Err(Error::Invalid("Kerberos channel bindings").into());
+            }
         }
         let client_seq = auth.seq_number.ok_or(KrbFailure::coded(
             KRB_ERR_GENERIC,

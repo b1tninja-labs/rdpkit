@@ -23,12 +23,15 @@ use rdpkit::credssp::{
 };
 use rdpkit::credssp_server::{
     AcceptedTicket, CredSspServer, CredSspServerConfig, CredentialLookup, KerberosAcceptor,
-    KerberosServerConfig, Mechanism, NtlmServerConfig, STATUS_LOGON_FAILURE,
+    KerberosServerConfig, KerberosServerPolicy, Mechanism, NtlmFreshness, NtlmServerConfig,
+    NtlmServerPolicy, STATUS_LOGON_FAILURE,
 };
 use rdpkit::kerberos::{
-    ApReqParams, ETYPE_AES128_CTS_HMAC_SHA1_96, ETYPE_AES256_CTS_HMAC_SHA1_96, ETYPE_RC4_HMAC,
-    EncType, EncryptedData, EncryptionKey, GssContext, KerberosTime, OID_MS_KERBEROS_V5,
-    PrincipalName, Reply, TOK_AP_REQ, Ticket, WrapStyle, build_ap_req, gss_flag, gss_frame,
+    ApOptionsAd, ApReqOptions, ApReqParams, ETYPE_AES128_CTS_HMAC_SHA1_96,
+    ETYPE_AES256_CTS_HMAC_SHA1_96, ETYPE_RC4_HMAC, EncType, EncryptedData, EncryptionKey,
+    ErrorKind, GssContext, KERB_AP_ERR_TYPE_SKEW_RECOVERY, KERB_AP_OPTIONS_CBT,
+    KRB_AP_ERR_MODIFIED, KerbErrorData, KerberosTime, OID_MS_KERBEROS_V5, PrincipalName, Reply,
+    TOK_AP_REQ, Ticket, WrapStyle, build_ap_req, build_ap_req_with, gss_flag, gss_frame,
     gss_unframe, name_type, process_ap_rep,
 };
 use rdpkit::spnego::{
@@ -1516,4 +1519,371 @@ fn credssp_client_fallback_mech_list_mic_catches_a_downgrade() {
     let third = client.receive(&challenge).unwrap();
     // The server checks the client's MIC over the list it saw, the stripped one, and it fails.
     let _ = s.receive(&third).unwrap_err();
+}
+
+// ---------------------------------------------------------------------------------------------
+// NTLM channel bindings, freshness and target name (MS-NLMP 3.2.5.1.2); Kerberos bindings and
+// skew recovery (MS-KILE 3.4.5). Self-consistency against the crate's own client.
+// ---------------------------------------------------------------------------------------------
+
+const CLIENT_TIME: u64 = 0x01d0_0000_0000_0000;
+const SPN: &str = "TERMSRV/srv.example.com";
+
+fn cb(tag: u8) -> Vec<u8> {
+    rdpkit::credssp::gss_channel_bindings(0, &[], 0, &[], &[tag; 20]).unwrap()
+}
+
+fn ntlm_client(policy: NtlmPolicy) -> CredSsp {
+    CredSsp::new(client_cfg(6, alice()))
+        .unwrap()
+        .with_ntlm_policy(policy)
+}
+
+fn ntlm_server(policy: NtlmServerPolicy) -> CredSspServer {
+    server(6, Some(ntlm_cfg(None)), None).with_ntlm_policy(policy)
+}
+
+const BAD_CB: Error = Error::Invalid("NTLM channel bindings");
+
+#[test]
+fn credssp_server_ntlm_channel_bindings_follow_ms_nlmp_3_2_5_1_2() {
+    let with_cb = |t: u8| NtlmPolicy {
+        channel_bindings: Some(cb(t)),
+        ..NtlmPolicy::strict()
+    };
+    let zero_pair = NtlmPolicy {
+        send_binding_pairs: true,
+        ..NtlmPolicy::strict()
+    };
+    let server_has = |t: u8| NtlmServerPolicy {
+        channel_bindings: Some(cb(t)),
+        ..NtlmServerPolicy::default()
+    };
+    let requires = NtlmServerPolicy {
+        require_channel_bindings: true,
+        ..NtlmServerPolicy::default()
+    };
+    // The server has bindings: a client with the same ones passes.
+    assert!(run(ntlm_client(with_cb(1)), ntlm_server(server_has(1))).is_ok());
+    // A different hash, no pair, and an all-zero pair are GSS_S_BAD_BINDINGS.
+    for client in [with_cb(2), NtlmPolicy::strict(), zero_pair.clone()] {
+        assert_eq!(
+            run(ntlm_client(client), ntlm_server(server_has(1))).unwrap_err(),
+            BAD_CB
+        );
+    }
+    // ApplicationRequiresCBT without bindings of its own: any nonzero pair, not an absent or a
+    // zero one.
+    assert!(run(ntlm_client(with_cb(9)), ntlm_server(requires.clone())).is_ok());
+    for client in [NtlmPolicy::strict(), zero_pair] {
+        assert_eq!(
+            run(ntlm_client(client), ntlm_server(requires.clone())).unwrap_err(),
+            BAD_CB
+        );
+    }
+    // The permissive default checks nothing, whatever the client sent.
+    for client in [with_cb(3), NtlmPolicy::strict()] {
+        assert!(
+            run(
+                ntlm_client(client),
+                ntlm_server(NtlmServerPolicy::default())
+            )
+            .is_ok()
+        );
+    }
+}
+
+#[test]
+fn credssp_server_ntlm_timestamp_freshness_is_a_window_around_the_server_clock() {
+    let fresh = |now: u64, max: u64| NtlmServerPolicy {
+        freshness: Some(NtlmFreshness {
+            now,
+            max_lifetime: max,
+        }),
+        ..NtlmServerPolicy::default()
+    };
+    let go = |p| run(ntlm_client(NtlmPolicy::strict()), ntlm_server(p));
+    // The response carries the client's FILETIME (the server sent no MsvAvTimestamp).
+    assert!(go(fresh(CLIENT_TIME, 0)).is_ok());
+    assert!(go(fresh(CLIENT_TIME + 1_000, 1_000)).is_ok(), "edge, late");
+    assert!(go(fresh(CLIENT_TIME - 1_000, 1_000)).is_ok(), "edge, early");
+    let stale = Error::Invalid("NTLM timestamp outside MaxLifetime");
+    assert_eq!(go(fresh(CLIENT_TIME + 1_001, 1_000)).unwrap_err(), stale);
+    assert_eq!(go(fresh(CLIENT_TIME - 1_001, 1_000)).unwrap_err(), stale);
+    // No check without the setting, however old.
+    assert!(go(NtlmServerPolicy::default()).is_ok());
+    // A server that sent a timestamp is answered with it, so the window is around that one.
+    let s = server(6, Some(ntlm_cfg(Some(CLIENT_TIME + 5_000))), None)
+        .with_ntlm_policy(fresh(CLIENT_TIME + 5_000, 0));
+    assert!(run(ntlm_client(NtlmPolicy::strict()), s).is_ok());
+}
+
+#[test]
+fn credssp_server_ntlm_target_name_is_recorded_and_optionally_required() {
+    let named = |name: &str, unverified: bool| NtlmPolicy {
+        target_name: Some(name.into()),
+        unverified_target_name: unverified,
+        ..NtlmPolicy::strict()
+    };
+    let expect = |require: bool| NtlmServerPolicy {
+        expected_target_name: Some(SPN.into()),
+        require_target_name: require,
+        ..NtlmServerPolicy::default()
+    };
+    let bad = Error::Invalid("NTLM target name");
+    // A matching name (any case) is recorded.
+    let (_, s) = run(
+        ntlm_client(named("termsrv/SRV.example.com", false)),
+        ntlm_server(expect(true)),
+    )
+    .unwrap();
+    assert_eq!(
+        s.client_supplied_target_name(),
+        Some("termsrv/SRV.example.com")
+    );
+    // A different one is refused either way.
+    for require in [false, true] {
+        assert_eq!(
+            run(
+                ntlm_client(named("HTTP/other", false)),
+                ntlm_server(expect(require))
+            )
+            .unwrap_err(),
+            bad
+        );
+    }
+    // No name: accepted unless the name is required.
+    let (_, s) = run(
+        ntlm_client(NtlmPolicy::strict()),
+        ntlm_server(expect(false)),
+    )
+    .unwrap();
+    assert_eq!(s.client_supplied_target_name(), None);
+    assert_eq!(
+        run(ntlm_client(NtlmPolicy::strict()), ntlm_server(expect(true))).unwrap_err(),
+        bad
+    );
+    // MsvAvFlags 0x4 says the name is from an untrusted source: the server discards it (NULL),
+    // so it is not compared and not recorded; a server that requires a name refuses.
+    let (_, s) = run(
+        ntlm_client(named("HTTP/other", true)),
+        ntlm_server(expect(false)),
+    )
+    .unwrap();
+    assert_eq!(s.client_supplied_target_name(), None);
+    assert_eq!(
+        run(ntlm_client(named(SPN, true)), ntlm_server(expect(true))).unwrap_err(),
+        bad
+    );
+    // The default policy still records a supplied name.
+    let (_, s) = run(
+        ntlm_client(named(SPN, false)),
+        ntlm_server(NtlmServerPolicy::default()),
+    )
+    .unwrap();
+    assert_eq!(s.client_supplied_target_name(), Some(SPN));
+}
+
+#[test]
+fn credssp_server_ntlm_strict_policy_accepts_a_client_that_meets_all_of_it() {
+    let client = NtlmPolicy {
+        channel_bindings: Some(cb(4)),
+        target_name: Some(SPN.into()),
+        ..NtlmPolicy::strict()
+    };
+    let policy = NtlmServerPolicy::strict(
+        cb(4),
+        NtlmFreshness {
+            now: CLIENT_TIME,
+            max_lifetime: 10,
+        },
+        SPN,
+    );
+    let (c, s) = run(ntlm_client(client.clone()), ntlm_server(policy.clone())).unwrap();
+    assert!(c.is_complete() && s.is_complete());
+    // Dropping any one input fails it.
+    let mut no_cb = client.clone();
+    no_cb.channel_bindings = None;
+    let mut no_name = client;
+    no_name.target_name = None;
+    assert!(run(ntlm_client(no_cb), ntlm_server(policy.clone())).is_err());
+    assert!(run(ntlm_client(no_name), ntlm_server(policy)).is_err());
+}
+
+fn kerberos_client_with(k: &Krb, bnd: [u8; 16], ad: ApOptionsAd) -> CredSsp {
+    let ap_req = build_ap_req_with(
+        &ApReqParams {
+            ticket: &k.ticket,
+            session_key: &k.session,
+            crealm: "EXAMPLE.COM",
+            cname: &PrincipalName::new(name_type::PRINCIPAL, &["alice"]),
+            ctime: ktime(),
+            cusec: CUSEC,
+            subkey: k.isub.as_ref(),
+            seq_number: 0x0102_0304,
+            gss_flags: gss_flag::MUTUAL | gss_flag::SEQUENCE | gss_flag::CONF | gss_flag::INTEG,
+            channel_bindings: bnd,
+            mutual_required: true,
+        },
+        &conf_for(k.etype, 11),
+        &ApReqOptions {
+            ticket_der: None,
+            ap_options_ad: ad,
+        },
+    )
+    .unwrap();
+    CredSsp::new(client_cfg(6, alice()))
+        .unwrap()
+        .with_kerberos(KerberosConfig {
+            ap_req,
+            session_key: k.session.clone(),
+            subkey: k.isub.clone(),
+            ctime: ktime(),
+            cusec: CUSEC,
+            seq_number: 0x0102_0304,
+            oid: KerberosOid::Microsoft,
+            confounders: [[0x11; 16], [0x22; 16]],
+        })
+}
+
+/// A fresh fixture and a server with `policy`, for one exchange (the replay cache is per `Krb`).
+fn krb_and_server(policy: &KerberosServerPolicy) -> (Krb, CredSspServer) {
+    let k = Krb::new(ETYPE_AES256_CTS_HMAC_SHA1_96, true);
+    let s = server(6, None, Some(k.server_cfg(ktime(), None))).with_kerberos_policy(policy.clone());
+    (k, s)
+}
+
+#[test]
+fn credssp_server_kerberos_channel_bindings_and_application_requires_cbt() {
+    let bnd = rdpkit::credssp::channel_bindings_hash(&cb(5));
+    let zero = [0u8; 16];
+    let has = KerberosServerPolicy {
+        channel_bindings: Some(cb(5)),
+        ..KerberosServerPolicy::default()
+    };
+    let requires = KerberosServerPolicy {
+        require_channel_bindings: true,
+        ..KerberosServerPolicy::default()
+    };
+    let bad = Error::Invalid("Kerberos channel bindings");
+    let go = |policy: &KerberosServerPolicy, bnd: [u8; 16], ad: ApOptionsAd| {
+        let (k, s) = krb_and_server(policy);
+        run(kerberos_client_with(&k, bnd, ad), s).map(|_| ())
+    };
+    // The server has bindings: the same Bnd passes; zero and another hash do not.
+    go(&has, bnd, ApOptionsAd::Auto).unwrap();
+    for other in [zero, rdpkit::credssp::channel_bindings_hash(&cb(6))] {
+        assert_eq!(go(&has, other, ApOptionsAd::Auto).unwrap_err(), bad);
+    }
+    // ApplicationRequiresCBT (MS-KILE 3.4.5): a zero Bnd with no KERB_AP_OPTIONS_CBT is refused;
+    // an element without the CBT bit is the same as none; with the element, or with a nonzero
+    // Bnd, it passes.
+    assert_eq!(go(&requires, zero, ApOptionsAd::Omit).unwrap_err(), bad);
+    assert_eq!(
+        go(&requires, zero, ApOptionsAd::Flags(0x8000)).unwrap_err(),
+        bad
+    );
+    assert!(go(&requires, zero, ApOptionsAd::Flags(KERB_AP_OPTIONS_CBT)).is_ok());
+    assert!(go(&requires, bnd, ApOptionsAd::Auto).is_ok());
+    // The default policy ignores bindings.
+    assert!(go(&KerberosServerPolicy::default(), zero, ApOptionsAd::Omit).is_ok());
+    // The check fails without a KRB-ERROR: GSS_S_BAD_BINDINGS has no Kerberos code.
+    let (k, mut s) = krb_and_server(&has);
+    let mut c = kerberos_client_with(&k, zero, ApOptionsAd::Omit);
+    s.receive(&c.start().unwrap()).unwrap_err();
+    let req = TsRequest::decode(&s.error_response().unwrap()).unwrap();
+    assert!(req.nego_tokens.is_none());
+}
+
+#[test]
+fn credssp_server_ap_options_authorization_data_reader() {
+    use rdpkit::kerberos::{ap_options_authorization_data, ap_options_from_authorization_data};
+    for bits in [0, KERB_AP_OPTIONS_CBT, 0x8000, 0xc000] {
+        let ad = ap_options_authorization_data(bits).unwrap();
+        assert_eq!(ap_options_from_authorization_data(&ad).unwrap(), Some(bits));
+    }
+    assert_eq!(ap_options_from_authorization_data(&[]).unwrap(), None);
+    // An IF-RELEVANT holding an empty sequence has no such element.
+    let mut ad = ap_options_authorization_data(1).unwrap();
+    ad[0].ad_data = vec![0x30, 0x00];
+    assert_eq!(ap_options_from_authorization_data(&ad).unwrap(), None);
+    // An option value that is not four octets is an error, not a value.
+    let mut ad = ap_options_authorization_data(1).unwrap();
+    // SEQUENCE { SEQUENCE { [0] INTEGER 143, [1] OCTET STRING of 3 octets } }
+    ad[0].ad_data = vec![
+        0x30, 0x0f, 0x30, 0x0d, 0xa0, 0x04, 0x02, 0x02, 0x00, 0x8f, 0xa1, 0x05, 0x04, 0x03, 0x00,
+        0x40, 0x00,
+    ];
+    assert!(ap_options_from_authorization_data(&ad).is_err());
+}
+
+#[test]
+fn credssp_server_skew_reply_carries_kerb_error_data_for_recovery() {
+    let etype = ETYPE_AES256_CTS_HMAC_SHA1_96;
+    let k = real_krb(etype, true, |_| {});
+    // 301 s old against a 300 s allowance: skew.
+    let skewed = |p: KerberosServerPolicy| {
+        let mut client = k.client(6, at(-301), true);
+        let mut s = server_with(&k, acceptor_for(&k)).with_kerberos_policy(p);
+        s.receive(&client.start().unwrap()).unwrap_err();
+        krb_error_in(&s.error_response().unwrap())
+    };
+    let e = skewed(KerberosServerPolicy::default());
+    assert_eq!(e.error_code, KRB_AP_ERR_SKEW);
+    let data = e.kerb_error_data().unwrap().expect("KERB-ERROR-DATA");
+    assert_eq!(data, KerbErrorData::skew_recovery());
+    assert_eq!(data.data_type, KERB_AP_ERR_TYPE_SKEW_RECOVERY);
+    assert_eq!(data.data_value, None);
+    // What a KILE client does with it: recovery offered, and the server's time to retry with.
+    assert_eq!(
+        e.classify().unwrap(),
+        ErrorKind::ClockSkew {
+            server_time: ktime(),
+            server_usec: 0,
+            recovery_offered: true
+        }
+    );
+    assert_eq!(e.skew_retry_time(), Some((ktime(), 0)));
+    // Off by policy: the same error with no e-data, and so no recovery.
+    let e = skewed(KerberosServerPolicy {
+        skew_recovery_data: false,
+        ..KerberosServerPolicy::default()
+    });
+    assert_eq!(e.error_code, KRB_AP_ERR_SKEW);
+    assert!(e.e_data.is_none() && e.skew_retry_time().is_none());
+    // Only skew carries it: another error code has no e-data.
+    let expired = real_krb(etype, true, |p| p.endtime = at(-301));
+    let (_, _, resp) = refused(&expired, acceptor_for(&expired));
+    let e = krb_error_in(&resp);
+    assert_eq!(e.error_code, KRB_AP_ERR_TKT_EXPIRED);
+    assert!(e.e_data.is_none());
+}
+
+#[test]
+fn credssp_server_ms_kile_modified_code_is_a_policy() {
+    let etype = ETYPE_AES256_CTS_HMAC_SHA1_96;
+    let k = real_krb(etype, true, |_| {});
+    let modified = KerberosServerPolicy {
+        ms_kile_modified_code: true,
+        ..KerberosServerPolicy::default()
+    };
+    let code = |p: &KerberosServerPolicy, ctime: KerberosTime, wrong_key: bool| {
+        let mut client = k.client(6, ctime, true);
+        let acceptor = if wrong_key {
+            ServiceKeyAcceptor::new(ktime(), 300)
+                .without_startup_hold()
+                .with_key(Some(3), key_of(etype, 77))
+        } else {
+            acceptor_for(&k)
+        };
+        let mut s = server_with(&k, acceptor).with_kerberos_policy(p.clone());
+        s.receive(&client.start().unwrap()).unwrap_err();
+        krb_error_in(&s.error_response().unwrap()).error_code
+    };
+    let default = KerberosServerPolicy::default();
+    assert_eq!(code(&default, ktime(), true), KRB_AP_ERR_BAD_INTEGRITY);
+    assert_eq!(code(&modified, ktime(), true), KRB_AP_ERR_MODIFIED);
+    assert_eq!(KRB_AP_ERR_MODIFIED, 41);
+    // A code that is not an integrity failure is not rewritten.
+    assert_eq!(code(&modified, at(-301), false), KRB_AP_ERR_SKEW);
 }

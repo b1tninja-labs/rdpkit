@@ -2558,6 +2558,10 @@ pub const KDC_ERR_ETYPE_NOSUPP: i32 = 14;
 pub const KRB_AP_ERR_SKEW: i32 = 37;
 /// `KRB_AP_ERR_BAD_INTEGRITY`, RFC 4120 7.5.9.
 pub const KRB_AP_ERR_BAD_INTEGRITY: i32 = 31;
+/// `KRB_AP_ERR_MODIFIED`, RFC 4120 7.5.9 ("Message stream modified"). MS-KILE 3.4.5 names it for a
+/// ticket or authenticator whose decryption shows a modification, where RFC 4120 3.2.3 names
+/// [`KRB_AP_ERR_BAD_INTEGRITY`].
+pub const KRB_AP_ERR_MODIFIED: i32 = 41;
 /// `KRB_AP_ERR_TKT_EXPIRED`, RFC 4120 7.5.9.
 pub const KRB_AP_ERR_TKT_EXPIRED: i32 = 32;
 /// `KRB_AP_ERR_TKT_NYV`, RFC 4120 7.5.9.
@@ -2828,6 +2832,18 @@ pub struct KerbErrorData {
 }
 
 impl KerbErrorData {
+    /// The `KERB-ERROR-DATA` an application server puts in the `e-data` of a `KRB_AP_ERR_SKEW`
+    /// (MS-KILE 3.4.5 and 2.2.2): `data-type` [`KERB_AP_ERR_TYPE_SKEW_RECOVERY`] and no
+    /// `data-value`. MS-KILE says the value is "NULL"; the ASN.1 (`OCTET STRING OPTIONAL`) is
+    /// read as absent. Whether Windows needs a literal `05 00` there is unverified.
+    #[must_use]
+    pub fn skew_recovery() -> Self {
+        Self {
+            data_type: KERB_AP_ERR_TYPE_SKEW_RECOVERY,
+            data_value: None,
+        }
+    }
+
     /// DER.
     ///
     /// # Errors
@@ -4147,6 +4163,35 @@ pub fn ap_options_authorization_data(options: u32) -> Result<Vec<AuthorizationDa
         ad_type: AD_IF_RELEVANT,
         ad_data: der_seq_of(&inner, AuthorizationDatum::der)?,
     }])
+}
+
+/// The `AD-AUTH-DATA-AP-OPTIONS` option bits of an authenticator's authorization data: the
+/// 4-octet little-endian value inside the first `AD-IF-RELEVANT` element (the shape
+/// [`ap_options_authorization_data`] builds; Windows servers read only the first element,
+/// MS-KILE note 85). `None` when there is no such element.
+///
+/// # Errors
+///
+/// [`Error`] if the first `AD-IF-RELEVANT` element is not a well-formed `AuthorizationData`, or the
+/// option value is not 4 octets.
+pub fn ap_options_from_authorization_data(
+    data: &[AuthorizationDatum],
+) -> Result<Option<u32>, Error> {
+    let Some(first) = data.iter().find(|d| d.ad_type == AD_IF_RELEVANT) else {
+        return Ok(None);
+    };
+    let inner = authz(&first.ad_data)?;
+    match inner.iter().find(|d| d.ad_type == AD_AUTH_DATA_AP_OPTIONS) {
+        None => Ok(None),
+        Some(d) => {
+            let b: [u8; 4] = d
+                .ad_data
+                .as_slice()
+                .try_into()
+                .map_err(|_| Error::Invalid("AD-AUTH-DATA-AP-OPTIONS length"))?;
+            Ok(Some(u32::from_le_bytes(b)))
+        }
+    }
 }
 
 /// What [`build_ap_req_with`] does about `AD-AUTH-DATA-AP-OPTIONS`.
