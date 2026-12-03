@@ -161,7 +161,7 @@ fn rect4() -> Rect {
 }
 
 #[test]
-fn framebuffer_matches_recorded_session() {
+fn framebuffer_matches_hand_built_screen() {
     // Expected screen, top-down, built independently of the decoder.
     let mut expect = vec![[0u16; 16]; 8];
     for (i, row) in RECT1_STREAM_ROWS.iter().enumerate() {

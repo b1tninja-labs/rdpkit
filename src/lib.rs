@@ -23,7 +23,7 @@
 //!   and [`redirect`] (redirection, auto-detect, multitransport, heartbeat).
 //! * **Standard RDP Security:** [`security`] (the proprietary server certificate, RSA key
 //!   exchange, RC4, the MACs, and Triple DES with the FIPS packet path) and [`x509`] (X.509
-//!   server certificate chains as a library; the `Session` does not use it yet).
+//!   server certificate chains; the `Session` uses it through `session::X509Trust`).
 //! * **Session driver:** [`session`], a client state machine that reassembles TPKT frames from
 //!   any split of the stream and drives the basic connection sequence to `Active`.
 //! * **Updates and graphics:** [`fastpath`], [`update`], [`orders`] and [`display`] frame and
@@ -37,7 +37,8 @@
 //!   optional wrapper) and [`kerberos`] (a sans-I/O Kerberos 5 client, usable as the `CredSSP`
 //!   mechanism through [`credssp`]).
 //! * **Support:** [`provenance`] marks captured screen data as untrusted, and [`screen`] assembles
-//!   `Session` events into a canvas, a pointer store and a dirty rectangle.
+//!   `Session` events into a canvas, a pointer store and a dirty rectangle, and [`trace`] records a redacted
+//!   structural capture of a session.
 //!
 //! The module list grows as `ROADMAP.md` rows are built; each module's own documentation names
 //! the sections it was checked against and `docs/notes/` says what was read and what was not.

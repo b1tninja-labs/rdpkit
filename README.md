@@ -14,7 +14,7 @@ this table only orients. `docs/notes/<module>.md` says, per module, which sectio
 |---|---|---|
 | Transport framing | `preconnect`, `x224`, `mcs`, `gcc` | Implemented; `preconnect` is the MS-RDPEPS pre-connection PDU that precedes the Connection Request. The MCS and GCC vectors are the specification's dumps, which do not all round-trip byte for byte (see the open points in `ROADMAP.md`) |
 | Connection PDUs | `share`, `info`, `caps`, `redirect` | Implemented. Some vectors are derived from the layouts; the auto-detect, multitransport and heartbeat ones all are |
-| Standard RDP Security | `security`, `x509` | Proprietary certificate, RSA key exchange, RC4 with key update, the non-FIPS MACs, Triple DES and the FIPS packet path (no specification dump exists for it, so its tests recompute the expected bytes from the crate's own key derivation). `x509` is a strict X.509 chain library; the `Session` does not use it yet (an open row). The big-integer private path is only partly hardened (no blinding, not side-channel safe) |
+| Standard RDP Security | `security`, `x509` | Proprietary certificate, RSA key exchange, RC4 with key update, the non-FIPS MACs, Triple DES and the FIPS packet path (no specification dump exists for it, so its tests recompute the expected bytes from the crate's own key derivation). `x509` is a strict X.509 chain library, used by the `Session` through `X509Trust` (refuse by default, accept unverified, or validate against caller anchors). The big-integer private path is only partly hardened (no blinding, not side-channel safe) |
 | Session driver | `session` | Implemented to `Active`, with Standard RDP Security (including FIPS) and an optional pre-connection PDU; the server stream is assembled from the dumps, not recorded. Review findings on the MCS message channel and finalization order are in `docs/notes/review-2026-12-02.md` |
 | Updates | `fastpath`, `update`, `orders`, `display`, `input`, `touch` | Implemented. `orders` decodes every order and encodes the primary ones. The touch contact state machine is the opt-in `ContactTracker`. Output vectors for `update` and `fastpath`, slow-path input and `touch` are derived |
 | Codecs | `nscodec`, `rfx`, `clearcodec`, `bulk`, `egfx` | Partly implemented. `nscodec` is checked against one specification example; `clearcodec` and RDP 8.0 `bulk` decode; `egfx` is the PDU layer with no annotated dump. The RemoteFX three-level inverse DWT is exact against the dumps; the YCbCr to RGB step is not (3,439 of 4,096 pixels match, the rest differ by one in a channel). MPPC is built, and NCRUSH with a caller-chosen bit packing because the specification does not settle it. Progressive and AVC payloads are open |
@@ -35,7 +35,7 @@ capture of a real server session.
   `update` and `fastpath`, most of `egfx` and `usb`, the SPNEGO exchange and the Kerberos exchanges. Per-module
   detail is in `docs/notes/`.
 - **Open:** the Hyper-V socket transport; exact RemoteFX colour pixels; progressive and AVC payloads; USB IO control
-  and URB numbers; X.509 chains in the `Session`; the SPNEGO server side and a CredSSP server side; a capture of a real
+  and URB numbers; the SPNEGO server side and a CredSSP server side; a capture of a real
   server session.
 - **The name is not cleared** and the crate is private; nothing here is published.
 - **Specification text is not held here.** Layouts are cited by section and read through `primarysource`
@@ -44,9 +44,9 @@ capture of a real server session.
 
 ## Review
 
-On 2026-12-02 four rounds of read-only review (eight reviewers in all) re-checked the crate against the specifications:
+On 2026-12-02 five rounds of read-only review re-checked the crate against the specifications:
 the connection, authentication, update and channel layers, the Standard Security wiring and Kerberos CredSSP, the
-hand-written RSA, SHA-1 and RC4, and the RemoteFX, bulk, Kerberos and GCC additions. No wire-level defect was found in
+hand-written RSA, SHA-1 and RC4, the RemoteFX, bulk, Kerberos and GCC additions, and X.509, FIPS, `screen` and the pre-connection PDU. No wire-level defect was found in
 the first round; the findings are behavioural, strictness and test-gap items, each with its status, in
 `docs/notes/review-2026-12-02.md`. The scripts that reproduce the tables and vectors the crate embeds are in
 `tools/provenance/`.

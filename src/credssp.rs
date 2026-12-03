@@ -503,7 +503,7 @@ pub mod crypto {
     }
 
     /// The 64 round constants of SHA-224 and SHA-256: the first 32 bits of the fractional parts of
-    /// the cube roots of the first 64 primes (RFC 6234 section 5.1; FIPS 180-4 section 4.2.2). The
+    /// the cube roots of the first 64 primes (RFC 6234 section 5.1, read through `rfc_read` on 2026-12-03; the FIPS 180-4 section number 4.2.2 is unverified, `nist_search` failed that day). The
     /// values were compared by a script with the table in the RFC 6234 reference code (`K[64]` of
     /// `SHA224_256ProcessMessageBlock`), and the unit test `sha256_k_is_cube_root_fractions`
     /// recomputes them from the definition with integer arithmetic.

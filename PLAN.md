@@ -1,7 +1,7 @@
 # rdpkit: a Remote Desktop Protocol client, built from the specifications
 
 Status: **unsequenced (tier 0, wave 0); a Rust codec crate scaffolded 2026-12-02** at the owner's request, which
-overrides the earlier plan-only rule (`AGENTS.md`). The crate is a sans-I/O codec of 33 public modules (the `pub mod` lines of
+overrides the earlier plan-only rule (`AGENTS.md`). The crate is a sans-I/O codec of 34 public modules (the `pub mod` lines of
 `src/lib.rs`), with `ROADMAP.md` as the authority on which rows are built and which are open. Built: the connection
 sequence PDUs through a sans-I/O `Session` with an optional pre-connection PDU, Standard RDP Security including Triple
 DES and the FIPS packet path, an X.509 chain library, input including touch and pen (with an opt-in contact tracker),
@@ -9,7 +9,7 @@ static and dynamic channels, clipboard, display control, WebAuthn and USB messag
 SPNEGO-wrapped) and a Kerberos client wired into it, fast-path and update framing, drawing orders (decoder and
 primary-order encoder), decoders for bitmaps, NSCodec, ClearCodec, MPPC, NCRUSH, RDP 6.1 and RDP 8.0 bulk
 compression and RemoteFX (the three-level inverse DWT is exact; the colour step is within one), and a `Screen` that
-assembles session events into a canvas. Open: the Hyper-V socket transport, X.509 chains inside the `Session`, exact
+assembles session events into a canvas. Open: the Hyper-V socket transport, exact
 RemoteFX colour pixels, progressive and AVC payloads, the SPNEGO server side and a CredSSP server side, and a capture of
 a real server. No vector was captured from a real guest: the crate agrees with the specifications, and no rung of the
 ladder below has been run against a guest. The independent review rounds are recorded in

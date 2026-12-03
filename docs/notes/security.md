@@ -13,7 +13,8 @@ Read on 2026-12-02 through `openspecs_read` (MS-RDPBCGR) and `rfc_read` / `rfc_g
 | 5.3.8 | read | Header present in all packets when encryption is in force; no header otherwise except Client Info and licensing |
 | 2.2.1.4.3, 2.2.1.4.3.1, 2.2.1.4.3.1.1, 2.2.1.4.3.1.1.1 | read | Server Security Data, `dwVersion` (31-bit version, `t` bit), proprietary certificate, `RSA_PUBLIC_KEY` and its MUST-level length relations |
 | 5.3.3.1, 5.3.3.1.1, 5.3.3.1.2, 5.3.3.1.3 | read | The Terminal Services signing key (n, d, e), the 63-octet signing block, verification |
-| 5.3.3.2 (X.509 chains) | not read | Reported as `Unsupported` |
+| 5.3.3.2 (X.509 chains) | not read | Handled through `X509Trust` (`session.md`, `x509.md`) |
+| 5.3.3.1.1 (signing modulus) | read | The Terminal Services signing key is Microsoft-published text embedded as data in the crate and the tests; it falls under owner decision D5 (patent and licence status of the Open Specifications, `ROADMAP.md`), which is not decided |
 | 5.3.1, 5.3.2, 5.3.2.1 (levels, negotiation, failures) | not read | The caller passes the negotiated method; levels are not interpreted here |
 | 5.4 (Enhanced RDP Security) | not read | Out of scope: TLS and CredSSP carry their own protection |
 | 4.1.4, 4.1.9, 4.1.10, 4.8, 4.9 | read | See Vectors |
@@ -49,7 +50,7 @@ schema loaded. The documents were read from `D:\reference\nist\corpus`, where `f
 
 **Extraction.** The `.txt` of FIPS 46-3 has columns that its layout mode interleaves (an S-box row broken in the
 middle, `07` for `0 7`), so the tables were taken from `pdftotext -raw fips46-3.pdf`, which prints each row on one line. A script
-(kept in the scratch directory, not in the repository) parsed each table and checked its shape before emitting the Rust
+(`tools/provenance/fips46_3_des_tables.py`, with `sp800_20_kat_tables.py` for the known answers) parsed each table and checked its shape before emitting the Rust
 constants: IP, IP-1, P and PC-1 are permutations of their ranges, PC-2 has 48 distinct entries, every row of every S-box is a
 permutation of 0 to 15, and IP-1 is the inverse of IP. Nothing was typed. The shape checks are not a proof; the known-answer
 tests are: all 171 vectors of SP 800-20 A.1 (64, variable plaintext), A.2 (56, variable key), A.3 (32, permutation operation) and
@@ -194,8 +195,7 @@ Re-read: MS-RDPBCGR 2.2.1.4.3.1, 2.2.1.4.3.1.1, 2.2.1.4.3.1.1.1, 5.3.3.1, 5.3.3.
   with it. Results are unchanged: the 4.8 and 4.9 vectors, the earlier differential tests and the new ones below pass.
   Cost, release build on the development machine: a 2048-bit private operation with a full-length exponent 13.0 ms
   (15.6 ms before), a 2048-bit public operation with e = 65537 0.30 ms, 512-bit 0.019 ms. Tests:
-  `rsa_private_op_matches_independent_python_pow` (embedded values from Python `pow`, script kept outside the
-  repository), `both_exponent_paths_agree_with_a_schoolbook_reference` (shift-and-add reference written in the test),
+  `rsa_private_op_matches_independent_python_pow` (embedded values from Python `pow`, re-derivation in `tools/provenance/rsa_private_op_python_pow.py`), `both_exponent_paths_agree_with_a_schoolbook_reference` (shift-and-add reference written in the test),
   `reduction_edges_survive_the_branch_free_final_subtraction`. Breaking the select (dropping the top-limb term) failed
   five tests. **Still not hardened:** no blinding, no CRT, no measurement on hardware, the compiler may turn a mask into
   a branch on some target, and the operand-below-modulus check reports its outcome. The client only needs the public
