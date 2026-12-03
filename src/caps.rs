@@ -394,10 +394,11 @@ pub struct DrawNineGrid {
 
 /// The Draw GDI+ Capability Set (MS-RDPEGDI 2.2.1.3).
 ///
-/// The three trailing structures are typed from the field names in the 4.1.12 annotation
-/// (their own sections, 2.2.1.3.x, were not read): five entry counts, four chunk sizes, three
-/// image cache properties, all `u16`. A server leaves them uninitialised, so they are kept
-/// verbatim and the set always re-encodes exactly.
+/// The three trailing structures follow MS-RDPEGDI 2.2.1.3.1 to 2.2.1.3.3 (read): five entry
+/// counts (10 octets), four chunk sizes (8 octets) and three image cache properties (6 octets),
+/// all `u16`. A server leaves them uninitialised, so they are kept verbatim and the set always
+/// re-encodes exactly. The pages state maxima (entries 10, 5, 5, 10, 2; chunk sizes 512, 2048,
+/// 1024, 64; image chunk 4096, total 256, per entry 128) which are not enforced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DrawGdiPlus {
     /// `drawGDIPlusSupportLevel` (0 or 1).
@@ -418,7 +419,8 @@ pub struct DrawGdiPlus {
 ///
 /// The text gives `largePointerSupportFlags` as 2 octets while the figure draws a 32-bit box and
 /// the flag values are written as 32-bit constants; this crate follows the text (a 6-octet
-/// set).
+/// set). No dump of this set exists in the pages read (4.1.12, 4.1.13), so the question is not
+/// settled by an example.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LargePointer {
     /// `largePointerSupportFlags` (0x0001 up to 96x96, 0x0002 up to 384x384).

@@ -1329,3 +1329,27 @@ fn arbitrary_bytes_never_panic() {
         let _ = d.decode_slow_path_update(&v);
     }
 }
+
+/// MS-RDPEGDI 2.2.2.2.1.1.2.7, .5 and .21 (read) state the maximum encoded field length of the
+/// order: ScrBlt 13, OpaqueRect 11, DrawNineGrid 10 octets. With every field present and absolute
+/// coordinates the decoder must consume exactly the header (control, type, one field-flag octet)
+/// plus that many octets. This is what shows the printed 4.1.7 and 4.1.21 dumps one octet short
+/// (the last field is a two-octet field) and not a field the decoder misses.
+#[test]
+fn field_lengths_match_the_stated_maximum_encoded_length() {
+    // ScrBlt: 4 Coords (2), bRop (1), 2 Coords (2) = 13.
+    let b = hex("09 02 7f 01 00 02 00 03 00 04 00 cc 05 00 06 00");
+    let mut d = OrderDecoder::new();
+    let (_, _, n) = primary(&mut d, &b);
+    assert_eq!(n, 3 + 13);
+    // OpaqueRect: 4 Coords, 3 colour octets = 11.
+    let b = hex("09 0a 7f 01 00 02 00 03 00 04 00 05 06 07");
+    let mut d = OrderDecoder::new();
+    let (_, _, n) = primary(&mut d, &b);
+    assert_eq!(n, 3 + 11);
+    // DrawNineGrid: 4 Coords, 16-bit bitmapId = 10.
+    let b = hex("09 07 1f 01 00 02 00 03 00 04 00 05 00");
+    let mut d = OrderDecoder::new();
+    let (_, _, n) = primary(&mut d, &b);
+    assert_eq!(n, 3 + 10);
+}

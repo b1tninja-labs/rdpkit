@@ -24,6 +24,10 @@ Read through `openspecs_read` on 2026-12-02. No specification text is held here;
 - `GlyphIndex` background and opaque rectangles are plain 16-bit fields (4.1.13.1 shows `BkRight` as two octets under `TS_DELTA_COORDINATES`); `FastIndex` and `FastGlyph` use Coord fields (4.1.14.2).
 - Counts are bounded before allocating: order count against remaining octets, delta rectangles at 45, secondary lengths and glyph, index and block sizes against remaining data.
 
+## Second pass: the short dumps
+
+The field pages state `Maximum encoded field length`: ScrBlt 13 (2.2.2.2.1.1.2.7), OpaqueRect 11 (.5), DrawNineGrid 10 (.21). ScrBlt's 13 is four Coords, the one-octet `bRop` and two Coords, and DrawNineGrid's 10 is four Coords and the two-octet `bitmapId`; the 4.1.22 dump shows `bitmapId` as `a4 00`. So the last octet of the 4.1.7 and 4.1.21 dumps is lost by the dump (both lack a trailing 00 high octet; the 4.1.7 annotation itself prints "8e 00"), not a field the decoder misses. Test `field_lengths_match_the_stated_maximum_encoded_length`. 4.1.5 is different: three colour octets follow the dimensions although flags 0x3c select four fields; a flags octet of 0x7c would explain all of it, but the page cannot say whether the flags or the data is wrong, so the decoder follows the flags and the existing test keeps that. ROP2/ROP3/FillMode pages, 4.2.7 and 4.3.3 to 4.3.11 were not read in this pass (stopped on request); no typed enumerations were added.
+
 ## Inconsistencies in the page (code follows the octets and the field lists)
 
 - 4.1.5 OpaqueRect: flags 0x3c select width, height, red, green only, yet the annotation lists blue and red 0x74 where the dump has 0x73; the dump has one leftover octet (flags 0x7c would fit).

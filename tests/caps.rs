@@ -798,3 +798,59 @@ fn no_prefix_or_bit_flip_of_any_set_panics() {
         }
     }
 }
+
+/// MS-RDPEGDI 2.2.1.3 and 2.2.1.3.1 to 2.2.1.3.3 were read: the three substructures are all
+/// 16-bit fields (10, 8 and 6 octets), in the order the pages draw them. Distinct values make a
+/// swapped or widened field visible.
+#[test]
+fn draw_gdiplus_substructure_widths_and_order() {
+    let set = CapabilitySet::DrawGdiPlus(DrawGdiPlus {
+        support_level: 1,
+        gdip_version: 0x0A0B_0C0D,
+        cache_level: 1,
+        cache_entries: [10, 5, 5, 10, 2],
+        cache_chunk_size: [512, 2048, 1024, 64],
+        image_cache: [4096, 256, 128],
+    });
+    let out = enc(&set);
+    assert_eq!(out.len(), 40);
+    assert_eq!(out[..4], hex("16 00 28 00"));
+    assert_eq!(out[4..16], hex("01 00 00 00 0d 0c 0b 0a 01 00 00 00"));
+    // GdipCacheEntries: graphics, brush, pen, image, image attributes.
+    assert_eq!(out[16..26], hex("0a 00 05 00 05 00 0a 00 02 00"));
+    // GdipCacheChunkSize: graphics, brush, pen, image attributes.
+    assert_eq!(out[26..34], hex("00 02 00 08 00 04 40 00"));
+    // GdipImageCacheProperties: chunk size, total size, maximum size.
+    assert_eq!(out[34..40], hex("00 10 00 01 80 00"));
+    assert_eq!(CapabilitySet::decode(&out), Ok((set, 40)));
+}
+
+/// `TS_CACHE_DEFINITION` (2.2.7.1.8.1, read): `CacheEntries` then `CacheMaximumCellSize`, both
+/// 16-bit. The glyph set of the 4.1.13 dump carries ten of them and the fragment cache.
+#[test]
+fn cache_definition_is_entries_then_cell_size() {
+    let c = CacheDefinition {
+        entries: 254,
+        max_cell_size: 2048,
+    };
+    let set = CapabilitySet::GlyphCache(rdpkit::caps::GlyphCache {
+        glyph_cache: [c; 10],
+        frag_cache: c,
+        glyph_support_level: 0,
+    });
+    let out = enc(&set);
+    assert_eq!(out.len(), 52);
+    assert_eq!(out[4..8], hex("fe 00 00 08"));
+    assert_eq!(out[44..48], hex("fe 00 00 08"));
+}
+
+/// Large Pointer (2.2.7.2.7): no dump of this set exists in 4.1.12, 4.1.13 or any other page of
+/// MS-RDPBCGR read (the one `1b 00` in 4.1.3 is GCC data), so the width of
+/// `largePointerSupportFlags` stays as the text states it (2 octets). A 32-bit form is rejected
+/// rather than guessed.
+#[test]
+fn large_pointer_is_six_octets_by_the_text() {
+    let set = CapabilitySet::LargePointer(LargePointer { flags: 2 });
+    assert_eq!(enc(&set), hex("1b 00 06 00 02 00"));
+    assert!(CapabilitySet::decode(&hex("1b 00 08 00 02 00 00 00")).is_err());
+}
