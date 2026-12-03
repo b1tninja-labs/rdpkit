@@ -18,15 +18,15 @@
 
 use rdpkit::Error;
 use rdpkit::kerberos::{
-    ApRep, ApReq, ApReqParams, AsClient, AsParams, Authenticator, AuthorizationDatum, Checksum,
-    ClientSecret, ETYPE_AES128_CTS_HMAC_SHA1_96, ETYPE_AES256_CTS_HMAC_SHA1_96, ETYPE_RC4_HMAC,
-    EncApRepPart, EncKdcRepPart, EncType, EncryptedData, EncryptionKey, EtypeInfoEntry, Exchange,
-    GssContext, HostAddress, KDC_ERR_PREAUTH_REQUIRED, KdcRep, KdcReq, KdcReqBody, KerberosTime,
-    KrbError, LastReqEntry, OID_MS_KERBEROS_V5, PA_ENC_TIMESTAMP, PA_ETYPE_INFO, PA_ETYPE_INFO2,
-    PaData, PaEncTsEnc, PrincipalName, Rc4Usage9, Reply, TOK_AP_REP, TOK_AP_REQ, TgsParams, Ticket,
-    TicketGrant, build_ap_req, build_tgs_req, crypto, decode_method_data, default_salt, flag,
-    gss_flag, gss_frame, gss_unframe, name_type, process_ap_rep, process_tgs_rep,
-    process_tgs_rep_for, string_to_key, usage,
+    ApRep, ApReq, ApReqParams, AsClient, AsParams, AsPolicy, Authenticator, AuthorizationDatum,
+    Checksum, ClientSecret, ETYPE_AES128_CTS_HMAC_SHA1_96, ETYPE_AES256_CTS_HMAC_SHA1_96,
+    ETYPE_RC4_HMAC, EncApRepPart, EncKdcRepPart, EncType, EncryptedData, EncryptionKey,
+    EtypeInfoEntry, Exchange, GssContext, HostAddress, KDC_ERR_PREAUTH_REQUIRED, KdcRep, KdcReq,
+    KdcReqBody, KerberosTime, KrbError, LastReqEntry, OID_MS_KERBEROS_V5, PA_ENC_TIMESTAMP,
+    PA_ETYPE_INFO, PA_ETYPE_INFO2, PaData, PaEncTsEnc, PrincipalName, Rc4Usage9, Reply, TOK_AP_REP,
+    TOK_AP_REQ, TgsParams, Ticket, TicketGrant, build_ap_req, build_tgs_req, crypto,
+    decode_method_data, default_salt, flag, gss_flag, gss_frame, gss_unframe, name_type,
+    process_ap_rep, process_tgs_rep, process_tgs_rep_for, string_to_key, usage,
 };
 
 fn hex(s: &str) -> Vec<u8> {
@@ -1255,7 +1255,14 @@ fn parse_encrypted_data(der: &[u8]) -> EncryptedData {
 fn run_as(kdc: &Kdc, etypes: Vec<i32>) -> TicketGrant {
     let mut params = AsParams::for_tgt("alice", REALM, t("20260601220000Z"), 0x0bad_cafe);
     params.etypes = etypes;
-    let mut client = AsClient::new(params, ClientSecret::password(PASSWORD)).unwrap();
+    // The helper serves KDCs of every type, an RC4-only one included: the hint may pick RC4 here
+    // (the default policy would not; see kerberos_as_hint_policy_*).
+    let mut client = AsClient::new(params, ClientSecret::password(PASSWORD))
+        .unwrap()
+        .with_policy(AsPolicy {
+            allow_rc4: true,
+            ..AsPolicy::default()
+        });
     // 1. No pre-authentication: the KDC asks for it and says which key.
     let first = client.build_as_req().unwrap();
     let reply = kdc.answer_as(&first);
@@ -2341,8 +2348,9 @@ fn kerberos_plaintext_wrapper_is_redacted_and_opens_with_into_vec() {
 use rdpkit::kerberos::{
     ApOptionsAd, ApReqOptions, ErrorKind, KDC_ERR_PREAUTH_FAILED, KDC_ERR_WRONG_REALM,
     KERB_AP_ERR_TYPE_SKEW_RECOVERY, KERB_ERR_TYPE_EXTENDED, KRB_AP_ERR_SKEW, KerbErrorData,
-    KerbExtError, PA_PAC_REQUEST, Usage9Outcome, WrapStyle, ap_options_authorization_data,
-    build_ap_req_with, names_eq, principals_eq, process_tgs_rep_probing_usage9,
+    KerbExtError, PA_PAC_REQUEST, RetryGuard, Usage9Outcome, WrapStyle,
+    ap_options_authorization_data, build_ap_req_with, names_eq, principals_eq,
+    process_tgs_rep_probing_usage9,
 };
 
 #[test]
@@ -3066,4 +3074,305 @@ fn kerberos_rc4_gss_debug_does_not_leak_the_key() {
     for needle in ["81a2cb90", "81, 162", "a2cb90af", "129, 162"] {
         assert!(!dbg.to_lowercase().contains(needle), "{dbg}");
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Review findings H5 to H8, H11 (docs/notes/review-2026-12-02.md)
+// ---------------------------------------------------------------------------------------------
+
+/// H5. A KRB-ERROR answer to a TGS-REQ with an RC4 subkey is not "opened by a reading of usage 9".
+#[test]
+fn kerberos_usage9_probe_does_not_report_opened_for_a_krb_error() {
+    let kdc = Kdc::new(ETYPE_RC4_HMAC);
+    let tgt = run_as(&kdc, vec![ETYPE_RC4_HMAC]);
+    let mut p = tgs_params(&kdc, Some(key_of(ETYPE_RC4_HMAC, 120)));
+    p.etypes = vec![ETYPE_RC4_HMAC];
+    let err = kdc.error(KRB_AP_ERR_SKEW, None);
+    let (reply, outcome) = process_tgs_rep_probing_usage9(&err, &tgt, &p).unwrap();
+    match reply {
+        Reply::Error(e) => assert_eq!(e.error_code, KRB_AP_ERR_SKEW),
+        Reply::Granted(_) => panic!("granted"),
+    }
+    assert_eq!(outcome, Usage9Outcome::NotApplicable);
+}
+
+/// A PREAUTH_REQUIRED error with one `PA-ETYPE-INFO2` entry of the given type and `s2kparams`.
+fn preauth_required_with(kdc: &Kdc, etype: i32, s2k: Option<Vec<u8>>) -> Vec<u8> {
+    let info = EtypeInfoEntry::encode_list(
+        &[EtypeInfoEntry {
+            etype,
+            salt: Some(b"EXAMPLE.COMalice".to_vec()),
+            s2kparams: s2k,
+        }],
+        true,
+    )
+    .unwrap();
+    let mut pa = hex("a1 03 02 01 13 a2");
+    pa.push(u8::try_from(info.len() + 2).unwrap());
+    pa.push(0x04);
+    pa.push(u8::try_from(info.len()).unwrap());
+    pa.extend_from_slice(&info);
+    let mut md = vec![0x30, u8::try_from(pa.len() + 2).unwrap(), 0x30];
+    md.push(u8::try_from(pa.len()).unwrap());
+    md.extend_from_slice(&pa);
+    kdc.error(KDC_ERR_PREAUTH_REQUIRED, Some(md))
+}
+
+/// The encryption type of the `PA-ENC-TIMESTAMP` of an AS-REQ.
+fn preauth_etype(req: &[u8]) -> i32 {
+    let r = KdcReq::decode(req).unwrap();
+    let v = &r
+        .padata
+        .iter()
+        .find(|p| p.padata_type == PA_ENC_TIMESTAMP)
+        .unwrap()
+        .padata_value;
+    // EncryptedData: SEQUENCE { [0] INTEGER etype ... }
+    for etype in [17u8, 18, 23] {
+        if v.windows(5).any(|w| w == [0xa0, 3, 2, 1, etype]) {
+            return i32::from(etype);
+        }
+    }
+    panic!("no etype in {v:02x?}");
+}
+
+/// H6. An unauthenticated KRB-ERROR hint naming RC4-HMAC does not downgrade the timestamp by
+/// default; with `allow_rc4` it does (the old behaviour).
+#[test]
+fn kerberos_as_hint_policy_does_not_downgrade_to_rc4_by_default() {
+    let kdc = Kdc::new(ETYPE_RC4_HMAC);
+    let params = AsParams::for_tgt("alice", REALM, t("20260601220000Z"), 0x0bad_cafe);
+    let hint = preauth_required_with(&kdc, ETYPE_RC4_HMAC, None);
+    for (allow_rc4, want) in [(false, 18), (true, 23)] {
+        let mut c = AsClient::new(params.clone(), ClientSecret::password(PASSWORD))
+            .unwrap()
+            .with_policy(AsPolicy {
+                allow_rc4,
+                ..AsPolicy::default()
+            });
+        c.process_error(&hint).unwrap();
+        let req = c
+            .build_as_req_preauth(t(NOW), 5, &conf_for(want, 3))
+            .unwrap();
+        assert_eq!(preauth_etype(&req), want, "allow_rc4 {allow_rc4}");
+    }
+    // An AES hint is taken by default, even when it is not the caller's first type.
+    let mut c = AsClient::new(params, ClientSecret::password(PASSWORD)).unwrap();
+    c.process_error(&preauth_required_with(
+        &kdc,
+        ETYPE_AES128_CTS_HMAC_SHA1_96,
+        None,
+    ))
+    .unwrap();
+    let req = c.build_as_req_preauth(t(NOW), 5, &conf_for(17, 3)).unwrap();
+    assert_eq!(preauth_etype(&req), 17);
+}
+
+/// H6. The iteration count of a hint is capped before any hashing; the cap is configurable.
+#[test]
+fn kerberos_as_hint_policy_caps_the_pbkdf2_iteration_count() {
+    let kdc = Kdc::new(ETYPE_AES256_CTS_HMAC_SHA1_96);
+    let params = AsParams::for_tgt("alice", REALM, t("20260601220000Z"), 1);
+    let start = |iters: u32, policy: AsPolicy| {
+        let mut c = AsClient::new(params.clone(), ClientSecret::password(PASSWORD))
+            .unwrap()
+            .with_policy(policy);
+        c.process_error(&preauth_required_with(
+            &kdc,
+            ETYPE_AES256_CTS_HMAC_SHA1_96,
+            Some(iters.to_be_bytes().to_vec()),
+        ))
+        .unwrap();
+        c.build_as_req_preauth(t(NOW), 5, &conf_for(18, 3))
+    };
+    // The default cap is MAX_S2K_ITERATIONS: a forged 0xFFFFFFFF is refused at once.
+    assert_eq!(
+        start(u32::MAX, AsPolicy::default()),
+        Err(Error::TooLong("string-to-key iteration count"))
+    );
+    assert_eq!(
+        AsPolicy::default().max_s2k_iterations,
+        rdpkit::kerberos::MAX_S2K_ITERATIONS
+    );
+    // A lower configured cap refuses a count the default allows; at the cap it works.
+    let low = AsPolicy {
+        max_s2k_iterations: 5000,
+        ..AsPolicy::default()
+    };
+    assert_eq!(
+        start(5001, low.clone()),
+        Err(Error::TooLong("string-to-key iteration count"))
+    );
+    assert!(start(5000, low).is_ok());
+}
+
+/// A reply of the test KDC with the cleartext `crealm` or `cname` replaced (they are not part of
+/// the encrypted part, so the key still opens it).
+fn as_rep_with(kdc: &Kdc, c: &AsClient, f: &dyn Fn(&mut KdcRep)) -> Vec<u8> {
+    let req = c.build_as_req_preauth(t(NOW), 5, &conf_for(18, 3)).unwrap();
+    let mut r = KdcRep::decode(&kdc.answer_as(&req)).unwrap();
+    f(&mut r);
+    r.encode().unwrap()
+}
+
+/// H6. With `canonicalize` (the default of `for_tgt`) a reply in another realm is refused unless
+/// the policy allows a canonical change; the realm compare is case-insensitive; a change of the
+/// client name inside the realm is still accepted (RFC 6806 4), and the caller's hook can pin it.
+#[test]
+fn kerberos_as_rep_canonical_realm_policy_and_hook() {
+    let kdc = Kdc::new(ETYPE_AES256_CTS_HMAC_SHA1_96);
+    let params = AsParams::for_tgt("alice", REALM, t("20260601220000Z"), 0x0bad_cafe);
+    assert!(params.kdc_options & flag::CANONICALIZE != 0);
+    let start = |policy: AsPolicy| {
+        let mut c = AsClient::new(params.clone(), ClientSecret::password(PASSWORD))
+            .unwrap()
+            .with_policy(policy);
+        c.process_error(&kdc.preauth_required()).unwrap();
+        c
+    };
+    let strict = start(AsPolicy::default());
+    let other_realm = as_rep_with(&kdc, &strict, &|r| r.crealm = "OTHER.EXAMPLE".into());
+    assert_eq!(
+        strict.process_as_rep(&other_realm),
+        Err(Error::Invalid(
+            "reply client realm differs from the request"
+        ))
+    );
+    let lax = start(AsPolicy {
+        allow_canonical_change: true,
+        ..AsPolicy::default()
+    });
+    assert!(matches!(
+        lax.process_as_rep(&other_realm).unwrap(),
+        Reply::Granted(_)
+    ));
+    // Same realm in another case is the same realm.
+    let lower = as_rep_with(&kdc, &strict, &|r| r.crealm = "example.com".into());
+    assert!(matches!(
+        strict.process_as_rep(&lower).unwrap(),
+        Reply::Granted(_)
+    ));
+    // The caller's check sees the opened grant and can refuse a changed client name.
+    let renamed = as_rep_with(&kdc, &strict, &|r| {
+        r.cname = PrincipalName::new(name_type::PRINCIPAL, &["mallory"]);
+    });
+    assert!(matches!(
+        strict.process_as_rep(&renamed).unwrap(),
+        Reply::Granted(_)
+    ));
+    let wanted = PrincipalName::new(name_type::PRINCIPAL, &["alice"]);
+    let pin = |g: &TicketGrant| principals_eq(&g.cname, &wanted);
+    assert_eq!(
+        strict.process_as_rep_with(&renamed, pin),
+        Err(Error::Invalid("reply refused by the caller's policy"))
+    );
+    let good = as_rep_with(&kdc, &strict, &|_| {});
+    assert!(matches!(
+        strict.process_as_rep_with(&good, pin).unwrap(),
+        Reply::Granted(_)
+    ));
+}
+
+/// H7. The skew retry time can be bounded against the caller's clock; one retry per attempt.
+#[test]
+fn kerberos_skew_retry_time_is_bounded_and_guarded() {
+    let skew = |server: KerberosTime, recovery: bool| KrbError {
+        ctime: None,
+        cusec: None,
+        stime: server,
+        susec: 42,
+        error_code: KRB_AP_ERR_SKEW,
+        crealm: None,
+        cname: None,
+        realm: REALM.into(),
+        sname: PrincipalName::krbtgt(REALM),
+        e_text: None,
+        e_data: recovery.then(|| {
+            KerbErrorData {
+                data_type: KERB_AP_ERR_TYPE_SKEW_RECOVERY,
+                data_value: None,
+            }
+            .encode()
+            .unwrap()
+        }),
+    };
+    let local = t(NOW);
+    let near = t("20260601120500Z"); // 5 minutes ahead
+    let far = t("20300601120000Z"); // years ahead
+    // Unbounded form: whatever the peer says.
+    assert_eq!(skew(far, true).skew_retry_time(), Some((far, 42)));
+    // Bounded form: a day either way.
+    assert_eq!(
+        skew(near, true).skew_retry_time_within(local, 86_400),
+        Some((near, 42))
+    );
+    assert_eq!(skew(far, true).skew_retry_time_within(local, 86_400), None);
+    let behind = t("20200601120000Z");
+    assert_eq!(
+        skew(behind, true).skew_retry_time_within(local, 86_400),
+        None
+    );
+    // The edge: exactly the window is inside, one second more is out.
+    let edge = t("20260602120000Z");
+    assert!(
+        skew(edge, true)
+            .skew_retry_time_within(local, 86_400)
+            .is_some()
+    );
+    assert!(
+        skew(edge, true)
+            .skew_retry_time_within(local, 86_399)
+            .is_none()
+    );
+    // No recovery data: none, bounded or not.
+    assert_eq!(
+        skew(near, false).skew_retry_time_within(local, u32::MAX),
+        None
+    );
+    // One retry.
+    let mut g = RetryGuard::new();
+    assert!(g.try_acquire());
+    assert!(!g.try_acquire());
+    assert!(!g.try_acquire());
+}
+
+/// H8. MS-KILE 2.2.2 says the skew-recovery data-value is NULL; the ASN.1 is `[2] OCTET STRING
+/// OPTIONAL`. A literal ASN.1 NULL in `[2]` is read as present and empty; nothing else is.
+#[test]
+fn kerberos_error_data_accepts_a_literal_null_data_value() {
+    let d = KerbErrorData::decode(&hex("30 09 a1 03 02 01 02 a2 02 05 00")).unwrap();
+    assert_eq!(d.data_type, KERB_AP_ERR_TYPE_SKEW_RECOVERY);
+    assert_eq!(d.data_value, Some(vec![]));
+    // It still counts as skew recovery on a KRB-ERROR.
+    let kdc = Kdc::new(ETYPE_AES256_CTS_HMAC_SHA1_96);
+    let e = KrbError::decode(&kdc.error(
+        KRB_AP_ERR_SKEW,
+        Some(hex("30 09 a1 03 02 01 02 a2 02 05 00")),
+    ))
+    .unwrap();
+    assert!(e.skew_retry_time().is_some());
+    // An empty OCTET STRING is the same thing, and is what the encoder writes for it.
+    let e2 = KerbErrorData::decode(&hex("30 09 a1 03 02 01 02 a2 02 04 00")).unwrap();
+    assert_eq!(e2, d);
+    assert_eq!(d.encode().unwrap(), hex("30 09 a1 03 02 01 02 a2 02 04 00"));
+    // Absent still decodes as None.
+    let none = KerbErrorData::decode(&hex("30 05 a1 03 02 01 02")).unwrap();
+    assert_eq!(none.data_value, None);
+    // Only the exact NULL: other tags, or a NULL with content, are refused.
+    assert!(KerbErrorData::decode(&hex("30 0a a1 03 02 01 02 a2 03 05 01 00")).is_err());
+    assert!(KerbErrorData::decode(&hex("30 09 a1 03 02 01 02 a2 02 02 00")).is_err());
+    assert!(KerbErrorData::decode(&hex("30 07 a1 03 02 01 02 a2 00")).is_err());
+}
+
+/// H11. The fold is a case fold of the BMP by single-character lower-case mapping and nothing
+/// else: no normalization, exact comparison above the BMP (MS-KILE 3.1.5.7 as read here).
+#[test]
+fn kerberos_name_fold_is_the_documented_policy_point() {
+    assert!(names_eq("EXAMPLE.COM", "example.com"));
+    assert!(!names_eq("EXAMPLE.COM", "example.org"));
+    // No normalization: a precomposed e-acute is not its decomposed form.
+    assert!(!names_eq("\u{e9}", "e\u{301}"));
+    // Above the BMP: exact, no folding (U+10400 DESERET CAPITAL LONG I and U+10428 its small form).
+    assert!(!names_eq("\u{10400}", "\u{10428}"));
+    assert!(names_eq("\u{10400}", "\u{10400}"));
 }

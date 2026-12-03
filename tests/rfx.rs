@@ -2095,3 +2095,264 @@ mod dumps {
         0x169ff8, 0x159ef7, 0x149df7, 0x139cf6, 0x129bf5, 0x129bf5, 0x129bf5, 0x129bf5,
     ];
 }
+
+// ---------------------------------------------------------------------------------------------
+// Review findings H1 to H3 (docs/notes/review-2026-12-02.md)
+
+/// Pack a string of `0` and `1` characters (spaces ignored) into octets, MSB first, zero padded.
+fn bits(s: &str) -> Vec<u8> {
+    let b: Vec<u8> = s.bytes().filter(|c| *c != b' ').map(|c| c - b'0').collect();
+    b.chunks(8)
+        .map(|c| {
+            let mut v = 0u8;
+            for i in 0..8 {
+                v = (v << 1) | c.get(i).copied().unwrap_or(0);
+            }
+            v
+        })
+        .collect()
+}
+
+/// H1. MS-RDPRFX 3.1.8.1.7.3.1 `GetGRCode` counts leading ones with no bound, and `kr` can be 0.
+/// Starting state: run-length mode, `kr` = 1. `1` (no escape) `0` (run of 0 zeros) `0` (sign +)
+/// then the Golomb-Rice code of `magnitude - 1`: `vk` ones, a zero, one remainder bit (`kr` = 1).
+#[test]
+fn golomb_rice_prefix_has_no_bound_of_32() {
+    for vk in [32usize, 33, 40, 400] {
+        let s = format!("1 0 0 {} 0 0", "1".repeat(vk));
+        let mut out = [0i16; 1];
+        rlgr_decode(Rlgr::Rlgr1, &bits(&s), &mut out).unwrap();
+        // mag - 1 = (vk << 1) | 0, so the value is 2 * vk + 1.
+        assert_eq!(
+            i32::from(out[0]),
+            2 * i32::try_from(vk).unwrap() + 1,
+            "{vk}"
+        );
+    }
+}
+
+/// H1, `kr` = 0 case: a first value with `vk` = 0 lowers `krp` to 6 and `kr` to 0 and `k` to 0
+/// (Golomb-Rice mode); the next code is then `vk` ones and a zero with no remainder bits, and the
+/// RLGR1 value is `GetIntFrom2MagSign(vk)`.
+#[test]
+fn golomb_rice_prefix_over_32_with_kr_zero() {
+    for vk in [33usize, 40, 400] {
+        let s = format!("1 0 0 0 0 {} 0", "1".repeat(vk));
+        let mut out = [0i16; 2];
+        rlgr_decode(Rlgr::Rlgr1, &bits(&s), &mut out).unwrap();
+        assert_eq!(out[0], 1);
+        // 2 * mag - sign = vk: odd vk is negative, mag = (vk + 1) / 2.
+        let want = i32::try_from(vk.div_ceil(2)).unwrap();
+        assert_eq!(
+            i32::from(out[1]),
+            if vk % 2 == 1 { -want } else { want },
+            "{vk}"
+        );
+    }
+}
+
+/// H1: the magnitude bound stays, and so does the input-length bound.
+#[test]
+fn golomb_rice_magnitude_and_length_bounds_remain() {
+    // 70,000 ones give a magnitude over 0x1FFFF with kr = 1.
+    let s = format!("1 0 0 {} 0 0", "1".repeat(70_000));
+    let mut out = [0i16; 1];
+    assert!(matches!(
+        rlgr_decode(Rlgr::Rlgr1, &bits(&s), &mut out),
+        Err(Error::Invalid(_))
+    ));
+    // Ones to the end of the data: truncated, not a hang.
+    assert_eq!(
+        rlgr_decode(Rlgr::Rlgr1, &[0b1001_1111, 0xFF, 0xFF], &mut out),
+        Err(Error::Truncated)
+    );
+}
+
+/// A test-side RLGR1 encoder (the inverse of the pseudo-code), used to craft streams. Checked
+/// against the decoder on small data below.
+fn encode_rlgr1(values: &[i16]) -> Vec<u8> {
+    const KPMAX: i32 = 80;
+    fn upd(p: &mut i32, d: i32) -> i32 {
+        *p = (*p + d).clamp(0, KPMAX);
+        *p >> 3
+    }
+    fn put(out: &mut String, v: u32, n: u32) {
+        for i in (0..n).rev() {
+            out.push(if (v >> i) & 1 == 1 { '1' } else { '0' });
+        }
+    }
+    fn gr(out: &mut String, krp: &mut i32, kr: &mut i32, mag: u32) {
+        let vk = mag >> *kr;
+        for _ in 0..vk {
+            out.push('1');
+        }
+        out.push('0');
+        put(out, mag & ((1 << *kr) - 1), u32::try_from(*kr).unwrap());
+        if vk == 0 {
+            *kr = upd(krp, -2);
+        } else if vk != 1 {
+            *kr = upd(krp, i32::try_from(vk).unwrap());
+        }
+    }
+    let (mut k, mut kp, mut kr, mut krp) = (1i32, 8i32, 1i32, 8i32);
+    let mut s = String::new();
+    let mut i = 0;
+    while i < values.len() {
+        if k != 0 {
+            let mut run = 0usize;
+            while i < values.len() && values[i] == 0 {
+                run += 1;
+                i += 1;
+            }
+            while run >= 1usize << k {
+                s.push('0');
+                run -= 1usize << k;
+                k = upd(&mut kp, 4);
+            }
+            if i == values.len() {
+                // Trailing zeros: one more escape covers them (the decoder stops when full).
+                s.push('0');
+                break;
+            }
+            s.push('1');
+            put(
+                &mut s,
+                u32::try_from(run).unwrap(),
+                u32::try_from(k).unwrap(),
+            );
+            let v = i32::from(values[i]);
+            i += 1;
+            s.push(if v < 0 { '1' } else { '0' });
+            gr(&mut s, &mut krp, &mut kr, v.unsigned_abs() - 1);
+            k = upd(&mut kp, -6);
+        } else {
+            let v = i32::from(values[i]);
+            i += 1;
+            let two = if v < 0 {
+                2 * v.unsigned_abs() - 1
+            } else {
+                2 * v.unsigned_abs()
+            };
+            gr(&mut s, &mut krp, &mut kr, two);
+            k = upd(&mut kp, if v == 0 { 3 } else { -3 });
+        }
+    }
+    bits(&s)
+}
+
+#[test]
+fn test_encoder_round_trips_through_the_decoder() {
+    let values: Vec<i16> = (0..300i16)
+        .map(|i| if i % 7 == 0 { i % 31 - 15 } else { 0 })
+        .collect();
+    let data = encode_rlgr1(&values);
+    let mut out = vec![0i16; values.len()];
+    rlgr_decode(Rlgr::Rlgr1, &data, &mut out).unwrap();
+    assert_eq!(out, values);
+}
+
+fn quant_all(f: u8) -> Quant {
+    Quant {
+        ll3: f,
+        lh3: f,
+        hl3: f,
+        hh3: f,
+        lh2: f,
+        hl2: f,
+        hh2: f,
+        lh1: f,
+        hl1: f,
+        hh1: f,
+    }
+}
+
+/// H2. All 4096 coefficients at 16,895 and every Quant factor 15: the LL3 running sum reaches
+/// about 1.08 million and `<< 14` leaves 32 bits; the inverse DWT then adds those. In a debug build
+/// the unwidened code panicked on the overflow; the result is now defined (saturated).
+#[test]
+fn crafted_stream_with_maximal_coefficients_does_not_overflow() {
+    // Planes of extreme values first: the transform alone must not overflow.
+    let extreme = vec![i32::MAX; TILE_COEFFS];
+    assert_eq!(rdpkit::rfx::inverse_dwt(&extreme).len(), TILE_COEFFS);
+    let extreme = vec![i32::MIN; TILE_COEFFS];
+    assert_eq!(rdpkit::rfx::inverse_dwt(&extreme).len(), TILE_COEFFS);
+    // Then the crafted stream through the whole path.
+    let data = encode_rlgr1(&vec![16_895i16; TILE_COEFFS]);
+    let bands = decode_subbands(Rlgr::Rlgr1, &data, &quant_all(15)).unwrap();
+    assert_eq!(bands.len(), TILE_COEFFS);
+    // The last LL3 coefficient is the 64-fold sum, shifted by 14, saturated.
+    assert_eq!(*bands.last().unwrap(), i32::MAX);
+    let plane = rdpkit::rfx::inverse_dwt(&bands);
+    assert_eq!(plane.len(), TILE_COEFFS);
+}
+
+/// H2: a `Quant` built by hand with a factor of 0 (or 5, or 16) is refused, not subtracted from.
+#[test]
+fn decode_subbands_validates_quant_factors() {
+    let data = [0u8; 8];
+    for bad in [0u8, 1, 5, 16, 255] {
+        let mut q = example_quant();
+        q.hh1 = bad;
+        assert!(
+            matches!(
+                decode_subbands(Rlgr::Rlgr1, &data, &q),
+                Err(Error::Invalid(_))
+            ),
+            "{bad}"
+        );
+    }
+    // The bounds themselves are fine.
+    assert!(decode_subbands(Rlgr::Rlgr1, &data, &quant_all(6)).is_ok());
+    assert!(decode_subbands(Rlgr::Rlgr1, &data, &quant_all(15)).is_ok());
+}
+
+fn tiny_tile(zeros: &[u8; 4]) -> rdpkit::rfx::Tile<'_> {
+    rdpkit::rfx::Tile {
+        quant_idx_y: 0,
+        quant_idx_cb: 0,
+        quant_idx_cr: 0,
+        x_idx: 0,
+        y_idx: 0,
+        y_data: zeros,
+        cb_data: zeros,
+        cr_data: zeros,
+    }
+}
+
+fn tileset_of(n: usize, zeros: &[u8; 4]) -> rdpkit::rfx::TileSet<'_> {
+    rdpkit::rfx::TileSet {
+        last: true,
+        entropy: Rlgr::Rlgr1,
+        quants: vec![example_quant()],
+        tiles_data_size: 0,
+        tiles: (0..n).map(|_| tiny_tile(zeros)).collect(),
+    }
+}
+
+/// H3. A 31-octet tile (19 header + 3 components of 4 octets of escapes) decodes to 16 KiB.
+#[test]
+fn tileset_amplification_is_capped() {
+    let zeros = [0u8; 4];
+    let one = tileset_of(1, &zeros);
+    let tiles = rdpkit::rfx::decode_tileset(&one).unwrap();
+    assert_eq!(tiles[0].pixels.len() * 4, 16_384); // from 31 octets of tile block
+    // One more than the default cap is refused before anything is decoded.
+    let many = tileset_of(rdpkit::rfx::DEFAULT_MAX_TILES + 1, &zeros);
+    assert_eq!(
+        rdpkit::rfx::decode_tileset(&many),
+        Err(Error::Invalid("tileset has more tiles than the limit"))
+    );
+    // A caller-chosen cap.
+    let five = tileset_of(5, &zeros);
+    assert!(rdpkit::rfx::decode_tileset_with_limit(&five, 4).is_err());
+    assert_eq!(
+        rdpkit::rfx::decode_tileset_with_limit(&five, 5)
+            .unwrap()
+            .len(),
+        5
+    );
+    // The iterator makes tiles one at a time: taking two of 8193 decodes two.
+    let taken: Vec<_> = rdpkit::rfx::decode_tileset_iter(&many).take(2).collect();
+    assert_eq!(taken.len(), 2);
+    assert!(taken.iter().all(Result::is_ok));
+}

@@ -28,6 +28,22 @@
 //! server side, and any retry: a `KRB-ERROR` is decoded and classified ([`KrbError::classify`]) and
 //! the caller decides. See `docs/notes/kerberos.md` and `docs/notes/kerberos-interop.md`.
 //!
+//! # Clock skew recovery
+//!
+//! After `KRB_AP_ERR_SKEW` with skew-recovery data ([`KrbError::skew_retry_time`]) the client
+//! may rebuild the authenticator once with the time of the error (MS-KILE 3.2.5.8). That time
+//! is unauthenticated. The retry is the caller's to make and to bound: take the time with
+//! [`KrbError::skew_retry_time_within`] against your own clock, allow one retry per attempt with a
+//! [`RetryGuard`], and do not feed the retried time back as a new reference for anything else.
+//!
+//! # Policy points
+//!
+//! Where a decision rests on data nobody authenticated, the module offers a policy rather than a
+//! silent default: [`AsPolicy`] (canonical names and realms, which encryption types a `KRB-ERROR`
+//! hint may pick, the PBKDF2 iteration cap), [`AsClient::process_as_rep_with`] (a caller's check of
+//! the opened grant), and the case fold of names ([`names_eq`]), which is an unverified reading of
+//! MS-KILE 3.1.5.7.
+//!
 //! # Account lockout
 //!
 //! A pre-authenticated AS-REQ built from a wrong password or a wrong salt makes a Windows KDC answer
@@ -1034,7 +1050,13 @@ pub fn default_salt(realm: &str, name: &PrincipalName) -> Vec<u8> {
     s
 }
 
-/// One character folded for the comparison of names. MS-KILE 3.1.5.7: name comparisons for users
+/// One character folded for the comparison of names. **This is the single policy point of every name
+/// comparison in this module** ([`names_eq`], [`principals_eq`], and through them the checks of
+/// the AS and TGS replies and of the ticket against its encrypted part): change the mapping here
+/// and all of them follow. It is an unverified reading, see below, and nothing else in the crate
+/// folds case.
+///
+/// MS-KILE 3.1.5.7: name comparisons for users
 /// and domains MUST NOT be case sensitive, names are UTF-8, normalization MUST NOT be performed and
 /// surrogates MUST NOT be supported. Read here as: a character in the Basic Multilingual Plane
 /// is compared by its single-character lower-case mapping (or itself when the mapping is not a single
@@ -1053,6 +1075,13 @@ fn fold_char(c: char) -> char {
 
 /// Realm names (and any other `KerberosString`) equal under MS-KILE 3.1.5.7: case-insensitive, no
 /// normalization.
+///
+/// The fold is an unverified reading of that sentence (a single-character lower-case mapping for the
+/// Basic Multilingual Plane, exact comparison above it), not a table taken from Windows, which maps
+/// per UTF-16 code unit by its own rules. Two names Windows treats as equal may compare unequal
+/// here (a refusal, the safe direction), and two it treats as different could in principle
+/// compare equal (an acceptance where it would refuse): a caller for whom that matters, for
+/// example when the compared name decides an authorization, compares the exact strings itself.
 #[must_use]
 pub fn names_eq(a: &str, b: &str) -> bool {
     a.chars().map(fold_char).eq(b.chars().map(fold_char))
@@ -2473,6 +2502,11 @@ impl KrbError {
     /// error carries a `KERB-ERROR-DATA` of type [`KERB_AP_ERR_TYPE_SKEW_RECOVERY`], which is the
     /// case in which MS-KILE 3.2.5.8 has a client retry the AP-REQ with the time of the
     /// `KRB-ERROR`. Whether to retry, once, is the caller's decision.
+    ///
+    /// The time is the peer's, unauthenticated (a `KRB-ERROR` is not integrity protected), and
+    /// nothing here bounds it: an attacker on the path can make a client mint an authenticator for
+    /// any instant. See [`KrbError::skew_retry_time_within`] for a bounded form and [`RetryGuard`]
+    /// for the one-retry rule.
     #[must_use]
     pub fn skew_retry_time(&self) -> Option<(KerberosTime, u32)> {
         match self.classify() {
@@ -2483,6 +2517,53 @@ impl KrbError {
             }) => Some((server_time, server_usec)),
             _ => None,
         }
+    }
+
+    /// [`KrbError::skew_retry_time`], but `None` also when the offered time is more than
+    /// `max_offset_secs` seconds away from `local_now`, the caller's own clock reading. The
+    /// default of the unbounded form is no bound; a caller that only wants to correct a skew of
+    /// minutes passes, say, a day, so that a forged `KRB-ERROR` cannot push the authenticator
+    /// years into the past or future. The window is a policy of the caller: this crate reads no
+    /// clock.
+    #[must_use]
+    pub fn skew_retry_time_within(
+        &self,
+        local_now: KerberosTime,
+        max_offset_secs: u32,
+    ) -> Option<(KerberosTime, u32)> {
+        let (t, usec) = self.skew_retry_time()?;
+        let off = t.unix().abs_diff(local_now.unix());
+        (off <= u64::from(max_offset_secs)).then_some((t, usec))
+    }
+}
+
+/// The one-retry rule of MS-KILE 3.2.5.8 for clock skew recovery, as a value the caller holds
+/// for one authentication attempt. Nothing in this module retries by itself: the caller decides,
+/// and an unbounded retry loop against a hostile or broken peer is the failure this guards
+/// against.
+///
+/// ```
+/// use rdpkit::kerberos::RetryGuard;
+/// let mut guard = RetryGuard::default();
+/// assert!(guard.try_acquire()); // the first retry is allowed
+/// assert!(!guard.try_acquire()); // a second is not
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RetryGuard {
+    used: bool,
+}
+
+impl RetryGuard {
+    /// A guard that has not allowed a retry yet.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `true` the first time, `false` every time after. Call it just before building the retried
+    /// message, after [`KrbError::skew_retry_time_within`] has returned a time.
+    pub fn try_acquire(&mut self) -> bool {
+        !core::mem::replace(&mut self.used, true)
     }
 }
 
@@ -2498,6 +2579,12 @@ pub struct KerbErrorData {
     /// `data-type` ([`KERB_AP_ERR_TYPE_SKEW_RECOVERY`] or [`KERB_ERR_TYPE_EXTENDED`]).
     pub data_type: i32,
     /// `data-value`: NULL (absent) for skew recovery, a `KERB-EXT-ERROR` for extended errors.
+    ///
+    /// MS-KILE 2.2.2 says the value is "NULL" for skew recovery while the ASN.1 is `[2] OCTET
+    /// STRING OPTIONAL`, which can carry only an absent field or an octet string. A peer that writes
+    /// the word literally would send `[2] { 05 00 }`, an ASN.1 `NULL`: [`KerbErrorData::decode`]
+    /// accepts exactly that as present and empty (`Some(vec![])`). That is this crate's reading
+    /// of the text, not a captured form; the encoder never writes it.
     pub data_value: Option<Vec<u8>>,
 }
 
@@ -2524,7 +2611,12 @@ impl KerbErrorData {
         }
         let mut f = Fields::new(one(buf, TAG_SEQUENCE, "KERB-ERROR-DATA")?);
         let data_type = int32(f.req(1)?)?;
-        let data_value = f.opt(2)?.map(octets).transpose()?;
+        let data_value = match f.opt(2)? {
+            // The literal ASN.1 NULL for the "NULL" of MS-KILE 2.2.2: present and empty.
+            Some([0x05, 0x00]) => Some(Vec::new()),
+            Some(inner) => Some(octets(inner)?),
+            None => None,
+        };
         f.finish(2)?;
         Ok(Self {
             data_type,
@@ -3140,6 +3232,61 @@ impl AsParams {
     }
 }
 
+/// What an [`AsClient`] accepts from the KDC beyond what the request fixes: the policy points
+/// of the AS exchange (RFC 6806 13.1 warns that `canonicalize` lets a KDC answer with other names,
+/// and the key-selection hints of a `KRB-ERROR` are unauthenticated).
+///
+/// The default is strict where the data is unauthenticated:
+///
+/// * `allow_canonical_change` is `false`: with `canonicalize` requested, the reply's `crealm` and
+///   `srealm` must still be the requested realm (compared case-insensitively, [`names_eq`]). A
+///   change of realm (an enterprise name that maps to another realm) needs `true`. The client
+///   name inside the realm may change under `canonicalize` (RFC 6806 4, for example a UPN to a
+///   logon name); `cname` and `crealm` of a `KDC-REP` are NOT covered by the encrypted part (RFC
+///   4120 5.4.2: `EncKDCRepPart` carries `srealm` and `sname` only), so a KDC or an attacker that
+///   shares a password between two principals can substitute one for the other and the key still
+///   opens the reply. A caller that must pin the client name checks it itself with
+///   [`AsClient::process_as_rep_with`].
+/// * `allow_rc4` is `false`: an encryption type named by a `PA-ETYPE-INFO2` or `PA-ETYPE-INFO`
+///   hint in a `KRB-ERROR` (unauthenticated, so an attacker can forge it) selects the type of the
+///   `PA-ENC-TIMESTAMP` only if it is AES (17 or 18), unless this is set. RC4-HMAC would put an
+///   offline-crackable timestamp on the wire under the password hash. The type the caller listed
+///   first in [`AsParams::etypes`] is used when no hint is acceptable, as before.
+/// * `max_s2k_iterations` is [`MAX_S2K_ITERATIONS`] (1 000 000, a few seconds of PBKDF2 in this
+///   crate); the `s2kparams` of a hint above the cap are refused with [`Error::TooLong`] before
+///   any hashing. RFC 3962 4 says a limit SHOULD be at least 50 000; lower this if the KDC is not
+///   trusted to bound its own cost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AsPolicy {
+    /// Accept a reply whose realm differs from the requested one when `canonicalize` was
+    /// requested. Default `false`.
+    pub allow_canonical_change: bool,
+    /// Let a `KRB-ERROR` hint select RC4-HMAC. Default `false`.
+    pub allow_rc4: bool,
+    /// Largest PBKDF2 iteration count taken from a hint. Default [`MAX_S2K_ITERATIONS`].
+    pub max_s2k_iterations: u32,
+}
+
+impl Default for AsPolicy {
+    fn default() -> Self {
+        Self {
+            allow_canonical_change: false,
+            allow_rc4: false,
+            max_s2k_iterations: MAX_S2K_ITERATIONS,
+        }
+    }
+}
+
+impl AsPolicy {
+    /// Whether a hint may select `etype`.
+    fn hint_allows(&self, etype: i32) -> bool {
+        matches!(
+            etype,
+            ETYPE_AES128_CTS_HMAC_SHA1_96 | ETYPE_AES256_CTS_HMAC_SHA1_96
+        ) || (self.allow_rc4 && etype == ETYPE_RC4_HMAC)
+    }
+}
+
 fn is_error(buf: &[u8]) -> bool {
     buf.first() == Some(&app(30))
 }
@@ -3158,6 +3305,7 @@ pub struct AsClient {
     secret: ClientSecret,
     hints: Vec<EtypeInfoEntry>,
     pac_request: Option<bool>,
+    policy: AsPolicy,
 }
 
 impl AsClient {
@@ -3173,7 +3321,27 @@ impl AsClient {
             secret,
             hints: Vec::new(),
             pac_request: None,
+            policy: AsPolicy::default(),
         })
+    }
+
+    /// Replace the [`AsPolicy`] (the default is the strict one).
+    #[must_use]
+    pub fn with_policy(mut self, policy: AsPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// The key for `etype`, after the policy's cap on the iteration count taken from a hint.
+    fn key_for(&self, etype: i32, salt: &[u8], s2k: Option<&[u8]>) -> Result<EncryptionKey, Error> {
+        if etype != ETYPE_RC4_HMAC {
+            if let Some(b) = s2k.and_then(|p| <[u8; 4]>::try_from(p).ok()) {
+                if u32::from_be_bytes(b) > self.policy.max_s2k_iterations {
+                    return Err(Error::TooLong("string-to-key iteration count"));
+                }
+            }
+        }
+        self.secret.key_for(etype, salt, s2k)
     }
 
     /// Put `PA-PAC-REQUEST` ([`PaData::pac_request`]) with this `include-pac` value into both
@@ -3274,10 +3442,14 @@ impl AsClient {
             .hints
             .iter()
             .map(|h| h.etype)
-            .find(|e| self.params.etypes.contains(e) && EncType::from_code(*e).is_some())
+            .find(|e| {
+                self.params.etypes.contains(e)
+                    && EncType::from_code(*e).is_some()
+                    && self.policy.hint_allows(*e)
+            })
             .unwrap_or(self.params.etypes[0]);
         let (salt, s2k) = self.salt_for(etype, &[]);
-        let key = self.secret.key_for(etype, &salt, s2k.as_deref())?;
+        let key = self.key_for(etype, &salt, s2k.as_deref())?;
         let plain = PaEncTsEnc {
             patimestamp: now,
             pausec: Some(usec),
@@ -3305,6 +3477,12 @@ impl AsClient {
     /// requested, the encrypted part must decrypt under the client key (key usage 3) and carry the
     /// request's nonce.
     ///
+    /// Without `canonicalize` the client and server names must be the requested ones. With it
+    /// (the default of [`AsParams::for_tgt`]) the realms must still be the requested realm unless
+    /// [`AsPolicy::allow_canonical_change`] is set; the names inside the realm may change (RFC 6806
+    /// 4). The client name of the reply is not authenticated by the encrypted part: see
+    /// [`AsPolicy`] and use [`AsClient::process_as_rep_with`] to pin it.
+    ///
     /// A `KRB-ERROR` comes back as [`Reply::Error`].
     ///
     /// # Errors
@@ -3312,6 +3490,22 @@ impl AsClient {
     /// [`Error::Invalid`] for a reply that does not match the request or fails its integrity
     /// check; [`Error`] for malformed DER.
     pub fn process_as_rep(&self, buf: &[u8]) -> Result<Reply<TicketGrant>, Error> {
+        self.process_as_rep_with(buf, |_| true)
+    }
+
+    /// [`AsClient::process_as_rep`] with a caller-supplied check of the opened grant, called after
+    /// the reply has been decrypted and the policy applied: `accept` sees `crealm` and `cname`
+    /// (unauthenticated, from the `KDC-REP`) and `srealm` and `sname` (authenticated, from the
+    /// encrypted part) and returns `false` to refuse. Use it to pin the exact principal the user
+    /// typed, or the canonical form a directory lookup gave.
+    ///
+    /// # Errors
+    ///
+    /// As [`AsClient::process_as_rep`], and [`Error::Invalid`] when `accept` returns `false`.
+    pub fn process_as_rep_with<F>(&self, buf: &[u8], accept: F) -> Result<Reply<TicketGrant>, Error>
+    where
+        F: FnOnce(&TicketGrant) -> bool,
+    {
         if is_error(buf) {
             return Ok(Reply::Error(KrbError::decode(buf)?));
         }
@@ -3325,17 +3519,23 @@ impl AsClient {
         }
         // RFC 4120 3.1.5: crealm and cname must be what was requested. With the `canonicalize`
         // option the KDC may change client and server names (RFC 6806 4), so only then are
-        // they not compared.
+        // the names not compared; the realm still is, unless the policy lets it change.
         let canonical = self.params.kdc_options & flag::CANONICALIZE != 0;
+        let strict_realm = canonical && !self.policy.allow_canonical_change;
         if !canonical
             && (!names_eq(&rep.crealm, &self.params.realm)
                 || !principals_eq(&rep.cname, &self.params.cname))
         {
             return Err(Error::Invalid("reply client name differs from the request"));
         }
+        if strict_realm && !names_eq(&rep.crealm, &self.params.realm) {
+            return Err(Error::Invalid(
+                "reply client realm differs from the request",
+            ));
+        }
         let reply_hints = etype_info_from(&rep.padata)?;
         let (salt, s2k) = self.salt_for(etype, &reply_hints);
-        let key = self.secret.key_for(etype, &salt, s2k.as_deref())?;
+        let key = self.key_for(etype, &salt, s2k.as_deref())?;
         let grant = open_kdc_rep(
             &rep,
             &ticket_der,
@@ -3349,6 +3549,14 @@ impl AsClient {
                 || !principals_eq(&grant.sname, &self.params.sname))
         {
             return Err(Error::Invalid("reply server name differs from the request"));
+        }
+        if strict_realm && !names_eq(&grant.srealm, &self.params.realm) {
+            return Err(Error::Invalid(
+                "reply server realm differs from the request",
+            ));
+        }
+        if !accept(&grant) {
+            return Err(Error::Invalid("reply refused by the caller's policy"));
         }
         Ok(Reply::Granted(grant))
     }
@@ -3574,8 +3782,9 @@ pub fn process_tgs_rep_for(
 /// Which reading of RFC 4757 key usage 9 opened a TGS-REP ([`process_tgs_rep_probing_usage9`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Usage9Outcome {
-    /// The request had no authenticator subkey or the key is not RC4-HMAC: usage 9 did not arise
-    /// and no trial was made.
+    /// The request had no authenticator subkey or the key is not RC4-HMAC, or the answer was a
+    /// `KRB-ERROR` (which is not encrypted under the subkey): usage 9 did not arise and no trial
+    /// was made. The caller must not record a reading for the KDC on this outcome.
     NotApplicable,
     /// The reply opened under this reading. Remember it for the KDC.
     Opened(Rc4Usage9),
@@ -3600,6 +3809,10 @@ pub fn process_tgs_rep_probing_usage9(
     p: &TgsParams,
 ) -> Result<(Reply<TicketGrant>, Usage9Outcome), Error> {
     let first = process_tgs_rep_for(buf, tgt, p);
+    // A KRB-ERROR is not encrypted under the subkey: no reading of usage 9 opened anything.
+    if matches!(first, Ok(Reply::Error(_))) {
+        return first.map(|r| (r, Usage9Outcome::NotApplicable));
+    }
     let Some(sub) = p.subkey.as_ref().filter(|k| k.keytype == ETYPE_RC4_HMAC) else {
         return first.map(|r| (r, Usage9Outcome::NotApplicable));
     };

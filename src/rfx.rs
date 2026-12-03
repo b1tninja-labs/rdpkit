@@ -638,24 +638,25 @@ impl BitReader<'_> {
 
 /// `UpdateParam`: add, clamp to `0..=KPMAX`, return the parameter shifted right by `LSGR`.
 fn update_param(param: &mut i32, delta: i32) -> i32 {
-    *param = (*param + delta).clamp(0, KPMAX);
+    *param = param.saturating_add(delta).clamp(0, KPMAX);
     *param >> LSGR
 }
 
 /// `GetIntFrom2MagSign`: the coded value is `2 * magnitude - sign`.
 fn int_from_2mag_sign(v: u32) -> i32 {
-    let m = i32::try_from((v + 1) >> 1).unwrap_or(i32::MAX);
+    let m = i32::try_from(v.div_ceil(2)).unwrap_or(i32::MAX);
     if v & 1 == 1 { -m } else { m }
 }
 
 /// `GetGRCode`. The pseudo-code's `kpr` is `krp`.
+///
+/// The unary prefix has no bound of its own in the pseudo-code and `kr` can be 0 (so a magnitude
+/// of `vk` is legal for any `vk`); it is bounded here only by the input length (every one is a
+/// bit that has to be present) and by `MAX_GR` on the resulting magnitude.
 fn gr_code(bits: &mut BitReader<'_>, krp: &mut i32, kr: &mut i32) -> Result<u32, Error> {
     let mut vk: u32 = 0;
     while bits.bit()? == 1 {
-        vk += 1;
-        if vk > 32 {
-            return Err(Error::Invalid("RLGR code too long"));
-        }
+        vk = vk.saturating_add(1);
     }
     let width = u32::try_from(*kr).map_err(|_| Error::Invalid("RLGR parameter"))?;
     let mag = (u64::from(vk) << width) | u64::from(bits.bits(width)?);
@@ -782,22 +783,34 @@ pub fn rlgr_decode(mode: Rlgr, data: &[u8], out: &mut [i16]) -> Result<(), Error
 /// dumps for RDP 7.1/8.0; the 12.4 format of RDP 8.1 is not produced) and keeps the band layout of
 /// [`Band::offset`].
 ///
+/// A coefficient that would not fit 32 bits after the shift is saturated to `i32::MIN` or
+/// `i32::MAX` (a crafted stream can reach this; a conforming encoder cannot).
+///
 /// # Errors
 ///
-/// As [`rlgr_decode`].
+/// [`Error::Invalid`] when a factor of `quant` is outside 6..=15 (the fields are public, so a
+/// `Quant` built by hand can hold any octet); otherwise as [`rlgr_decode`].
 pub fn decode_subbands(mode: Rlgr, data: &[u8], quant: &Quant) -> Result<Vec<i32>, Error> {
+    if Band::ALL
+        .iter()
+        .any(|&b| !(6..=15).contains(&quant.factor(b)))
+    {
+        return Err(Error::Invalid(
+            "RemoteFX quantization factor outside 6..=15",
+        ));
+    }
     let mut c = vec![0i16; TILE_COEFFS];
     rlgr_decode(mode, data, &mut c)?;
     let mut out: Vec<i32> = c.iter().map(|&v| i32::from(v)).collect();
     let ll3 = Band::Ll3.offset();
     for i in ll3 + 1..TILE_COEFFS {
-        out[i] += out[i - 1];
+        out[i] = out[i].saturating_add(out[i - 1]);
     }
     for band in Band::ALL {
-        let shift = u32::from(quant.factor(band)) - 1;
+        let shift = u32::from(quant.factor(band)).saturating_sub(1);
         let start = band.offset();
         for v in &mut out[start..start + band.side() * band.side()] {
-            *v <<= shift;
+            *v = sat32(i64::from(*v) << shift);
         }
     }
     Ok(out)
@@ -842,8 +855,14 @@ pub fn decode_tile_subbands(tileset: &TileSet<'_>, tile: &Tile<'_>) -> Result<Ti
 // Inverse DWT (3.1.8.2.4)
 
 /// Halve towards zero (C integer division by two).
-const fn half_toward_zero(x: i32) -> i32 {
+const fn half_toward_zero(x: i64) -> i64 {
     x / 2
+}
+
+/// Narrow to 32 bits, saturating. The transform works in 64 bits and stores through this, so a
+/// crafted input gives a defined (saturated) value instead of an overflow.
+fn sat32(x: i64) -> i32 {
+    i32::try_from(x.clamp(i64::from(i32::MIN), i64::from(i32::MAX))).unwrap_or(0)
 }
 
 /// Which rounding the odd-sample halving takes; see `idwt_1d`.
@@ -867,17 +886,21 @@ enum Pass {
 fn idwt_1d(low: &[i32], high: &[i32], out: &mut [i32], pass: Pass) {
     let n = low.len();
     for k in 0..n {
-        let prev = if k == 0 { high[0] } else { high[k - 1] };
-        out[2 * k] = low[k] - ((prev + high[k] + 1) >> 1);
+        let prev = i64::from(if k == 0 { high[0] } else { high[k - 1] });
+        out[2 * k] = sat32(i64::from(low[k]) - ((prev + i64::from(high[k]) + 1) >> 1));
     }
     for k in 0..n {
-        let a = out[2 * k];
-        let b = if k + 1 < n { out[2 * k + 2] } else { a };
+        let a = i64::from(out[2 * k]);
+        let b = if k + 1 < n {
+            i64::from(out[2 * k + 2])
+        } else {
+            a
+        };
         let half = match pass {
             Pass::Horizontal => half_toward_zero(a + b),
             Pass::Vertical => half_toward_zero(a) + half_toward_zero(b),
         };
-        out[2 * k + 1] = 2 * high[k] + half;
+        out[2 * k + 1] = sat32(2 * i64::from(high[k]) + half);
     }
 }
 
@@ -1041,15 +1064,47 @@ pub fn decode_tile(tileset: &TileSet<'_>, tile: &Tile<'_>) -> Result<DecodedTile
     })
 }
 
-/// Decode every tile of a tileset, in order.
+/// The number of tiles [`decode_tileset`] accepts: 8192, one 7680 x 4320 frame (120 x 68 tiles
+/// is 8160), which decodes to 128 MiB of pixels.
+pub const DEFAULT_MAX_TILES: usize = 8192;
+
+/// Decode every tile of a tileset, in order, refusing more than [`DEFAULT_MAX_TILES`].
+///
+/// `numTiles` is a 16-bit field and a tile can be as small as 31 octets while it decodes to
+/// 16 KiB of pixels, so an unbounded decode amplifies a small message about 500 times. A caller
+/// that must bound its memory tighter than this, or that wants to hand the tiles on one at a time,
+/// uses [`decode_tileset_with_limit`] or [`decode_tileset_iter`]; the cap is the caller's
+/// obligation to choose for its own surface (it also knows how many tiles its frame can hold).
 ///
 /// # Errors
 ///
-/// As [`decode_tile`].
+/// [`Error::Invalid`] when the tileset holds more than [`DEFAULT_MAX_TILES`] tiles; otherwise as
+/// [`decode_tile`].
 pub fn decode_tileset(tileset: &TileSet<'_>) -> Result<Vec<DecodedTile>, Error> {
-    tileset
-        .tiles
-        .iter()
-        .map(|t| decode_tile(tileset, t))
-        .collect()
+    decode_tileset_with_limit(tileset, DEFAULT_MAX_TILES)
+}
+
+/// As [`decode_tileset`] with the tile cap given by the caller.
+///
+/// # Errors
+///
+/// [`Error::Invalid`] when the tileset holds more than `max_tiles` tiles (checked before any tile
+/// is decoded); otherwise as [`decode_tile`].
+pub fn decode_tileset_with_limit(
+    tileset: &TileSet<'_>,
+    max_tiles: usize,
+) -> Result<Vec<DecodedTile>, Error> {
+    if tileset.tiles.len() > max_tiles {
+        return Err(Error::Invalid("tileset has more tiles than the limit"));
+    }
+    decode_tileset_iter(tileset).collect()
+}
+
+/// Decode the tiles of a tileset lazily, one per `next`, so the caller can consume (paint, then
+/// drop) each 16 KiB tile before the next is made. Nothing is allocated up front; the caller
+/// decides how many tiles to take.
+pub fn decode_tileset_iter<'t>(
+    tileset: &'t TileSet<'_>,
+) -> impl Iterator<Item = Result<DecodedTile, Error>> + 't {
+    tileset.tiles.iter().map(move |t| decode_tile(tileset, t))
 }

@@ -1241,3 +1241,27 @@ fn ncrush_rejects_invalid_streams() {
     );
     assert!(wrong.is_err() || out != b"hello, world");
 }
+
+/// H12. A forged 32-bit `MatchHistoryOffset` near the top of the range, with the largest length:
+/// `hist + len` is checked, so the sum cannot wrap on a 32-bit target (on a 64-bit target it cannot
+/// overflow anyway, and this pins the refusal either way).
+#[test]
+fn rdp61_match_history_offset_near_the_top_of_the_range_is_refused() {
+    for (len, hist) in [
+        (0xFFFFu16, u32::MAX),
+        (1, u32::MAX),
+        (0xFFFF, u32::MAX - 0xFFFE),
+    ] {
+        let mut data = vec![1, 0];
+        data.extend_from_slice(&len.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&hist.to_le_bytes());
+        let mut d = Rdp61Level1Decompressor::new();
+        d.decompress(0x02, b"abc", &mut Vec::new()).unwrap();
+        assert_eq!(
+            d.decompress(0x01, &data, &mut Vec::new()),
+            Err(Error::Invalid("MatchHistoryOffset")),
+            "{len} {hist}"
+        );
+    }
+}

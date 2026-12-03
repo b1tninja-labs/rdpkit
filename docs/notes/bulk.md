@@ -138,3 +138,7 @@ decode, MS-RDPEGDI 3.1.8.1.4.3 and 3.1.8.1.4.4) are embedded PNGs in `[MS-RDPEGD
   that is what is built. 3.1.8.1 says the sender inserts all data it compresses.
 - No RDP 4.0 or 5.0 bit stream from a real peer; the verbatim vectors are the tuple stream and the encodings in the
   text. Whole bit strings in the tests are DERIVED from the tables.
+
+## Review follow-up (2026-12-02, finding H12)
+
+`Rdp61Level1Decompressor::decompress` bounded a match with `hist + len > L1_HISTORY_SIZE`, where `hist` is a 32-bit `MatchHistoryOffset` widened to `usize` and `len` a 16-bit `MatchLength`. On a 32-bit target that sum can wrap past `usize::MAX` and pass the check (in a release build; a debug build panics), so the sum is now `checked_add` and a wrap is the same `Error::Invalid("MatchHistoryOffset")`. The cut-off `lit + gap` index uses `checked_add` too. Honest limit: **the failure cannot be reproduced on this 64-bit host**, where `u32::MAX + 0xFFFF` fits a `usize`, so the test `rdp61_match_history_offset_near_the_top_of_the_range_is_refused` (forged offsets `u32::MAX` and `u32::MAX - 0xFFFE` with lengths 1 and 0xFFFF) passes before and after and pins the refusal, not the wrap; it was not run on a 32-bit target.

@@ -168,7 +168,7 @@ another `cusec`), `kerberos_credssp_missing_ap_rep_or_mic_fails`, `kerberos_cred
 `pubKeyAuth`, missing `pubKeyAuth`), `kerberos_credssp_wrong_binding_value_fails_exactly`,
 `kerberos_credssp_replayed_server_mic_fails`, `kerberos_credssp_nothing_is_accepted_after_completion`,
 `kerberos_credssp_closing_token_rules`, `kerberos_credssp_refuses_a_mismatched_configuration`,
-`kerberos_credssp_rc4_session_key_is_refused_when_tokens_are_needed`, `kerberos_credssp_secrets_never_appear_in_debug`.
+`kerberos_credssp_rc4_session_key_is_accepted_and_a_bogus_mic_is_refused`, `kerberos_credssp_secrets_never_appear_in_debug`.
 Mutation: the acceptor-MIC verification in `on_ap_rep` was removed; eight tests failed (the sequence numbers fall out
 of step); restored.
 
@@ -211,8 +211,9 @@ of step); restored.
   `RRC` 12). See `docs/notes/kerberos.md`. Any RRC is accepted on receipt.
 - The first sequence numbers (authenticator `seq-number`, AP-REP `seq-number`) are this crate's reading of RFC 4121.
 - The service principal for RDP (`TERMSRV/host`) is the caller's business and was not read.
-- RC4-HMAC session keys: `GssContext` refuses them, so a Kerberos CredSSP over an RC4 key fails at the AP-REP step
-  with `Unsupported`; the RFC 4757 section 7 tokens are not built.
+- RC4-HMAC session keys: `GssContext` accepts them now (RFC 4757 section 7 tokens, `docs/notes/kerberos.md`); a Kerberos
+  CredSSP over an RC4 key runs, and the test `kerberos_credssp_rc4_session_key_is_accepted_and_a_bogus_mic_is_refused`
+  shows a forged MIC is what fails. (This note said the tokens were refused until 2026-12-02; the code had moved on.)
 
 ## Not built
 

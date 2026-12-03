@@ -465,11 +465,16 @@ impl Rdp61Level1Decompressor {
                 .checked_sub(produced)
                 .ok_or(Error::Invalid("MatchOutputOffset behind the output"))?;
             let raw = literals
-                .get(lit..lit + gap)
+                .get(lit..lit.checked_add(gap).ok_or(Error::Truncated)?)
                 .ok_or(Error::Invalid("MatchOutputOffset needs more literals"))?;
             self.append_literals(raw, out, start)?;
             lit += gap;
-            if hist + len > L1_HISTORY_SIZE {
+            // `hist` is a 32-bit field: on a 32-bit target `hist + len` can wrap, so the sum is
+            // checked (on a wider target it cannot overflow, and the same bound applies).
+            if hist
+                .checked_add(len)
+                .is_none_or(|end| end > L1_HISTORY_SIZE)
+            {
                 return Err(Error::Invalid("MatchHistoryOffset"));
             }
             Self::room(self.offset, out.len() - start, len)?;

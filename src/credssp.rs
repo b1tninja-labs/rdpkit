@@ -2575,8 +2575,8 @@ impl KerberosOid {
 /// [`crate::kerberos::build_ap_req`] with `mutual_required` set, and passes the same values here.
 /// [`CredSsp::start`] decrypts the authenticator and refuses a configuration that does not match.
 ///
-/// Per-message tokens are RFC 4121 tokens, so the key that results must be an AES key
-/// (RC4-HMAC GSS tokens are not built).
+/// Per-message tokens follow the key that results: RFC 4121 tokens for an AES key, RFC 4757
+/// section 7 tokens (with the verified errata, see `docs/notes/kerberos.md`) for an RC4-HMAC key.
 pub struct KerberosConfig {
     /// The bare AP-REQ from [`crate::kerberos::build_ap_req`]; the client frames it.
     pub ap_req: Vec<u8>,
