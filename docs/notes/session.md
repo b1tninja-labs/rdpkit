@@ -154,7 +154,7 @@ Provider Ultimatum PDU layout, 3.2.5.9 beyond the fast-path reassembly the `fast
 
 ## Left out
 
-X.509 chains for Standard RDP Security, licensing replies (MS-RDPELE), Persistent
+Licensing replies (MS-RDPELE), Persistent
 Key List, automatic auto-detect and heartbeat handling, Disconnect Provider Ultimatum, compressed PDUs, `VCChunkSize`
 negotiation and the Hyper-V socket transport itself. (Skipping the Channel Join exchange was left out here and is built
 since 2026-12-02, see below.)
@@ -424,3 +424,35 @@ Confirm Active of the assembled server stream, activation and reactivation, for 
 `session_flow::profile_options_are_validated_before_anything_is_sent`. Mutation check: moving the pre-connection item to the
 back of the queue failed the two transport tests that pin the order, and changing `SURFCMDS_FRAMEMARKER` failed the byte pin.
 No existing assertion was changed.
+
+## X.509 server certificate chains in the session (2026-12-02)
+
+`Session::setup_security` looks at the low 31 bits of `dwVersion` of the Server Security Data's `serverCertificate`
+(2.2.1.4.3.1, read, see `x509.md`): version 2 goes to `x509::ServerCertificateChain`, anything else keeps the proprietary
+path. 5.3.3.2 states no verification rule for the client, so none is invented; trust is the caller's explicit setting,
+`Session::set_x509_trust(X509Trust)`, before the Connection Confirm:
+
+* `Refuse` (default): `Error::Unsupported("X.509 certificate chain (refused: no X509Trust set)")`, the behaviour before.
+* `AcceptUnverified`: the container must parse and the leaf must hold a usable RSA key; **nothing is validated**, so this
+  does not authenticate the server. For a caller who authenticates some other way.
+* `Anchors { anchors, now_unix }`: `validate` against the DER anchors at the caller's time (the session reads no clock; a
+  `now_unix` above `i64::MAX` is `Invalid`). Success uses `server_public_key()` for the Security Exchange (5.3.4.1: the
+  key "obtained from the Server Security Data", nothing X.509-specific).
+
+Decisions: the setting is a separate method and not a field of `SecurityPolicy`, because the anchors are a `Vec` and the
+policy is `Copy`, used by value in existing code and tests; a struct expression without `..Default::default()` would break
+either way. Failures are static strings (`Error::Invalid` or `Error::Unsupported`) with no certificate content; the
+`ChainError` with the path index is kept for `Session::x509_failure()`. A key above 2048 bits is `Unsupported` ("RSA key above
+2048 bits ...") whether it is an issuer (`UnsupportedKey`) or the server's own key (`Certificate::public_key`); an
+unsupported signature algorithm or critical extension is `Unsupported` too. `Event::ServerCertificate { summary }` carries the
+subject name (`Name::summary`, at most 256 characters, no raw octets), emitted once when the key is accepted and before
+`EncryptionEstablished`. Host name matching stays with the caller (`x509.md`, step 6).
+
+Tests (`tests/session_flow.rs`): `x509_chain_validated_against_anchors_keys_the_security_exchange`,
+`x509_accept_unverified_skips_validation_and_anchors_does_not`,
+`x509_refusals_and_validation_failures_are_typed_and_carry_no_content`,
+`x509_trust_is_set_before_the_negotiation_and_leaves_the_proprietary_form_alone`. The vectors are the public certificates of
+`tests/x509.rs` (private keys are not held), so the test server cannot decrypt the Security Exchange: the tests stop at that
+PDU and compare it with `RsaPublicKey::public_op` of the client random under the leaf key. Not covered: a complete session
+against an X.509 server (needs a key pair whose certificate chain is signed), a real Windows chain. Mutation check: replacing
+`chain.validate` by success failed two tests (the rogue-root chain and every failure case); reverted.

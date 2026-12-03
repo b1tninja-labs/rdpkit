@@ -3189,3 +3189,421 @@ fn profile_options_are_validated_before_anything_is_sent() {
         CapabilitySet::Bitmap(b) if (b.desktop_width, b.desktop_height) == (1920, 1080)
     )));
 }
+
+// ---------------------------------------------------------------------------------------------
+// X.509 server certificate chains (MS-RDPBCGR 2.2.1.4.3.1, 5.3.3.2, MS-RDPELE 2.2.1.4.2)
+// ---------------------------------------------------------------------------------------------
+//
+// The public certificates below were generated for tests/x509.rs (Python `cryptography`, 1024-bit
+// RSA keys, SHA-256; the 3072-bit pair for the unsupported-key case). Their private keys are not
+// in the repository, so the test server cannot decrypt the Security Exchange: the tests compare
+// the client's PDU with the RSA encryption they compute themselves under the leaf's public key.
+
+use rdpkit::session::X509Trust;
+use rdpkit::x509::{Certificate, ChainError};
+
+const X509_ROOT: &str = concat!(
+    "308201ee30820157a003020102020203e9300d06092a864886f70d01010b0500302a31143012060355040a0c0b7264706b69",
+    "7420746573743112301006035504030c095465737420526f6f74301e170d3236303130313030303030305a170d3336303130",
+    "313030303030305a302a31143012060355040a0c0b7264706b697420746573743112301006035504030c095465737420526f",
+    "6f7430819f300d06092a864886f70d010101050003818d0030818902818100b8636525a703e2d86d917c456449e5c3a70936",
+    "0c46eb96ed2899d78acfdcd009ccae9d76fff3edfde27d8e47be2750c9121c64a83b2d8433dbecbbb8b13ada19be5d35aa2e",
+    "4103a0228d6c98cd52df65cb1239d510374249174203574272298bbfc41480661c264f346d79365b346e161870cbac62b691",
+    "5b7010e5f516eb03030203010001a3233021300f0603551d130101ff040530030101ff300e0603551d0f0101ff0404030201",
+    "06300d06092a864886f70d01010b050003818100a4e67fbae7f02fb475f6693266ec8910b9502a0b7923f9593aef13021206",
+    "a4e26c7887f0016ec991d34d68b5c6cbff1df4c8da651404e603890d75637e42e085fa71b237b9ac0fa5392ca5eca115a06f",
+    "ecc8305ab64651e2d7fd107ea0b61137eabf8dcd76a982a24dae4f8967b5fd0a7c5fef860cce0eb6075b4033201a79ac"
+);
+
+const X509_INTER: &str = concat!(
+    "308201f930820162a003020102020203ea300d06092a864886f70d01010b0500302a31143012060355040a0c0b7264706b69",
+    "7420746573743112301006035504030c095465737420526f6f74301e170d3236303130313030303030305a170d3331303130",
+    "313030303030305a303231143012060355040a0c0b7264706b69742074657374311a301806035504030c115465737420496e",
+    "7465726d65646961746530819f300d06092a864886f70d010101050003818d0030818902818100dc42e5f3cf0c15d66384b6",
+    "d72155b6cc09f75df67469b80d1bf960e227942b55dedd2538cc273bc84afc35d90b1203949d1d4b52d559a49bb284a63114",
+    "a4e2978e683e55ca648df0350549e5fc1f21deafd6b2866428cf82928e7adac3c0e6825d245c52604cd10e32d3557a8fd02a",
+    "776b5d9cf66bf12c7d140e64237ae0748b0203010001a326302430120603551d130101ff040830060101ff020101300e0603",
+    "551d0f0101ff040403020106300d06092a864886f70d01010b0500038181004ee322a29f916d8b7bee24ba6292d2b7fbae8e",
+    "49107f08da8235cba7e95a4b2be0c0cf91c9eda298d313064ba6012948d84950aedb0147d7febae37852dfc78c429e064896",
+    "3863ca54dd0f3d19ba29b98093c13a9de9d45ed3fa5ca5b669a21d140d39fa377fbdfac31648596120b92897bceb34d40a43",
+    "aba4d7216e69d29870"
+);
+
+const X509_LEAF: &str = concat!(
+    "308202323082019ba003020102020203eb300d06092a864886f70d01010b0500303231143012060355040a0c0b7264706b69",
+    "742074657374311a301806035504030c115465737420496e7465726d656469617465301e170d323630363031303030303030",
+    "5a170d3237303630313030303030305a303131143012060355040a0c0b7264706b697420746573743119301706035504030c",
+    "107264702e6578616d706c652e7465737430819f300d06092a864886f70d010101050003818d0030818902818100c9637b6e",
+    "42dbdc933d85b49ab79d96b740835459115b1559867983da2bd3ee012d36a4e6dcfb7e98c4c3e3d2ac80d52d1c8b799d9b15",
+    "dbebc8d3716dde506ab4a85cc3312848b8769a79f0c854171ff7c3f32e00ba4a2e2c4af4205d5c739c21be0b0701fa410448",
+    "c4b7efeaed577a54343a6cb94a301f61f0421564c85d18310203010001a3583056300c0603551d130101ff04023000300e06",
+    "03551d0f0101ff0404030205a030130603551d25040c300a06082b0601050507030130210603551d11041a30188210726470",
+    "2e6578616d706c652e746573748704c0000207300d06092a864886f70d01010b05000381810096410fdcf600ad0eacafffc5",
+    "59dbc2b01144f005e82cd5c08772a981274f4c6cf749c1d58aad25ed97be3a75ac2050435a7dd94259468826067e67705a69",
+    "8e1a0e87d04cd971b2344595420b2c67946997b8686e0cd43667e8e06afcc46d451b7690f28c5c41c5e2f35c224ab276b726",
+    "e41d044f7946eb2c55e93c2b10574c2d"
+);
+
+const X509_ROGUE_ROOT: &str = concat!(
+    "308201ee30820157a003020102020203f0300d06092a864886f70d01010b0500302a31143012060355040a0c0b7264706b69",
+    "7420746573743112301006035504030c095465737420526f6f74301e170d3236303130313030303030305a170d3336303130",
+    "313030303030305a302a31143012060355040a0c0b7264706b697420746573743112301006035504030c095465737420526f",
+    "6f7430819f300d06092a864886f70d010101050003818d0030818902818100adbe897c18af8eb7e30eb7d91299bf6484d4d7",
+    "922debcf8e51337160fcebfcb7d4ec0c4a75e003c647ef066607c528c0f2bc0e21790819b91cd3c8f8b0fe15b4d10362743f",
+    "f252e187a181c29c28a3f8b95fa53e97debfdb6836af469d581a52d8425ec87b54285bc47850e47955a944672f192371bd3d",
+    "8be54a6880f875d8610203010001a3233021300f0603551d130101ff040530030101ff300e0603551d0f0101ff0404030201",
+    "06300d06092a864886f70d01010b050003818100742d54232879ce26da04e2fd6ec6a1ef939833f6c6f37e3e4a1432bc4f8d",
+    "b983caf19c45772dd931044485d36feb71543d162e9b1878efb3c95093b1563261c399481e92c0f67b6ab49145e34b319e3b",
+    "561dac07bda944d69f063f32f2c9f730e60a0e436cda3989cc98460c3247714df00c195581ae8b4daa3b64cfa520f76e"
+);
+
+const X509_ROOT3072: &str = concat!(
+    "308203f33082025ba003020102020203f5300d06092a864886f70d01010b0500302a31143012060355040a0c0b7264706b69",
+    "7420746573743112301006035504030c09526f6f742033303732301e170d3236303130313030303030305a170d3336303130",
+    "313030303030305a302a31143012060355040a0c0b7264706b697420746573743112301006035504030c09526f6f74203330",
+    "3732308201a2300d06092a864886f70d01010105000382018f003082018a0282018100d0c1dcfd658569e006ccf0777fda95",
+    "a0683cf052311d851d64d6eaa9326b339f2068f6540e88e7f35c51adbf8db415140ca44532c727d70c831ac4b5dacb392fee",
+    "7f1ad34c2f3c2316b35134075af5a5aba008045782cd9b6a113c7e50da3bc8a140a319c058a48468c6289d8e51e44c1be4d1",
+    "58ba41b8bd8ee40cac16c324262729774604ef8a8edc2975599cd5b174228f42b3b980a6f94baedfd15abf3c44efd6fe2f12",
+    "16bdd034d93370277fec24f128c73f5c77f662e1b72ec1ac40a14cfe40e7104c23c38e2e295af741df867f281034555017a3",
+    "9899c16f9b235e5d7d7ff0f2808e95e00c1e3f9c4c937ef33a9cc7f32022b23f0057771aba38246393fba2d685c133584aec",
+    "8cad4f3102843b82c71556d00c619916b64877179780b193d0edcd59a326ef75280488a3d6a34a380115ab5dc2b32a111f5f",
+    "a5d7441b706d4cc463c2002f57ad73e152bf45e6ad153d86771de574aeee00ed73d9f3e31c5fb2882188b995590a4b2ec829",
+    "0f308c8896576a336277b8516653d3cba0b7c50203010001a3233021300f0603551d130101ff040530030101ff300e060355",
+    "1d0f0101ff040403020106300d06092a864886f70d01010b0500038201810070f5dbd604ae4b3c91587a19190f91e0b8450d",
+    "4fb1f804d65afce72c271a097111f1887b774687e72fc2343e253cc17422d99c5f58decbf8e838a60c2cd43279758cef398e",
+    "ff4d40a2f6338735fc1287abdf5ec77156628c654a4ae7503b5d80693d735273a8bf3a2eba078d6e371421b78f9a68d43617",
+    "e0502b65a23ebe68b4d5b66cc6b5b8497e2042a16fd022a416fb73889716a565874e0bc980f847ae679e2e23c84d71c836ab",
+    "99a4289b28dd5815f1edffa47ed53f07d520e40f03ec3032af9a9bf6feaa3758b60f5daa78e6e7622c897d2b44b5cd928556",
+    "37827bf8628d8c118c78f528eecc08ef47494d4d2e07d9023a45ae2818af6db21ce09b9c544c5a6a5190e4c1af0874bdcbd6",
+    "462286381997daa34c7ac56a86281676c6274dd6df8b098d4d3b8d74056fa6fe6b33268229e4189aedd7a93c22d4e4adf8b1",
+    "d658c672f625a99e8a9e2589fce39180c232305f02c56881c54bca8b182a71fb2411e0cdb1880970f0d030adbbce5e98db47",
+    "415ef717830bcb90e7aeedab03d8b3"
+);
+
+const X509_LEAF_UNDER_3072: &str = concat!(
+    "308203233082018ba003020102020203f6300d06092a864886f70d01010b0500302a31143012060355040a0c0b7264706b69",
+    "7420746573743112301006035504030c09526f6f742033303732301e170d3236303630313030303030305a170d3237303630",
+    "313030303030305a303731143012060355040a0c0b7264706b69742074657374311f301d06035504030c16756e6465723330",
+    "37322e6578616d706c652e7465737430819f300d06092a864886f70d010101050003818d0030818902818100bb8c91003450",
+    "198ced96b850f17a5c0f787ea3fa83a58df1a68c2cd750b8ef58a05ca57395ed84181d53c8fcb7c5f54284c6c6f21cd2fadf",
+    "bbef695b568a446669acce410586e6a78b0069a072751926f0a177baa2ad9a981c5e3fed26f3090bf71fe9d83deb4f501b8e",
+    "e0e0763ae2532d27c807750bef018dca7b638be583270203010001a34a3048300e0603551d0f0101ff0404030205a0301306",
+    "03551d25040c300a06082b0601050507030130210603551d11041a301882107264702e6578616d706c652e746573748704c0",
+    "000207300d06092a864886f70d01010b0500038201810007237dda14a0698d508873aa7e00086004d23588bf251b8d892125",
+    "31cf82383884996e837e1fe19155a74b9270824829f364871baece8cd52159fa5e6fa85412917cf8db9ed1dcf14b99a8a671",
+    "06a307cabd6c2e46494d9b46379547e19b583de2496f43a5d50fb3fbcc2c526772362419ae7acbd7bf5ed0a882ee783610c5",
+    "78ad73b565dba287a25b6a7713d504713a805d5e45c14866e938fa65c42b8ea87bc02e829d4337d0b25197268ee55350657a",
+    "d98c132341f084754e86f7105a16076d7b04e1096988140098f45341220f9b9eb3728ae999f4d2235bec4b57573621337324",
+    "d74687c044226b2069026d1cea90e1855b9780b22d4ba22f4ce3ab5fb6e6567683a50d952423b6e7b40ed0587aaa02aa7363",
+    "546c2c74d319c95544a6d82f132a2b61bf296b399220227c2c291bfd4c57fb33d1bc5a114d7dff92c9e4c4c2f864dd7270a6",
+    "e3e68e0ceefa97ee5c415ba60f0ea82750c7cd56061e6ddf6a4bfa0ea193c67c2309dd3d819e4cddca004a0526bb63713e3d",
+    "92e96e587d132e"
+);
+
+/// 2026-12-02T00:00:00Z, inside the validity of the chain above.
+const X509_NOW: u64 = 1_796_169_600;
+/// 2027-07-01, after the leaf expired.
+const X509_AFTER: u64 = 1_814_400_000;
+/// 2026-03-01, before the leaf started.
+const X509_BEFORE: u64 = 1_772_323_200;
+
+/// A `SERVER_CERTIFICATE` of version 2 (2.2.1.4.3.1, MS-RDPELE 2.2.1.4.2): `dwVersion`, the blob
+/// count, `cbCert` + certificate for each, then `8 + 4n` octets of padding.
+fn x509_wire(certs: &[Vec<u8>]) -> Vec<u8> {
+    let mut v = 2u32.to_le_bytes().to_vec();
+    v.extend_from_slice(&u32::try_from(certs.len()).unwrap().to_le_bytes());
+    for c in certs {
+        v.extend_from_slice(&u32::try_from(c.len()).unwrap().to_le_bytes());
+        v.extend_from_slice(c);
+    }
+    v.resize(v.len() + 8 + 4 * certs.len(), 0);
+    v
+}
+
+fn x509_chain(certs: &[&str]) -> Vec<u8> {
+    x509_wire(&certs.iter().map(|c| hex(c)).collect::<Vec<_>>())
+}
+
+fn x509_anchors(anchors: &[&str], now_unix: u64) -> X509Trust {
+    X509Trust::Anchors {
+        anchors: anchors.iter().map(|a| hex(a)).collect(),
+        now_unix,
+    }
+}
+
+/// What a run against the X.509 test server produced.
+struct X509Run {
+    s: Session,
+    result: Result<(), Error>,
+    /// `encryptedClientRandom` of the client's Security Exchange PDU, if it got that far.
+    exchange: Option<Vec<u8>>,
+    events: Vec<Event>,
+}
+
+/// Drive a session with the standard test server up to the client's Security Exchange PDU, whose
+/// certificate is `wire`. The server cannot decrypt that PDU (the leaf's private key is not held),
+/// so the run stops when it appears and hands the PDU back.
+fn drive_x509(trust: Option<X509Trust>, wire: Vec<u8>) -> X509Run {
+    let mut s = Session::new(config()).unwrap();
+    s.set_client_info(credentials()).unwrap();
+    if let Some(t) = trust {
+        s.set_x509_trust(t).unwrap();
+    }
+    s.provide_client_random(client_random()).unwrap();
+    let mut srv = Srv::new(2, 3);
+    srv.cert = wire;
+    let mut pending: Vec<Vec<u8>> = Vec::new();
+    let mut exchange = None;
+    let mut result = Ok(());
+    'run: loop {
+        while let Some(p) = s.poll_transmit() {
+            if p[0].trailing_zeros() < 2 && p[5] != 0xE0 && p[7] != 0x7f {
+                if let Ok(McsPdu::SendData {
+                    channel_id,
+                    user_data,
+                    ..
+                }) = McsPdu::decode(&p[7..])
+                {
+                    let flags = u16::from_le_bytes([user_data[0], user_data[1]]);
+                    if channel_id == IO && flags & SEC_EXCHANGE_PKT != 0 {
+                        exchange = Some(
+                            SecurityExchange::decode(&user_data)
+                                .unwrap()
+                                .encrypted_client_random,
+                        );
+                        break 'run;
+                    }
+                }
+            }
+            pending.extend(srv.on_client(&p));
+        }
+        if pending.is_empty() {
+            break;
+        }
+        let bytes: Vec<u8> = pending.drain(..).flatten().collect();
+        if let Err(e) = s.feed(&bytes) {
+            result = Err(e);
+            break;
+        }
+    }
+    let mut events = Vec::new();
+    while let Some(e) = s.poll_event() {
+        events.push(e);
+    }
+    X509Run {
+        s,
+        result,
+        exchange,
+        events,
+    }
+}
+
+fn x509_leaf_key() -> rdpkit::security::RsaPublicKey {
+    let der = hex(X509_LEAF);
+    Certificate::parse(&der).unwrap().public_key().unwrap()
+}
+
+/// A chain that validates against the caller's anchor and time: the session accepts it, reports
+/// the subject, and the Security Exchange is the RSA encryption of the client random under the
+/// leaf's public key (5.3.4.1).
+#[test]
+fn x509_chain_validated_against_anchors_keys_the_security_exchange() {
+    let key = x509_leaf_key();
+    let expected = key.public_op(&client_random()).unwrap();
+    assert_eq!(expected.len(), 128);
+    // Root first (the order of 5.3.3.2), and again without the root: the anchor supplies it.
+    for chain in [
+        vec![X509_ROOT, X509_INTER, X509_LEAF],
+        vec![X509_INTER, X509_LEAF],
+    ] {
+        let r = drive_x509(
+            Some(x509_anchors(&[X509_ROOT], X509_NOW)),
+            x509_chain(&chain),
+        );
+        assert_eq!(r.result, Ok(()), "{chain:?}");
+        assert_eq!(r.exchange.as_deref(), Some(expected.as_slice()));
+        assert_eq!(r.s.x509_failure(), None);
+        assert!(r.events.contains(&Event::ServerCertificate {
+            summary: "O=rdpkit test, CN=rdp.example.test".into()
+        }));
+        // The session queued the exchange and derived its keys; the subject came first.
+        let pos = |f: fn(&Event) -> bool| r.events.iter().position(f).unwrap();
+        assert!(
+            pos(|e| matches!(e, Event::ServerCertificate { .. }))
+                < pos(|e| matches!(e, Event::EncryptionEstablished { .. }))
+        );
+    }
+}
+
+/// `AcceptUnverified` uses the key without any check (documented as unsafe): a chain under a
+/// rogue root that `Anchors` refuses is accepted, and the key is still the leaf's.
+#[test]
+fn x509_accept_unverified_skips_validation_and_anchors_does_not() {
+    let rogue = [X509_ROGUE_ROOT, X509_INTER, X509_LEAF];
+    let r = drive_x509(Some(X509Trust::AcceptUnverified), x509_chain(&rogue));
+    assert_eq!(r.result, Ok(()));
+    assert_eq!(
+        r.exchange.as_deref(),
+        Some(
+            x509_leaf_key()
+                .public_op(&client_random())
+                .unwrap()
+                .as_slice()
+        )
+    );
+    assert!(
+        r.events
+            .iter()
+            .any(|e| matches!(e, Event::ServerCertificate { .. }))
+    );
+    // The same chain against the real root: the intermediate's signature does not verify.
+    let r = drive_x509(
+        Some(x509_anchors(&[X509_ROOT], X509_NOW)),
+        x509_chain(&rogue),
+    );
+    assert_eq!(
+        r.result,
+        Err(Error::Invalid("X.509 certificate chain signature"))
+    );
+    assert!(matches!(
+        r.s.x509_failure(),
+        Some(ChainError::BadSignature { .. })
+    ));
+    assert_eq!(r.s.state(), State::Failed);
+    assert!(r.exchange.is_none());
+}
+
+/// Refused by default, and every validation failure is a static, content-free error with the
+/// detail behind `x509_failure`.
+#[test]
+fn x509_refusals_and_validation_failures_are_typed_and_carry_no_content() {
+    let good = [X509_ROOT, X509_INTER, X509_LEAF];
+    // Default: refused, whatever the chain.
+    let r = drive_x509(None, x509_chain(&good));
+    assert_eq!(
+        r.result,
+        Err(Error::Unsupported(
+            "X.509 certificate chain (refused: no X509Trust set)"
+        ))
+    );
+    assert_eq!(r.s.state(), State::Failed);
+    assert!(r.exchange.is_none());
+    let explicit = drive_x509(Some(X509Trust::Refuse), x509_chain(&good));
+    assert_eq!(explicit.result, r.result);
+
+    // (trust, chain, error, detail)
+    let mut tampered = hex(X509_LEAF);
+    *tampered.last_mut().unwrap() ^= 1; // the signatureValue's last octet
+    let cases: Vec<(X509Trust, Vec<u8>, Error, ChainError)> = vec![
+        (
+            x509_anchors(&[], X509_NOW),
+            x509_chain(&good),
+            Error::Invalid("X.509 certificate chain: no trusted anchor"),
+            ChainError::UntrustedRoot,
+        ),
+        (
+            x509_anchors(&[X509_ROGUE_ROOT], X509_NOW),
+            x509_chain(&good),
+            Error::Invalid("X.509 certificate chain signature"),
+            ChainError::BadSignature { index: 1 },
+        ),
+        (
+            x509_anchors(&[X509_ROOT], X509_AFTER),
+            x509_chain(&good),
+            Error::Invalid("X.509 certificate expired"),
+            ChainError::Expired { index: 2 },
+        ),
+        (
+            x509_anchors(&[X509_ROOT], X509_BEFORE),
+            x509_chain(&good),
+            Error::Invalid("X.509 certificate not yet valid"),
+            ChainError::NotYetValid { index: 2 },
+        ),
+        (
+            x509_anchors(&[X509_ROOT], X509_NOW),
+            x509_wire(&[hex(X509_ROOT), hex(X509_INTER), tampered]),
+            Error::Invalid("X.509 certificate chain signature"),
+            ChainError::BadSignature { index: 2 },
+        ),
+        // 2048 bits is the limit of `RsaPublicKey`: a 3072-bit issuer is an unsupported key,
+        // not a bad signature.
+        (
+            x509_anchors(&[X509_ROOT3072], X509_NOW),
+            x509_chain(&[X509_ROOT3072, X509_LEAF_UNDER_3072]),
+            Error::Unsupported("RSA key above 2048 bits in the X.509 certificate chain"),
+            ChainError::UnsupportedKey { index: 0 },
+        ),
+    ];
+    for (i, (trust, wire, error, detail)) in cases.into_iter().enumerate() {
+        let r = drive_x509(Some(trust), wire);
+        assert_eq!(r.result, Err(error), "case {i}");
+        assert_eq!(r.s.x509_failure(), Some(detail), "case {i}");
+        assert_eq!(r.s.state(), State::Failed, "case {i}");
+        assert!(r.exchange.is_none(), "case {i}");
+        assert!(
+            !r.events
+                .iter()
+                .any(|e| matches!(e, Event::ServerCertificate { .. })),
+            "case {i}"
+        );
+        // The message is a fixed string: no octet of any certificate is in it.
+        let text = format!("{error} {r:?}", r = r.s);
+        assert!(!text.contains("rdp.example.test"), "case {i}");
+    }
+
+    // A server key above 2048 bits is unsupported even when nothing is validated.
+    let r = drive_x509(
+        Some(X509Trust::AcceptUnverified),
+        x509_chain(&[X509_LEAF, X509_ROOT3072]),
+    );
+    assert!(
+        matches!(r.result, Err(Error::Unsupported(_))),
+        "{:?}",
+        r.result
+    );
+    assert_eq!(r.s.state(), State::Failed);
+
+    // A validation time that does not fit a signed 64-bit count is refused, not wrapped.
+    let r = drive_x509(
+        Some(x509_anchors(&[X509_ROOT], u64::MAX)),
+        x509_chain(&good),
+    );
+    assert_eq!(
+        r.result,
+        Err(Error::Invalid("X.509 validation time out of range"))
+    );
+    // A container that does not parse is an error under both accepting policies.
+    let wire = x509_chain(&good);
+    for trust in [
+        X509Trust::AcceptUnverified,
+        x509_anchors(&[X509_ROOT], X509_NOW),
+    ] {
+        for n in [4usize, 8, 40, wire.len() / 2] {
+            let r = drive_x509(Some(trust.clone()), wire[..n].to_vec());
+            assert!(r.result.is_err(), "{n} octets");
+            assert_eq!(r.s.state(), State::Failed);
+        }
+    }
+}
+
+/// The trust setting is taken before the negotiation, like the security policy, and the
+/// proprietary certificate path is unchanged by it.
+#[test]
+fn x509_trust_is_set_before_the_negotiation_and_leaves_the_proprietary_form_alone() {
+    let mut s = joined_session();
+    assert_eq!(
+        s.set_x509_trust(X509Trust::AcceptUnverified),
+        Err(Error::Invalid("X.509 trust set after the negotiation"))
+    );
+    let mut s = Session::new(config()).unwrap();
+    s.set_x509_trust(X509Trust::AcceptUnverified).unwrap();
+    s.feed(&CONNECTION_CONFIRM).unwrap();
+    s.feed(&std_response(2, 3, &certificate(false), None))
+        .unwrap();
+    assert_eq!(s.state(), State::AwaitAttachUserConfirm);
+    assert!(
+        !std::iter::from_fn(|| s.poll_event())
+            .any(|e| matches!(e, Event::ServerCertificate { .. }))
+    );
+}

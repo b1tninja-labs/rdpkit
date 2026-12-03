@@ -48,7 +48,7 @@
 //! encrypted. [`SecurityPolicy`] says whether a server that selects no encryption is accepted.
 //! `docs/notes/session.md` lists what was read and what is a decision.
 //!
-//! Out of scope, stated as such: X.509 certificate chains, the Persistent Key List, answering auto-detect, heartbeat, multitransport and licensing
+//! Out of scope, stated as such: the Persistent Key List, answering auto-detect, heartbeat, multitransport and licensing
 //! requests (surfaced as events), compressed Data PDUs and compressed fast-path updates (refused,
 //! [`Error::Unsupported`]).
 
@@ -105,6 +105,7 @@ use crate::update::{
     SynchronizeUpdate, UPDATETYPE_SYNCHRONIZE,
 };
 use crate::x224::{ConnectionConfirm, ConnectionRequest, NegData, TPKT_HEADER_LEN};
+use crate::x509::{Certificate, ChainError, ServerCertificateChain};
 
 /// The X.224 Data TPDU that follows the TPKT header (`02 f0 80`), as in every section 4 dump.
 const X224_DATA: [u8; 3] = [0x02, 0xF0, 0x80];
@@ -577,6 +578,66 @@ impl Default for SecurityPolicy {
             allow_weak_keys: true,
             require_requested_protocol: false,
         }
+    }
+}
+
+/// What the client does with a server certificate of the X.509 form (`CERT_CHAIN_VERSION_2`,
+/// MS-RDPBCGR 2.2.1.4.3.1, 5.3.3.2). Set with [`Session::set_x509_trust`].
+///
+/// 5.3.3.2 states no rule for the client to verify such a chain, so the decision is the caller's
+/// and the default refuses. It is a separate setting, not a field of [`SecurityPolicy`], so that
+/// the policy stays `Copy` and existing struct expressions keep compiling.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum X509Trust {
+    /// Refuse a server certificate of the X.509 form: the session fails with
+    /// [`Error::Unsupported`]. This is what the session did before the form was supported.
+    #[default]
+    Refuse,
+    /// Use the key of the server's certificate without validating the chain. **Unsafe for
+    /// authentication**: anyone who can rewrite the stream can present a chain of their own, and
+    /// the key then belongs to them. The chain is still parsed and its key must be a usable RSA
+    /// key.
+    AcceptUnverified,
+    /// Validate the chain with [`crate::x509::ServerCertificateChain::validate`] against these DER
+    /// trust anchors at this time, then use the server certificate's key. The session never reads
+    /// a clock; host name matching, revocation and policies are not checked (see
+    /// [`crate::x509`]).
+    Anchors {
+        /// DER trust anchors; the trust decision is the caller's.
+        anchors: Vec<Vec<u8>>,
+        /// "Now" in seconds since 1970-01-01T00:00:00Z.
+        now_unix: u64,
+    },
+}
+
+/// The longest `summary` of [`Event::ServerCertificate`], in characters.
+const MAX_CERT_SUMMARY: usize = 256;
+
+/// A static, content-free message for a chain validation failure. The caller who wants the index
+/// and the reason gets the [`ChainError`] from [`Session::x509_failure`].
+fn chain_failure(e: ChainError) -> Error {
+    match e {
+        ChainError::UnsupportedKey { .. } => {
+            Error::Unsupported("RSA key above 2048 bits in the X.509 certificate chain")
+        }
+        ChainError::UnsupportedSignatureAlgorithm { .. } => {
+            Error::Unsupported("signature algorithm in the X.509 certificate chain")
+        }
+        ChainError::UntrustedRoot => Error::Invalid("X.509 certificate chain: no trusted anchor"),
+        ChainError::BadSignature { .. } => Error::Invalid("X.509 certificate chain signature"),
+        ChainError::NotYetValid { .. } => Error::Invalid("X.509 certificate not yet valid"),
+        ChainError::Expired { .. } => Error::Invalid("X.509 certificate expired"),
+        ChainError::IssuerMismatch { .. } => Error::Invalid("X.509 certificate issuer mismatch"),
+        ChainError::NotCa { .. } | ChainError::PathLenExceeded { .. } => {
+            Error::Invalid("X.509 certificate chain CA constraints")
+        }
+        ChainError::UnsupportedCriticalExtension { .. } => {
+            Error::Unsupported("critical extension in the X.509 certificate chain")
+        }
+        ChainError::EmptyChain
+        | ChainError::ChainTooLong
+        | ChainError::Parse { .. }
+        | ChainError::AnchorParse { .. } => Error::Invalid("X.509 certificate chain"),
     }
 }
 
@@ -1128,6 +1189,14 @@ pub enum Event {
     },
     /// Every channel is joined; the session now waits for the Demand Active.
     ChannelsConnected,
+    /// The Server Security Data carried an X.509 certificate chain and the [`X509Trust`] policy
+    /// accepted it; the key of its last certificate is the one the client random goes under.
+    /// `summary` is the subject name of that certificate, printable and at most 256 characters
+    /// (no raw certificate octets).
+    ServerCertificate {
+        /// The subject of the server's certificate, for display.
+        summary: String,
+    },
     /// Standard RDP Security needs the 32-octet client random: the session is in
     /// [`State::AwaitClientRandom`] until [`Session::provide_client_random`] is called.
     ClientRandomRequired,
@@ -1268,6 +1337,9 @@ pub struct Session {
     fast_rx: FastReassembler,
     server_fastpath_input: bool,
     policy: SecurityPolicy,
+    x509_trust: X509Trust,
+    /// The validation failure of the last X.509 chain, if that is why the session failed.
+    x509_failure: Option<ChainError>,
     /// The `encryptionMethods` flags of the Connect Initial's Client Security Data, when it decodes.
     offered_methods: Option<u32>,
     /// Whether the Connect Initial's Client Core Data set `RNS_UD_CS_SUPPORT_SKIP_CHANNELJOIN`.
@@ -1393,6 +1465,8 @@ impl Session {
             fast_rx: FastReassembler::new(DEFAULT_MAX_REASSEMBLED),
             server_fastpath_input: false,
             policy: SecurityPolicy::default(),
+            x509_trust: X509Trust::default(),
+            x509_failure: None,
             offered_methods,
             client_skip_join,
             skip_channel_join: false,
@@ -1448,6 +1522,27 @@ impl Session {
         }
         self.policy = policy;
         Ok(())
+    }
+
+    /// Set the [`X509Trust`] that decides about a server certificate of the X.509 form. The
+    /// default refuses. Takes effect at the Connect Response, so call it before feeding octets.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] once the Connection Confirm has been processed.
+    pub fn set_x509_trust(&mut self, trust: X509Trust) -> Result<(), Error> {
+        if self.state != State::AwaitConnectionConfirm {
+            return Err(Error::Invalid("X.509 trust set after the negotiation"));
+        }
+        self.x509_trust = trust;
+        Ok(())
+    }
+
+    /// Why the last X.509 certificate chain failed validation, with the position of the
+    /// certificate: the detail behind the static [`Error`] the session failed with. It holds no
+    /// certificate content.
+    #[must_use]
+    pub fn x509_failure(&self) -> Option<ChainError> {
+        self.x509_failure
     }
 
     /// Supply the 32-octet client random (MS-RDPBCGR 5.3.4) for Standard RDP Security. The
@@ -2055,15 +2150,53 @@ impl Session {
             .as_slice()
             .try_into()
             .map_err(|_| Error::Invalid("serverRandom length"))?;
-        let cert = ProprietaryCertificate::parse(&s.server_certificate)?;
-        cert.verify_signature()?;
+        // 2.2.1.4.3.1: the low 31 bits of `dwVersion` say which certificate form follows.
+        let is_x509 = s.server_certificate.first_chunk::<4>().is_some_and(|v| {
+            u32::from_le_bytes(*v) & 0x7fff_ffff == crate::x509::CERT_CHAIN_VERSION_X509
+        });
+        let key = if is_x509 {
+            self.trust_x509_key(&s.server_certificate)?
+        } else {
+            let cert = ProprietaryCertificate::parse(&s.server_certificate)?;
+            cert.verify_signature()?;
+            cert.public_key
+        };
         self.level = level;
         self.server_sec = Some(ServerSecurity {
             method,
             random,
-            key: cert.public_key,
+            key,
         });
         Ok(())
+    }
+
+    /// The server's RSA key out of an X.509 `SERVER_CERTIFICATE`, as the [`X509Trust`] allows.
+    fn trust_x509_key(&mut self, wire: &[u8]) -> Result<RsaPublicKey, Error> {
+        self.x509_failure = None;
+        if self.x509_trust == X509Trust::Refuse {
+            return Err(Error::Unsupported(
+                "X.509 certificate chain (refused: no X509Trust set)",
+            ));
+        }
+        let chain = ServerCertificateChain::parse(wire)?;
+        if let X509Trust::Anchors { anchors, now_unix } = &self.x509_trust {
+            let now = i64::try_from(*now_unix)
+                .map_err(|_| Error::Invalid("X.509 validation time out of range"))?;
+            let refs: Vec<&[u8]> = anchors.iter().map(Vec::as_slice).collect();
+            if let Err(e) = chain.validate(&refs, now) {
+                self.x509_failure = Some(e);
+                return Err(chain_failure(e));
+            }
+        }
+        let key = chain.server_public_key()?;
+        let mut summary = Certificate::parse(chain.server_certificate())?
+            .subject
+            .summary();
+        if let Some((i, _)) = summary.char_indices().nth(MAX_CERT_SUMMARY) {
+            summary.truncate(i);
+        }
+        self.events.push_back(Event::ServerCertificate { summary });
+        Ok(key)
     }
 
     /// The Security Commencement phase (1.3.1.1): the Security Exchange PDU on the I/O channel,
