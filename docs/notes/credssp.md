@@ -28,7 +28,7 @@ This file is a hand-off for whoever updates `docs/sources.md` and `ROADMAP.md`.
 | MS-NLMP 4.2.2.4, 4.2.3.4, 4.2.4.4, 4.2.2.2.3, 4.2.3.1.3, 6 | read | the three GSS_WrapEx vectors, the keys they need, CRC32 named (polynomial not stated) |
 | MS-NLMP 3.4.4.3 (without SIGN), 3.4.7 to 3.4.9 (unwrap, MIC calls) | not read | `unseal` mirrors the wrap; no separate MIC call is built |
 | MS-CSSP 1.7, 2.2.1 (prose) | read | `authInfo` and `pubKeyAuth` "carry the message signature and then the encrypted data"; version 5+ `pubKeyAuth` holds a hash; `clientNonce` only for 5+; higher peer version treated as the one understood |
-| MS-SPNG 3.1.5.1, 3.3.5.1 | read, not built | mechListMIC input, and the RC4 key state shared by the mechListMIC and the first signed message (so a SPNEGO exchange consumes sequence number 0 before `pubKeyAuth`) |
+| MS-SPNG 3.1.5.1, 3.3.5.1 | read, built (`docs/notes/spnego.md`) | mechListMIC input, and the RC4 key state shared by the mechListMIC and the first signed message (so a SPNEGO exchange consumes sequence number 0 before `pubKeyAuth`) |
 | RFC 6234 section 8.2.2 (K constants), 8.5 (SHA-256 vectors 1 to 4, 6) | read | SHA-256 round constants and test vectors; vectors 5 and 7 to 10 are bit-length inputs and are not run |
 | RFC 1320 Appendix A, RFC 1321 Appendix A, RFC 2202 section 2 | read | MD4 (7), MD5 (7) and HMAC-MD5 (7) vectors; all pass. `rfc_read` reports 3 verified errata on RFC 1320 and 5 on RFC 1321; none were opened and the vectors agree with the code, so none was needed |
 | RFC 2104 | not read | HMAC-MD5 construction (ipad 0x36, opad 0x5c, 64-octet block) was written from the construction already pinned by the RFC 2202 vectors; those 7 vectors include a key of 80 octets and one of 25 |
@@ -57,7 +57,7 @@ Sealing and `CredSsp`:
 - **No specification vector exists for the `pubKeyAuth` or `authInfo` ciphertexts, the binding hash or the public key plus one.** MS-CSSP 4 shows an unencrypted smart-card `authInfo` only. Those steps are tested for self-consistency: an independent construction in the test (`binding_hashes_include_the_nul_and_order_magic_nonce_key`), and a peer opening what the client sealed. A mistake that both sides of this crate share (for example the NUL, or which octets the public key covers) would pass; the NUL and order are pinned by the test against a hand concatenation, and a mutation dropping the NUL failed that test (and not the exchange test, as expected).
 - Mutation check: sealing with the MAC computed before the encryption failed the 4.2.4.4 and 4.2.2.4 tests and the exchange; reverted.
 - `credssp_client_rejects_bad_servers`: server `errorCode`, wrong state order, missing token, wrong nonce hash, flipped ciphertext bit, reflected client message, bad constructor input.
-- `credssp_spnego_wrapped_ntlm_exchange` stays `#[ignore]`: SPNEGO is not built.
+- `credssp_spnego_wrapped_ntlm_exchange` (the former stub, now real): the SPNEGO-wrapped exchange, see `docs/notes/spnego.md`.
 
 `no_credential_in_logs_or_exceptions` (now also covers `NtlmSession`, `Rc4`, `SecretBytes`, `CredSsp` at each stage, the sealed token and `CredSsp` errors): a distinctive password is pushed through every type's `Debug` and `{:#?}`, `Credentials` `Display`, and 100+ error values; the check covers the text, the decimal byte list, and hex, in UTF-8 and UTF-16LE. The detector is itself asserted to fire on known leaks. Broken once on purpose (a `Debug` printing the password, a `Debug` printing the UTF-16LE bytes): the test failed both times, then was reverted.
 
@@ -100,12 +100,12 @@ Sealing and `CredSsp`:
 - What "SubjectPublicKey" covers. MS-CSSP 3.1.5 says "the ASN.1-encoded SubjectPublicKey sub-field of SubjectPublicKeyInfo". `subject_public_key` returns the BIT STRING contents without tag, length and unused-bits octet (the DER of `RSAPublicKey` for RSA); the whole BIT STRING element is the other reading. Not settled by anything read. The caller supplies the bytes, so either is possible.
 - That the version sent after the server's first reply is the minimum of the two (2.2.1 says only to treat a higher peer as the version understood), and that the first message carries the client's own version.
 - The NTLM keys and signature when the server's CHALLENGE flags differ from the AUTHENTICATE flags: the session uses the flags the client sent.
-- Sequence numbers: `pubKeyAuth` is the client's sequence 0 and `authInfo` sequence 1, the server's reply its sequence 0. That holds for bare NTLM tokens only; under SPNEGO the mechListMIC takes the first signed message (MS-SPNG 3.3.5.1).
+- Sequence numbers: `pubKeyAuth` is the client's sequence 0 and `authInfo` sequence 1, the server's reply its sequence 0. That holds for bare NTLM tokens; under SPNEGO the mechListMIC is sequence 0 and `pubKeyAuth` is 1, with the RC4 handle restored in between (MS-SPNG 3.3.5.1; the sequence-number half is this crate's reading).
 - Raw NTLM in `negoTokens` against a real server: MS-CSSP 3.1.5 describes SPNEGO, Kerberos or NTLM messages and 2.2.1.1 only says "SPNEGO tokens or Kerberos/NTLM messages", but whether a given server accepts a bare NTLM token was not established.
 - That RC4 sealing with a 40- or 56-bit key (non-ESS) works as the code does: only the 128-bit ESS branch and 56-bit ESS and plain-16-octet branches are vectors; the LM-key branches are tested by their stated constants only.
 
 ## Not built
 
-- SPNEGO (MS-SPNG, RFC 4178): the NegTokenInit/NegTokenResp wrapping, the NTLM OID, mechListMIC and the shared RC4 key state. MS-SPNG 3.1.5.1 and 3.3.5.1 were read and there is no vector for any of it, so it was left out rather than written blind.
+- SPNEGO is built behind `CredSsp::with_spnego`; Negotiate Late Fallback, SPNEGOEX and the server side are not (`docs/notes/spnego.md`).
 - Kerberos (MS-KILE), NTLM v1 authentication, anonymous NTLM, connectionless (datagram) signing, the channel-binding and target-name AV_PAIRs of 3.1.5.1.2, the smart-card and remote-guard credential bodies, a client that retries after `errorCode` with a lower version.
 - The server side of CredSSP (only `NtlmSession`'s server role exists, used by the tests).

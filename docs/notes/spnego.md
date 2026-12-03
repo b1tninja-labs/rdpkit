@@ -1,0 +1,47 @@
+# Notes: row `SPNEGO-wrapped NTLM tokens` (`src/spnego.rs`, `CredSsp::with_spnego`)
+
+What was read, by reference. No specification text is held here.
+
+| Source | Status | Facts taken |
+| --- | --- | --- |
+| RFC 4178 4.2, 4.2.1, 4.2.2 | read (through `rfc_grep`; `rfc_read` failed in this session) | `NegotiationToken` CHOICE `[0]`/`[1]`; `NegTokenInit` and `NegTokenResp` field tags and order; `negState` values 0 to 3; only the first token is in the GSS-API framing; `reqFlags` should be omitted |
+| RFC 4178 4.2.1 paragraph 7 (lines 453 to 462) | not read | the grep skipped these lines of the ContextFlags remark; DER trailing-zero-bit rule for `reqFlags` is this crate's reading of X.690 and is only partly enforced (padding bits must be zero; trailing zero octets are accepted) |
+| RFC 4178 5 | read | `mechListMIC` input is the DER of `MechTypeList`, not the `[0]` field; when the initiator sends the last mechanism token the MIC is optional unless the acceptor said `request-mic`; the acceptor then answers with a MIC and `accept-completed` and the initiator must verify it |
+| RFC 4178 Appendix D | read | the DER prefix of the MIC input; Kerberos V5 OID bytes |
+| RFC 4178 Appendix A (ASN.1 module) | not read | tagging taken from the dump in MS-SPNG 4: every `[n]` is EXPLICIT (`a0 1a 30 18 ...`, `a2 .. 04 ..`) |
+| RFC 2743 3.1 | read (`rfc_grep`) | `[APPLICATION 0] IMPLICIT SEQUENCE { thisMech, innerContextToken }`, tag `0x60`; subsequent tokens unframed |
+| MS-SPNG 2.2.1 | read | `NegTokenInit2`: same outer tag as `NegTokenInit`, adds `negHints [3]` and moves `mechListMIC` to `[4]` |
+| MS-SPNG 2.2.2 | read, not built | the Negotiate Late Fallback `mechTypes [4]` of `negTokenResp` |
+| MS-SPNG 3.1.5.1 | read, not built | the extended mechTypeList with delimiter OIDs is for Negotiate Late Fallback only; this client does not offer it, so the plain list is the MIC input |
+| MS-SPNG 3.1.5.5 | read | `reqFlags` is not integrity protected and the acceptor ignores it |
+| MS-SPNG 3.2.5.1, 3.3.5.1 | read | with NTLM, save the handle before generating or validating the `mechListMIC` and restore it after, so the MIC and the first application-signed message share RC4 key state |
+| MS-SPNG 4 | read | one dump: a `NegTokenInit2` with SPNEGOEX and NLMP offered. It gives the NTLM OID bytes (`2b 06 01 04 01 82 37 02 02 0a`), the SPNEGO OID bytes, and a byte-exact vector for the framing, `mechTypes`, `mechToken` and `negHints` |
+| MS-SPNG 1.3.3 | read | client-initiated flow: `negTokenInit`, then `negTokenResp` |
+| MS-NLMP 3.4.8, 3.4.9 | read | `GSS_GetMICEx` and `GSS_VerifyMICEx` pages are interface tables only ("identical to GSS_GetMIC"); nothing about the token layout |
+| MS-NLMP 3.4.2, 3.4.4.2 | read (see `credssp.md`) | the signature this crate uses as the MIC token |
+
+## Built
+
+- `spnego`: DER encode and decode of `NegTokenInit` (including the MS-SPNG `negHints` variant, kept raw), `NegTokenResp`, the `InitialContextToken` framing for the first token, `mech_list_der`. Strict DER (definite minimal lengths, field order, no repeats, no trailing octets, OID content minimal base-128, `negState` 0 to 3, `reqFlags` at most 32 bits with zero padding). Bounded: tokens over 1 MiB, more than 16 mechanisms, OIDs over 32 octets are errors. Decoding never panics (tests truncate and flip every byte).
+- `NtlmSession::sign_restoring_handle` and `verify_restoring_handle`: sign or verify, then put the RC4 handle back.
+- `CredSsp::with_spnego(true)`: NEGOTIATE in a framed `NegTokenInit` offering only NTLM; the server's first reply must be a `NegTokenResp` with `negState` accept-incomplete or request-mic, `supportedMech` (if present) NTLM, and a `responseToken`; AUTHENTICATE in a `NegTokenResp` with `responseToken` and a `mechListMIC` (always sent, although RFC 4178 5 makes it optional unless `request-mic`); `pubKeyAuth` sealed after the MIC from the same RC4 state. The server's second `TSRequest` must carry a `NegTokenResp` with `negState` accept-completed (or absent) and a `mechListMIC` that verifies; otherwise the exchange fails. The default stays bare NTLM.
+
+## Tests
+
+- `spnego_ms_spng_4_negtokeninit2_vector`: the only specification vector. Decodes the 353-octet dump, checks the two OIDs, the 254-octet `mechToken` (`NEGOEXTS`), the hint string, re-encodes to the identical bytes, and every truncation fails.
+- `spnego_ntlm_negtokeninit_exact_bytes`, `spnego_negtokenresp_roundtrip_and_fields`, `spnego_rejects_malformed`, `spnego_debug_shows_lengths_only`: hand-derived from the DER rules. Not specification vectors.
+- `credssp_spnego_wrapped_ntlm_exchange` (the former stub): full exchange at versions (6,6), (5,5), (4,4), (2,2) against a test server on `NtlmSession`; the client MIC is compared with one rebuilt by hand (HMAC-MD5 over sequence 0 and the DER mechanism list, RC4 from the start of the sealing key stream); `pubKeyAuth` is shown to use the same keystream start and sequence number 1; six failure cases (missing or wrong closing MIC, `reject`, missing closing token, bare challenge, wrong `supportedMech`) all fail.
+- **No specification or capture vector exists for the MIC token, the `NegTokenResp` carrying AUTHENTICATE, or the whole SPNEGO CredSSP exchange.** Everything beyond the dump above is self-consistency; a misreading shared by the client and the test server would pass.
+- Mutation: removing the handle restore in `sign_restoring_handle` made the exchange test fail; reverted.
+
+## Inconsistencies and ambiguities
+
+- MS-SPNG 3.3.5.1 restores the RC4 handle only. It does not say what happens to the sequence number; this crate lets it advance, so `pubKeyAuth` is sequence 1 and a peer that rewinds the sequence number too would not interoperate. Unverified against a real peer.
+- Whether the MIC token for NTLM is the bare 16-octet signature: MS-NLMP 3.4.8 says only "identical to GSS_GetMIC()". Assumed from 3.4.2.
+- RFC 4178 5 says a legacy-Windows-compatible initiator should not send a MIC when it is not required; MS-NLMP/MS-SPNG require the handle dance when it is sent. This client always sends it, and requires the server's closing MIC (RFC 4178 5, case c I). A server that omits the closing MIC fails here.
+- The MS-SPNG 4 dump is a `NegTokenInit2` (server initiated); no client `NegTokenInit` dump exists.
+- MS-CSSP 2.2.1.1 does not say whether `negoTokens` under SPNEGO holds the first token framed. This crate frames the first (RFC 4178 4.2) and leaves the rest bare.
+
+## Not built
+
+- Server side of SPNEGO and `NegTokenInit2` generation; Negotiate Late Fallback (extended mechList, `negTokenResp` `[4]`); Kerberos and SPNEGOEX (NEGOEXTS is carried as opaque `mechToken` in the vector only); `reqFlags` semantics; a client that falls back when the server picks another mechanism; the case where the server's first reply is `request-mic` and carries a MIC to verify (`request-mic` is accepted but a MIC in the first reply is not checked).

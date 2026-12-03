@@ -15,6 +15,10 @@ use rdpkit::credssp::{
     encode_av_pairs, flag, ntowf_v2, parse_av_pairs, public_key_plus_one, seal_key,
     server_binding_hash, sign_key, subject_public_key,
 };
+use rdpkit::spnego::{
+    NegState, NegTokenResp, NegotiationToken, OID_KERBEROS_V5, OID_NTLM,
+    decode_initial_context_token, decode_negotiation_token,
+};
 
 fn hex(s: &str) -> Vec<u8> {
     s.split_whitespace()
@@ -716,6 +720,18 @@ fn no_credential_in_logs_or_exceptions() {
     seen.push(both(&cs));
     cs.start().unwrap();
     seen.push(both(&cs));
+    let mut sp = CredSsp::new(CredSspConfig {
+        credentials: creds.clone(),
+        ..cs_config(6, &key)
+    })
+    .unwrap()
+    .with_spnego(true);
+    sp.start().unwrap();
+    seen.push(both(&sp));
+    let mut sp_chal = TsRequest::new(6);
+    sp_chal.nego_tokens = Some(vec![spec_challenge()]);
+    errors2.push(sp.receive(&sp_chal.encode().unwrap()).unwrap_err());
+    seen.push(both(&sp));
     let mut chal_req = TsRequest::new(6);
     chal_req.nego_tokens = Some(vec![spec_challenge()]);
     let second = cs.receive(&chal_req.encode().unwrap()).unwrap();
@@ -1212,6 +1228,158 @@ fn credssp_client_rejects_bad_servers() {
     assert!(CredSsp::new(cs_config(6, &[])).is_err());
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Spnego {
+    Good,
+    NoClosingMic,
+    BadClosingMic,
+    ClosingReject,
+    NoClosingToken,
+    BareChallenge,
+    ChallengeWrongMech,
+}
+
+/// A test server speaking SPNEGO around the MS-NLMP 4.2.4.3 CHALLENGE. Returns the client's final
+/// result and, for `Good`, checks every wire message on the way.
+#[allow(clippy::too_many_lines)]
+fn run_spnego(version: u32, case: Spnego) -> Result<CredSsp, Error> {
+    let key = fake_public_key();
+    let mut client = CredSsp::new(cs_config(version, &key))
+        .unwrap()
+        .with_spnego(true);
+    let first = TsRequest::decode(&client.start().unwrap()).unwrap();
+    let init = decode_initial_context_token(&first.nego_tokens.unwrap()[0]).unwrap();
+    assert_eq!(init.mech_types, vec![OID_NTLM.to_vec()]);
+    assert!(init.req_flags.is_none() && init.mech_list_mic.is_none());
+    NegotiateMessage::decode(init.mech_token.as_ref().unwrap()).unwrap();
+    let mech_list = init.mech_list_der().unwrap();
+    assert_eq!(mech_list, hex("30 0c 06 0a 2b 06 01 04 01 82 37 02 02 0a"));
+
+    let mut challenge = TsRequest::new(version);
+    let resp = NegTokenResp {
+        neg_state: Some(NegState::AcceptIncomplete),
+        supported_mech: Some(if case == Spnego::ChallengeWrongMech {
+            OID_KERBEROS_V5.to_vec()
+        } else {
+            OID_NTLM.to_vec()
+        }),
+        response_token: Some(spec_challenge()),
+        mech_list_mic: None,
+    };
+    challenge.nego_tokens = Some(vec![if case == Spnego::BareChallenge {
+        spec_challenge()
+    } else {
+        resp.encode().unwrap()
+    }]);
+    let second = client.receive(&challenge.encode().unwrap())?;
+    let t = TsRequest::decode(&second).unwrap();
+    let NegotiationToken::Resp(r) =
+        decode_negotiation_token(&t.nego_tokens.as_ref().unwrap()[0]).unwrap()
+    else {
+        panic!("AUTHENTICATE must be a NegTokenResp");
+    };
+    assert_eq!(
+        r.response_token.as_deref(),
+        Some(spec_authenticate().as_slice())
+    );
+    assert!(r.neg_state.is_none() && r.supported_mech.is_none());
+    let mic: [u8; 16] = r.mech_list_mic.unwrap().try_into().unwrap();
+
+    // The MIC, built by hand: no specification vector exists, so this pins the construction of
+    // MS-NLMP 3.4.4.2 (HMAC-MD5 over sequence number 0 and the DER mechanism list, first 8 octets,
+    // RC4-encrypted from the start of the sealing key stream).
+    let flags = 0xe288_8235;
+    let rsk = SecretKey::new([0x55; 16]);
+    let sk = sign_key(flags, &rsk, Role::Client).unwrap();
+    let mut data = 0u32.to_le_bytes().to_vec();
+    data.extend_from_slice(&mech_list);
+    let mac = crypto::hmac_md5(sk.expose(), &data);
+    let mut want = 1u32.to_le_bytes().to_vec();
+    want.extend_from_slice(&crypto::rc4(
+        seal_key(flags, &rsk, Role::Client).expose(),
+        &mac[..8],
+    ));
+    want.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(mic.as_slice(), want.as_slice());
+
+    let mut server = NtlmSession::new(&rsk, flags, Role::Server).unwrap();
+    server.verify_restoring_handle(&mic, &mech_list).unwrap();
+    // pubKeyAuth was sealed from the same RC4 state as the MIC: its keystream starts at octet 0,
+    // and it carries sequence number 1.
+    let sealed = t.pub_key_auth.clone().unwrap();
+    assert_eq!(&sealed[12..16], &1u32.to_le_bytes());
+    let plain = server.unseal_message(&sealed).unwrap();
+    let ks = crypto::rc4(
+        seal_key(flags, &rsk, Role::Client).expose(),
+        &vec![0; plain.len()],
+    );
+    assert!(
+        plain
+            .iter()
+            .zip(&ks)
+            .zip(&sealed[16..])
+            .all(|((p, k), c)| p ^ k == *c)
+    );
+
+    let mut reply = TsRequest::new(version);
+    let answer = if client.negotiated_version() >= 5 {
+        server_binding_hash(&[0x42; 32], &key).to_vec()
+    } else {
+        public_key_plus_one(&key)
+    };
+    let closing = NegTokenResp {
+        neg_state: Some(if case == Spnego::ClosingReject {
+            NegState::Reject
+        } else {
+            NegState::AcceptCompleted
+        }),
+        mech_list_mic: match case {
+            Spnego::NoClosingMic => None,
+            Spnego::BadClosingMic => {
+                let mut m = server.sign_restoring_handle(&mech_list);
+                m[5] ^= 1;
+                Some(m.to_vec())
+            }
+            _ => Some(server.sign_restoring_handle(&mech_list).to_vec()),
+        },
+        ..NegTokenResp::default()
+    };
+    if case != Spnego::NoClosingToken {
+        reply.nego_tokens = Some(vec![closing.encode().unwrap()]);
+    }
+    reply.pub_key_auth = Some(server.seal_message(&answer).unwrap());
+    let third = client.receive(&reply.encode().unwrap())?;
+    assert!(client.is_complete());
+    let t = TsRequest::decode(&third).unwrap();
+    let creds = server.unseal_message(&t.auth_info.unwrap()).unwrap();
+    let tsc = TsCredentials::decode(&creds).unwrap();
+    let pw = TsPasswordCreds::decode(&tsc.credentials).unwrap();
+    assert_eq!(pw, TsPasswordCreds::from_credentials(&spec_credentials()));
+    Ok(client)
+}
+
+/// Roadmap row `SPNEGO-wrapped NTLM tokens`. The tokens and the MIC have no specification vector
+/// beyond the OID bytes (MS-SPNG 4); this drives the client against a test server built from the
+/// same primitives, with the MIC recomputed by hand in the test.
 #[test]
-#[ignore = "not implemented: SPNEGO (MS-SPNG) wrapping of the NTLM tokens, Kerberos"]
-fn credssp_spnego_wrapped_ntlm_exchange() {}
+fn credssp_spnego_wrapped_ntlm_exchange() {
+    for (cv, sv) in [(6, 6), (5, 5), (4, 4), (2, 2)] {
+        let c = run_spnego(cv, Spnego::Good).unwrap();
+        assert_eq!(c.negotiated_version(), cv.min(sv));
+    }
+    for case in [
+        Spnego::NoClosingMic,
+        Spnego::BadClosingMic,
+        Spnego::ClosingReject,
+        Spnego::NoClosingToken,
+        Spnego::BareChallenge,
+        Spnego::ChallengeWrongMech,
+    ] {
+        assert!(run_spnego(6, case).is_err(), "{case:?}");
+    }
+    // The bare path is unchanged and does not accept SPNEGO tokens.
+    let key = fake_public_key();
+    let mut bare = CredSsp::new(cs_config(6, &key)).unwrap();
+    let t = TsRequest::decode(&bare.start().unwrap()).unwrap();
+    NegotiateMessage::decode(&t.nego_tokens.unwrap()[0]).unwrap();
+}

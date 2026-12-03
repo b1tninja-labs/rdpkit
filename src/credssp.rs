@@ -16,7 +16,9 @@
 //! MS-CSSP 3.1.5 (SHA-256 binding hashes for versions 5 and 6, public key plus one below) and
 //! [`CredSsp`], the client state machine over bare NTLM tokens.
 //!
-//! What is *not* here: the TLS handshake, SPNEGO wrapping (MS-SPNG) and Kerberos. See
+//! SPNEGO wrapping is optional ([`CredSsp::with_spnego`], tokens in [`crate::spnego`]).
+//!
+//! What is *not* here: the TLS handshake and Kerberos. See
 //! `docs/notes/credssp.md`.
 //!
 //! Credentials: [`Credentials`] and every key type here redact on `Debug` and `Display`, and the
@@ -29,6 +31,9 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::Error;
+use crate::spnego::{
+    NegState, NegTokenInit, NegTokenResp, NegotiationToken, OID_NTLM, decode_negotiation_token,
+};
 
 // ---------------------------------------------------------------------------------------------
 // Secrets
@@ -354,6 +359,7 @@ pub mod crypto {
     }
 
     /// RC4 key state: the "handle" of MS-NLMP 3.4, which keeps its position across calls.
+    #[derive(Clone)]
     pub struct Rc4 {
         s: [u8; 256],
         i: u8,
@@ -504,7 +510,7 @@ const fn ctx(n: u8) -> u8 {
     0xa0 | n
 }
 
-fn put_len(out: &mut Vec<u8>, len: usize) -> Result<(), Error> {
+pub(crate) fn put_len(out: &mut Vec<u8>, len: usize) -> Result<(), Error> {
     let len = u32::try_from(len).map_err(|_| Error::TooLong("DER length"))?;
     if len < 0x80 {
         out.push(u8::try_from(len).map_err(|_| Error::TooLong("DER length"))?);
@@ -517,7 +523,7 @@ fn put_len(out: &mut Vec<u8>, len: usize) -> Result<(), Error> {
     Ok(())
 }
 
-fn tlv(tag: u8, body: &[u8]) -> Result<Vec<u8>, Error> {
+pub(crate) fn tlv(tag: u8, body: &[u8]) -> Result<Vec<u8>, Error> {
     let mut out = Vec::with_capacity(body.len() + 6);
     out.push(tag);
     put_len(&mut out, body.len())?;
@@ -548,24 +554,24 @@ fn octets(n: u8, data: &[u8]) -> Result<Vec<u8>, Error> {
 }
 
 /// Cursor over DER. Rejects indefinite and non-minimal lengths and truncated values.
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     buf: &'a [u8],
 }
 
 impl<'a> Reader<'a> {
-    fn new(buf: &'a [u8]) -> Self {
+    pub(crate) fn new(buf: &'a [u8]) -> Self {
         Self { buf }
     }
 
-    fn peek(&self) -> Option<u8> {
+    pub(crate) fn peek(&self) -> Option<u8> {
         self.buf.first().copied()
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.buf.is_empty()
     }
 
-    fn take_tlv(&mut self) -> Result<(u8, &'a [u8]), Error> {
+    pub(crate) fn take_tlv(&mut self) -> Result<(u8, &'a [u8]), Error> {
         let (&tag, rest) = self.buf.split_first().ok_or(Error::Truncated)?;
         let (&first, rest) = rest.split_first().ok_or(Error::Truncated)?;
         let (len, rest) = if first < 0x80 {
@@ -598,7 +604,7 @@ impl<'a> Reader<'a> {
         Ok((tag, body))
     }
 
-    fn take(&mut self, tag: u8, what: &'static str) -> Result<&'a [u8], Error> {
+    pub(crate) fn take(&mut self, tag: u8, what: &'static str) -> Result<&'a [u8], Error> {
         let (t, body) = self.take_tlv()?;
         if t == tag {
             Ok(body)
@@ -654,7 +660,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn finish(&self) -> Result<(), Error> {
+    pub(crate) fn finish(&self) -> Result<(), Error> {
         if self.is_empty() {
             Ok(())
         } else {
@@ -2094,6 +2100,37 @@ impl NtlmSession {
     pub fn sign(&mut self, msg: &[u8]) -> [u8; 16] {
         self.mac(SEND, msg)
     }
+
+    /// The `mechListMIC` of SPNEGO: [`NtlmSession::sign`], then the sending RC4 handle is put back
+    /// to where it was before, so the next signed message starts from the same key state (MS-SPNG
+    /// 3.3.5.1 for a client, 3.2.5.1 for a server: "`OriginalHandle`"). Only the handle is restored;
+    /// the sequence number advances, so the next message is number 1. That reading is this
+    /// crate's: the specification text speaks of the RC4 key state only.
+    #[must_use]
+    pub fn sign_restoring_handle(&mut self, msg: &[u8]) -> [u8; 16] {
+        let saved = self.handle(SEND).clone();
+        let sig = self.mac(SEND, msg);
+        *self.handle(SEND) = saved;
+        sig
+    }
+
+    /// Check a `mechListMIC` made by the peer's [`NtlmSession::sign_restoring_handle`], restoring
+    /// the receiving handle afterwards.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when the signature does not match.
+    pub fn verify_restoring_handle(&mut self, sig: &[u8; 16], msg: &[u8]) -> Result<(), Error> {
+        let saved = self.handle(RECV).clone();
+        let expected = self.mac(RECV, msg);
+        *self.handle(RECV) = saved;
+        let diff = expected.iter().zip(sig).fold(0u8, |a, (x, y)| a | (x ^ y));
+        if diff == 0 {
+            Ok(())
+        } else {
+            Err(Error::Invalid("mechListMIC"))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2196,8 +2233,9 @@ enum CsState {
 /// server `TSRequest` goes into [`CredSsp::receive`], which yields the next client `TSRequest`.
 /// Three messages leave the client: NEGOTIATE; AUTHENTICATE with `pubKeyAuth`; `authInfo`.
 ///
-/// The NTLM tokens travel bare in `negoTokens`; SPNEGO wrapping (MS-SPNG) is not implemented, so
-/// this speaks to a server that accepts raw NTLM only. The caller owns the TLS channel and
+/// By default the NTLM tokens travel bare in `negoTokens`. [`CredSsp::with_spnego`] wraps them in
+/// SPNEGO (RFC 4178, MS-SPNG): NEGOTIATE in a `NegTokenInit`, AUTHENTICATE in a `NegTokenResp`
+/// with a `mechListMIC`, and the server's closing `NegTokenResp` is checked. The caller owns the TLS channel and
 /// frames; nothing here reads a socket or a clock.
 pub struct CredSsp {
     state: CsState,
@@ -2210,6 +2248,9 @@ pub struct CredSsp {
     inputs: AuthInputs,
     session: Option<NtlmSession>,
     server_error: Option<u32>,
+    spnego: bool,
+    /// DER of the `MechTypeList` offered, the `mechListMIC` input.
+    mech_list: Vec<u8>,
 }
 
 impl fmt::Debug for CredSsp {
@@ -2221,6 +2262,7 @@ impl fmt::Debug for CredSsp {
             .field("credentials", &self.credentials)
             .field("session", &self.session)
             .field("server_error", &self.server_error)
+            .field("spnego", &self.spnego)
             .finish_non_exhaustive()
     }
 }
@@ -2253,7 +2295,19 @@ impl CredSsp {
             inputs: config.auth_inputs,
             session: None,
             server_error: None,
+            spnego: false,
+            mech_list: Vec::new(),
         })
+    }
+
+    /// Carry the NTLM tokens inside SPNEGO (`true`) or bare (`false`, the default). Call before
+    /// [`CredSsp::start`]; a later call has no effect on an exchange under way.
+    #[must_use]
+    pub fn with_spnego(mut self, on: bool) -> Self {
+        if self.state == CsState::Start {
+            self.spnego = on;
+        }
+        self
     }
 
     /// The first `TSRequest`: the NTLM NEGOTIATE in `negoTokens`.
@@ -2266,7 +2320,19 @@ impl CredSsp {
             return Err(Error::Invalid("CredSSP state"));
         }
         let mut req = TsRequest::new(self.version);
-        req.nego_tokens = Some(alloc::vec![self.ntlm.negotiate()?]);
+        let negotiate = self.ntlm.negotiate()?;
+        let token = if self.spnego {
+            let init = NegTokenInit {
+                mech_types: alloc::vec![OID_NTLM.to_vec()],
+                mech_token: Some(negotiate),
+                ..NegTokenInit::default()
+            };
+            self.mech_list = init.mech_list_der()?;
+            init.encode_initial_context_token()?
+        } else {
+            negotiate
+        };
+        req.nego_tokens = Some(alloc::vec![token]);
         self.state = CsState::AwaitChallenge;
         req.encode()
     }
@@ -2335,7 +2401,29 @@ impl CredSsp {
         let [challenge] = tokens.as_slice() else {
             return Err(Error::Invalid("negoTokens count"));
         };
-        let out = self.ntlm.authenticate(challenge, &self.inputs)?;
+        let challenge = if self.spnego {
+            let NegotiationToken::Resp(resp) = decode_negotiation_token(challenge)? else {
+                return Err(Error::Invalid("SPNEGO reply is not NegTokenResp"));
+            };
+            if !matches!(
+                resp.neg_state,
+                Some(NegState::AcceptIncomplete | NegState::RequestMic)
+            ) {
+                return Err(Error::Invalid("SPNEGO negState"));
+            }
+            if resp
+                .supported_mech
+                .as_deref()
+                .is_some_and(|m| m != OID_NTLM)
+            {
+                return Err(Error::Invalid("SPNEGO supportedMech"));
+            }
+            resp.response_token
+                .ok_or(Error::Invalid("SPNEGO responseToken missing"))?
+        } else {
+            challenge.clone()
+        };
+        let out = self.ntlm.authenticate(&challenge, &self.inputs)?;
         let sent_flags = AuthenticateMessage::decode(&out.message)?.flags;
         let mut session = NtlmSession::new(&out.exported_session_key, sent_flags, Role::Client)?;
         let mut plain = if self.negotiated >= 5 {
@@ -2343,10 +2431,24 @@ impl CredSsp {
         } else {
             self.public_key.clone()
         };
+        // Under SPNEGO the mechListMIC is the session's first signature and is made before
+        // pubKeyAuth is sealed; the RC4 state is put back so both start from the same key state.
+        let mic = self
+            .spnego
+            .then(|| session.sign_restoring_handle(&self.mech_list));
         let sealed = session.seal_message(&plain);
         wipe(&mut plain);
         let mut next = TsRequest::new(self.negotiated);
-        next.nego_tokens = Some(alloc::vec![out.message]);
+        let token = match mic {
+            Some(mic) => NegTokenResp {
+                response_token: Some(out.message),
+                mech_list_mic: Some(mic.to_vec()),
+                ..NegTokenResp::default()
+            }
+            .encode()?,
+            None => out.message,
+        };
+        next.nego_tokens = Some(alloc::vec![token]);
         next.pub_key_auth = Some(sealed?);
         if self.negotiated >= 5 {
             next.client_nonce = Some(self.nonce);
@@ -2356,7 +2458,38 @@ impl CredSsp {
         next.encode()
     }
 
+    /// The server's closing `NegTokenResp`: `accept-completed` (or no state) and a `mechListMIC`
+    /// that verifies over the mechanism list we sent (RFC 4178 section 5, case c I).
+    fn check_server_mic(&mut self, req: &TsRequest) -> Result<(), Error> {
+        let tokens = req
+            .nego_tokens
+            .as_ref()
+            .ok_or(Error::Invalid("SPNEGO closing token missing"))?;
+        let [token] = tokens.as_slice() else {
+            return Err(Error::Invalid("negoTokens count"));
+        };
+        let NegotiationToken::Resp(resp) = decode_negotiation_token(token)? else {
+            return Err(Error::Invalid("SPNEGO reply is not NegTokenResp"));
+        };
+        if !matches!(resp.neg_state, None | Some(NegState::AcceptCompleted)) {
+            return Err(Error::Invalid("SPNEGO negState"));
+        }
+        let mic: [u8; 16] = resp
+            .mech_list_mic
+            .as_deref()
+            .ok_or(Error::Invalid("server mechListMIC missing"))?
+            .try_into()
+            .map_err(|_| Error::Invalid("mechListMIC length"))?;
+        self.session
+            .as_mut()
+            .ok_or(Error::Invalid("CredSSP state"))?
+            .verify_restoring_handle(&mic, &self.mech_list)
+    }
+
     fn on_pub_key_auth(&mut self, req: &TsRequest) -> Result<Vec<u8>, Error> {
+        if self.spnego {
+            self.check_server_mic(req)?;
+        }
         let sealed = req
             .pub_key_auth
             .as_deref()
