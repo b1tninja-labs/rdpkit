@@ -24,10 +24,7 @@ const REVIEW_ONLY: &[&str] = &[];
 const SHARED_TESTS: &[&str] = &[];
 
 /// Known mismatches, each `"<kind>: <subject>"`. Known mismatch, parent to fix.
-const KNOWN: &[&str] = &[
-    // Known mismatch, parent to fix: the stub's reason reads `transport outside the codec core...`.
-    "ignore reason: row a-byte-stream-reaches-an-active-291fa0: transport::stream_reaches_active_session_over_hv_socket does not begin `not implemented`",
-];
+const KNOWN: &[&str] = &[];
 
 struct Row {
     status: String,

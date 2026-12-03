@@ -1066,3 +1066,1003 @@ fn default_capabilities_do_not_advertise_salted_checksums() {
         assert_ne!(general.extra_flags & bit, 0, "{name}");
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Standard RDP Security (MS-RDPBCGR 5.3): the whole client sequence against a test server
+// ---------------------------------------------------------------------------------------------
+//
+// PROVENANCE. The stream is NOT captured from a server and no specification dump contains a
+// complete Standard RDP Security connection (the specification publishes the key pairs of 4.8
+// and 4.9 and an encrypted Client Info with no key to read it, see `docs/notes/security.md`). The
+// peer here is `Srv`, built from this crate's own primitives: a proprietary certificate signed
+// with the Terminal Services key whose private exponent 5.3.3.1.1 prints, over the 4.8 key pair
+// (the private half of that pair is printed in 4.8), the server side of the key exchange
+// (`RsaPrivateKey::decrypt_client_random`, `SecurityContext::new(Role::Server, ..)`), and the
+// decrypted share PDUs and licensing dump the other tests in this file already use. It proves
+// that the session and the primitives agree with each other, which catches wiring mistakes
+// (who encrypts what, which key, in which order, with which header) but NOT a misreading of the
+// specification that both sides share. A real server has not been tried.
+
+use rdpkit::Error;
+use rdpkit::info::{HeaderForm, Mac, SecurityExchange};
+use rdpkit::input::decode_fast_path_events;
+use rdpkit::security::{
+    EncryptionMethod, EncryptionPolicy, RSA_MAGIC, Role, RsaPrivateKey, SecurityContext,
+    certificate_signing_block, terminal_services_signing_key,
+};
+use rdpkit::session::SecurityPolicy;
+use rdpkit::x224::{ConnectionConfirm, NegData};
+
+const SEC_EXCHANGE_PKT: u16 = 0x0001;
+const SEC_ENCRYPT: u16 = 0x0008;
+const SEC_SECURE_CHECKSUM: u16 = 0x0800;
+const SEC_LICENSE_ENCRYPT: u16 = 0x0200;
+
+const KEY_MODULUS: &str = "
+37 a8 70 fe 9a b9 a8 54 cb 98 79 44 7a b9 eb 38 06 ea 26 a1 47 ea 19 70 5d f3 52 88 70 21 b5 9e
+50 b4 e1 f5 1a d8 2d 51 4d 1a ad 79 7c 89 46 b0 cc 66 74 02 d8 28 5d 9d d7 ca fc 60 0f 38 f9 b3";
+/// MS-RDPBCGR 4.8: the private exponent of that key pair.
+const KEY_D: &str = "
+c1 07 e7 d4 d3 38 8d 36 f5 9e 8b 96 0d 55 65 08 28 25 a3 2e c7 68 d6 44 85 2d 32 f6 72 a8 9b ba
+5e 82 82 f0 5c 0c eb 6b 12 6a a7 45 15 ce 41 e0 03 e5 e6 6d df fd 58 61 0b 07 a4 7b b3 f3 71 94";
+/// MS-RDPBCGR 5.3.3.1.1: the Terminal Services private exponent.
+const TS_PRIVATE_EXPONENT: &str = "
+87 a7 19 32 da 11 87 55 58 00 16 16 25 65 68 f8 24 3e e6 fa e9 67 49 94 cf 92 cc 33 99 e8 08 60
+17 9a 12 9f 24 dd b1 24 99 c7 3a b8 0a 7b 0d dd 35 07 79 17 0b 51 9b b3 c7 10 01 13 e7 3f f3 5f";
+
+fn client_random() -> [u8; 32] {
+    core::array::from_fn(|i| u8::try_from(i).unwrap().wrapping_mul(7).wrapping_add(0xA1))
+}
+
+fn server_random() -> [u8; 32] {
+    core::array::from_fn(|i| u8::try_from(i).unwrap() ^ 0x5C)
+}
+
+/// A proprietary certificate (2.2.1.4.3.1.1.1) over the 4.8 public key, signed as 5.3.3.1.2 says.
+/// `flip` damages one bit of the modulus after signing.
+fn certificate(flip: bool) -> Vec<u8> {
+    let mut c = Vec::new();
+    for v in [1u32, 1, 1] {
+        c.extend(v.to_le_bytes());
+    }
+    c.extend(6u16.to_le_bytes());
+    c.extend(0x5cu16.to_le_bytes());
+    for v in [RSA_MAGIC, 72, 512, 63, 0x0001_0001] {
+        c.extend(v.to_le_bytes());
+    }
+    c.extend(hex(KEY_MODULUS));
+    c.extend([0u8; 8]);
+    let signed = c.clone();
+    let ts = terminal_services_signing_key();
+    let key = RsaPrivateKey::new(ts.modulus(), &hex(TS_PRIVATE_EXPONENT)).unwrap();
+    let sig = key.private_op(&certificate_signing_block(&signed)).unwrap();
+    c.extend(8u16.to_le_bytes());
+    c.extend(72u16.to_le_bytes());
+    c.extend(sig);
+    c.extend([0u8; 8]);
+    if flip {
+        c[40] ^= 1;
+    }
+    c
+}
+
+/// The 4.1.4 Connect Response with the security block replaced and the message channel granted.
+fn std_response(method: u32, level: u32, cert: &[u8], echo: Option<u32>) -> Vec<u8> {
+    let rsp = ConnectResponse::decode(&response_dump()).unwrap();
+    let mut gcc = ConferenceCreateResponse::decode(&rsp.user_data).unwrap();
+    for b in &mut gcc.blocks {
+        match b {
+            ServerBlock::Security(_) => {
+                *b = ServerBlock::Security(ServerSecurityData {
+                    encryption_method: method,
+                    encryption_level: level,
+                    server_random: server_random().to_vec(),
+                    server_certificate: cert.to_vec(),
+                });
+            }
+            ServerBlock::Core(c) => {
+                if let Some(e) = echo {
+                    c.client_requested_protocols = Some(e);
+                }
+            }
+            _ => {}
+        }
+    }
+    gcc.blocks.push(ServerBlock::Unknown(UnknownBlock {
+        block_type: SC_MCS_MSGCHANNEL,
+        data: MSG.to_le_bytes().to_vec(),
+    }));
+    ConnectResponse {
+        user_data: gcc.encode().unwrap(),
+        ..rsp
+    }
+    .encode()
+    .unwrap()
+}
+
+/// What the test server recorded from the client.
+#[derive(Debug)]
+enum Got {
+    Exchange {
+        license_encrypt: bool,
+    },
+    Info(Box<InfoPacket>),
+    Share(Box<SharePdu>),
+    Channel(u16, Vec<u8>),
+    FastInput {
+        secure: bool,
+        events: Vec<FastPathEvent>,
+    },
+}
+
+/// The peer: answers the client's packets with what a server would send, using this crate's own
+/// security primitives.
+struct Srv {
+    method: u32,
+    level: u32,
+    cert: Vec<u8>,
+    private: RsaPrivateKey,
+    ctx: Option<SecurityContext>,
+    encrypted_license: bool,
+    salted: bool,
+    got: Vec<Got>,
+    errors: Vec<Error>,
+}
+
+impl Srv {
+    fn new(method: u32, level: u32) -> Self {
+        Self {
+            method,
+            level,
+            cert: certificate(false),
+            private: RsaPrivateKey::new(&hex(KEY_MODULUS), &hex(KEY_D)).unwrap(),
+            ctx: None,
+            encrypted_license: false,
+            salted: false,
+            got: Vec::new(),
+            errors: Vec::new(),
+        }
+    }
+
+    /// The user data behind the security header the level calls for: Low is a Basic header with
+    /// nothing encrypted (2.2.1.13.1), Client Compatible and above is encrypted (5.3.6).
+    fn wrap(&mut self, flags: u16, payload: &[u8]) -> Vec<u8> {
+        if self.level == 1 {
+            security_pdu(flags, payload)
+        } else {
+            self.ctx.as_mut().unwrap().protect(flags, payload).unwrap()
+        }
+    }
+
+    fn io(&mut self, payload: &[u8]) -> Vec<u8> {
+        let d = self.wrap(0, payload);
+        indication(IO, &d)
+    }
+
+    fn on_client(&mut self, p: &[u8]) -> Vec<Vec<u8>> {
+        if p[0].trailing_zeros() >= 2 {
+            self.on_fast_input(p);
+            return Vec::new();
+        }
+        if p[5] == 0xE0 {
+            return vec![CONNECTION_CONFIRM.to_vec()];
+        }
+        if p[7] == 0x7f {
+            return vec![std_response(self.method, self.level, &self.cert, None)];
+        }
+        match McsPdu::decode(&p[7..]).unwrap() {
+            McsPdu::ErectDomainRequest { .. } => Vec::new(),
+            McsPdu::AttachUserRequest => vec![ATTACH_CONFIRM.to_vec()],
+            McsPdu::ChannelJoinRequest { channel_id, .. } => vec![join_confirm(channel_id)],
+            McsPdu::SendData {
+                channel_id,
+                user_data,
+                ..
+            } => self.on_send_data(channel_id, &user_data),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn on_send_data(&mut self, channel: u16, d: &[u8]) -> Vec<Vec<u8>> {
+        let flags = u16::from_le_bytes([d[0], d[1]]);
+        if channel == IO && flags & SEC_EXCHANGE_PKT != 0 {
+            let ex = SecurityExchange::decode(d).unwrap();
+            let cr = self
+                .private
+                .decrypt_client_random(&ex.encrypted_client_random)
+                .unwrap();
+            let method = EncryptionMethod::from_u32(self.method).unwrap();
+            let mut ctx =
+                SecurityContext::new(Role::Server, method, &cr, &server_random()).unwrap();
+            ctx.set_salted_mac(self.salted);
+            self.ctx = Some(ctx);
+            self.got.push(Got::Exchange {
+                license_encrypt: ex.license_encrypt,
+            });
+            return Vec::new();
+        }
+        // Every client PDU after the exchange must be encrypted (5.3.6).
+        let ctx = self.ctx.as_mut().expect("keys exist after the exchange");
+        let (header, payload) = match ctx.unprotect_expecting(d, EncryptionPolicy::Required) {
+            Ok(x) => x,
+            Err(e) => {
+                self.errors.push(e);
+                return Vec::new();
+            }
+        };
+        if channel != IO {
+            self.got.push(Got::Channel(channel, payload));
+            return Vec::new();
+        }
+        if header.flags & SEC_INFO_PKT != 0 {
+            self.got
+                .push(Got::Info(Box::new(InfoPacket::decode(&payload).unwrap())));
+            return self.licensing_and_demand_active();
+        }
+        let pdu = SharePdu::decode(&payload).unwrap();
+        let font_list =
+            matches!(&pdu, SharePdu::Data(d) if matches!(d.body, DataBody::FontList(_)));
+        self.got.push(Got::Share(Box::new(pdu)));
+        if font_list {
+            [
+                SERVER_SYNC,
+                SERVER_COOPERATE,
+                SERVER_GRANTED,
+                SERVER_FONTMAP,
+            ]
+            .iter()
+            .map(|s| self.io(&hex(s)))
+            .collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn licensing_and_demand_active(&mut self) -> Vec<Vec<u8>> {
+        let flags = SEC_LICENSE_PKT | SEC_LICENSE_ENCRYPT;
+        let lic = hex(LICENSE_DECRYPTED);
+        let data = if self.encrypted_license {
+            self.ctx.as_mut().unwrap().protect(flags, &lic).unwrap()
+        } else {
+            security_pdu(flags, &lic)
+        };
+        vec![indication(IO, &data), self.io(&hex(DEMAND_ACTIVE))]
+    }
+
+    fn on_fast_input(&mut self, p: &[u8]) {
+        let (pdu, _) = FastInputPdu::decode(p, false).unwrap();
+        let sig = pdu
+            .security
+            .signature
+            .expect("fast-path input must be encrypted");
+        let mut flags = SEC_ENCRYPT;
+        if pdu.security.secure_checksum {
+            flags |= SEC_SECURE_CHECKSUM;
+        }
+        let mut wire = Vec::new();
+        SecurityHeader {
+            flags,
+            flags_hi: 0,
+            mac: Mac::NonFips(sig),
+        }
+        .encode_into(&mut wire);
+        wire.extend_from_slice(&pdu.events);
+        let ctx = self.ctx.as_mut().unwrap();
+        match ctx.unprotect_expecting(&wire, EncryptionPolicy::Required) {
+            Ok((_, plain)) => self.got.push(Got::FastInput {
+                secure: pdu.security.secure_checksum,
+                events: decode_fast_path_events(&plain, usize::from(pdu.num_events)).unwrap(),
+            }),
+            Err(e) => self.errors.push(e),
+        }
+    }
+
+    /// A fast-path output PDU carrying one pointer position update, encrypted when asked.
+    fn fast_pointer(&mut self, encrypt: bool) -> Vec<u8> {
+        let mut updates = Vec::new();
+        Update {
+            code: UpdateCode::PointerPosition,
+            fragmentation: Fragmentation::Single,
+            compression_flags: None,
+            data: &[0x02, 0x01, 0x04, 0x03],
+        }
+        .encode_into(&mut updates)
+        .unwrap();
+        if !encrypt {
+            return OutputPdu {
+                security: Security::default(),
+                updates,
+            }
+            .encode()
+            .unwrap();
+        }
+        let wire = self.ctx.as_mut().unwrap().protect(0, &updates).unwrap();
+        let (h, cipher) = SecurityHeader::decode(&wire, HeaderForm::NonFips).unwrap();
+        let Mac::NonFips(signature) = h.mac else {
+            panic!()
+        };
+        OutputPdu {
+            security: Security {
+                secure_checksum: h.flags & SEC_SECURE_CHECKSUM != 0,
+                fips: None,
+                signature: Some(signature),
+            },
+            updates: cipher.to_vec(),
+        }
+        .encode()
+        .unwrap()
+    }
+
+    fn pointer_slow(&mut self) -> Vec<u8> {
+        let body = PointerUpdate::Position(Point {
+            x: 0x0102,
+            y: 0x0304,
+        })
+        .encode()
+        .unwrap();
+        self.io(&data_pdu(PDUTYPE2_POINTER, body))
+    }
+}
+
+impl Got {
+    fn channel_message(&self) -> Option<(u16, Vec<u8>)> {
+        match self {
+            Got::Channel(c, d) => Some((*c, d.clone())),
+            _ => None,
+        }
+    }
+}
+
+/// The session and its test server, joined by a byte pipe whose cuts the test chooses.
+struct Harness {
+    s: Session,
+    srv: Srv,
+    events: Vec<Event>,
+    sent: Vec<Vec<u8>>,
+    cuts: Vec<usize>,
+    round: usize,
+}
+
+impl Harness {
+    fn new(method: u32, level: u32, cuts: &[usize]) -> Self {
+        Self::with_config(config(), method, level, cuts)
+    }
+
+    fn with_config(cfg: Config, method: u32, level: u32, cuts: &[usize]) -> Self {
+        let mut s = Session::new(cfg).unwrap();
+        s.set_client_info(credentials()).unwrap();
+        Self {
+            s,
+            srv: Srv::new(method, level),
+            events: Vec::new(),
+            sent: Vec::new(),
+            cuts: cuts.to_vec(),
+            round: 0,
+        }
+    }
+
+    fn feed_cut(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        let mut pos = 0;
+        while pos < bytes.len() {
+            let n = self.cuts[self.round % self.cuts.len()].min(bytes.len() - pos);
+            self.round += 1;
+            self.s.feed(&bytes[pos..pos + n])?;
+            pos += n;
+        }
+        Ok(())
+    }
+
+    /// Exchange packets until neither side has anything more to say. The caller's random is
+    /// supplied when the session asks for it.
+    fn pump(&mut self) -> Result<(), Error> {
+        let mut pending: Vec<Vec<u8>> = Vec::new();
+        loop {
+            while let Some(p) = self.s.poll_transmit() {
+                pending.extend(self.srv.on_client(&p));
+                self.sent.push(p);
+            }
+            let mut need = false;
+            while let Some(e) = self.s.poll_event() {
+                need |= e == Event::ClientRandomRequired;
+                self.events.push(e);
+            }
+            if need {
+                self.s.provide_client_random(client_random())?;
+                continue;
+            }
+            if pending.is_empty() {
+                return Ok(());
+            }
+            let bytes: Vec<u8> = pending.drain(..).flatten().collect();
+            self.feed_cut(&bytes)?;
+        }
+    }
+
+    /// Hand the session packets the test built and run the exchange on.
+    fn deliver(&mut self, packets: &[Vec<u8>]) -> Result<(), Error> {
+        let bytes: Vec<u8> = packets.concat();
+        self.feed_cut(&bytes)?;
+        self.pump()
+    }
+
+    fn active(method: u32, level: u32, cuts: &[usize]) -> Self {
+        let mut h = Self::new(method, level, cuts);
+        h.pump().unwrap();
+        assert_eq!(h.s.state(), State::Active);
+        h
+    }
+
+    fn take_events(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.events)
+    }
+}
+
+const SPLITS: [&[usize]; 3] = [&[usize::MAX], &[1], &[7, 3, 200]];
+
+/// The full sequence for every method and level this session supports, whole, one octet at a time
+/// and in odd cuts: the Security Exchange, the encrypted Client Info, licensing (clear and
+/// encrypted), the capability exchange and finalization, then encrypted traffic in both
+/// directions on the slow path, the static channels, the message channel and the fast path.
+#[test]
+fn standard_security_runs_the_whole_sequence_for_every_method_and_split() {
+    // (method, level): 128-bit high, 128/56/40-bit client compatible, 128/40-bit low.
+    let cases = [(2, 3), (2, 2), (8, 2), (1, 2), (2, 1), (1, 1)];
+    for (method, level) in cases {
+        for cuts in SPLITS {
+            for encrypted_license in [false, true] {
+                let what =
+                    format!("method {method} level {level} cuts {cuts:?} lic {encrypted_license}");
+                let mut h = Harness::new(method, level, cuts);
+                h.srv.encrypted_license = encrypted_license;
+                h.pump().unwrap();
+                assert_eq!(h.s.state(), State::Active, "{what}");
+                assert!(h.s.is_encrypted());
+                assert!(h.srv.errors.is_empty(), "{what}: {:?}", h.srv.errors);
+
+                // The events, in order: the random was asked for once, the keys exist, and then
+                // the ordinary sequence.
+                let ev = h.take_events();
+                let at = |e: &Event| ev.iter().position(|x| x == e).unwrap_or(usize::MAX);
+                let established = Event::EncryptionEstablished {
+                    method: EncryptionMethod::from_u32(method).unwrap(),
+                    level,
+                };
+                assert_eq!(
+                    ev.iter()
+                        .filter(|e| **e == Event::ClientRandomRequired)
+                        .count(),
+                    1
+                );
+                assert!(at(&Event::ChannelsConnected) < at(&Event::ClientRandomRequired));
+                assert!(
+                    at(&Event::ClientRandomRequired) < at(&established),
+                    "{what}"
+                );
+                assert!(at(&established) < at(&Event::ClientInfoSent), "{what}");
+                assert!(
+                    at(&Event::ClientInfoSent) < at(&Event::LicensingComplete),
+                    "{what}"
+                );
+                assert!(at(&Event::LicensingComplete) < at(&Event::Active), "{what}");
+
+                // The client's packets: the Security Exchange comes right after the last join and
+                // sets SEC_LICENSE_ENCRYPT_SC as the 4.1.9 dump does; then the Client Info.
+                let exchange_at = h
+                    .sent
+                    .iter()
+                    .position(|p| {
+                        matches!(McsPdu::decode(&p[7..]), Ok(McsPdu::SendData { user_data, .. })
+                            if user_data[0] & 1 == 1)
+                    })
+                    .unwrap();
+                assert_eq!(h.sent[exchange_at - 1], join_req(1006), "{what}");
+                assert!(matches!(
+                    h.srv.got[0],
+                    Got::Exchange {
+                        license_encrypt: true
+                    }
+                ));
+                let McsPdu::SendData {
+                    channel_id,
+                    user_data,
+                    ..
+                } = McsPdu::decode(&h.sent[exchange_at][7..]).unwrap()
+                else {
+                    panic!()
+                };
+                assert_eq!(channel_id, IO);
+                assert_eq!(user_data.len(), 4 + 4 + 64 + 8, "4.1.9 layout");
+                let McsPdu::SendData {
+                    user_data: info, ..
+                } = McsPdu::decode(&h.sent[exchange_at + 1][7..]).unwrap()
+                else {
+                    panic!()
+                };
+                assert_eq!(
+                    u16::from_le_bytes([info[0], info[1]]),
+                    SEC_INFO_PKT | SEC_ENCRYPT,
+                    "Client Info is encrypted (2.2.8.1.1.2.1)"
+                );
+                let utf16: Vec<u8> = PASSWORD.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                for p in &h.sent {
+                    assert!(
+                        !p.windows(utf16.len()).any(|w| w == utf16.as_slice()),
+                        "the password crossed the wire in the clear"
+                    );
+                }
+                let Got::Info(info) = &h.srv.got[1] else {
+                    panic!("{:?}", h.srv.got[1])
+                };
+                assert_eq!(
+                    (info.user_name.as_str(), info.password.expose()),
+                    ("eltons", PASSWORD)
+                );
+
+                // Every other client PDU of the sequence decoded on the server side, and the
+                // Confirm Active carries the default capabilities.
+                let shares: Vec<&SharePdu> = h
+                    .srv
+                    .got
+                    .iter()
+                    .filter_map(|g| match g {
+                        Got::Share(s) => Some(&**s),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(shares.len(), 5, "{what}");
+                let SharePdu::ConfirmActive(c) = shares[0] else {
+                    panic!()
+                };
+                assert_eq!(c.capabilities, default_capabilities(1024, 768));
+
+                // Server traffic after Active.
+                let mut packets = vec![h.srv.pointer_slow()];
+                let chunk = channel::encode_chunks(b"hello, channel", 1600).unwrap();
+                let wrapped = h.srv.wrap(0, &chunk[0]);
+                packets.push(indication(PLAIN_CHANNEL, &wrapped));
+                let hb = HeartbeatPdu {
+                    period: 5,
+                    count1: 3,
+                    count2: 2,
+                };
+                let wrapped = h.srv.wrap(SEC_HEARTBEAT, &hb.encode());
+                packets.push(indication(MSG, &wrapped));
+                packets.push(h.srv.fast_pointer(true));
+                let mut expected_pointers = 2;
+                if level == 1 {
+                    // At level Low the server need not encrypt fast-path output either.
+                    packets.push(h.srv.fast_pointer(false));
+                    expected_pointers += 1;
+                }
+                h.deliver(&packets).unwrap();
+                let ev = h.take_events();
+                let position = Event::Pointer(PointerUpdate::Position(Point {
+                    x: 0x0102,
+                    y: 0x0304,
+                }));
+                assert_eq!(
+                    ev.iter().filter(|e| **e == position).count(),
+                    expected_pointers,
+                    "{what}"
+                );
+                assert!(ev.contains(&Event::ChannelData {
+                    channel_id: PLAIN_CHANNEL,
+                    data: b"hello, channel".to_vec()
+                }));
+                assert!(ev.contains(&Event::Heartbeat(hb)), "{what}");
+                assert_eq!(ev.len(), expected_pointers + 2, "{what}: {ev:?}");
+
+                // Client traffic after Active: fast-path input, a static channel message.
+                let input = [FastPathEvent::Mouse(PointerEvent {
+                    flags: PTRFLAGS_MOVE,
+                    x: 0x6f,
+                    y: 0x1ab,
+                })];
+                h.s.send_fast_path_input(&input).unwrap();
+                h.s.send_static_channel(PLAIN_CHANNEL, b"client says hi")
+                    .unwrap();
+                h.pump().unwrap();
+                assert!(h.srv.errors.is_empty(), "{what}: {:?}", h.srv.errors);
+                let n = h.srv.got.len();
+                assert!(
+                    matches!(&h.srv.got[n - 2], Got::FastInput { secure: false, events } if *events == input),
+                    "{what}"
+                );
+                assert_eq!(
+                    h.srv.got[n - 1].channel_message(),
+                    Some((
+                        PLAIN_CHANNEL,
+                        channel::encode_chunks(b"client says hi", 1600).unwrap()[0].clone()
+                    ))
+                );
+            }
+        }
+    }
+}
+
+/// The client random is asked for, not invented: the session waits in `AwaitClientRandom`, holds
+/// what arrives, and goes on when the random is given. A random given up front is not asked for.
+/// Neither the random nor the keys appear in `Debug` output.
+#[test]
+fn standard_security_waits_for_the_client_random_and_does_not_leak_it() {
+    let mut h = Harness::new(2, 3, &[usize::MAX]);
+    // Run by hand up to the last Channel Join Confirm.
+    let mut pending: Vec<Vec<u8>> = Vec::new();
+    loop {
+        while let Some(p) = h.s.poll_transmit() {
+            pending.extend(h.srv.on_client(&p));
+        }
+        if pending.is_empty() {
+            break;
+        }
+        let bytes: Vec<u8> = pending.drain(..).flatten().collect();
+        h.s.feed(&bytes).unwrap();
+        if h.s.state() == State::AwaitClientRandom {
+            break;
+        }
+    }
+    assert_eq!(h.s.state(), State::AwaitClientRandom);
+    let mut events = Vec::new();
+    while let Some(e) = h.s.poll_event() {
+        events.push(e);
+    }
+    assert_eq!(events.last(), Some(&Event::ClientRandomRequired));
+    assert!(!h.s.is_encrypted());
+    assert!(
+        h.s.poll_transmit().is_none(),
+        "nothing is sent before the random"
+    );
+
+    // Octets that arrive meanwhile are held, not processed.
+    h.s.feed(&[3, 0]).unwrap();
+    assert_eq!(h.s.state(), State::AwaitClientRandom);
+    // The session cannot send application data yet.
+    assert!(h.s.send_protected(IO, 0, b"x").is_err());
+
+    // Debug output redacts the random and the keys, before and after.
+    let r = client_random();
+    h.s.provide_client_random(r).unwrap();
+    assert!(h.s.is_encrypted());
+    // The two bytes held so far are an incomplete TPKT header; the rest of the stream continues.
+    let dbg = format!("{:?}", h.s);
+    let digits = |b: &[u8]| b.iter().map(u8::to_string).collect::<Vec<_>>().join(", ");
+    assert!(!dbg.contains(&digits(&r[..8])), "client random in Debug");
+    assert!(dbg.contains("redacted"));
+    // A second random is refused, and so is one after the keys exist.
+    assert!(h.s.provide_client_random(r).is_err());
+
+    // Given up front, the random is never asked for.
+    let mut h = Harness::new(2, 3, &[usize::MAX]);
+    h.s.provide_client_random(client_random()).unwrap();
+    h.pump().unwrap();
+    assert_eq!(h.s.state(), State::Active);
+    assert!(!h.events.contains(&Event::ClientRandomRequired));
+    // Without Standard RDP Security (a plain session past the channel joins) a random is refused.
+    let mut s = joined_session();
+    assert!(s.provide_client_random(client_random()).is_err());
+}
+
+/// What the Connect Response may and may not say.
+#[test]
+fn standard_security_negotiation_is_checked() {
+    let feed_response = |method: u32, level: u32, cert: Vec<u8>, policy: SecurityPolicy| {
+        let mut s = Session::new(config()).unwrap();
+        s.set_security_policy(policy).unwrap();
+        s.feed(&CONNECTION_CONFIRM).unwrap();
+        let r = s.feed(&std_response(method, level, &cert, None));
+        (r, s.state())
+    };
+    let ok = certificate(false);
+    let policy = SecurityPolicy::default();
+    // The good case waits for the join sequence.
+    assert_eq!(
+        feed_response(2, 3, ok.clone(), policy),
+        (Ok(()), State::AwaitAttachUserConfirm)
+    );
+    // A certificate whose signature does not verify (one bit of the modulus).
+    let (r, st) = feed_response(2, 3, certificate(true), policy);
+    assert_eq!(r, Err(Error::Invalid("proprietary certificate signature")));
+    assert_eq!(st, State::Failed);
+    // FIPS is a clear Unsupported.
+    let (r, _) = feed_response(0x10, 4, ok.clone(), policy);
+    assert_eq!(r, Err(Error::Unsupported("FIPS (Triple DES) encryption")));
+    // Method and level must agree (5.3.2), level 4 is FIPS only, level 3 is 128-bit only (5.3.6).
+    for (m, l) in [
+        (2, 0),
+        (0, 2),
+        (1, 3),
+        (8, 3),
+        (2, 4),
+        (2, 5),
+        (3, 2),
+        (4, 2),
+    ] {
+        let (r, st) = feed_response(m, l, ok.clone(), policy);
+        assert!(r.is_err(), "method {m} level {l}");
+        assert_eq!(st, State::Failed);
+    }
+    // Weak keys refused when the policy says so; 128-bit still accepted.
+    let strong = SecurityPolicy {
+        allow_weak_keys: false,
+        ..policy
+    };
+    assert!(feed_response(1, 2, ok.clone(), strong).0.is_err());
+    assert!(feed_response(8, 2, ok.clone(), strong).0.is_err());
+    assert_eq!(feed_response(2, 2, ok.clone(), strong).0, Ok(()));
+    // A truncated or foreign certificate is an error, never a panic.
+    for n in [0, 4, 20, 100] {
+        assert!(feed_response(2, 3, ok[..n].to_vec(), policy).0.is_err());
+    }
+    // A server random of the wrong length cannot be built by the encoder, so the only inputs
+    // left are the certificate and the method; a method the client did not offer is refused.
+    let mut cfg = config();
+    let mut req = ConferenceCreateRequest::decode(&cfg.connect_initial.user_data).unwrap();
+    for b in &mut req.blocks {
+        if let ClientBlock::Security(sec) = b {
+            sec.encryption_methods = 0x02; // only 128-bit offered
+        }
+    }
+    cfg.connect_initial.user_data = req.encode().unwrap();
+    let mut s = Session::new(cfg).unwrap();
+    s.feed(&CONNECTION_CONFIRM).unwrap();
+    let r = s.feed(&std_response(1, 2, &ok, None));
+    assert_eq!(
+        r,
+        Err(Error::Invalid("encryption method the client did not offer"))
+    );
+}
+
+/// A server that selects no encryption: accepted by the default policy (as before Standard RDP
+/// Security existed), refused when the policy requires encryption. TLS with an encryption method
+/// is refused whatever the policy.
+#[test]
+fn security_policy_decides_about_a_server_that_selects_no_encryption() {
+    let run = |policy: SecurityPolicy| {
+        let mut s = Session::new(config()).unwrap();
+        s.set_security_policy(policy).unwrap();
+        s.feed(&CONNECTION_CONFIRM).unwrap();
+        s.feed(&connect_response()).map(|()| s.state())
+    };
+    assert_eq!(
+        run(SecurityPolicy::default()),
+        Ok(State::AwaitAttachUserConfirm)
+    );
+    let strict = SecurityPolicy {
+        require_encryption: true,
+        ..SecurityPolicy::default()
+    };
+    assert_eq!(
+        run(strict),
+        Err(Error::Invalid(
+            "server selected no encryption and the policy requires it"
+        ))
+    );
+    // The policy cannot be changed once the negotiation started.
+    let mut s = Session::new(config()).unwrap();
+    s.feed(&CONNECTION_CONFIRM).unwrap();
+    assert!(s.set_security_policy(strict).is_err());
+
+    // TLS selected, and the response still names an encryption method.
+    let mut cfg = config();
+    cfg.connection_request.neg_req = Some(NegReq {
+        flags: 0,
+        requested_protocols: 1,
+    });
+    let mut s = Session::new(cfg).unwrap();
+    s.feed(
+        &ConnectionConfirm::with_neg_data(
+            0,
+            0x1234,
+            NegData::Response {
+                flags: 0,
+                selected_protocol: 1,
+            },
+        )
+        .encode()
+        .unwrap(),
+    )
+    .unwrap();
+    s.security_upgrade_done().unwrap();
+    let r = s.feed(&std_response(2, 3, &certificate(false), Some(1)));
+    assert_eq!(
+        r,
+        Err(Error::Invalid(
+            "encryption method or level under Enhanced RDP Security"
+        ))
+    );
+}
+
+/// Failure cases once the keys exist: a wrong MAC, a replayed PDU, a PDU whose encryption was
+/// stripped, fast path too. Each fails the session; none panics.
+#[test]
+fn standard_security_rejects_forgery_replay_and_stripped_encryption() {
+    let fresh = || Harness::active(2, 3, &[usize::MAX]);
+
+    // A wrong MAC: one bit of the signature in the security header.
+    let mut h = fresh();
+    let mut d = h.srv.wrap(0, &data_pdu(PDUTYPE2_POINTER, vec![0; 4]));
+    d[4] ^= 0x01;
+    assert_eq!(
+        h.deliver(&[indication(IO, &d)]),
+        Err(Error::Invalid("MAC signature"))
+    );
+    assert_eq!(h.s.state(), State::Failed);
+
+    // A flipped ciphertext bit.
+    let mut h = fresh();
+    let body = PointerUpdate::Position(Point { x: 1, y: 2 })
+        .encode()
+        .unwrap();
+    let mut d = h.srv.wrap(0, &data_pdu(PDUTYPE2_POINTER, body));
+    let last = d.len() - 1;
+    d[last] ^= 0x80;
+    assert!(h.deliver(&[indication(IO, &d)]).is_err());
+    assert_eq!(h.s.state(), State::Failed);
+
+    // Replay: the same protected PDU twice. The second decrypts under an advanced RC4 state.
+    let mut h = fresh();
+    let body = PointerUpdate::Position(Point { x: 1, y: 2 })
+        .encode()
+        .unwrap();
+    let d = h.srv.wrap(0, &data_pdu(PDUTYPE2_POINTER, body));
+    let p = indication(IO, &d);
+    h.deliver(std::slice::from_ref(&p)).unwrap();
+    assert_eq!(h.s.state(), State::Active);
+    assert!(h.deliver(&[p]).is_err());
+    assert_eq!(h.s.state(), State::Failed);
+
+    // Stripping SEC_ENCRYPT (and so the MAC) from a share PDU at level High: refused before any
+    // payload is read, whatever the PDU says.
+    let mut h = fresh();
+    let stripped = security_pdu(0, &data_pdu(PDUTYPE2_POINTER, vec![0; 4]));
+    assert_eq!(
+        h.deliver(&[indication(IO, &stripped)]),
+        Err(Error::Invalid("PDU must be encrypted"))
+    );
+
+    // A forged licensing flag does not turn a share PDU into a clear exempt one: the flag
+    // exempts only licensing PDUs, which then decode as licensing and nothing else.
+    let mut h = fresh();
+    let forged = security_pdu(SEC_LICENSE_PKT, &data_pdu(PDUTYPE2_POINTER, vec![0; 4]));
+    h.deliver(&[indication(IO, &forged)]).unwrap();
+    let ev = h.take_events();
+    assert!(!ev.iter().any(|e| matches!(e, Event::Pointer(_))), "{ev:?}");
+
+    // Static channel data and a Standard Security redirection PDU in the clear at level High.
+    let mut h = fresh();
+    let clear = security_pdu(0, &channel::encode_chunks(b"x", 1600).unwrap()[0]);
+    assert!(h.deliver(&[indication(PLAIN_CHANNEL, &clear)]).is_err());
+    let mut h = fresh();
+    let r = security_pdu(
+        SEC_REDIRECTION_PKT,
+        &ServerRedirectionPacket {
+            session_id: 5,
+            ..ServerRedirectionPacket::default()
+        }
+        .encode()
+        .unwrap(),
+    );
+    assert!(h.deliver(&[indication(IO, &r)]).is_err());
+    // The same PDU at level Low is also refused: 2.2.8.1.1.2.1 says it is encrypted.
+    let mut h = Harness::active(2, 1, &[usize::MAX]);
+    assert!(h.deliver(&[indication(IO, &r)]).is_err());
+
+    // Fast path: an unencrypted update at level High is refused, a damaged signature is refused.
+    let mut h = fresh();
+    let plain = h.srv.fast_pointer(false);
+    assert_eq!(
+        h.deliver(&[plain]),
+        Err(Error::Invalid("fast-path update PDU must be encrypted"))
+    );
+    let mut h = fresh();
+    let mut f = h.srv.fast_pointer(true);
+    f[2] ^= 0x01; // the first octet of dataSignature (one-octet length form)
+    assert_eq!(h.deliver(&[f]), Err(Error::Invalid("MAC signature")));
+    // Replayed fast-path update.
+    let mut h = fresh();
+    let f = h.srv.fast_pointer(true);
+    h.deliver(std::slice::from_ref(&f)).unwrap();
+    assert!(h.deliver(&[f]).is_err());
+
+    // A message-channel PDU in the clear is accepted at level High: the specification read does
+    // not say it must be encrypted. It is no more authenticated than at level none.
+    let mut h = fresh();
+    let hb = HeartbeatPdu {
+        period: 1,
+        count1: 1,
+        count2: 1,
+    };
+    h.deliver(&[indication(MSG, &security_pdu(SEC_HEARTBEAT, &hb.encode()))])
+        .unwrap();
+    assert!(h.take_events().contains(&Event::Heartbeat(hb)));
+}
+
+/// The client never sends application data in the clear once the keys exist: a Client Info the
+/// caller builds itself goes through `send_protected`, and the server verifies it.
+#[test]
+fn standard_security_send_protected_encrypts_a_caller_built_pdu() {
+    let mut h = Harness::active(2, 2, &[usize::MAX]);
+    h.s.send_protected(PLAIN_CHANNEL, 0, b"caller built")
+        .unwrap();
+    h.pump().unwrap();
+    assert_eq!(
+        h.srv.got.last().unwrap().channel_message(),
+        Some((PLAIN_CHANNEL, b"caller built".to_vec()))
+    );
+    assert_eq!(h.srv.errors.len(), 0);
+}
+
+/// Salted MAC generation (5.3.6.1.1) is used when both General capability sets advertise
+/// `ENC_SALTED_CHECKSUM` and not otherwise. The server's Demand Active (the 4.1.12 dump) does
+/// advertise it (`extraFlags` 0x041d). The decision is this crate's reading, unverified.
+#[test]
+fn standard_security_salted_mac_follows_the_capability_flags() {
+    use rdpkit::caps::CapabilitySet;
+    let mut caps = default_capabilities(1024, 768);
+    for c in &mut caps {
+        if let CapabilitySet::General(g) = c {
+            g.extra_flags |= 0x0010;
+        }
+    }
+    let mut cfg = config();
+    cfg.capabilities = caps;
+    let mut h = Harness::with_config(cfg, 2, 3, &[usize::MAX]);
+    h.pump().unwrap();
+    assert_eq!(h.s.state(), State::Active);
+    assert!(h.srv.errors.is_empty(), "{:?}", h.srv.errors);
+    // The first Confirm Active is already salted: its header carries SEC_SECURE_CHECKSUM.
+    let salted_pdus = h
+        .sent
+        .iter()
+        .filter_map(|p| match McsPdu::decode(p.get(7..)?).ok()? {
+            McsPdu::SendData { user_data, .. } if user_data.len() > 2 => {
+                Some(u16::from_le_bytes([user_data[0], user_data[1]]))
+            }
+            _ => None,
+        })
+        .filter(|f| f & SEC_SECURE_CHECKSUM != 0)
+        .count();
+    assert!(salted_pdus >= 5, "{salted_pdus}");
+    let input = [FastPathEvent::Mouse(PointerEvent {
+        flags: PTRFLAGS_MOVE,
+        x: 1,
+        y: 2,
+    })];
+    h.s.send_fast_path_input(&input).unwrap();
+    h.pump().unwrap();
+    assert!(h.srv.errors.is_empty(), "{:?}", h.srv.errors);
+    assert!(
+        matches!(h.srv.got.last(), Some(Got::FastInput { secure: true, events }) if *events == input)
+    );
+    // The default capabilities do not advertise it: not salted (checked in the main test, where
+    // `secure: false`).
+}
+
+/// 5.3.7.1: the key of each stream is replaced after 4,096 packets. The session crosses the
+/// boundary in both directions on the fast path; the server's context verifies every packet.
+#[test]
+fn standard_security_survives_the_key_update_in_both_directions() {
+    let mut h = Harness::active(2, 3, &[usize::MAX]);
+    let input = [FastPathEvent::Mouse(PointerEvent {
+        flags: PTRFLAGS_MOVE,
+        x: 3,
+        y: 4,
+    })];
+    // The handshake used some packets on each stream already; 4,100 more cross the boundary.
+    let mut got = 0;
+    for _ in 0..4100 {
+        h.s.send_fast_path_input(&input).unwrap();
+        let p = h.s.poll_transmit().unwrap();
+        h.srv.on_client(&p);
+        let f = h.srv.fast_pointer(true);
+        h.s.feed(&f).unwrap();
+        got += 1;
+    }
+    assert!(h.srv.errors.is_empty(), "{:?}", h.srv.errors);
+    let mut pointers = 0;
+    while let Some(e) = h.s.poll_event() {
+        pointers += usize::from(matches!(e, Event::Pointer(_)));
+    }
+    assert_eq!((pointers, got), (4100, 4100));
+    assert_eq!(h.s.state(), State::Active);
+}

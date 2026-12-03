@@ -1,8 +1,8 @@
 //! Row `rdp.transport`, the sans-I/O half: the client `Session` fed a recorded server byte stream.
 //!
 //! The server stream is assembled from the MS-RDPBCGR section 4 dumps: 4.1.2 (Connection Confirm),
-//! 4.1.4 (Connect Response, with its security block set to "none" because Standard RDP Security is
-//! out of scope), 4.1.7, 4.1.8.1.2 and 4.1.8.2.2 (confirms), and the decrypted share PDUs of 4.1.12
+//! 4.1.4 (Connect Response, with its security block set to "none"; the Standard RDP Security
+//! path is tested in `session_flow.rs`), 4.1.7, 4.1.8.1.2 and 4.1.8.2.2 (confirms), and the decrypted share PDUs of 4.1.12
 //! and 4.1.19 to 4.1.22 wrapped in Send Data Indications without a security header (the
 //! `ENCRYPTION_LEVEL_NONE` case of 2.2.1.13.1). The expected client output is the 4.1.3 request, the
 //! 4.1.5, 4.1.6 and 4.1.8.x dumps and the decrypted client PDUs of 4.1.13 to 4.1.16 and 4.1.18.
@@ -516,15 +516,25 @@ fn mcs_pdus_match_the_dumps() {
     }
 }
 
+/// Was `standard_security_is_refused`, which fed method 2 and level 2 with a placeholder
+/// certificate and expected `Unsupported("Standard RDP Security")`. The session now runs Standard
+/// RDP Security (`session_flow::standard_security_*`), so what is refused here is a server whose
+/// certificate does not parse (the placeholder) and the FIPS method, which stays unsupported.
 #[test]
-fn standard_security_is_refused() {
+fn standard_security_needs_a_usable_certificate_and_a_non_fips_method() {
     let mut s = Session::new(config()).unwrap();
     s.feed(&CONNECTION_CONFIRM).unwrap();
-    // 128-bit method, high level, as the unmodified 4.1.4 dump has it.
+    // 128-bit method, client compatible level; the placeholder certificate is 8 octets of 0xa5.
     let err = s.feed(&connect_response(2, 2)).unwrap_err();
-    assert_eq!(err, Error::Unsupported("Standard RDP Security"));
+    assert_eq!(err, Error::Invalid("certificate version"));
     assert_eq!(s.state(), State::Failed);
     assert!(s.feed(&[0]).is_err());
+
+    let mut s = Session::new(config()).unwrap();
+    s.feed(&CONNECTION_CONFIRM).unwrap();
+    let err = s.feed(&connect_response(0x10, 4)).unwrap_err();
+    assert_eq!(err, Error::Unsupported("FIPS (Triple DES) encryption"));
+    assert_eq!(s.state(), State::Failed);
 }
 
 #[test]
@@ -786,7 +796,7 @@ fn echoed_protocols_must_match_a_tls_request() {
 }
 
 #[test]
-#[ignore = "transport outside the codec core; no official Hyper-V document found"]
+#[ignore = "not implemented: transport outside the codec core; no official Hyper-V document found"]
 fn stream_reaches_active_session_over_hv_socket() {
     unimplemented!("rdp.transport: the Hyper-V socket route");
 }

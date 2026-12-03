@@ -29,7 +29,7 @@ marked `[ok]` on the strength of this work.
 | MS-RDPBCGR 4.1.13 to 4.1.16, 4.1.18, 4.1.20 to 4.1.22 | taken from `docs/notes/share.md` | Not re-read this pass; vectors copied from `tests/share.rs` |
 | ITU-T T.125 (02/98) clause 7 ASN.1, "Part 7" and the Attach/Join/Erect sections | read (PDF) | Field order and optionality of `ErectDomainRequest` (`subHeight`, `subInterval`), `AttachUserConfirm` (`result`, optional `initiator`), `ChannelJoinConfirm` (`result`, `initiator`, `requested`, optional `channelId`), `SendDataRequest` and `SendDataIndication` (`initiator`, `channelId`, `dataPriority`, `segmentation`, `userData`); the APPLICATION tags 1, 10, 11, 14, 15, 25, 26 |
 | ITU-T T.125 clause 9 and ITU-T X.691 (the PER rules), X.224 clause 13.7 | not read | See below |
-| MS-RDPBCGR 2.2.1.10, 2.2.1.11, 5.3, MS-RDPELE | not read | Security Exchange, Client Info, Standard RDP Security key derivation, licensing |
+| MS-RDPBCGR 2.2.1.10, 2.2.1.11, 5.3, MS-RDPELE | superseded | Read in the Standard RDP Security pass below (MS-RDPELE still not read) |
 | MS-RDPBCGR 2.2.1.17 (Persistent Key List), 2.2.3 (Deactivate All and reactivation), 2.2.14 (auto-detection), 2.2.12 (Monitor Layout) | not read | Not driven |
 
 ## How the PER encoding was derived
@@ -53,8 +53,9 @@ octet by octet; a wrong bit position fails it.
 - `selectedProtocol` other than 0 (TLS, CredSSP) pauses in `State::AwaitSecurityUpgrade`; the caller runs the handshake
   and calls `security_upgrade_done`. Octets arriving before that are an error. The negotiation itself is not driven.
 - A Connection Confirm without `rdpNegData` is treated as protocol 0. A `RDP_NEG_FAILURE` is an error.
-- A Connect Response with a non-zero encryption method or level fails with `Unsupported("Standard RDP Security")`.
-  Without the SC_SEC block the session assumes none.
+- A Connect Response with a non-zero encryption method or level used to fail with `Unsupported("Standard RDP Security")`; since
+  2026-12-02 it runs Standard RDP Security, see "Standard RDP Security (2026-12-02)" below. Without the SC_SEC block the
+  session assumes none.
 - Channel Joins are sent one at a time, user channel, then I/O channel, then the static channels in the order of the
   server's `channelIdArray` (the order the 4.1.8 dumps show). A confirm that disagrees (result, initiator, requested,
   channelId) fails the session.
@@ -153,7 +154,7 @@ Provider Ultimatum PDU layout, 3.2.5.9 beyond the fast-path reassembly the `fast
 
 ## Left out
 
-Standard RDP Security (Security Exchange, key derivation, encrypted headers), licensing replies (MS-RDPELE), Persistent
+FIPS (Triple DES) and X.509 chains for Standard RDP Security, licensing replies (MS-RDPELE), Persistent
 Key List, automatic auto-detect and heartbeat handling, Disconnect Provider Ultimatum, compressed PDUs, `VCChunkSize`
 negotiation, skipping the Channel Join exchange (`RNS_UD_CS_SUPPORT_SKIP_CHANNELJOIN`, 3.2.5.3.8: a caller must not set
 that flag in the Connect Initial, because the session always joins) and the Hyper-V socket transport itself.
@@ -218,3 +219,82 @@ Read through `openspecs_read`: MS-RDPBCGR 2.2.1.3.2 (`serverSelectedProtocol`), 
 Still not covered: a message channel `SEC_ENCRYPT` PDU (no encryption is supported), the Multitransport Response
 (`SEC_TRANSPORT_RSP`, no API), and whether any real server sends anything on the message channel in an order other than
 the one the tests assume.
+
+## Standard RDP Security (2026-12-02)
+
+The session now runs the non-FIPS Standard RDP Security client side when the server selects `PROTOCOL_RDP` and a method and
+level. The peer in the tests is built from this crate's own primitives (see "Provenance" below), so it shows that the
+session and `security.rs` agree, not that a Windows server agrees.
+
+Read through `openspecs_read`: MS-RDPBCGR 2.2.1.4.3 (Server Security Data), 5.3.1, 5.3.2 (negotiation; method zero iff level
+zero), 5.3.6 (the level and method table; all client-to-server traffic except licensing, which has optional encryption, is
+encrypted whenever the level is above zero), 5.3.6.1 and 5.3.6.1.1 (MAC and the salted MAC, dictated by capability flags in the
+General Capability Set), 5.3.8 (a header in all packets after the Security Exchange when encryption is in force), 2.2.1.10 and
+4.1.9 (Security Exchange: sent after all Channel Join Confirms, on the I/O channel, `SEC_LICENSE_ENCRYPT_SC` set in the dump),
+2.2.1.12 (licensing header form and the optional encryption), 2.2.1.13.1 (Demand Active header: Basic at level Low, non-FIPS
+above), 2.2.8.1.1.2.1 and 2.2.8.1.1.2.2 (flags; the Client Info must also be encrypted; the Redirection PDU is encrypted),
+2.2.8.1.2 and 2.2.9.1.2 (fast-path headers, `dataSignature`), 3.2.5.3.11 (Client Info), 5.3.3.1.1 (the Terminal Services key,
+whose private exponent the tests use to sign a certificate) and 2.2.7.1.1 (`ENC_SALTED_CHECKSUM` is "advertiser supports salted
+MAC generation").
+
+What the session does:
+
+- **Connect Response.** The Server Security Data is checked (`setup_security`): both zero is no encryption; one zero and the
+  other not is refused (5.3.2); level 4 only with FIPS, and level 3 only with 128-bit (the 5.3.6 table); the method must be among
+  the `encryptionMethods` the Connect Initial's Client Security Data offered (checked when that block decodes); FIPS (0x10) is
+  `Unsupported("FIPS (Triple DES) encryption")`; the proprietary certificate must parse (X.509 chains are `Unsupported` through
+  `ProprietaryCertificate::parse`) and its signature must verify with the Terminal Services key. With TLS or CredSSP selected a
+  non-zero method or level is refused (2.2.1.4.3: MUST be none under Enhanced RDP Security). The level-table and
+  "method offered" checks are this crate's reading of 5.3.2 and 5.3.6, not a MUST for the client.
+- **Client random.** The session calls no RNG. `Session::provide_client_random([u8; 32])` may be called any time before the
+  exchange is due; otherwise the session goes to `State::AwaitClientRandom` after the last Channel Join Confirm, emits
+  `Event::ClientRandomRequired` and holds received octets (unprocessed, unbounded) until the random arrives. The value is
+  overwritten after use and is redacted in `Debug`.
+- **Security Exchange and keys.** After the last join: Security Exchange on the I/O channel with `SEC_LICENSE_ENCRYPT_SC`
+  always set (the session can read encrypted licensing), then `SecurityContext::new(Role::Client, ..)`, then
+  `Event::EncryptionEstablished`, then the Client Info.
+- **Client to server.** Every PDU after the exchange (Client Info with `SEC_INFO_PKT`, Confirm Active and the finalization
+  PDUs, slow-path input, static channel chunks, the message channel auto-detect response) goes through `protect`: a non-FIPS
+  header with `SEC_ENCRYPT`, MAC, RC4. Licensing replies from `send_license_pdu` stay in the clear under a Basic header
+  (licensing encryption is optional, 2.2.1.12). `send_channel_data` still sends the octets as given; `send_protected(channel,
+  flags, payload)` is the encrypting form for a PDU the caller builds. Fast-path input encrypts the events, lifts the MAC out of
+  the header into `dataSignature` and sets `FASTPATH_INPUT_SECURE_CHECKSUM` from the context.
+- **Server to client.** With keys, every PDU on the I/O channel and the static channels has a security header and goes through
+  `unprotect_expecting`: `Required` at level 2 and above, except a licensing PDU on the I/O channel (optional encryption);
+  `Optional` at level 1 (5.3.6: only client-to-server is encrypted at Low) and on the message channel (the pages read do not say
+  whether heartbeat, auto-detect and multitransport PDUs must be encrypted, so a clear one is accepted at every level); a
+  Redirection PDU (`SEC_REDIRECTION_PKT`) must be encrypted at every level. After the header is decoded the I/O-channel PDU is
+  a licensing PDU, a redirection PDU or a share PDU by its flags, not by the structural guess used without encryption.
+  Fast-path output with `dataSignature` is decrypted and verified through the same context; an unencrypted fast-path update is
+  refused at level 2 and above and accepted at level 1.
+- **Salted MAC.** This end signs salted from the Demand Active on when its own General capability set and the server's both carry
+  `ENC_SALTED_CHECKSUM`; the default capabilities do not, so the default is unsalted. The Confirm Active is already signed
+  salted in that case. Received packets follow their own flag (`set_strict_mac_form` is not used). Unverified reading.
+- **Policy.** `SecurityPolicy` (set with `set_security_policy` before the negotiation): `require_encryption` refuses a server that
+  selects method and level none with `PROTOCOL_RDP`, and `allow_weak_keys = false` accepts only 128-bit. The defaults accept
+  both, to keep the behaviour from before this work; a network attacker who rewrites the Connect Response to level none gets a
+  clear connection under the default policy, which is why the policy exists. It is a `Session` setter and not a `Config` field so
+  that `Config` struct literals keep compiling.
+- **Failure.** Any decryption or MAC failure fails the session (the RC4 stream is out of step). A send error after `protect` also
+  fails it.
+
+Provenance. `tests/session_flow.rs` (`standard_security_*`, `security_policy_*`) drives the whole sequence against `Srv`, a server
+built here: a proprietary certificate over the 4.8 key pair signed with the 5.3.3.1.1 key, `decrypt_client_random`, and
+`SecurityContext::new(Role::Server, ..)`; the decrypted share PDUs and licensing dump are the ones the other tests use. Nothing
+is captured. A misreading shared by `security.rs` and the session (the 40 and 56 bit MAC key length, the `EncryptionCount`
+handling, which half of the key blob is whose) would not show.
+
+Unverified, or inconsistent:
+
+- Whether static virtual channel PDUs carry a security header and are encrypted under Standard RDP Security: taken from 5.3.8
+  ("all packets") and 5.3.6; no page read says it for channels specifically.
+- In fast-path input the optional `numEvents` octet is left in the clear and only `fpInputEvents` is encrypted and signed; the
+  text says the contents of the PDU are encrypted without naming the `numEvents` octet.
+- The MAC of a fast-path PDU is taken over the decrypted update array (input: the event array), by the same routine as slow path.
+- 2.2.1.13.1 names the non-FIPS header for the Demand Active at levels above Low but does not say `SEC_ENCRYPT` is set; this
+  session requires it at level 2 and above (5.3.6: server-to-client traffic is encrypted from Client Compatible).
+- Level 1 (Low) servers: a header with `SEC_ENCRYPT` is still decrypted if one arrives.
+- `INFO_FORCE_ENCRYPTED_CS_PDU` is not set or interpreted. The certificate's `t` (temporary) bit is not acted on. Only the
+  signature of the proprietary certificate is checked; no policy on the key size beyond the 512 to 2048 bits `security` accepts.
+- The 40 and 56 bit MAC key size, still open in `docs/notes/security.md`.
+- MS-RDPELE (licensing bodies) is not read; replies stay the caller's job.
