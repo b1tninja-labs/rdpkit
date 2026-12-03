@@ -1,1 +1,1375 @@
-//! screen: placeholder, filled in by a parallel work item.
+//! Screen assembly: the typed events of a [`crate::session::Session`] become one picture of the
+//! remote desktop, a pointer shape store and an honest account of what was not drawn.
+//!
+//! [`Screen`] is sans-I/O and clock-free. Feed it [`Event`]s with [`Screen::on_event`] (or the
+//! lower-level `apply_*` methods) and call [`Screen::snapshot`] when a screenshot is wanted. The
+//! design decisions and the verification status of each rule are in `docs/notes/screen.md`.
+//!
+//! # Pixel format
+//!
+//! The canvas is always 32 bits per pixel, top-down, tightly packed, left to right, four octets
+//! per pixel in the order **B, G, R, A**, with A always `0xFF` (alpha is never composited). That is
+//! the little-endian form of `0xAARRGGBB` and the same octet order as a 32 bpp
+//! [`crate::display::Framebuffer`]. [`Screen::rgba8888`] and [`bgra_to_rgba8888`] give R, G, B, A.
+//!
+//! # Colour depth rule
+//!
+//! [`crate::display::Framebuffer::apply_rect`] refuses a rectangle whose depth differs from the
+//! framebuffer's, so a framebuffer would have to be created from the depth the server really
+//! sends, which is unknown until the first update. The screen avoids the problem: the canvas is
+//! always 32 bpp and every bitmap rectangle is decoded at the depth it carries (8, 15, 16, 24 or
+//! 32) and converted. The depth of the Demand Active ([`Screen::server_depth`]) and of the last
+//! rectangle ([`Screen::last_bitmap_depth`]) are recorded for the caller but never gate a draw.
+//!
+//! # What is drawn
+//!
+//! Bitmap Updates (every decoder of [`crate::display`]), Palette Updates (for pixels drawn after
+//! them), Surface Commands carrying `NSCodec` or `RemoteFX` payloads, and the graphics pipeline
+//! commands create surface, delete surface, reset graphics, map surface to output, solid fill,
+//! surface to surface, surface to cache, cache to surface, evict, and wire to surface with the
+//! uncompressed, `ClearCodec` and `RemoteFX` codecs.
+//!
+//! # What is not drawn
+//!
+//! Drawing orders are decoded by [`crate::orders`] and **not rendered here**: each primary order,
+//! offscreen and switch-surface order, nine-grid and GDI+ order is counted (see
+//! [`Screen::unrendered_orders`]). So are progressive, AVC, planar and alpha EGFX codecs, a Set
+//! Surface Bits payload whose codec is neither of the two configured ids, and the rest listed in
+//! [`Unsupported`]. A [`Capture`] carries those counters so a consumer knows the picture may be
+//! incomplete.
+
+// Coordinates and colour channels are short names by convention.
+#![allow(clippy::many_single_char_names)]
+
+use alloc::collections::BTreeMap;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt;
+
+use crate::bulk::Rdp8Decompressor;
+use crate::caps::CapabilitySet;
+use crate::clearcodec::ClearCodec;
+use crate::display::{BitmapRect, Framebuffer, parse_bitmap_update};
+use crate::dvc::DvcPdu;
+use crate::egfx::{self, CodecId, Pdu};
+use crate::orders::Order;
+use crate::provenance::{Pixels, Provenance, Screenshot};
+use crate::session::Event;
+use crate::update::{
+    ColorPointer, LargePointer, PointerUpdate, SurfaceBits, SurfaceCommand, and_mask_stride,
+    xor_mask_stride,
+};
+use crate::{Error, nscodec, rfx};
+
+/// Largest desktop or surface edge accepted, in pixels. Not from the specification: it bounds the
+/// allocation a hostile peer can cause (EGFX allows 32766; the screenshot type is `u16`).
+pub const MAX_DIMENSION: u16 = 16384;
+/// Largest canvas in octets (64 Mi pixels at four octets).
+pub const MAX_CANVAS_BYTES: usize = 256 << 20;
+/// Largest total of all EGFX surfaces in octets.
+pub const MAX_SURFACE_BYTES: usize = 256 << 20;
+/// Largest total of the EGFX bitmap cache in octets.
+pub const MAX_CACHE_BYTES: usize = 64 << 20;
+/// Most EGFX surfaces held at once.
+pub const MAX_SURFACES: usize = 1024;
+/// Pointer cache entries held; an index at or past this is counted and not stored.
+pub const MAX_POINTER_CACHE: u16 = 256;
+
+/// Something this screen did not draw or did not apply, counted by kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Unsupported {
+    /// A primary drawing order (decoded, not rendered).
+    PrimaryOrder,
+    /// An offscreen, switch-surface or stream-bitmap order (decoded, not rendered).
+    OffscreenOrder,
+    /// A nine-grid or GDI+ order (decoded, not rendered).
+    NineGridOrGdiPlusOrder,
+    /// A cache or unknown secondary order (the bitmaps are not kept because no order is rendered).
+    CacheOrder,
+    /// Set or Stream Surface Bits whose `codecID` is neither configured id nor zero.
+    SurfaceBitsUnknownCodec,
+    /// Set or Stream Surface Bits with `codecID` 0: the layout of unencoded data is not stated.
+    SurfaceBitsUnencoded,
+    /// An EGFX Wire To Surface 2 (`RemoteFX` Progressive).
+    EgfxProgressive,
+    /// An EGFX AVC codec payload.
+    EgfxAvc,
+    /// An EGFX planar or alpha codec payload.
+    EgfxPlanarOrAlpha,
+    /// An EGFX map-to-window or scaled-output command.
+    EgfxMapWindowOrScaled,
+    /// An EGFX command naming a surface or cache slot that does not exist.
+    EgfxUnknownTarget,
+    /// A Palette Update after 8 bpp pixels were drawn: they are not recoloured.
+    PaletteAfterDraw,
+    /// A pointer cache index at or past [`MAX_POINTER_CACHE`], a Cached Pointer naming an empty
+    /// entry, or a pointer image depth that is not converted.
+    PointerNotStored,
+    /// A pointer with pixels that invert the screen (AND set, XOR non-zero): rendered
+    /// transparent, which is not what a real cursor does there.
+    PointerInvertPixels,
+}
+
+impl Unsupported {
+    /// Whether the kind is a drawing operation that was decoded but not rendered, so the picture
+    /// differs from the remote screen.
+    #[must_use]
+    pub fn is_unrendered_order(self) -> bool {
+        matches!(
+            self,
+            Self::PrimaryOrder | Self::OffscreenOrder | Self::NineGridOrGdiPlusOrder
+        )
+    }
+}
+
+/// A rectangle with an exclusive right and bottom edge, in canvas pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rect {
+    /// Left edge.
+    pub left: u32,
+    /// Top edge.
+    pub top: u32,
+    /// Right edge, not included.
+    pub right: u32,
+    /// Bottom edge, not included.
+    pub bottom: u32,
+}
+
+impl Rect {
+    fn union(self, o: Self) -> Self {
+        Self {
+            left: self.left.min(o.left),
+            top: self.top.min(o.top),
+            right: self.right.max(o.right),
+            bottom: self.bottom.max(o.bottom),
+        }
+    }
+}
+
+fn merge(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.union(y)),
+        (x, None) => x,
+        (None, y) => y,
+    }
+}
+
+fn to_i64(v: usize) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+fn to_u32(v: i64) -> u32 {
+    u32::try_from(v.max(0)).unwrap_or(u32::MAX)
+}
+
+/// A 32 bpp B, G, R, A surface.
+#[derive(Clone)]
+struct Surface {
+    w: usize,
+    h: usize,
+    data: Vec<u8>,
+}
+
+impl Surface {
+    fn new(w: usize, h: usize) -> Self {
+        let mut data = vec![0u8; w * h * 4];
+        for p in data.chunks_exact_mut(4) {
+            p[3] = 0xFF;
+        }
+        Self { w, h, data }
+    }
+
+    fn bytes(&self) -> usize {
+        self.data.len()
+    }
+
+    /// Clip a rectangle at `(left, top)` of `w` by `h` to the surface.
+    fn clip(&self, left: i64, top: i64, w: usize, h: usize) -> Option<(i64, i64, i64, i64)> {
+        let x0 = left.max(0);
+        let y0 = top.max(0);
+        let x1 = (left + to_i64(w)).min(to_i64(self.w));
+        let y1 = (top + to_i64(h)).min(to_i64(self.h));
+        (x0 < x1 && y0 < y1).then_some((x0, y0, x1, y1))
+    }
+
+    fn rect_of(x0: i64, y0: i64, x1: i64, y1: i64) -> Rect {
+        Rect {
+            left: to_u32(x0),
+            top: to_u32(y0),
+            right: to_u32(x1),
+            bottom: to_u32(y1),
+        }
+    }
+
+    fn at(&self, x: i64, y: i64) -> usize {
+        (usize::try_from(y).unwrap_or(0) * self.w + usize::try_from(x).unwrap_or(0)) * 4
+    }
+
+    /// Copy `w` by `h` four-octet pixels (`src`) to `(left, top)`, clipping. `rgba` says the
+    /// source order is R, G, B, A rather than B, G, R, A. Alpha is forced opaque.
+    fn blit(
+        &mut self,
+        left: i64,
+        top: i64,
+        w: usize,
+        h: usize,
+        src: &[u8],
+        rgba: bool,
+    ) -> Option<Rect> {
+        if src.len() < w * h * 4 {
+            return None;
+        }
+        let (x0, y0, x1, y1) = self.clip(left, top, w, h)?;
+        for y in y0..y1 {
+            let sy = usize::try_from(y - top).unwrap_or(0);
+            for x in x0..x1 {
+                let sx = usize::try_from(x - left).unwrap_or(0);
+                let s = (sy * w + sx) * 4;
+                let d = self.at(x, y);
+                let (b, g, r) = if rgba {
+                    (src[s + 2], src[s + 1], src[s])
+                } else {
+                    (src[s], src[s + 1], src[s + 2])
+                };
+                self.data[d..d + 4].copy_from_slice(&[b, g, r, 0xFF]);
+            }
+        }
+        Some(Self::rect_of(x0, y0, x1, y1))
+    }
+
+    fn fill(&mut self, left: i64, top: i64, w: usize, h: usize, bgr: [u8; 3]) -> Option<Rect> {
+        let (x0, y0, x1, y1) = self.clip(left, top, w, h)?;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let d = self.at(x, y);
+                self.data[d..d + 4].copy_from_slice(&[bgr[0], bgr[1], bgr[2], 0xFF]);
+            }
+        }
+        Some(Self::rect_of(x0, y0, x1, y1))
+    }
+
+    /// The pixels of the part of `[left, right) x [top, bottom)` inside the surface:
+    /// `(x0, y0, w, h, bgra)`.
+    fn extract(
+        &self,
+        left: u16,
+        top: u16,
+        right: u16,
+        bottom: u16,
+    ) -> Option<(i64, i64, usize, usize, Vec<u8>)> {
+        let w = usize::from(right.checked_sub(left)?);
+        let h = usize::from(bottom.checked_sub(top)?);
+        let (x0, y0, x1, y1) = self.clip(i64::from(left), i64::from(top), w, h)?;
+        let (cw, ch) = (
+            usize::try_from(x1 - x0).unwrap_or(0),
+            usize::try_from(y1 - y0).unwrap_or(0),
+        );
+        let mut out = Vec::with_capacity(cw * ch * 4);
+        for y in y0..y1 {
+            let a = self.at(x0, y);
+            out.extend_from_slice(&self.data[a..a + cw * 4]);
+        }
+        Some((x0, y0, cw, ch, out))
+    }
+}
+
+/// A pointer image converted to R, G, B, A.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PointerShape {
+    /// Width in pixels.
+    pub width: u16,
+    /// Height in pixels.
+    pub height: u16,
+    /// Hot spot x.
+    pub hot_x: u16,
+    /// Hot spot y.
+    pub hot_y: u16,
+    /// `width * height * 4` octets, top-down, R, G, B, A.
+    pub rgba: Vec<u8>,
+}
+
+impl fmt::Debug for PointerShape {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PointerShape")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("hot_x", &self.hot_x)
+            .field("hot_y", &self.hot_y)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Which pointer is current.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerState {
+    /// The operating system default pointer (no image supplied).
+    Default,
+    /// Hidden.
+    Hidden,
+    /// The image in the pointer cache at this index.
+    Shape(u16),
+}
+
+/// A screenshot together with what is known about its completeness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Capture {
+    /// The pixels, 32 bpp B, G, R, A, with provenance and the untrusted marking.
+    pub screenshot: Screenshot,
+    /// Drawing operations decoded but not rendered since the screen was created.
+    pub unrendered_orders: u64,
+    /// Every counted kind of unsupported content.
+    pub unsupported: Vec<(Unsupported, u64)>,
+}
+
+impl Capture {
+    /// `true` when nothing was counted as unsupported: the picture is not known to be incomplete.
+    /// `false` means it may differ from the remote screen.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.unsupported.is_empty()
+    }
+}
+
+/// Reorder B, G, R, A pixels to R, G, B, A in place; a trailing partial pixel is left alone.
+pub fn bgra_to_rgba8888(pixels: &mut [u8]) {
+    for p in pixels.chunks_exact_mut(4) {
+        p.swap(0, 2);
+    }
+}
+
+/// The client's view of the remote screen. See the module documentation.
+pub struct Screen {
+    canvas: Option<Surface>,
+    dirty: Option<Rect>,
+    palette: Framebuffer,
+    drawn_palettized: bool,
+    server_depth: Option<u16>,
+    last_depth: Option<u16>,
+    awaiting_reactivation: bool,
+    nscodec_id: Option<u8>,
+    rfx_id: Option<u8>,
+    counts: BTreeMap<Unsupported, u64>,
+    pointer_cache: BTreeMap<u16, PointerShape>,
+    pointer: PointerState,
+    pointer_pos: Option<(u16, u16)>,
+    surfaces: BTreeMap<u16, Surface>,
+    mapped: BTreeMap<u16, (i64, i64)>,
+    cache: BTreeMap<u16, Surface>,
+    egfx_channel: Option<u32>,
+    rdp8: Rdp8Decompressor,
+    clear: ClearCodec,
+}
+
+impl fmt::Debug for Screen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Screen")
+            .field("size", &self.size())
+            .field("unsupported", &self.counts)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for Screen {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn check_size(w: usize, h: usize, cap: usize) -> Result<(), Error> {
+    if w == 0 || h == 0 {
+        return Err(Error::Invalid("screen size"));
+    }
+    if w > usize::from(MAX_DIMENSION) || h > usize::from(MAX_DIMENSION) {
+        return Err(Error::Unsupported("screen size above MAX_DIMENSION"));
+    }
+    if w * h * 4 > cap {
+        return Err(Error::Unsupported("screen size above the byte cap"));
+    }
+    Ok(())
+}
+
+impl Screen {
+    /// A screen with no canvas yet: the desktop size arrives with the server's capabilities
+    /// ([`Event::ServerCapabilities`]) or [`Screen::set_desktop_size`].
+    ///
+    /// `NSCodec` is expected under `codecID` 1, the value MS-RDPBCGR requires for it (see
+    /// [`Screen::set_surface_codec_ids`]).
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            canvas: None,
+            dirty: None,
+            palette: Framebuffer::new(1, 1, 8).unwrap_or_else(|_| unreachable!()),
+            drawn_palettized: false,
+            server_depth: None,
+            last_depth: None,
+            awaiting_reactivation: false,
+            nscodec_id: Some(1),
+            rfx_id: None,
+            counts: BTreeMap::new(),
+            pointer_cache: BTreeMap::new(),
+            pointer: PointerState::Default,
+            pointer_pos: None,
+            surfaces: BTreeMap::new(),
+            mapped: BTreeMap::new(),
+            cache: BTreeMap::new(),
+            egfx_channel: None,
+            rdp8: Rdp8Decompressor::new(),
+            clear: ClearCodec::new(),
+        }
+    }
+
+    /// Set the `codecID` values the client assigned in its Bitmap Codecs capability set, so that a
+    /// Surface Command payload can be told apart. `None` means the codec was not advertised.
+    pub fn set_surface_codec_ids(&mut self, nscodec: Option<u8>, remotefx: Option<u8>) {
+        self.nscodec_id = nscodec;
+        self.rfx_id = remotefx;
+    }
+
+    /// Create or resize the canvas, cleared to black. The whole canvas becomes dirty.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a zero edge, [`Error::Unsupported`] above [`MAX_DIMENSION`] or
+    /// [`MAX_CANVAS_BYTES`].
+    pub fn set_desktop_size(&mut self, width: u16, height: u16) -> Result<(), Error> {
+        let (w, h) = (usize::from(width), usize::from(height));
+        check_size(w, h, MAX_CANVAS_BYTES)?;
+        self.canvas = Some(Surface::new(w, h));
+        self.dirty = Some(Rect {
+            left: 0,
+            top: 0,
+            right: u32::from(width),
+            bottom: u32::from(height),
+        });
+        self.drawn_palettized = false;
+        Ok(())
+    }
+
+    /// The canvas size, if known.
+    #[must_use]
+    pub fn size(&self) -> Option<(usize, usize)> {
+        self.canvas.as_ref().map(|c| (c.w, c.h))
+    }
+
+    /// The canvas: `width * height * 4` octets, B, G, R, A, top-down.
+    #[must_use]
+    pub fn bgra(&self) -> Option<&[u8]> {
+        self.canvas.as_ref().map(|c| c.data.as_slice())
+    }
+
+    /// The canvas as R, G, B, A, top-down.
+    #[must_use]
+    pub fn rgba8888(&self) -> Option<Vec<u8>> {
+        let mut v = self.bgra()?.to_vec();
+        bgra_to_rgba8888(&mut v);
+        Some(v)
+    }
+
+    /// The preferred depth of the last Demand Active, for information only.
+    #[must_use]
+    pub fn server_depth(&self) -> Option<u16> {
+        self.server_depth
+    }
+
+    /// The depth of the last Bitmap Update rectangle, for information only.
+    #[must_use]
+    pub fn last_bitmap_depth(&self) -> Option<u16> {
+        self.last_depth
+    }
+
+    /// `true` between a Deactivate All and the next server capabilities.
+    #[must_use]
+    pub fn awaiting_reactivation(&self) -> bool {
+        self.awaiting_reactivation
+    }
+
+    /// The bounding box of everything drawn since the last [`Screen::take_dirty`].
+    #[must_use]
+    pub fn dirty(&self) -> Option<Rect> {
+        self.dirty
+    }
+
+    /// Return and clear the dirty rectangle.
+    pub fn take_dirty(&mut self) -> Option<Rect> {
+        self.dirty.take()
+    }
+
+    /// Every kind of unsupported content seen so far, with its count, in kind order.
+    #[must_use]
+    pub fn unsupported(&self) -> Vec<(Unsupported, u64)> {
+        self.counts.iter().map(|(k, v)| (*k, *v)).collect()
+    }
+
+    /// How many drawing operations were decoded but not rendered (see [`Unsupported`]).
+    #[must_use]
+    pub fn unrendered_orders(&self) -> u64 {
+        self.counts
+            .iter()
+            .filter(|(k, _)| k.is_unrendered_order())
+            .map(|(_, v)| *v)
+            .sum()
+    }
+
+    /// The current pointer.
+    #[must_use]
+    pub fn pointer(&self) -> PointerState {
+        self.pointer
+    }
+
+    /// The image of the current pointer, if a stored shape is current.
+    #[must_use]
+    pub fn pointer_shape(&self) -> Option<&PointerShape> {
+        match self.pointer {
+            PointerState::Shape(i) => self.pointer_cache.get(&i),
+            _ => None,
+        }
+    }
+
+    /// A pointer cache entry.
+    #[must_use]
+    pub fn cached_pointer(&self, index: u16) -> Option<&PointerShape> {
+        self.pointer_cache.get(&index)
+    }
+
+    /// The last Pointer Position update.
+    #[must_use]
+    pub fn pointer_position(&self) -> Option<(u16, u16)> {
+        self.pointer_pos
+    }
+
+    /// Copy the canvas into a screenshot with the caller's provenance (session id and capture
+    /// time). The screenshot is 32 bpp, B, G, R, A; the marking is untrusted.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when the desktop size is not known yet.
+    pub fn snapshot(&self, provenance: Provenance) -> Result<Capture, Error> {
+        let c = self
+            .canvas
+            .as_ref()
+            .ok_or(Error::Invalid("no desktop size yet"))?;
+        let (w16, h16) = (
+            u16::try_from(c.w).map_err(|_| Error::Invalid("screen size"))?,
+            u16::try_from(c.h).map_err(|_| Error::Invalid("screen size"))?,
+        );
+        let mut fb = Framebuffer::new(w16, h16, 32)?;
+        // A 32 bpp uncompressed rectangle: bottom-up rows, no padding at four octets a pixel.
+        let stride = c.w * 4;
+        let mut data = Vec::with_capacity(c.data.len());
+        for row in c.data.chunks_exact(stride).rev() {
+            data.extend_from_slice(row);
+        }
+        fb.apply_rect(&BitmapRect {
+            dest_left: 0,
+            dest_top: 0,
+            dest_right: w16 - 1,
+            dest_bottom: h16 - 1,
+            width: w16,
+            height: h16,
+            bits_per_pixel: 32,
+            flags: 0,
+            data: &data,
+        })?;
+        Ok(Capture {
+            screenshot: Screenshot::from_framebuffer(&fb, provenance),
+            unrendered_orders: self.unrendered_orders(),
+            unsupported: self.unsupported(),
+        })
+    }
+
+    /// The pixels of a screenshot as R, G, B, A (32 bpp screenshots only).
+    #[must_use]
+    pub fn screenshot_rgba8888(pixels: &Pixels) -> Option<Vec<u8>> {
+        if pixels.bits_per_pixel() != 32 {
+            return None;
+        }
+        let mut v = pixels.data().to_vec();
+        bgra_to_rgba8888(&mut v);
+        Some(v)
+    }
+
+    fn count(&mut self, k: Unsupported) {
+        let n = self.counts.entry(k).or_insert(0);
+        *n = n.saturating_add(1);
+    }
+
+    fn mark(&mut self, r: Option<Rect>) {
+        self.dirty = merge(self.dirty, r);
+    }
+
+    /// Apply one session event. Events that carry no display content (connection steps, channel
+    /// data other than the graphics pipeline, input-related and informational updates) are not
+    /// this screen's business and return `Ok(())` without a count.
+    ///
+    /// The graphics pipeline channel is recognised by its creation request
+    /// ([`egfx::CHANNEL_NAME`]) and its reassembled messages are applied as they arrive; the
+    /// caller still owns the replies (capabilities, frame acknowledgements).
+    ///
+    /// # Errors
+    ///
+    /// Whatever the `apply_*` method for the event returns. The canvas is not changed by a failed
+    /// Bitmap Update; other methods say what they leave behind.
+    pub fn on_event(&mut self, event: &Event) -> Result<(), Error> {
+        match event {
+            Event::ServerCapabilities { capabilities, .. } => {
+                for c in capabilities {
+                    if let CapabilitySet::Bitmap(b) = c {
+                        self.on_desktop(
+                            b.desktop_width,
+                            b.desktop_height,
+                            b.preferred_bits_per_pixel,
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+            Event::DeactivateAll => {
+                self.awaiting_reactivation = true;
+                Ok(())
+            }
+            Event::Bitmap(b) => self.apply_bitmap_update(b),
+            Event::Palette(p) => self.apply_palette_update(p),
+            Event::Orders(o) => {
+                self.count_orders(o);
+                Ok(())
+            }
+            Event::Pointer(p) => self.apply_pointer(p),
+            Event::SurfaceCommands(c) => self.apply_surface_commands(c),
+            Event::Dvc(DvcPdu::CreateRequest {
+                channel_id, name, ..
+            }) if name == egfx::CHANNEL_NAME => {
+                self.egfx_channel = Some(*channel_id);
+                Ok(())
+            }
+            Event::Dvc(DvcPdu::Close { channel_id }) if Some(*channel_id) == self.egfx_channel => {
+                self.egfx_channel = None;
+                Ok(())
+            }
+            Event::DvcMessage { channel_id, data } if Some(*channel_id) == self.egfx_channel => {
+                self.apply_egfx_message(data)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// A Demand Active's desktop size and depth. The canvas is kept when the size is unchanged
+    /// (a reactivation) and replaced by a cleared one otherwise.
+    fn on_desktop(&mut self, w: u16, h: u16, depth: u16) -> Result<(), Error> {
+        self.awaiting_reactivation = false;
+        self.server_depth = Some(depth);
+        if self.size() != Some((usize::from(w), usize::from(h))) {
+            self.set_desktop_size(w, h)?;
+        }
+        Ok(())
+    }
+
+    /// Count the drawing orders of one update. Nothing is rendered; see [`Unsupported`].
+    pub fn count_orders(&mut self, orders: &[Order]) {
+        for o in orders {
+            let kind = match o {
+                Order::Primary { .. } => Unsupported::PrimaryOrder,
+                Order::SwitchSurface { .. }
+                | Order::CreateOffscreenBitmap(_)
+                | Order::StreamBitmapFirst(_)
+                | Order::StreamBitmapNext(_) => Unsupported::OffscreenOrder,
+                Order::CreateNineGridBitmap(_) | Order::GdiPlusDraw(_) | Order::GdiPlusCache(_) => {
+                    Unsupported::NineGridOrGdiPlusOrder
+                }
+                Order::CacheBitmapV1(_)
+                | Order::CacheBitmapV2(_)
+                | Order::CacheBitmapV3(_)
+                | Order::CacheColorTable(_)
+                | Order::CacheGlyphV1(_)
+                | Order::CacheGlyphV2(_)
+                | Order::CacheBrush(_)
+                | Order::SecondaryUnknown { .. } => Unsupported::CacheOrder,
+                // A frame marker draws nothing.
+                Order::FrameMarker { .. } => continue,
+            };
+            self.count(kind);
+        }
+    }
+
+    /// Replace the palette from one Palette Update body. Pixels already drawn at 8 bpp keep the
+    /// colours they were converted with; if any exist the update is counted
+    /// ([`Unsupported::PaletteAfterDraw`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Framebuffer::apply_palette_update`].
+    pub fn apply_palette_update(&mut self, buf: &[u8]) -> Result<(), Error> {
+        self.palette.apply_palette_update(buf)?;
+        if self.drawn_palettized {
+            self.count(Unsupported::PaletteAfterDraw);
+        }
+        Ok(())
+    }
+
+    /// Apply a Bitmap Update body (as [`Event::Bitmap`] carries it). Every rectangle is decoded
+    /// first; nothing is drawn if any fails.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] before the desktop size is known or for a rectangle outside the canvas
+    /// or larger than it; everything [`Framebuffer::apply_rect`] and
+    /// [`crate::display::parse_bitmap_update`] return.
+    pub fn apply_bitmap_update(&mut self, buf: &[u8]) -> Result<(), Error> {
+        let (cw, ch) = self.size().ok_or(Error::Invalid(
+            "bitmap update before the desktop size is known",
+        ))?;
+        let rects = parse_bitmap_update(buf)?;
+        let mut ready = Vec::with_capacity(rects.len());
+        let mut last_depth = None;
+        for r in &rects {
+            if r.width == 0
+                || r.height == 0
+                || r.dest_right < r.dest_left
+                || r.dest_bottom < r.dest_top
+            {
+                return Err(Error::Invalid("bitmap rectangle"));
+            }
+            if usize::from(r.dest_right) >= cw || usize::from(r.dest_bottom) >= ch {
+                return Err(Error::Invalid("bitmap outside the desktop"));
+            }
+            if usize::from(r.width) * usize::from(r.height) > cw * ch {
+                return Err(Error::Invalid("bitmap larger than the desktop"));
+            }
+            let cols = r.width.min(r.dest_right - r.dest_left + 1);
+            let rows = r.height.min(r.dest_bottom - r.dest_top + 1);
+            let mut tmp = Framebuffer::new(r.width, r.height, r.bits_per_pixel)?;
+            tmp.apply_rect(&BitmapRect {
+                dest_left: 0,
+                dest_top: 0,
+                dest_right: cols - 1,
+                dest_bottom: rows - 1,
+                width: r.width,
+                height: r.height,
+                bits_per_pixel: r.bits_per_pixel,
+                flags: r.flags,
+                data: r.data,
+            })?;
+            let mut px = Vec::with_capacity(usize::from(cols) * usize::from(rows) * 4);
+            for y in 0..rows {
+                for x in 0..cols {
+                    let v = tmp.pixel(x, y).unwrap_or(0);
+                    let [b, g, rr] = to_bgr(r.bits_per_pixel, v, self.palette.palette());
+                    px.extend_from_slice(&[b, g, rr, 0xFF]);
+                }
+            }
+            last_depth = Some(r.bits_per_pixel);
+            ready.push((r.dest_left, r.dest_top, cols, rows, px));
+        }
+        let mut dirty = None;
+        if let Some(c) = self.canvas.as_mut() {
+            for (l, t, cols, rows, px) in &ready {
+                let r = c.blit(
+                    i64::from(*l),
+                    i64::from(*t),
+                    usize::from(*cols),
+                    usize::from(*rows),
+                    px,
+                    false,
+                );
+                dirty = merge(dirty, r);
+            }
+        }
+        if last_depth == Some(8) {
+            self.drawn_palettized = true;
+        }
+        if last_depth.is_some() {
+            self.last_depth = last_depth;
+        }
+        self.mark(dirty);
+        Ok(())
+    }
+
+    /// Apply a list of fast-path Surface Commands.
+    ///
+    /// # Errors
+    ///
+    /// The first command that fails stops the list; earlier commands stay applied.
+    pub fn apply_surface_commands(&mut self, cmds: &[SurfaceCommand]) -> Result<(), Error> {
+        for c in cmds {
+            match c {
+                SurfaceCommand::SetBits(b) | SurfaceCommand::StreamBits(b) => {
+                    self.apply_surface_bits(b)?;
+                }
+                // A frame marker draws nothing.
+                SurfaceCommand::FrameMarker { .. } => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_surface_bits(&mut self, b: &SurfaceBits) -> Result<(), Error> {
+        let id = b.bitmap.codec_id;
+        let (left, top) = (i64::from(b.dest_left), i64::from(b.dest_top));
+        if self.canvas.is_none() {
+            return Err(Error::Invalid(
+                "surface bits before the desktop size is known",
+            ));
+        }
+        let dirty = if Some(id) == self.nscodec_id && id != 0 {
+            let px = nscodec::decode(&b.bitmap.data, b.bitmap.width, b.bitmap.height)?;
+            self.canvas.as_mut().and_then(|c| {
+                c.blit(
+                    left,
+                    top,
+                    usize::from(b.bitmap.width),
+                    usize::from(b.bitmap.height),
+                    &px,
+                    true,
+                )
+            })
+        } else if Some(id) == self.rfx_id && id != 0 {
+            match self.canvas.as_mut() {
+                Some(c) => apply_rfx(c, left, top, &b.bitmap.data)?,
+                None => None,
+            }
+        } else {
+            self.count(if id == 0 {
+                Unsupported::SurfaceBitsUnencoded
+            } else {
+                Unsupported::SurfaceBitsUnknownCodec
+            });
+            None
+        };
+        self.mark(dirty);
+        Ok(())
+    }
+
+    /// Apply a pointer update.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when the mask lengths disagree with the dimensions.
+    pub fn apply_pointer(&mut self, p: &PointerUpdate) -> Result<(), Error> {
+        match p {
+            PointerUpdate::Position(pt) => self.pointer_pos = Some((pt.x, pt.y)),
+            PointerUpdate::Hidden => self.pointer = PointerState::Hidden,
+            PointerUpdate::Default => self.pointer = PointerState::Default,
+            PointerUpdate::Color(c) => self.store_pointer(c, 24)?,
+            PointerUpdate::New(n) => self.store_pointer(&n.pointer, n.xor_bpp)?,
+            PointerUpdate::Large(l) => self.store_large(l)?,
+            PointerUpdate::Cached(i) => {
+                if self.pointer_cache.contains_key(i) {
+                    self.pointer = PointerState::Shape(*i);
+                } else {
+                    self.count(Unsupported::PointerNotStored);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn store_pointer(&mut self, c: &ColorPointer, xor_bpp: u16) -> Result<(), Error> {
+        self.put_pointer(
+            c.cache_index,
+            c.hot_spot.x,
+            c.hot_spot.y,
+            (c.width, c.height),
+            xor_bpp,
+            &c.xor_mask,
+            &c.and_mask,
+        )
+    }
+
+    fn store_large(&mut self, l: &LargePointer) -> Result<(), Error> {
+        self.put_pointer(
+            l.cache_index,
+            l.hot_spot.x,
+            l.hot_spot.y,
+            (l.width, l.height),
+            l.xor_bpp,
+            &l.xor_mask,
+            &l.and_mask,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn put_pointer(
+        &mut self,
+        index: u16,
+        hot_x: u16,
+        hot_y: u16,
+        size: (u16, u16),
+        xor_bpp: u16,
+        xor: &[u8],
+        and: &[u8],
+    ) -> Result<(), Error> {
+        if index >= MAX_POINTER_CACHE {
+            self.count(Unsupported::PointerNotStored);
+            return Ok(());
+        }
+        match pointer_to_rgba(size.0, size.1, xor_bpp, xor, and)? {
+            None => self.count(Unsupported::PointerNotStored),
+            Some((rgba, invert)) => {
+                if invert {
+                    self.count(Unsupported::PointerInvertPixels);
+                }
+                self.pointer_cache.insert(
+                    index,
+                    PointerShape {
+                        width: size.0,
+                        height: size.1,
+                        hot_x,
+                        hot_y,
+                        rgba,
+                    },
+                );
+                self.pointer = PointerState::Shape(index);
+            }
+        }
+        Ok(())
+    }
+
+    /// Decode a reassembled graphics pipeline channel message (RDP 8.0 bulk decompression with
+    /// the screen's own history) and apply its commands in order.
+    ///
+    /// # Errors
+    ///
+    /// Decoding errors, then the first command error; earlier commands stay applied.
+    pub fn apply_egfx_message(&mut self, data: &[u8]) -> Result<(), Error> {
+        let pdus = Pdu::decode_segmented_with(data, &mut self.rdp8)?;
+        for p in &pdus {
+            self.apply_egfx(p)?;
+        }
+        Ok(())
+    }
+
+    fn surfaces_bytes(&self) -> usize {
+        self.surfaces.values().map(Surface::bytes).sum()
+    }
+
+    fn cache_bytes(&self) -> usize {
+        self.cache.values().map(Surface::bytes).sum()
+    }
+
+    /// Copy the part of a surface that changed to the canvas, if the surface is mapped to the
+    /// output.
+    fn touch(&mut self, id: u16, r: Option<Rect>) {
+        let (Some(r), Some(&(ox, oy))) = (r, self.mapped.get(&id)) else {
+            return;
+        };
+        let Some(s) = self.surfaces.get(&id) else {
+            return;
+        };
+        let (Ok(l), Ok(t), Ok(rr), Ok(b)) = (
+            u16::try_from(r.left),
+            u16::try_from(r.top),
+            u16::try_from(r.right),
+            u16::try_from(r.bottom),
+        ) else {
+            return;
+        };
+        let Some((x0, y0, w, h, px)) = s.extract(l, t, rr, b) else {
+            return;
+        };
+        let d = self
+            .canvas
+            .as_mut()
+            .and_then(|c| c.blit(ox + x0, oy + y0, w, h, &px, false));
+        self.mark(d);
+    }
+
+    fn unknown(&mut self) {
+        self.count(Unsupported::EgfxUnknownTarget);
+    }
+
+    /// Apply one graphics pipeline command (MS-RDPEGFX). Commands with no pixel effect (frame
+    /// start and end, capability and cache-import PDUs, delete encoding context, and the
+    /// client-to-server PDUs) return `Ok(())` without a count.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] for a surface or reset above the size bounds, [`Error::Invalid`]
+    /// for an inconsistent rectangle or a payload that does not decode.
+    #[allow(clippy::too_many_lines)]
+    pub fn apply_egfx(&mut self, pdu: &Pdu) -> Result<(), Error> {
+        match pdu {
+            Pdu::ResetGraphics { width, height, .. } => {
+                let (w, h) = (
+                    u16::try_from(*width).map_err(|_| Error::Invalid("reset width"))?,
+                    u16::try_from(*height).map_err(|_| Error::Invalid("reset height"))?,
+                );
+                self.set_desktop_size(w, h)?;
+                // The output mappings stay; the surfaces' content is copied again as they change.
+            }
+            Pdu::CreateSurface {
+                surface_id,
+                width,
+                height,
+                ..
+            } => {
+                let (w, h) = (usize::from(*width), usize::from(*height));
+                check_size(w, h, MAX_SURFACE_BYTES)?;
+                let old = self.surfaces.get(surface_id).map_or(0, Surface::bytes);
+                if !self.surfaces.contains_key(surface_id) && self.surfaces.len() >= MAX_SURFACES {
+                    return Err(Error::Unsupported("too many surfaces"));
+                }
+                if self.surfaces_bytes() - old + w * h * 4 > MAX_SURFACE_BYTES {
+                    return Err(Error::Unsupported("surfaces above the byte cap"));
+                }
+                self.surfaces.insert(*surface_id, Surface::new(w, h));
+            }
+            Pdu::DeleteSurface { surface_id } => {
+                self.surfaces.remove(surface_id);
+                self.mapped.remove(surface_id);
+            }
+            Pdu::MapSurfaceToOutput {
+                surface_id,
+                output_origin_x,
+                output_origin_y,
+            } => {
+                let Some(s) = self.surfaces.get(surface_id) else {
+                    self.unknown();
+                    return Ok(());
+                };
+                let full = Rect {
+                    left: 0,
+                    top: 0,
+                    right: u32::try_from(s.w).unwrap_or(u32::MAX),
+                    bottom: u32::try_from(s.h).unwrap_or(u32::MAX),
+                };
+                self.mapped.insert(
+                    *surface_id,
+                    (i64::from(*output_origin_x), i64::from(*output_origin_y)),
+                );
+                self.touch(*surface_id, Some(full));
+            }
+            Pdu::MapSurfaceToWindow { .. }
+            | Pdu::MapSurfaceToScaledOutput { .. }
+            | Pdu::MapSurfaceToScaledWindow { .. } => {
+                self.count(Unsupported::EgfxMapWindowOrScaled);
+            }
+            Pdu::SolidFill {
+                surface_id,
+                fill_pixel,
+                rects,
+            } => {
+                let Some(s) = self.surfaces.get_mut(surface_id) else {
+                    self.unknown();
+                    return Ok(());
+                };
+                let mut dirty = None;
+                for r in rects {
+                    let w = usize::from(r.right.saturating_sub(r.left));
+                    let h = usize::from(r.bottom.saturating_sub(r.top));
+                    dirty = merge(
+                        dirty,
+                        s.fill(
+                            i64::from(r.left),
+                            i64::from(r.top),
+                            w,
+                            h,
+                            [fill_pixel.b, fill_pixel.g, fill_pixel.r],
+                        ),
+                    );
+                }
+                self.touch(*surface_id, dirty);
+            }
+            Pdu::SurfaceToSurface {
+                surface_id_src,
+                surface_id_dest,
+                rect_src,
+                dest_pts,
+            } => {
+                let Some(src) = self.surfaces.get(surface_id_src) else {
+                    self.unknown();
+                    return Ok(());
+                };
+                let Some((x0, y0, w, h, px)) =
+                    src.extract(rect_src.left, rect_src.top, rect_src.right, rect_src.bottom)
+                else {
+                    return Ok(());
+                };
+                let Some(dst) = self.surfaces.get_mut(surface_id_dest) else {
+                    self.unknown();
+                    return Ok(());
+                };
+                let mut dirty = None;
+                for p in dest_pts {
+                    dirty = merge(
+                        dirty,
+                        dst.blit(
+                            i64::from(p.x) + (x0 - i64::from(rect_src.left)),
+                            i64::from(p.y) + (y0 - i64::from(rect_src.top)),
+                            w,
+                            h,
+                            &px,
+                            false,
+                        ),
+                    );
+                }
+                self.touch(*surface_id_dest, dirty);
+            }
+            Pdu::SurfaceToCache {
+                surface_id,
+                cache_slot,
+                rect_src,
+                ..
+            } => {
+                let Some(s) = self.surfaces.get(surface_id) else {
+                    self.unknown();
+                    return Ok(());
+                };
+                let Some((_, _, w, h, px)) =
+                    s.extract(rect_src.left, rect_src.top, rect_src.right, rect_src.bottom)
+                else {
+                    return Ok(());
+                };
+                let old = self.cache.get(cache_slot).map_or(0, Surface::bytes);
+                if self.cache_bytes() - old + px.len() > MAX_CACHE_BYTES {
+                    return Err(Error::Unsupported("bitmap cache above the byte cap"));
+                }
+                self.cache.insert(*cache_slot, Surface { w, h, data: px });
+            }
+            Pdu::CacheToSurface {
+                cache_slot,
+                surface_id,
+                dest_pts,
+            } => {
+                let Some(e) = self.cache.get(cache_slot) else {
+                    self.unknown();
+                    return Ok(());
+                };
+                let Some(dst) = self.surfaces.get_mut(surface_id) else {
+                    self.unknown();
+                    return Ok(());
+                };
+                let mut dirty = None;
+                for p in dest_pts {
+                    dirty = merge(
+                        dirty,
+                        dst.blit(i64::from(p.x), i64::from(p.y), e.w, e.h, &e.data, false),
+                    );
+                }
+                self.touch(*surface_id, dirty);
+            }
+            Pdu::EvictCacheEntry { cache_slot } => {
+                self.cache.remove(cache_slot);
+            }
+            Pdu::WireToSurface1(w) => self.egfx_wire_to_surface(w)?,
+            Pdu::WireToSurface2 { .. } => self.count(Unsupported::EgfxProgressive),
+            // No pixel effect: frame bracketing, capability negotiation, cache import,
+            // encoding-context deletion and the client-to-server PDUs.
+            Pdu::DeleteEncodingContext { .. }
+            | Pdu::StartFrame { .. }
+            | Pdu::EndFrame { .. }
+            | Pdu::FrameAcknowledge { .. }
+            | Pdu::CacheImportOffer { .. }
+            | Pdu::CacheImportReply { .. }
+            | Pdu::CapsAdvertise { .. }
+            | Pdu::CapsConfirm { .. }
+            | Pdu::QoeFrameAcknowledge { .. } => {}
+        }
+        Ok(())
+    }
+
+    fn egfx_wire_to_surface(&mut self, w: &egfx::WireToSurface1) -> Result<(), Error> {
+        let r = w.dest_rect;
+        let (rw, rh) = (
+            r.right
+                .checked_sub(r.left)
+                .ok_or(Error::Invalid("destRect"))?,
+            r.bottom
+                .checked_sub(r.top)
+                .ok_or(Error::Invalid("destRect"))?,
+        );
+        if rw == 0 || rh == 0 {
+            return Err(Error::Invalid("destRect"));
+        }
+        if !self.surfaces.contains_key(&w.surface_id) {
+            self.unknown();
+            return Ok(());
+        }
+        let (left, top) = (i64::from(r.left), i64::from(r.top));
+        let dirty = match w.codec {
+            CodecId::Uncompressed => {
+                let px = w.uncompressed_pixels()?;
+                self.surfaces
+                    .get_mut(&w.surface_id)
+                    .and_then(|s| s.blit(left, top, usize::from(rw), usize::from(rh), px, false))
+            }
+            CodecId::ClearCodec => {
+                let px = self.clear.decode(&w.bitmap_data, rw, rh)?;
+                self.surfaces
+                    .get_mut(&w.surface_id)
+                    .and_then(|s| s.blit(left, top, usize::from(rw), usize::from(rh), &px, false))
+            }
+            CodecId::CaVideo => match self.surfaces.get_mut(&w.surface_id) {
+                Some(s) => apply_rfx(s, left, top, &w.bitmap_data)?,
+                None => None,
+            },
+            CodecId::CaProgressive => {
+                self.count(Unsupported::EgfxProgressive);
+                None
+            }
+            CodecId::Avc420 | CodecId::Avc444 | CodecId::Avc444V2 => {
+                self.count(Unsupported::EgfxAvc);
+                None
+            }
+            CodecId::Planar | CodecId::Alpha => {
+                self.count(Unsupported::EgfxPlanarOrAlpha);
+                None
+            }
+        };
+        self.touch(w.surface_id, dirty);
+        Ok(())
+    }
+}
+
+/// Decode a complete `RemoteFX` message sequence and write its tiles into `target` with the tile
+/// grid origin at `(ox, oy)`. Each tile is clipped to the rectangles of the preceding region
+/// message when it has any (MS-RDPRFX 3.1.8.2.6). All tiles decode before anything is written.
+fn apply_rfx(target: &mut Surface, ox: i64, oy: i64, data: &[u8]) -> Result<Option<Rect>, Error> {
+    let messages = rfx::parse_messages(data)?;
+    let mut rects: Vec<rfx::Rect> = Vec::new();
+    let mut work: Vec<(Vec<rfx::Rect>, Vec<rfx::DecodedTile>)> = Vec::new();
+    for m in &messages {
+        match m {
+            rfx::Message::Region(r) => rects.clone_from(&r.rects),
+            rfx::Message::TileSet(ts) => {
+                let tiles = rfx::decode_tileset(ts)?;
+                work.push((rects.clone(), tiles));
+            }
+            _ => {}
+        }
+    }
+    let mut dirty = None;
+    for (clip, tiles) in &work {
+        for t in tiles {
+            let (tx, ty) = (i64::from(t.x), i64::from(t.y));
+            let mut px = Vec::with_capacity(t.pixels.len() * 4);
+            for (i, v) in t.pixels.iter().enumerate() {
+                let (x, y) = (
+                    tx + to_i64(i % rfx::TILE_SIZE),
+                    ty + to_i64(i / rfx::TILE_SIZE),
+                );
+                let inside = clip.is_empty()
+                    || clip.iter().any(|r| {
+                        x >= i64::from(r.x)
+                            && x < i64::from(r.x) + i64::from(r.width)
+                            && y >= i64::from(r.y)
+                            && y < i64::from(r.y) + i64::from(r.height)
+                    });
+                let [_, r, g, b] = v.to_be_bytes();
+                // Pixels outside the region are written back from the target: collect them as
+                // "keep" by reading what is there.
+                if inside {
+                    px.extend_from_slice(&[b, g, r, 0xFF]);
+                } else {
+                    let (dx, dy) = (ox + x, oy + y);
+                    if dx >= 0 && dy >= 0 && dx < to_i64(target.w) && dy < to_i64(target.h) {
+                        let a = target.at(dx, dy);
+                        px.extend_from_slice(&target.data[a..a + 4]);
+                    } else {
+                        px.extend_from_slice(&[0, 0, 0, 0xFF]);
+                    }
+                }
+            }
+            dirty = merge(
+                dirty,
+                target.blit(ox + tx, oy + ty, rfx::TILE_SIZE, rfx::TILE_SIZE, &px, false),
+            );
+        }
+    }
+    Ok(dirty)
+}
+
+fn expand5(v: u32) -> u8 {
+    u8::try_from(((v & 31) << 3) | ((v & 31) >> 2)).unwrap_or(0)
+}
+
+fn expand6(v: u32) -> u8 {
+    u8::try_from(((v & 63) << 2) | ((v & 63) >> 4)).unwrap_or(0)
+}
+
+/// One pixel of a framebuffer at `depth` as B, G, R. 15 and 16 bpp are read as 5-5-5 and 5-6-5
+/// with red in the high bits, 24 and 32 as the little-endian `0x00RRGGBB`; both are
+/// UNVERIFIED against the specification text (`docs/notes/screen.md`).
+fn to_bgr(depth: u16, v: u32, palette: &[[u8; 3]]) -> [u8; 3] {
+    let byte = |shift: u32| u8::try_from((v >> shift) & 0xFF).unwrap_or(0);
+    match depth {
+        8 => {
+            let [r, g, b] = usize::try_from(v)
+                .ok()
+                .and_then(|i| palette.get(i))
+                .copied()
+                .unwrap_or([0; 3]);
+            [b, g, r]
+        }
+        15 => [expand5(v), expand5(v >> 5), expand5(v >> 10)],
+        16 => [expand5(v), expand6(v >> 5), expand5(v >> 11)],
+        _ => [byte(0), byte(8), byte(16)],
+    }
+}
+
+/// Convert a pointer's masks to R, G, B, A, top-down. `None` for an XOR depth that is not
+/// converted; the flag says that some pixel inverts the screen.
+fn pointer_to_rgba(
+    w: u16,
+    h: u16,
+    xor_bpp: u16,
+    xor: &[u8],
+    and: &[u8],
+) -> Result<Option<(Vec<u8>, bool)>, Error> {
+    if !matches!(xor_bpp, 1 | 16 | 24 | 32) {
+        return Ok(None);
+    }
+    let (wu, hu) = (usize::from(w), usize::from(h));
+    let xs = xor_mask_stride(w, xor_bpp);
+    let ans = and_mask_stride(w);
+    if xor.len() != xs * hu {
+        return Err(Error::Invalid("pointer XOR mask length"));
+    }
+    if and.len() != ans * hu {
+        return Err(Error::Invalid("pointer AND mask length"));
+    }
+    let bit = |row: &[u8], x: usize| (row[x / 8] >> (7 - x % 8)) & 1;
+    let has_alpha = xor_bpp == 32 && (0..hu).any(|y| (0..wu).any(|x| xor[y * xs + x * 4 + 3] != 0));
+    let mut out = vec![0u8; wu * hu * 4];
+    let mut invert = false;
+    for y in 0..hu {
+        // Masks are bottom-up.
+        let sy = hu - 1 - y;
+        let xrow = &xor[sy * xs..(sy + 1) * xs];
+        let arow = &and[sy * ans..(sy + 1) * ans];
+        for x in 0..wu {
+            let (r, g, b, a) = match xor_bpp {
+                1 => {
+                    let c = if bit(xrow, x) == 1 { 255 } else { 0 };
+                    (c, c, c, 255)
+                }
+                16 => {
+                    let v = u32::from(xrow[x * 2]) | (u32::from(xrow[x * 2 + 1]) << 8);
+                    (expand5(v >> 11), expand6(v >> 5), expand5(v), 255)
+                }
+                24 => (xrow[x * 3 + 2], xrow[x * 3 + 1], xrow[x * 3], 255),
+                _ => (
+                    xrow[x * 4 + 2],
+                    xrow[x * 4 + 1],
+                    xrow[x * 4],
+                    xrow[x * 4 + 3],
+                ),
+            };
+            let (a, drawn) = if has_alpha {
+                (a, true)
+            } else if bit(arow, x) == 0 {
+                (255, true)
+            } else {
+                // AND set: transparent when XOR is zero, otherwise it inverts the screen.
+                if r | g | b != 0 {
+                    invert = true;
+                }
+                (0, false)
+            };
+            let o = (y * wu + x) * 4;
+            if drawn {
+                out[o..o + 4].copy_from_slice(&[r, g, b, a]);
+            }
+        }
+    }
+    Ok(Some((out, invert)))
+}
