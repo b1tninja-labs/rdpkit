@@ -755,3 +755,7 @@ fn no_credential_in_logs_or_exceptions() {
     assert!(seen[0].contains("<redacted>"));
     assert!(seen[1].contains("redacted"));
 }
+
+#[test]
+#[ignore = "not implemented: NTLM sign/seal, pubKeyAuth and authInfo, SPNEGO, CredSSP state machine"]
+fn credssp_exchange_with_sealed_pub_key_auth() {}

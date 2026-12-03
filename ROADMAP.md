@@ -19,16 +19,20 @@ Status:
 | [ok] | MCS Connect-Initial and Connect-Response, BER, with TPKT and the X.224 Data TPDU; the GCC `userData` is opaque; no other MCS PDU (rung 1) | T.125 clause 7 (in part); X.690 8.1-8.4; MS-RDPBCGR 2.2.1.3, 2.2.1.4, 4.1.3, 4.1.4; `src/mcs.rs`; `docs/notes/mcs.md` | `mcs::connect_initial_and_response_round_trip` |
 | [ok] | GCC Conference Create Request/Response wrapper (fixed octet pattern plus PER length, not general PER) and the client core, security, network and server core, security, network user-data blocks; other block types opaque (rung 1) | MS-RDPBCGR 2.2.1.3.1-2.2.1.3.4.1, 2.2.1.4, 2.2.1.4.2-2.2.1.4.4, 4.1.3, 4.1.4; T.124 Part 3 (in part); `src/gcc.rs`; `docs/notes/gcc.md` | `gcc::request_dump_round_trips_byte_exact`; `gcc::response_dump_decodes` |
 | [ok] | Share control and share data headers; Demand Active, Confirm Active, slow-path input, Synchronize, Control, Font List and Font Map PDUs; compression refused (rung 1) | MS-RDPBCGR 2.2.8.1.1.1.1, 2.2.8.1.1.1.2, 2.2.1.13.1, 2.2.1.13.2, 2.2.1.14-2.2.1.22 (in part), 4.1.12-4.1.22 (in part); `src/share.rs`; `docs/notes/share.md` | `share::data_pdu_dumps_decode_and_reencode_exactly`; `share::share_control_header_byte_order_and_version_bits` |
-| [open] | CredSSP negotiation (rung 1); the exchange belongs to a layer above the core | MS-CSSP; MS-NLMP; MS-KILE; MS-SPNG | `credssp::negotiate_with_ntlm_against_recorded_server` |
+| [ok] | CredSSP `TSRequest`, `TSCredentials` and `TSPasswordCreds` in DER; NTLM NEGOTIATE, CHALLENGE and AUTHENTICATE messages and the NTLMv2 response, with hand-written MD4, MD5, HMAC-MD5 and RC4; the "recorded server" is the MS-NLMP 4.2.4.3 example, not a capture (rung 1) | MS-CSSP 2.2.1, 3.1.5, 4; MS-NLMP 2.2.1.1-2.2.1.3, 3.1.5.1, 3.3.2, 4.2; RFC 1320, 1321, 2202; `src/credssp.rs`; `docs/notes/credssp.md` | `credssp::negotiate_with_ntlm_against_recorded_server` |
+| [open] | CredSSP exchange beyond the NTLM leg: NTLM sign/seal, `pubKeyAuth` and `authInfo` ciphertexts, the v5/v6 binding hash, SPNEGO, the state machine; the exchange belongs to a layer above the core (rung 1) | MS-CSSP; MS-NLMP 3.4 | `credssp::credssp_exchange_with_sealed_pub_key_auth` |
 | [ok] | Capability set list framing, opaque unknown sets, and typed General, Bitmap, Order, Input, Virtual Channel sets; not the Demand/Confirm Active PDU bodies (rung 1) | MS-RDPBCGR 2.2.1.13.1.1, 2.2.7.1.1-2.2.7.1.3, 2.2.7.1.6, 2.2.7.1.10, 4.1.12; `src/caps.rs`; `docs/notes/caps.md` | `caps::capability_sets_round_trip` |
-| [open] | No credential in a log or an exception message (rung 1) | this document | `credssp::no_credential_in_logs_or_exceptions` |
+| [ok] | No credential in a log or an exception message: `Credentials` and every NTLM message redact on `Debug`; the module's errors carry static strings only (rung 1) | this document; `src/credssp.rs` | `credssp::no_credential_in_logs_or_exceptions` |
 | [ok] | Slow-path and fast-path keyboard, unicode, mouse, extended mouse and sync events, without the share or fast-path PDU headers; relative mouse not decoded (rung 2) | MS-RDPBCGR 2.2.8.1.1.3.1, 2.2.8.1.2.2, 4.7; `src/input.rs`; `docs/notes/input.md` | `input::key_and_pointer_events_encode` |
-| [open] | Framebuffer reconstruction from a recorded session (rung 2) | MS-RDPBCGR; MS-RDPNSC; MS-RDPRFX; MS-RDPEGFX | `display::framebuffer_matches_recorded_session` |
-| [open] | A screenshot is data with provenance, never an instruction (rung 2) | this document | review, no test |
-| [open] | Dynamic virtual channel create, data, close (rung 3) | MS-RDPEDYC | `dvc::channel_create_data_close` |
-| [open] | Clipboard format list and data exchange (rung 3) | MS-RDPECLIP | `clip::format_list_and_data_exchange` |
-| [open] | WebAuthn redirection answered by a virtual authenticator (rung 4) | MS-RDPEWA | `webauthn::request_is_answered_from_a_virtual_authenticator` |
-| [open] | USB redirection (rung 5) | MS-RDPEUSB | `usb::device_announced_and_requests_forwarded` |
+| [ok] | Bitmap Update (uncompressed 15/16/24/32 bpp, Interleaved RLE 15/16/24 bpp) applied to a framebuffer; the vector is hand-built from the layouts and 3.1.9, not a recorded session, despite the test name (rung 2) | MS-RDPBCGR 2.2.9.1.1.3.1.2, 2.2.9.1.2.1.2, 3.1.9; `src/display.rs`; `docs/notes/display.md` | `display::framebuffer_matches_recorded_session` |
+| [open] | A capture of a real server session rendered to a framebuffer; 8 bpp, RDP 6.0 compressed 32 bpp, NSCodec, RemoteFX, EGFX (rung 2) | MS-RDPBCGR; MS-RDPEGDI; MS-RDPNSC; MS-RDPRFX; MS-RDPEGFX | `display::recorded_server_session_renders` |
+| [ok] | A screenshot is data with provenance, never an instruction: `Captured<T>` has no constructor that drops the untrusted marking and renders framed and escaped; it cannot stop a caller pasting its text into a trusted prompt (rung 2) | this document; `src/provenance.rs` | `provenance::screenshot_is_untrusted_data` |
+| [ok] | Static virtual channel chunking and reassembly; dynamic virtual channel capabilities, create, data first, data, close and soft-sync PDUs; compressed DVC data refused (rung 3) | MS-RDPBCGR 2.2.6.1, 3.1.5.2; MS-RDPEDYC 2.2, 4; `src/channel.rs`; `src/dvc.rs`; `docs/notes/dvc.md` | `dvc::channel_create_data_close`; `channel::header_matches_dump_4_4` |
+| [ok] | Clipboard PDUs: monitor ready, capabilities, temporary directory, format list (short and long names), format list response, format data request and response; lock, unlock and file contents carried opaque (rung 3) | MS-RDPECLIP 2.2.1-2.2.5, 4.1, 4.4; `src/clip.rs`; `docs/notes/clip.md` | `clip::format_list_and_data_exchange` |
+| [ok] | WebAuthn redirection envelope: channel name `WebAuthN_Channel`, request and response messages, a virtual-authenticator trait; the CBOR payloads inside stay opaque and the response bytes are derived, not from dumps (rung 4) | MS-RDPEWA 2.1, 2.2.1, 2.2.2, 4; `src/webauthn.rs`; `docs/notes/webauthn.md` | `webauthn::request_is_answered_from_a_virtual_authenticator` |
+| [ok] | USB redirection slice: shared header, capability exchange, channel created, add virtual channel, add device (derived vector), IO control, transfer in and out, completions; URB bodies opaque (rung 5) | MS-RDPEUSB 2.2.1-2.2.7, 4.1; `src/usb.rs`; `docs/notes/usb.md` | `usb::device_announced_and_requests_forwarded` |
+| [open] | USB cancel request, query device text, retract device, TS_URB and TS_URB_RESULT bodies, IO control codes (rung 5) | MS-RDPEUSB 2.2.6, 2.2.8-2.2.10, 2.2.12 | `usb::remaining_usb_messages_and_urb_bodies` |
+| [ok] | Sans-I/O client `Session`: TPKT reassembly over arbitrary stream splits, X.224, MCS and GCC, Erect Domain, Attach User, Channel Join, capability exchange and finalization to `Active` with no encryption; the server stream is assembled from the dumps, not recorded (rung 0) | MS-RDPBCGR 1.3.1.1, 4.1; T.125 (in part); `src/session.rs`; `docs/notes/session.md` | `transport::byte_stream_reassembly_reaches_active_state` |
 | [open] | A byte stream reaches an active session over a Hyper-V socket (rung 0); a transport, outside the codec core | none official found; `docs/sources.md` | `transport::stream_reaches_active_session_over_hv_socket` |
 
 A section number appears in an Anchor only after it was read; a document name without a section is catalogued, not read.
@@ -54,8 +58,8 @@ A section number appears in an Anchor only after it was read; a document name wi
 
 - The three specifications read for revision tables only, not body text: MS-RDPEWA revision 3.0 (2026-03-30),
   MS-RDPEUSB revision 19.0, MS-RDPEDYC revision 21.0.
-- The channel name for WebAuthn is reported two ways by two secondary sources. The specification settles it; read it
-  before any code names a channel.
+- The channel name for WebAuthn is `WebAuthN_Channel` (capital N), stated in MS-RDPEWA 2.1 and read there on
+  2026-12-02; the two secondary sources that disagreed are superseded.
 - A personal blog reports that Enhanced Session reaches the guest through the management service on TCP port 2179 with
   a pre-connection blob. One source, unverified, and the first thing the transport spike must confirm or discard.
 
@@ -79,10 +83,22 @@ A section number appears in an Anchor only after it was read; a document name wi
 - Client Core data past `deviceScaleFactor` is refused as `Unsupported`, so a newer client's block is not silently cut.
 - The Client Info PDU and the security headers are not built; neither is T.124 PER beyond the dumps' fixed pattern.
 
+- Several rows are `[ok]` on vectors that are hand-built or derived, not captured: the framebuffer (test named
+  `framebuffer_matches_recorded_session`), the session (server stream assembled from the dumps), the CredSSP NTLM leg
+  (MS-NLMP 4.2.4.3 example), the WebAuthn responses and the USB add-device message. A capture of a real server session
+  would close those; none is held.
+- Spec points recorded in `docs/notes/`: the DVC `Sp` field is non-zero in two dumps (`dvc.md`); MS-RDPEDYC says 1,590
+  octets in a single Data PDU where the size rule gives 1,598 (`dvc.md`); the MS-RDPEWA 4.1.1 API_VERSION dump encodes
+  command 5, and the response dumps do not show a 4-octet HRESULT (`webauthn.md`); the CLIPRDR `CB_ASCII_NAMES` flag
+  is placed on two different PDUs (`clip.md`); the RLE pseudo-code in 3.1.9 omits the octet advance for single-octet
+  orders (`display.md`); the NLMP 4.2.4.3 dump has no MIC where 2.2.1.3 draws one (`credssp.md`).
+- The `Session` treats licensing and a Demand Active by trying the share decode first; the deactivate-reactivate
+  sequence and Standard RDP Security were not read (`session.md`).
+
 ## Follow-ups
 
-- Register `rdpkit` as a Rust crate in `D:\code\PORTFOLIO.md` and `projecthub`'s registry (`RUST_OWNED`): not done here,
-  because the workspace edits belong to the workspace repository and the registry to `projecthub`.
+- `PORTFOLIO.md` carries the rdpkit row; `projecthub` reads this matrix with the scope prefix `roadmap.` (its
+  `scope_of` rule for a top-level matrix file) and slugs cut at a fixed length, so those ids are by design.
 - The `itu_*` MCP server running on 2026-12-02 did not list X.224 or T.123-T.128; restart it from the merged
   `primarysource` so the citations here can be re-checked with `itu_cite` and carry a span hash.
 - Compare X.224 with ISO/IEC 8073 (`iso:8073@1997`): not compared.

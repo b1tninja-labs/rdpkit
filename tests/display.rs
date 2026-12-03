@@ -306,3 +306,7 @@ fn rejects_bad_updates_without_writing() {
     }
     assert_eq!(fb, before);
 }
+
+#[test]
+#[ignore = "not implemented: a capture of a real server session; NSCodec, RemoteFX and EGFX codecs"]
+fn recorded_server_session_renders() {}

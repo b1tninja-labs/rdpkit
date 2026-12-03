@@ -284,3 +284,7 @@ fn device_announced_and_requests_forwarded() {
         req.output_buffer_size as usize
     );
 }
+
+#[test]
+#[ignore = "not implemented: cancel request, query device text, retract device, TS_URB bodies"]
+fn remaining_usb_messages_and_urb_bodies() {}
