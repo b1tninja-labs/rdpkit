@@ -696,8 +696,9 @@ fn kerberos_credssp_refuses_a_mismatched_configuration() {
 }
 
 #[test]
-fn kerberos_credssp_rc4_session_key_is_refused_when_tokens_are_needed() {
-    // The ticket and AP-REQ work with RC4-HMAC, RFC 4121 tokens do not.
+fn kerberos_credssp_rc4_session_key_is_accepted_and_a_bogus_mic_is_refused() {
+    // RC4-HMAC GSS tokens exist now (RFC 4757 section 7, MS-KILE 4.5): an RC4 session key is no longer refused,
+    // and the all-zero acceptor MIC below fails as a malformed GSS token, not as an unsupported key type.
     let fx = Fixture::new(ETYPE_RC4_HMAC, false);
     let mut c = client(6, fx.config(KerberosOid::Microsoft));
     c.start().unwrap();
@@ -709,7 +710,7 @@ fn kerberos_credssp_rc4_session_key_is_refused_when_tokens_are_needed() {
     };
     let mut r = TsRequest::new(6);
     r.nego_tokens = Some(vec![resp.encode().unwrap()]);
-    expect_failure(&mut c, &r, "RC4");
+    expect_failure(&mut c, &r, "GSS token tag");
 }
 
 #[test]
