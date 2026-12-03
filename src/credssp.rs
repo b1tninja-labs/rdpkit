@@ -1,1 +1,1699 @@
-//! credssp: placeholder, filled in by a parallel work item.
+//! `CredSSP` `TSRequest` (MS-CSSP 2.2.1) and the NTLM messages it carries (MS-NLMP 2.2.1), sans I/O.
+//!
+//! Three layers, all pure functions of their inputs:
+//!
+//! * [`TsRequest`], [`TsCredentials`], [`TsPasswordCreds`]: DER, written by hand (ITU-T X.690 clause
+//!   8 and 10 rules: definite minimal lengths, minimal INTEGERs), field layout from MS-CSSP 2.2.1,
+//!   2.2.1.1, 2.2.1.2 and 2.2.1.2.1.
+//! * [`NegotiateMessage`], [`ChallengeMessage`], [`AuthenticateMessage`] and [`NtlmClient`]: the
+//!   NTLM v2 client side, with `NTOWFv2`, `NTProofStr` and the session base key of MS-NLMP 3.3.2.
+//!   Randomness and the clock are inputs ([`AuthInputs`]); nothing here reads either.
+//! * [`crypto`]: MD4 (RFC 1320), MD5 (RFC 1321), HMAC-MD5 (RFC 2104) and RC4, checked in the tests
+//!   against the published vectors. They exist because NTLM needs them; they are not constant
+//!   time and are not for any other use.
+//!
+//! What is *not* here: the TLS handshake, SPNEGO wrapping (MS-SPNG), the NTLM sign/seal that
+//! produces the `pubKeyAuth` and `authInfo` ciphertexts, the SHA-256 binding hash of `CredSSP` version
+//! 5 and 6, and Kerberos. See `docs/notes/credssp.md`.
+//!
+//! Credentials: [`Credentials`] and every key type here redact on `Debug` and `Display`, and the
+//! module's only error type is the crate's [`Error`], whose payloads are `&'static str`, so no
+//! error path can carry a password. The DER of [`TsPasswordCreds`] necessarily contains the
+//! password in the clear (it is what gets encrypted); treat that buffer accordingly.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
+
+use crate::Error;
+
+// ---------------------------------------------------------------------------------------------
+// Secrets
+// ---------------------------------------------------------------------------------------------
+
+/// Overwrite `buf` with zeros. Best effort only: without `unsafe` there is no volatile write, so
+/// `black_box` is the nearest thing to a guarantee the optimiser keeps the stores.
+fn wipe(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        *b = 0;
+    }
+    core::hint::black_box(&*buf);
+}
+
+/// What a caller supplies per connection (`ROADMAP.md` D3): domain, user and password. The
+/// password never appears in `Debug` or `Display` output and is overwritten on drop (best effort).
+#[derive(Clone)]
+pub struct Credentials {
+    domain: String,
+    user: String,
+    password: String,
+}
+
+impl Credentials {
+    /// Bundle a domain (may be empty), user name and password.
+    #[must_use]
+    pub fn new(domain: &str, user: &str, password: &str) -> Self {
+        Self {
+            domain: domain.into(),
+            user: user.into(),
+            password: password.into(),
+        }
+    }
+
+    /// The account domain.
+    #[must_use]
+    pub fn domain(&self) -> &str {
+        &self.domain
+    }
+
+    /// The account name.
+    #[must_use]
+    pub fn user(&self) -> &str {
+        &self.user
+    }
+
+    /// The password, in the clear. The name is the warning: do not log what this returns.
+    #[must_use]
+    pub fn expose_password(&self) -> &str {
+        &self.password
+    }
+}
+
+impl Drop for Credentials {
+    fn drop(&mut self) {
+        let mut bytes = core::mem::take(&mut self.password).into_bytes();
+        wipe(&mut bytes);
+    }
+}
+
+impl fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Credentials")
+            .field("domain", &self.domain)
+            .field("user", &self.user)
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
+impl fmt::Display for Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}\\{} (password redacted)", self.domain, self.user)
+    }
+}
+
+/// A 16-octet key derived from the password or negotiated by NTLM. Redacts on `Debug`, has no
+/// `Display`, and is overwritten on drop.
+pub struct SecretKey([u8; 16]);
+
+impl SecretKey {
+    /// Wrap 16 octets.
+    #[must_use]
+    pub fn new(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    /// The key octets. Do not log them.
+    #[must_use]
+    pub fn expose(&self) -> &[u8; 16] {
+        &self.0
+    }
+}
+
+impl Drop for SecretKey {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
+impl fmt::Debug for SecretKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretKey(<redacted>)")
+    }
+}
+
+/// Length-only stand-in used by the `Debug` impls so byte buffers never print.
+struct Len(usize);
+
+impl fmt::Debug for Len {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<{} bytes>", self.0)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hash primitives
+// ---------------------------------------------------------------------------------------------
+
+/// MD4, MD5, HMAC-MD5 and RC4, as NTLM uses them.
+pub mod crypto {
+    use alloc::vec::Vec;
+
+    /// Merkle-Damgard padding shared by MD4 and MD5 (both little-endian, 64-octet blocks).
+    fn pad(data: &[u8]) -> Vec<u8> {
+        let mut m = data.to_vec();
+        m.push(0x80);
+        while m.len() % 64 != 56 {
+            m.push(0);
+        }
+        let bits = (data.len() as u64).wrapping_mul(8);
+        m.extend_from_slice(&bits.to_le_bytes());
+        m
+    }
+
+    fn words(block: &[u8]) -> [u32; 16] {
+        let mut x = [0u32; 16];
+        for (w, c) in x.iter_mut().zip(block.chunks_exact(4)) {
+            *w = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+        }
+        x
+    }
+
+    fn digest(state: [u32; 4]) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        for (o, s) in out.chunks_exact_mut(4).zip(state) {
+            o.copy_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+
+    /// MD4 (RFC 1320).
+    #[must_use]
+    #[allow(clippy::many_single_char_names)]
+    pub fn md4(data: &[u8]) -> [u8; 16] {
+        const R2: [usize; 16] = [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15];
+        const R3: [usize; 16] = [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15];
+        let mut st = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
+        for block in pad(data).chunks_exact(64) {
+            let x = words(block);
+            let [mut a, mut b, mut c, mut d] = st;
+            for i in 0..48 {
+                let (f, k, add, s) = match i / 16 {
+                    0 => ((b & c) | (!b & d), i, 0, [3, 7, 11, 19][i % 4]),
+                    1 => (
+                        (b & c) | (b & d) | (c & d),
+                        R2[i % 16],
+                        0x5a82_7999u32,
+                        [3, 5, 9, 13][i % 4],
+                    ),
+                    _ => (b ^ c ^ d, R3[i % 16], 0x6ed9_eba1u32, [3, 9, 11, 15][i % 4]),
+                };
+                let t = a
+                    .wrapping_add(f)
+                    .wrapping_add(x[k])
+                    .wrapping_add(add)
+                    .rotate_left(s);
+                a = d;
+                d = c;
+                c = b;
+                b = t;
+            }
+            for (s, v) in st.iter_mut().zip([a, b, c, d]) {
+                *s = s.wrapping_add(v);
+            }
+        }
+        digest(st)
+    }
+
+    const MD5_K: [u32; 64] = [
+        0xd76a_a478,
+        0xe8c7_b756,
+        0x2420_70db,
+        0xc1bd_ceee,
+        0xf57c_0faf,
+        0x4787_c62a,
+        0xa830_4613,
+        0xfd46_9501,
+        0x6980_98d8,
+        0x8b44_f7af,
+        0xffff_5bb1,
+        0x895c_d7be,
+        0x6b90_1122,
+        0xfd98_7193,
+        0xa679_438e,
+        0x49b4_0821,
+        0xf61e_2562,
+        0xc040_b340,
+        0x265e_5a51,
+        0xe9b6_c7aa,
+        0xd62f_105d,
+        0x0244_1453,
+        0xd8a1_e681,
+        0xe7d3_fbc8,
+        0x21e1_cde6,
+        0xc337_07d6,
+        0xf4d5_0d87,
+        0x455a_14ed,
+        0xa9e3_e905,
+        0xfcef_a3f8,
+        0x676f_02d9,
+        0x8d2a_4c8a,
+        0xfffa_3942,
+        0x8771_f681,
+        0x6d9d_6122,
+        0xfde5_380c,
+        0xa4be_ea44,
+        0x4bde_cfa9,
+        0xf6bb_4b60,
+        0xbebf_bc70,
+        0x289b_7ec6,
+        0xeaa1_27fa,
+        0xd4ef_3085,
+        0x0488_1d05,
+        0xd9d4_d039,
+        0xe6db_99e5,
+        0x1fa2_7cf8,
+        0xc4ac_5665,
+        0xf429_2244,
+        0x432a_ff97,
+        0xab94_23a7,
+        0xfc93_a039,
+        0x655b_59c3,
+        0x8f0c_cc92,
+        0xffef_f47d,
+        0x8584_5dd1,
+        0x6fa8_7e4f,
+        0xfe2c_e6e0,
+        0xa301_4314,
+        0x4e08_11a1,
+        0xf753_7e82,
+        0xbd3a_f235,
+        0x2ad7_d2bb,
+        0xeb86_d391,
+    ];
+    const MD5_S: [[u32; 4]; 4] = [
+        [7, 12, 17, 22],
+        [5, 9, 14, 20],
+        [4, 11, 16, 23],
+        [6, 10, 15, 21],
+    ];
+
+    /// MD5 (RFC 1321).
+    #[must_use]
+    #[allow(clippy::many_single_char_names)]
+    pub fn md5(data: &[u8]) -> [u8; 16] {
+        let mut st = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
+        for block in pad(data).chunks_exact(64) {
+            let m = words(block);
+            let [mut a, mut b, mut c, mut d] = st;
+            for i in 0..64 {
+                let (f, g) = match i / 16 {
+                    0 => ((b & c) | (!b & d), i),
+                    1 => ((b & d) | (c & !d), (5 * i + 1) % 16),
+                    2 => (b ^ c ^ d, (3 * i + 5) % 16),
+                    _ => (c ^ (b | !d), (7 * i) % 16),
+                };
+                let t = b.wrapping_add(
+                    a.wrapping_add(f)
+                        .wrapping_add(MD5_K[i])
+                        .wrapping_add(m[g])
+                        .rotate_left(MD5_S[i / 16][i % 4]),
+                );
+                a = d;
+                d = c;
+                c = b;
+                b = t;
+            }
+            for (s, v) in st.iter_mut().zip([a, b, c, d]) {
+                *s = s.wrapping_add(v);
+            }
+        }
+        digest(st)
+    }
+
+    /// HMAC-MD5 (RFC 2104 with MD5 as the hash).
+    #[must_use]
+    pub fn hmac_md5(key: &[u8], data: &[u8]) -> [u8; 16] {
+        let mut k = [0u8; 64];
+        if key.len() > 64 {
+            k[..16].copy_from_slice(&md5(key));
+        } else {
+            k[..key.len()].copy_from_slice(key);
+        }
+        let mut inner = Vec::with_capacity(64 + data.len());
+        inner.extend(k.iter().map(|b| b ^ 0x36));
+        inner.extend_from_slice(data);
+        let inner = md5(&inner);
+        let mut outer = Vec::with_capacity(80);
+        outer.extend(k.iter().map(|b| b ^ 0x5c));
+        outer.extend_from_slice(&inner);
+        md5(&outer)
+    }
+
+    /// RC4 keystream applied to `data` (encryption and decryption are the same operation).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `key` is empty.
+    #[must_use]
+    pub fn rc4(key: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut s: [u8; 256] = core::array::from_fn(|i| u8::try_from(i).unwrap_or(0));
+        let mut j = 0u8;
+        for i in 0..256 {
+            j = j.wrapping_add(s[i]).wrapping_add(key[i % key.len()]);
+            s.swap(i, usize::from(j));
+        }
+        let (mut i, mut j) = (0u8, 0u8);
+        data.iter()
+            .map(|&byte| {
+                i = i.wrapping_add(1);
+                j = j.wrapping_add(s[usize::from(i)]);
+                s.swap(usize::from(i), usize::from(j));
+                byte ^ s[usize::from(s[usize::from(i)].wrapping_add(s[usize::from(j)]))]
+            })
+            .collect()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// DER
+// ---------------------------------------------------------------------------------------------
+
+const TAG_INTEGER: u8 = 0x02;
+const TAG_OCTET_STRING: u8 = 0x04;
+const TAG_SEQUENCE: u8 = 0x30;
+/// Context-specific, constructed, tag number `n` (`n` below 31).
+const fn ctx(n: u8) -> u8 {
+    0xa0 | n
+}
+
+fn put_len(out: &mut Vec<u8>, len: usize) -> Result<(), Error> {
+    let len = u32::try_from(len).map_err(|_| Error::TooLong("DER length"))?;
+    if len < 0x80 {
+        out.push(u8::try_from(len).map_err(|_| Error::TooLong("DER length"))?);
+    } else {
+        let bytes = len.to_be_bytes();
+        let skip = bytes.iter().take_while(|&&b| b == 0).count();
+        out.push(0x80 | u8::try_from(4 - skip).map_err(|_| Error::TooLong("DER length"))?);
+        out.extend_from_slice(&bytes[skip..]);
+    }
+    Ok(())
+}
+
+fn tlv(tag: u8, body: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::with_capacity(body.len() + 6);
+    out.push(tag);
+    put_len(&mut out, body.len())?;
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
+/// Minimal two's-complement INTEGER, X.690 8.3.
+fn integer(v: i64) -> Result<Vec<u8>, Error> {
+    let bytes = v.to_be_bytes();
+    let mut start = 0;
+    while start < 7
+        && ((bytes[start] == 0x00 && bytes[start + 1] & 0x80 == 0)
+            || (bytes[start] == 0xff && bytes[start + 1] & 0x80 != 0))
+    {
+        start += 1;
+    }
+    tlv(TAG_INTEGER, &bytes[start..])
+}
+
+/// `[n] EXPLICIT inner`.
+fn explicit(n: u8, inner: &[u8]) -> Result<Vec<u8>, Error> {
+    tlv(ctx(n), inner)
+}
+
+fn octets(n: u8, data: &[u8]) -> Result<Vec<u8>, Error> {
+    explicit(n, &tlv(TAG_OCTET_STRING, data)?)
+}
+
+/// Cursor over DER. Rejects indefinite and non-minimal lengths and truncated values.
+struct Reader<'a> {
+    buf: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.buf.first().copied()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    fn take_tlv(&mut self) -> Result<(u8, &'a [u8]), Error> {
+        let (&tag, rest) = self.buf.split_first().ok_or(Error::Truncated)?;
+        let (&first, rest) = rest.split_first().ok_or(Error::Truncated)?;
+        let (len, rest) = if first < 0x80 {
+            (usize::from(first), rest)
+        } else {
+            let n = usize::from(first & 0x7f);
+            if n == 0 {
+                return Err(Error::Invalid("DER indefinite length"));
+            }
+            if n > 4 {
+                return Err(Error::Unsupported("DER length over 4 octets"));
+            }
+            if rest.len() < n {
+                return Err(Error::Truncated);
+            }
+            let (lb, rest) = rest.split_at(n);
+            if lb[0] == 0 || (n == 1 && lb[0] < 0x80) {
+                return Err(Error::Invalid("DER length not minimal"));
+            }
+            let len = lb
+                .iter()
+                .fold(0usize, |acc, &b| (acc << 8) | usize::from(b));
+            (len, rest)
+        };
+        if rest.len() < len {
+            return Err(Error::Truncated);
+        }
+        let (body, rest) = rest.split_at(len);
+        self.buf = rest;
+        Ok((tag, body))
+    }
+
+    fn take(&mut self, tag: u8, what: &'static str) -> Result<&'a [u8], Error> {
+        let (t, body) = self.take_tlv()?;
+        if t == tag {
+            Ok(body)
+        } else {
+            Err(Error::Invalid(what))
+        }
+    }
+
+    fn take_integer(&mut self) -> Result<i64, Error> {
+        let body = self.take(TAG_INTEGER, "INTEGER tag")?;
+        if body.is_empty() || body.len() > 8 {
+            return Err(Error::Invalid("INTEGER length"));
+        }
+        if body.len() > 1
+            && ((body[0] == 0x00 && body[1] & 0x80 == 0)
+                || (body[0] == 0xff && body[1] & 0x80 != 0))
+        {
+            return Err(Error::Invalid("INTEGER not minimal"));
+        }
+        let mut v = i64::from(i8::from_ne_bytes([body[0]]));
+        for &b in &body[1..] {
+            v = (v << 8) | i64::from(b);
+        }
+        Ok(v)
+    }
+
+    /// `[n] INTEGER` when the next element has that tag.
+    fn explicit_integer(&mut self, n: u8) -> Result<Option<i64>, Error> {
+        if self.peek() != Some(ctx(n)) {
+            return Ok(None);
+        }
+        let body = self.take(ctx(n), "context tag")?;
+        let mut inner = Reader::new(body);
+        let v = inner.take_integer()?;
+        inner.finish()?;
+        Ok(Some(v))
+    }
+
+    /// `[n] OCTET STRING`, mandatory.
+    fn explicit_octets(&mut self, n: u8, what: &'static str) -> Result<&'a [u8], Error> {
+        let body = self.take(ctx(n), what)?;
+        let mut inner = Reader::new(body);
+        let v = inner.take(TAG_OCTET_STRING, what)?;
+        inner.finish()?;
+        Ok(v)
+    }
+
+    fn optional_octets(&mut self, n: u8, what: &'static str) -> Result<Option<&'a [u8]>, Error> {
+        if self.peek() == Some(ctx(n)) {
+            self.explicit_octets(n, what).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn finish(&self) -> Result<(), Error> {
+        if self.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::Invalid("trailing data"))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// MS-CSSP structures
+// ---------------------------------------------------------------------------------------------
+
+/// `TSRequest` (MS-CSSP 2.2.1). Encrypted fields stay opaque octets: producing them needs the
+/// NTLM sealing that this module does not implement.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TsRequest {
+    /// `version`: 2 to 6 when encoding; anything from 2 up decodes (the specification says to treat a
+    /// larger version as the newest one understood).
+    pub version: u32,
+    /// `negoTokens`: each element is the `negoToken` of one `NegoData` entry.
+    pub nego_tokens: Option<Vec<Vec<u8>>>,
+    /// `authInfo`: the encrypted `TSCredentials`.
+    pub auth_info: Option<Vec<u8>>,
+    /// `pubKeyAuth`.
+    pub pub_key_auth: Option<Vec<u8>>,
+    /// `errorCode`: an NTSTATUS. Encoded as the signed 32-bit reading, see `docs/notes/credssp.md`.
+    pub error_code: Option<u32>,
+    /// `clientNonce`: exactly 32 octets.
+    pub client_nonce: Option<[u8; 32]>,
+}
+
+impl fmt::Debug for TsRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TsRequest")
+            .field("version", &self.version)
+            .field("nego_tokens", &self.nego_tokens.as_ref().map(Vec::len))
+            .field(
+                "auth_info",
+                &self.auth_info.as_deref().map(|b| Len(b.len())),
+            )
+            .field(
+                "pub_key_auth",
+                &self.pub_key_auth.as_deref().map(|b| Len(b.len())),
+            )
+            .field("error_code", &self.error_code)
+            .field("client_nonce", &self.client_nonce.map(|_| "<32 bytes>"))
+            .finish()
+    }
+}
+
+impl TsRequest {
+    /// A request with only a version, for the caller to fill in.
+    #[must_use]
+    pub fn new(version: u32) -> Self {
+        Self {
+            version,
+            nego_tokens: None,
+            auth_info: None,
+            pub_key_auth: None,
+            error_code: None,
+            client_nonce: None,
+        }
+    }
+
+    /// DER-encode.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a version outside 2 to 6; [`Error::TooLong`] for a field over 4 GiB.
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        if !(2..=6).contains(&self.version) {
+            return Err(Error::Invalid("CredSSP version"));
+        }
+        let mut body = explicit(0, &integer(i64::from(self.version))?)?;
+        if let Some(tokens) = &self.nego_tokens {
+            let mut seq = Vec::new();
+            for t in tokens {
+                let item = tlv(TAG_SEQUENCE, &octets(0, t)?)?;
+                seq.extend_from_slice(&item);
+            }
+            body.extend_from_slice(&explicit(1, &tlv(TAG_SEQUENCE, &seq)?)?);
+        }
+        if let Some(v) = &self.auth_info {
+            body.extend_from_slice(&octets(2, v)?);
+        }
+        if let Some(v) = &self.pub_key_auth {
+            body.extend_from_slice(&octets(3, v)?);
+        }
+        if let Some(code) = self.error_code {
+            let signed = i32::from_ne_bytes(code.to_ne_bytes());
+            body.extend_from_slice(&explicit(4, &integer(i64::from(signed))?)?);
+        }
+        if let Some(n) = &self.client_nonce {
+            body.extend_from_slice(&octets(5, n)?);
+        }
+        tlv(TAG_SEQUENCE, &body)
+    }
+
+    /// Decode exactly one `TSRequest`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Truncated`] or [`Error::Invalid`] for malformed DER, an out-of-order or unknown
+    /// field, a version below 2, a `clientNonce` that is not 32 octets, or trailing octets.
+    pub fn decode(buf: &[u8]) -> Result<Self, Error> {
+        let mut outer = Reader::new(buf);
+        let body = outer.take(TAG_SEQUENCE, "TSRequest tag")?;
+        outer.finish()?;
+        let mut r = Reader::new(body);
+        let version = r
+            .explicit_integer(0)?
+            .ok_or(Error::Invalid("TSRequest version missing"))?;
+        let version = u32::try_from(version).map_err(|_| Error::Invalid("CredSSP version"))?;
+        if version < 2 {
+            return Err(Error::Invalid("CredSSP version"));
+        }
+        let mut req = Self::new(version);
+        if r.peek() == Some(ctx(1)) {
+            let wrapped = r.take(ctx(1), "negoTokens tag")?;
+            let mut w = Reader::new(wrapped);
+            let seq = w.take(TAG_SEQUENCE, "NegoData tag")?;
+            w.finish()?;
+            let mut items = Reader::new(seq);
+            let mut tokens = Vec::new();
+            while !items.is_empty() {
+                let item = items.take(TAG_SEQUENCE, "NegoData item tag")?;
+                let mut ir = Reader::new(item);
+                tokens.push(ir.explicit_octets(0, "negoToken")?.to_vec());
+                ir.finish()?;
+            }
+            req.nego_tokens = Some(tokens);
+        }
+        req.auth_info = r.optional_octets(2, "authInfo")?.map(<[u8]>::to_vec);
+        req.pub_key_auth = r.optional_octets(3, "pubKeyAuth")?.map(<[u8]>::to_vec);
+        if let Some(v) = r.explicit_integer(4)? {
+            let code = if v < 0 {
+                u32::from_ne_bytes(
+                    i32::try_from(v)
+                        .map_err(|_| Error::Invalid("errorCode range"))?
+                        .to_ne_bytes(),
+                )
+            } else {
+                u32::try_from(v).map_err(|_| Error::Invalid("errorCode range"))?
+            };
+            req.error_code = Some(code);
+        }
+        if let Some(n) = r.optional_octets(5, "clientNonce")? {
+            req.client_nonce = Some(
+                n.try_into()
+                    .map_err(|_| Error::Invalid("clientNonce length"))?,
+            );
+        }
+        r.finish()?;
+        Ok(req)
+    }
+}
+
+/// `credType` of a `TSCredentials` holding a `TSPasswordCreds` (MS-CSSP 2.2.1.2).
+pub const CRED_TYPE_PASSWORD: u32 = 1;
+/// `credType` of a `TSCredentials` holding a `TSSmartCardCreds`.
+pub const CRED_TYPE_SMART_CARD: u32 = 2;
+/// `credType` of a `TSCredentials` holding a `TSRemoteGuardCreds`.
+pub const CRED_TYPE_REMOTE_GUARD: u32 = 6;
+
+/// `TSCredentials` (MS-CSSP 2.2.1.2): the credential type and the DER of the structure it names.
+/// The inner octets are opaque here; a smart-card or remote-guard body is carried, not parsed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TsCredentials {
+    /// `credType`.
+    pub cred_type: u32,
+    /// `credentials`: the encoded `TSPasswordCreds` and so on. May hold a password in the clear.
+    pub credentials: Vec<u8>,
+}
+
+impl Drop for TsCredentials {
+    fn drop(&mut self) {
+        wipe(&mut self.credentials);
+    }
+}
+
+impl fmt::Debug for TsCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TsCredentials")
+            .field("cred_type", &self.cred_type)
+            .field("credentials", &Len(self.credentials.len()))
+            .finish()
+    }
+}
+
+impl TsCredentials {
+    /// Wrap a password structure as `credType` 1.
+    ///
+    /// # Errors
+    ///
+    /// As [`TsPasswordCreds::encode`].
+    pub fn from_password(creds: &TsPasswordCreds) -> Result<Self, Error> {
+        Ok(Self {
+            cred_type: CRED_TYPE_PASSWORD,
+            credentials: creds.encode()?,
+        })
+    }
+
+    /// DER-encode.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLong`] when the body exceeds the DER length range.
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        let mut body = explicit(0, &integer(i64::from(self.cred_type))?)?;
+        body.extend_from_slice(&octets(1, &self.credentials)?);
+        tlv(TAG_SEQUENCE, &body)
+    }
+
+    /// Decode exactly one `TSCredentials`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Truncated`] or [`Error::Invalid`] for malformed DER, a negative or oversized
+    /// `credType`, or trailing octets.
+    pub fn decode(buf: &[u8]) -> Result<Self, Error> {
+        let mut outer = Reader::new(buf);
+        let body = outer.take(TAG_SEQUENCE, "TSCredentials tag")?;
+        outer.finish()?;
+        let mut r = Reader::new(body);
+        let t = r
+            .explicit_integer(0)?
+            .ok_or(Error::Invalid("credType missing"))?;
+        let cred_type = u32::try_from(t).map_err(|_| Error::Invalid("credType range"))?;
+        let credentials = r.explicit_octets(1, "credentials")?.to_vec();
+        r.finish()?;
+        Ok(Self {
+            cred_type,
+            credentials,
+        })
+    }
+}
+
+/// `TSPasswordCreds` (MS-CSSP 2.2.1.2.1). The three fields are octet strings; this crate fills them
+/// with UTF-16LE (unverified, see `docs/notes/credssp.md`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct TsPasswordCreds {
+    /// `domainName`.
+    pub domain_name: Vec<u8>,
+    /// `userName`.
+    pub user_name: Vec<u8>,
+    /// `password`, in the clear.
+    pub password: Vec<u8>,
+}
+
+impl Drop for TsPasswordCreds {
+    fn drop(&mut self) {
+        wipe(&mut self.password);
+    }
+}
+
+impl fmt::Debug for TsPasswordCreds {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TsPasswordCreds")
+            .field("domain_name", &Len(self.domain_name.len()))
+            .field("user_name", &Len(self.user_name.len()))
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
+impl TsPasswordCreds {
+    /// Build from caller credentials, UTF-16LE.
+    #[must_use]
+    pub fn from_credentials(c: &Credentials) -> Self {
+        Self {
+            domain_name: utf16le(c.domain()),
+            user_name: utf16le(c.user()),
+            password: utf16le(c.expose_password()),
+        }
+    }
+
+    /// DER-encode. The result contains the password in the clear.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLong`] when a field exceeds the DER length range.
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        let mut body = octets(0, &self.domain_name)?;
+        body.extend_from_slice(&octets(1, &self.user_name)?);
+        body.extend_from_slice(&octets(2, &self.password)?);
+        tlv(TAG_SEQUENCE, &body)
+    }
+
+    /// Decode exactly one `TSPasswordCreds`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Truncated`] or [`Error::Invalid`] for malformed DER or trailing octets.
+    pub fn decode(buf: &[u8]) -> Result<Self, Error> {
+        let mut outer = Reader::new(buf);
+        let body = outer.take(TAG_SEQUENCE, "TSPasswordCreds tag")?;
+        outer.finish()?;
+        let mut r = Reader::new(body);
+        let domain_name = r.explicit_octets(0, "domainName")?.to_vec();
+        let user_name = r.explicit_octets(1, "userName")?.to_vec();
+        let password = r.explicit_octets(2, "password")?.to_vec();
+        r.finish()?;
+        Ok(Self {
+            domain_name,
+            user_name,
+            password,
+        })
+    }
+}
+
+fn utf16le(s: &str) -> Vec<u8> {
+    s.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// NTLM messages
+// ---------------------------------------------------------------------------------------------
+
+/// `NegotiateFlags` bits (MS-NLMP 2.2.2.5). Values derive from the field diagram there (bit 0 of
+/// the diagram is the most significant bit).
+pub mod flag {
+    /// `NTLMSSP_NEGOTIATE_56`.
+    pub const NEGOTIATE_56: u32 = 0x8000_0000;
+    /// `NTLMSSP_NEGOTIATE_KEY_EXCH`.
+    pub const NEGOTIATE_KEY_EXCH: u32 = 0x4000_0000;
+    /// `NTLMSSP_NEGOTIATE_128`.
+    pub const NEGOTIATE_128: u32 = 0x2000_0000;
+    /// `NTLMSSP_NEGOTIATE_VERSION`.
+    pub const NEGOTIATE_VERSION: u32 = 0x0200_0000;
+    /// `NTLMSSP_NEGOTIATE_TARGET_INFO`.
+    pub const NEGOTIATE_TARGET_INFO: u32 = 0x0080_0000;
+    /// `NTLMSSP_NEGOTIATE_EXTENDED_SESSIONSECURITY`.
+    pub const NEGOTIATE_EXTENDED_SESSIONSECURITY: u32 = 0x0008_0000;
+    /// `NTLMSSP_TARGET_TYPE_SERVER`.
+    pub const TARGET_TYPE_SERVER: u32 = 0x0002_0000;
+    /// `NTLMSSP_TARGET_TYPE_DOMAIN`.
+    pub const TARGET_TYPE_DOMAIN: u32 = 0x0001_0000;
+    /// `NTLMSSP_NEGOTIATE_ALWAYS_SIGN`.
+    pub const NEGOTIATE_ALWAYS_SIGN: u32 = 0x0000_8000;
+    /// `NTLMSSP_NEGOTIATE_OEM_WORKSTATION_SUPPLIED`.
+    pub const NEGOTIATE_OEM_WORKSTATION_SUPPLIED: u32 = 0x0000_2000;
+    /// `NTLMSSP_NEGOTIATE_OEM_DOMAIN_SUPPLIED`.
+    pub const NEGOTIATE_OEM_DOMAIN_SUPPLIED: u32 = 0x0000_1000;
+    /// `NTLMSSP_NEGOTIATE_NTLM`.
+    pub const NEGOTIATE_NTLM: u32 = 0x0000_0200;
+    /// `NTLMSSP_NEGOTIATE_SEAL`.
+    pub const NEGOTIATE_SEAL: u32 = 0x0000_0020;
+    /// `NTLMSSP_NEGOTIATE_SIGN`.
+    pub const NEGOTIATE_SIGN: u32 = 0x0000_0010;
+    /// `NTLMSSP_REQUEST_TARGET`.
+    pub const REQUEST_TARGET: u32 = 0x0000_0004;
+    /// `NTLM_NEGOTIATE_OEM`.
+    pub const NEGOTIATE_OEM: u32 = 0x0000_0002;
+    /// `NTLMSSP_NEGOTIATE_UNICODE`.
+    pub const NEGOTIATE_UNICODE: u32 = 0x0000_0001;
+}
+
+/// `NTLMSSP_REVISION_W2K3` (MS-NLMP 2.2.2.10).
+pub const NTLMSSP_REVISION_W2K3: u8 = 0x0f;
+
+/// The `NTLMSSP\0` signature of every NTLM message.
+const SIGNATURE: [u8; 8] = *b"NTLMSSP\0";
+
+/// `VERSION` (MS-NLMP 2.2.2.10); debugging information only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Version {
+    /// `ProductMajorVersion`.
+    pub major: u8,
+    /// `ProductMinorVersion`.
+    pub minor: u8,
+    /// `ProductBuild`.
+    pub build: u16,
+    /// `NTLMRevisionCurrent`; [`NTLMSSP_REVISION_W2K3`] is the value the specification gives.
+    pub revision: u8,
+}
+
+impl Version {
+    fn to_bytes(self) -> [u8; 8] {
+        let b = self.build.to_le_bytes();
+        [self.major, self.minor, b[0], b[1], 0, 0, 0, self.revision]
+    }
+
+    fn from_bytes(b: &[u8]) -> Result<Self, Error> {
+        let b: &[u8; 8] = b.try_into().map_err(|_| Error::Truncated)?;
+        Ok(Self {
+            major: b[0],
+            minor: b[1],
+            build: u16::from_le_bytes([b[2], b[3]]),
+            revision: b[7],
+        })
+    }
+}
+
+/// Little-endian reads with bounds checks; no panic on short input.
+fn rd_u16(b: &[u8], at: usize) -> Result<u16, Error> {
+    let s = b.get(at..at + 2).ok_or(Error::Truncated)?;
+    Ok(u16::from_le_bytes([s[0], s[1]]))
+}
+
+fn rd_u32(b: &[u8], at: usize) -> Result<u32, Error> {
+    let s = b.get(at..at + 4).ok_or(Error::Truncated)?;
+    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+/// A `(Len, MaxLen, BufferOffset)` field and the payload it points at.
+fn rd_field(msg: &[u8], at: usize) -> Result<&[u8], Error> {
+    let len = usize::from(rd_u16(msg, at)?);
+    let off = usize::try_from(rd_u32(msg, at + 4)?).map_err(|_| Error::Invalid("field offset"))?;
+    if len == 0 {
+        return Ok(&[]);
+    }
+    let end = off.checked_add(len).ok_or(Error::Invalid("field offset"))?;
+    msg.get(off..end)
+        .ok_or(Error::Invalid("field outside message"))
+}
+
+/// Payload builder: records `(Len, MaxLen, Offset)` for each field in header order.
+struct Payload {
+    header_len: usize,
+    data: Vec<u8>,
+}
+
+impl Payload {
+    fn new(header_len: usize) -> Self {
+        Self {
+            header_len,
+            data: Vec::new(),
+        }
+    }
+
+    fn field(&mut self, header: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {
+        let len = u16::try_from(bytes.len()).map_err(|_| Error::TooLong("NTLM field"))?;
+        let off = u32::try_from(self.header_len + self.data.len())
+            .map_err(|_| Error::TooLong("NTLM message"))?;
+        header.extend_from_slice(&len.to_le_bytes());
+        header.extend_from_slice(&len.to_le_bytes());
+        header.extend_from_slice(&off.to_le_bytes());
+        self.data.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
+fn check_header(msg: &[u8], kind: u32) -> Result<(), Error> {
+    if msg.get(..8).ok_or(Error::Truncated)? != SIGNATURE {
+        return Err(Error::Invalid("NTLM signature"));
+    }
+    if rd_u32(msg, 8)? != kind {
+        return Err(Error::Invalid("NTLM message type"));
+    }
+    Ok(())
+}
+
+/// The flags a client sets in its `NEGOTIATE_MESSAGE` when it intends to sign and seal (MS-NLMP
+/// 3.1.5.1.1 lists the first group; 56, 128, SEAL and VERSION are the application flags a
+/// `CredSSP` client would add, which is this crate's assumption).
+pub const DEFAULT_CLIENT_FLAGS: u32 = flag::REQUEST_TARGET
+    | flag::NEGOTIATE_NTLM
+    | flag::NEGOTIATE_ALWAYS_SIGN
+    | flag::NEGOTIATE_UNICODE
+    | flag::NEGOTIATE_SIGN
+    | flag::NEGOTIATE_KEY_EXCH
+    | flag::NEGOTIATE_EXTENDED_SESSIONSECURITY
+    | flag::NEGOTIATE_SEAL
+    | flag::NEGOTIATE_128
+    | flag::NEGOTIATE_56
+    | flag::NEGOTIATE_VERSION;
+
+/// `NEGOTIATE_MESSAGE` (MS-NLMP 2.2.1.1). Domain and workstation are OEM-encoded octets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NegotiateMessage {
+    /// `NegotiateFlags`.
+    pub flags: u32,
+    /// `DomainName`; empty means not supplied.
+    pub domain: Vec<u8>,
+    /// `WorkstationName`; empty means not supplied.
+    pub workstation: Vec<u8>,
+    /// `Version`; written only when `NEGOTIATE_VERSION` is set, otherwise all zero.
+    pub version: Option<Version>,
+}
+
+const NEGOTIATE_HEADER: usize = 40;
+
+impl NegotiateMessage {
+    /// A message carrying [`DEFAULT_CLIENT_FLAGS`] and no names.
+    #[must_use]
+    pub fn client_default(version: Option<Version>) -> Self {
+        Self {
+            flags: DEFAULT_CLIENT_FLAGS,
+            domain: Vec::new(),
+            workstation: Vec::new(),
+            version,
+        }
+    }
+
+    /// Encode. The `*_SUPPLIED` flags are set from whether the names are present.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLong`] if a name exceeds 65535 octets.
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        let mut flags = self.flags
+            & !(flag::NEGOTIATE_OEM_DOMAIN_SUPPLIED | flag::NEGOTIATE_OEM_WORKSTATION_SUPPLIED);
+        if !self.domain.is_empty() {
+            flags |= flag::NEGOTIATE_OEM_DOMAIN_SUPPLIED;
+        }
+        if !self.workstation.is_empty() {
+            flags |= flag::NEGOTIATE_OEM_WORKSTATION_SUPPLIED;
+        }
+        let mut h = Vec::with_capacity(NEGOTIATE_HEADER);
+        h.extend_from_slice(&SIGNATURE);
+        h.extend_from_slice(&1u32.to_le_bytes());
+        h.extend_from_slice(&flags.to_le_bytes());
+        let mut p = Payload::new(NEGOTIATE_HEADER);
+        p.field(&mut h, &self.domain)?;
+        p.field(&mut h, &self.workstation)?;
+        let v = if flags & flag::NEGOTIATE_VERSION != 0 {
+            self.version.map_or([0; 8], Version::to_bytes)
+        } else {
+            [0; 8]
+        };
+        h.extend_from_slice(&v);
+        h.extend_from_slice(&p.data);
+        Ok(h)
+    }
+
+    /// Decode.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Truncated`] or [`Error::Invalid`] for a short buffer, wrong signature or type, or a
+    /// field that points outside the message.
+    pub fn decode(msg: &[u8]) -> Result<Self, Error> {
+        check_header(msg, 1)?;
+        let flags = rd_u32(msg, 12)?;
+        let domain = rd_field(msg, 16)?.to_vec();
+        let workstation = rd_field(msg, 24)?.to_vec();
+        let version = if flags & flag::NEGOTIATE_VERSION != 0 {
+            Some(Version::from_bytes(
+                msg.get(32..40).ok_or(Error::Truncated)?,
+            )?)
+        } else {
+            None
+        };
+        Ok(Self {
+            flags,
+            domain,
+            workstation,
+            version,
+        })
+    }
+}
+
+/// `AvId` values (MS-NLMP 2.2.2.1).
+pub mod av {
+    /// `MsvAvEOL`.
+    pub const EOL: u16 = 0x0000;
+    /// `MsvAvNbComputerName`.
+    pub const NB_COMPUTER_NAME: u16 = 0x0001;
+    /// `MsvAvNbDomainName`.
+    pub const NB_DOMAIN_NAME: u16 = 0x0002;
+    /// `MsvAvFlags`.
+    pub const FLAGS: u16 = 0x0006;
+    /// `MsvAvTimestamp`.
+    pub const TIMESTAMP: u16 = 0x0007;
+}
+
+/// `MsvAvFlags` bit: the client supplies a MIC (MS-NLMP 2.2.2.1).
+pub const AV_FLAG_MIC_PROVIDED: u32 = 0x0000_0002;
+
+/// One `AV_PAIR`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AvPair {
+    /// `AvId`.
+    pub id: u16,
+    /// `Value`.
+    pub value: Vec<u8>,
+}
+
+/// Parse an `AV_PAIR` list up to and including its `MsvAvEOL`; the terminator is not returned.
+///
+/// # Errors
+///
+/// [`Error::Truncated`] when a pair runs past the buffer or no `MsvAvEOL` is found;
+/// [`Error::Invalid`] for an `MsvAvEOL` with a non-zero length.
+pub fn parse_av_pairs(buf: &[u8]) -> Result<Vec<AvPair>, Error> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    loop {
+        let id = rd_u16(buf, at)?;
+        let len = usize::from(rd_u16(buf, at + 2)?);
+        at += 4;
+        if id == av::EOL {
+            return if len == 0 {
+                Ok(out)
+            } else {
+                Err(Error::Invalid("MsvAvEOL length"))
+            };
+        }
+        let value = buf.get(at..at + len).ok_or(Error::Truncated)?.to_vec();
+        at += len;
+        out.push(AvPair { id, value });
+    }
+}
+
+/// Serialise pairs and append `MsvAvEOL`.
+///
+/// # Errors
+///
+/// [`Error::TooLong`] when a value exceeds 65535 octets.
+pub fn encode_av_pairs(pairs: &[AvPair]) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    for p in pairs {
+        out.extend_from_slice(&p.id.to_le_bytes());
+        let len = u16::try_from(p.value.len()).map_err(|_| Error::TooLong("AV_PAIR value"))?;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&p.value);
+    }
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    Ok(out)
+}
+
+/// `CHALLENGE_MESSAGE` (MS-NLMP 2.2.1.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChallengeMessage {
+    /// `NegotiateFlags`.
+    pub flags: u32,
+    /// `ServerChallenge`.
+    pub server_challenge: [u8; 8],
+    /// `TargetName`, in the negotiated character set.
+    pub target_name: Vec<u8>,
+    /// `TargetInfo`: the raw `AV_PAIR` list, kept byte-exact because `NTLMv2` echoes it.
+    pub target_info: Vec<u8>,
+    /// `Version`, when `NEGOTIATE_VERSION` is set.
+    pub version: Option<Version>,
+}
+
+const CHALLENGE_HEADER: usize = 56;
+
+impl ChallengeMessage {
+    /// Encode (used by tests and by anyone building a server fixture).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLong`] when a field exceeds 65535 octets.
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        let mut h = Vec::with_capacity(CHALLENGE_HEADER);
+        h.extend_from_slice(&SIGNATURE);
+        h.extend_from_slice(&2u32.to_le_bytes());
+        let mut p = Payload::new(CHALLENGE_HEADER);
+        p.field(&mut h, &self.target_name)?;
+        h.extend_from_slice(&self.flags.to_le_bytes());
+        h.extend_from_slice(&self.server_challenge);
+        h.extend_from_slice(&[0; 8]);
+        p.field(&mut h, &self.target_info)?;
+        let v = if self.flags & flag::NEGOTIATE_VERSION != 0 {
+            self.version.map_or([0; 8], Version::to_bytes)
+        } else {
+            [0; 8]
+        };
+        h.extend_from_slice(&v);
+        h.extend_from_slice(&p.data);
+        Ok(h)
+    }
+
+    /// Decode.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Truncated`] or [`Error::Invalid`] for a short buffer, wrong signature or type, or a
+    /// field that points outside the message.
+    pub fn decode(msg: &[u8]) -> Result<Self, Error> {
+        check_header(msg, 2)?;
+        let target_name = rd_field(msg, 12)?.to_vec();
+        let flags = rd_u32(msg, 20)?;
+        let server_challenge: [u8; 8] = msg
+            .get(24..32)
+            .ok_or(Error::Truncated)?
+            .try_into()
+            .map_err(|_| Error::Truncated)?;
+        let target_info = rd_field(msg, 40)?.to_vec();
+        let version = if flags & flag::NEGOTIATE_VERSION != 0 {
+            Some(Version::from_bytes(
+                msg.get(48..56).ok_or(Error::Truncated)?,
+            )?)
+        } else {
+            None
+        };
+        Ok(Self {
+            flags,
+            server_challenge,
+            target_name,
+            target_info,
+            version,
+        })
+    }
+
+    /// The `MsvAvTimestamp` of `TargetInfo`, a FILETIME, if present.
+    ///
+    /// # Errors
+    ///
+    /// As [`parse_av_pairs`], plus [`Error::Invalid`] for a timestamp that is not 8 octets.
+    pub fn timestamp(&self) -> Result<Option<u64>, Error> {
+        for p in parse_av_pairs(&self.target_info)? {
+            if p.id == av::TIMESTAMP {
+                let b: [u8; 8] = p
+                    .value
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Error::Invalid("MsvAvTimestamp length"))?;
+                return Ok(Some(u64::from_le_bytes(b)));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// `AUTHENTICATE_MESSAGE` (MS-NLMP 2.2.1.3). Responses are sensitive (an offline-guessing target), so
+/// `Debug` prints lengths only.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AuthenticateMessage {
+    /// `LmChallengeResponse`.
+    pub lm_response: Vec<u8>,
+    /// `NtChallengeResponse` (`NTLMv2_RESPONSE`).
+    pub nt_response: Vec<u8>,
+    /// `DomainName`.
+    pub domain: Vec<u8>,
+    /// `UserName`.
+    pub user: Vec<u8>,
+    /// `Workstation`.
+    pub workstation: Vec<u8>,
+    /// `EncryptedRandomSessionKey`; empty when key exchange is not used.
+    pub encrypted_session_key: Vec<u8>,
+    /// `NegotiateFlags`.
+    pub flags: u32,
+    /// `Version`.
+    pub version: Option<Version>,
+    /// `MIC`, when present.
+    pub mic: Option<[u8; 16]>,
+}
+
+impl fmt::Debug for AuthenticateMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthenticateMessage")
+            .field("lm_response", &Len(self.lm_response.len()))
+            .field("nt_response", &Len(self.nt_response.len()))
+            .field("domain", &Len(self.domain.len()))
+            .field("user", &Len(self.user.len()))
+            .field("workstation", &Len(self.workstation.len()))
+            .field(
+                "encrypted_session_key",
+                &Len(self.encrypted_session_key.len()),
+            )
+            .field("flags", &format_args!("{:#010x}", self.flags))
+            .field("version", &self.version)
+            .field("mic", &self.mic.map(|_| "<16 bytes>"))
+            .finish()
+    }
+}
+
+const AUTH_HEADER_NO_MIC: usize = 72;
+const AUTH_HEADER_MIC: usize = 88;
+const MIC_OFFSET: usize = 72;
+
+impl AuthenticateMessage {
+    /// Encode. Payload order is domain, user, workstation, LM, NT, session key, the order of the
+    /// MS-NLMP 4.2.4.3 dump.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLong`] when a field exceeds 65535 octets.
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        let header_len = if self.mic.is_some() {
+            AUTH_HEADER_MIC
+        } else {
+            AUTH_HEADER_NO_MIC
+        };
+        let mut p = Payload::new(header_len);
+        let mut fields: [Vec<u8>; 6] = Default::default();
+        // Header order is Lm, Nt, Domain, User, Workstation, Key; payload order differs, so lay the
+        // payload out first and keep each field's own header slot.
+        let order: [(usize, &[u8]); 6] = [
+            (2, &self.domain),
+            (3, &self.user),
+            (4, &self.workstation),
+            (0, &self.lm_response),
+            (1, &self.nt_response),
+            (5, &self.encrypted_session_key),
+        ];
+        for (slot, bytes) in order {
+            p.field(&mut fields[slot], bytes)?;
+        }
+        let mut h = Vec::with_capacity(header_len);
+        h.extend_from_slice(&SIGNATURE);
+        h.extend_from_slice(&3u32.to_le_bytes());
+        for f in &fields {
+            h.extend_from_slice(f);
+        }
+        h.extend_from_slice(&self.flags.to_le_bytes());
+        let v = if self.flags & flag::NEGOTIATE_VERSION != 0 {
+            self.version.map_or([0; 8], Version::to_bytes)
+        } else {
+            [0; 8]
+        };
+        h.extend_from_slice(&v);
+        if let Some(mic) = &self.mic {
+            h.extend_from_slice(mic);
+        }
+        h.extend_from_slice(&p.data);
+        Ok(h)
+    }
+
+    /// Decode. The MIC is read when the `NtChallengeResponse` carries `MsvAvFlags` with the
+    /// MIC-provided bit, the only in-band signal of its presence.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Truncated`] or [`Error::Invalid`] for a short buffer, wrong signature or type, a
+    /// field that points outside the message, or a malformed `NTLMv2_RESPONSE`.
+    pub fn decode(msg: &[u8]) -> Result<Self, Error> {
+        check_header(msg, 3)?;
+        if msg.len() < AUTH_HEADER_NO_MIC {
+            return Err(Error::Truncated);
+        }
+        let lm_response = rd_field(msg, 12)?.to_vec();
+        let nt_response = rd_field(msg, 20)?.to_vec();
+        let domain = rd_field(msg, 28)?.to_vec();
+        let user = rd_field(msg, 36)?.to_vec();
+        let workstation = rd_field(msg, 44)?.to_vec();
+        let encrypted_session_key = rd_field(msg, 52)?.to_vec();
+        let flags = rd_u32(msg, 60)?;
+        let version = if flags & flag::NEGOTIATE_VERSION != 0 {
+            Some(Version::from_bytes(&msg[64..72])?)
+        } else {
+            None
+        };
+        let mic = if nt_av_flags(&nt_response)?.is_some_and(|f| f & AV_FLAG_MIC_PROVIDED != 0) {
+            let m: [u8; 16] = msg
+                .get(MIC_OFFSET..AUTH_HEADER_MIC)
+                .ok_or(Error::Truncated)?
+                .try_into()
+                .map_err(|_| Error::Truncated)?;
+            Some(m)
+        } else {
+            None
+        };
+        Ok(Self {
+            lm_response,
+            nt_response,
+            domain,
+            user,
+            workstation,
+            encrypted_session_key,
+            flags,
+            version,
+            mic,
+        })
+    }
+}
+
+/// Fixed part of `NTLMv2_CLIENT_CHALLENGE` before its `AvPairs` (MS-NLMP 2.2.2.7).
+const CLIENT_CHALLENGE_FIXED: usize = 28;
+
+/// `MsvAvFlags` of an `NTLMv2_RESPONSE`'s embedded `AvPairs`, if present.
+fn nt_av_flags(nt_response: &[u8]) -> Result<Option<u32>, Error> {
+    if nt_response.is_empty() {
+        return Ok(None);
+    }
+    let pairs = nt_response
+        .get(16 + CLIENT_CHALLENGE_FIXED..)
+        .ok_or(Error::Invalid("NTLMv2_RESPONSE length"))?;
+    for p in parse_av_pairs(pairs)? {
+        if p.id == av::FLAGS {
+            let b: [u8; 4] = p
+                .value
+                .as_slice()
+                .try_into()
+                .map_err(|_| Error::Invalid("MsvAvFlags length"))?;
+            return Ok(Some(u32::from_le_bytes(b)));
+        }
+    }
+    Ok(None)
+}
+
+// ---------------------------------------------------------------------------------------------
+// NTLM v2 computation
+// ---------------------------------------------------------------------------------------------
+
+/// `NTOWFv2(Passwd, User, UserDom)` (MS-NLMP 3.3.2): `HMAC_MD5(MD4(UNICODE(Passwd)),
+/// UNICODE(Uppercase(User) + UserDom))`. Also `LMOWFv2`.
+#[must_use]
+pub fn ntowf_v2(c: &Credentials) -> SecretKey {
+    let mut pw = utf16le(c.expose_password());
+    let mut key = crypto::md4(&pw);
+    let mut ident = c.user().to_uppercase();
+    ident.push_str(c.domain());
+    let out = crypto::hmac_md5(&key, &utf16le(&ident));
+    wipe(&mut pw);
+    wipe(&mut key);
+    SecretKey::new(out)
+}
+
+/// Output of [`compute_ntlmv2_response`].
+pub struct Ntlmv2Response {
+    /// `NtChallengeResponse`: `NTProofStr` then `temp`.
+    pub nt_response: Vec<u8>,
+    /// `LmChallengeResponse`.
+    pub lm_response: Vec<u8>,
+    /// `SessionBaseKey`.
+    pub session_base_key: SecretKey,
+}
+
+impl fmt::Debug for Ntlmv2Response {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Ntlmv2Response")
+            .field("nt_response", &Len(self.nt_response.len()))
+            .field("lm_response", &Len(self.lm_response.len()))
+            .field("session_base_key", &self.session_base_key)
+            .finish()
+    }
+}
+
+/// `ComputeResponse` for NTLM v2 (MS-NLMP 3.3.2). `time` is the FILETIME and `server_name` the
+/// `AV_PAIR` list to echo (`TargetInfo`, `MsvAvEOL` included). With `zero_lm` the LM response is
+/// `Z(24)` instead of `LMv2`, which MS-NLMP 3.1.5.1.2 asks for when the challenge has a timestamp.
+///
+/// # Errors
+///
+/// [`Error::Unsupported`] for the anonymous case (empty user and password), which the
+/// specification handles separately and this crate does not.
+pub fn compute_ntlmv2_response(
+    c: &Credentials,
+    server_challenge: &[u8; 8],
+    client_challenge: &[u8; 8],
+    time: u64,
+    server_name: &[u8],
+    zero_lm: bool,
+) -> Result<Ntlmv2Response, Error> {
+    if c.user().is_empty() && c.expose_password().is_empty() {
+        return Err(Error::Unsupported("anonymous NTLM"));
+    }
+    let key = ntowf_v2(c);
+    let mut temp = Vec::with_capacity(CLIENT_CHALLENGE_FIXED + server_name.len() + 4);
+    temp.extend_from_slice(&[1, 1, 0, 0, 0, 0, 0, 0]);
+    temp.extend_from_slice(&time.to_le_bytes());
+    temp.extend_from_slice(client_challenge);
+    temp.extend_from_slice(&[0; 4]);
+    temp.extend_from_slice(server_name);
+    temp.extend_from_slice(&[0; 4]);
+    let mut proof_input = server_challenge.to_vec();
+    proof_input.extend_from_slice(&temp);
+    let proof = crypto::hmac_md5(key.expose(), &proof_input);
+    let mut nt_response = proof.to_vec();
+    nt_response.extend_from_slice(&temp);
+    let lm_response = if zero_lm {
+        alloc::vec![0; 24]
+    } else {
+        let mut lm_in = server_challenge.to_vec();
+        lm_in.extend_from_slice(client_challenge);
+        let mut lm = crypto::hmac_md5(key.expose(), &lm_in).to_vec();
+        lm.extend_from_slice(client_challenge);
+        lm
+    };
+    let session_base_key = SecretKey::new(crypto::hmac_md5(key.expose(), &proof));
+    Ok(Ntlmv2Response {
+        nt_response,
+        lm_response,
+        session_base_key,
+    })
+}
+
+/// `MIC = HMAC_MD5(ExportedSessionKey, NEGOTIATE || CHALLENGE || AUTHENTICATE)` where the
+/// AUTHENTICATE carries a zero MIC (MS-NLMP 3.1.5.1.2).
+#[must_use]
+pub fn compute_mic(
+    exported_session_key: &SecretKey,
+    negotiate: &[u8],
+    challenge: &[u8],
+    authenticate_zero_mic: &[u8],
+) -> [u8; 16] {
+    let mut all =
+        Vec::with_capacity(negotiate.len() + challenge.len() + authenticate_zero_mic.len());
+    all.extend_from_slice(negotiate);
+    all.extend_from_slice(challenge);
+    all.extend_from_slice(authenticate_zero_mic);
+    crypto::hmac_md5(exported_session_key.expose(), &all)
+}
+
+/// Everything [`NtlmClient::authenticate`] needs that is not a pure function of the messages:
+/// randomness and the clock, supplied by the caller.
+pub struct AuthInputs {
+    /// `ClientChallenge`, 8 random octets.
+    pub client_challenge: [u8; 8],
+    /// `ExportedSessionKey` when key exchange applies, 16 random octets.
+    pub random_session_key: [u8; 16],
+    /// The current time as a FILETIME, used only when the challenge has no `MsvAvTimestamp`.
+    pub current_time: u64,
+    /// `NegotiateFlags` to send; `None` sends the challenge's flags.
+    pub flags: Option<u32>,
+    /// Add `MsvAvFlags` bit 0x2 and a MIC. Needs [`NtlmClient::negotiate`] to have run.
+    pub with_mic: bool,
+}
+
+impl fmt::Debug for AuthInputs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthInputs")
+            .field("client_challenge", &"<8 bytes>")
+            .field("random_session_key", &"<redacted>")
+            .field("current_time", &self.current_time)
+            .field("flags", &self.flags)
+            .field("with_mic", &self.with_mic)
+            .finish()
+    }
+}
+
+impl Drop for AuthInputs {
+    fn drop(&mut self) {
+        wipe(&mut self.random_session_key);
+    }
+}
+
+/// Result of [`NtlmClient::authenticate`].
+pub struct AuthOutput {
+    /// The `AUTHENTICATE_MESSAGE` octets.
+    pub message: Vec<u8>,
+    /// `ExportedSessionKey`, the root of the signing and sealing keys.
+    pub exported_session_key: SecretKey,
+}
+
+impl fmt::Debug for AuthOutput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthOutput")
+            .field("message", &Len(self.message.len()))
+            .field("exported_session_key", &self.exported_session_key)
+            .finish()
+    }
+}
+
+/// NTLM v2 client: produces NEGOTIATE, then AUTHENTICATE from the server's CHALLENGE.
+pub struct NtlmClient {
+    credentials: Credentials,
+    workstation: String,
+    version: Option<Version>,
+    negotiate: Vec<u8>,
+}
+
+impl fmt::Debug for NtlmClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NtlmClient")
+            .field("credentials", &self.credentials)
+            .field("workstation", &self.workstation)
+            .field("version", &self.version)
+            .field("negotiate", &Len(self.negotiate.len()))
+            .finish()
+    }
+}
+
+impl NtlmClient {
+    /// A client for `credentials`, naming itself `workstation` (the `NetBIOS` machine name).
+    #[must_use]
+    pub fn new(credentials: Credentials, workstation: &str, version: Option<Version>) -> Self {
+        Self {
+            credentials,
+            workstation: workstation.into(),
+            version,
+            negotiate: Vec::new(),
+        }
+    }
+
+    /// Produce the `NEGOTIATE_MESSAGE` and remember it for the MIC.
+    ///
+    /// # Errors
+    ///
+    /// Only [`Error::TooLong`], which the fixed message cannot trigger.
+    pub fn negotiate(&mut self) -> Result<Vec<u8>, Error> {
+        let msg = NegotiateMessage::client_default(self.version).encode()?;
+        self.negotiate.clone_from(&msg);
+        Ok(msg)
+    }
+
+    /// Answer a `CHALLENGE_MESSAGE` with an `AUTHENTICATE_MESSAGE` (MS-NLMP 3.1.5.1.2).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] or [`Error::Truncated`] for a malformed challenge or one whose target
+    /// information is missing; [`Error::Unsupported`] for OEM-only character sets, NTLM v1 (no
+    /// target information) or anonymous credentials; [`Error::Invalid`] if `with_mic` is set
+    /// before [`NtlmClient::negotiate`] ran. None of the messages carry the password.
+    pub fn authenticate(
+        &mut self,
+        challenge_msg: &[u8],
+        inputs: &AuthInputs,
+    ) -> Result<AuthOutput, Error> {
+        let challenge = ChallengeMessage::decode(challenge_msg)?;
+        if challenge.flags & flag::NEGOTIATE_UNICODE == 0 {
+            return Err(Error::Unsupported("OEM character set"));
+        }
+        if challenge.flags & flag::NEGOTIATE_TARGET_INFO == 0 {
+            return Err(Error::Unsupported("NTLM without target information"));
+        }
+        if inputs.with_mic && self.negotiate.is_empty() {
+            return Err(Error::Invalid("MIC requested before negotiate"));
+        }
+        let timestamp = challenge.timestamp()?;
+        let time = timestamp.unwrap_or(inputs.current_time);
+        let server_name = if inputs.with_mic {
+            let mut pairs = parse_av_pairs(&challenge.target_info)?;
+            if let Some(p) = pairs.iter_mut().find(|p| p.id == av::FLAGS) {
+                let cur: [u8; 4] = p
+                    .value
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Error::Invalid("MsvAvFlags length"))?;
+                p.value = (u32::from_le_bytes(cur) | AV_FLAG_MIC_PROVIDED)
+                    .to_le_bytes()
+                    .to_vec();
+            } else {
+                pairs.push(AvPair {
+                    id: av::FLAGS,
+                    value: AV_FLAG_MIC_PROVIDED.to_le_bytes().to_vec(),
+                });
+            }
+            encode_av_pairs(&pairs)?
+        } else {
+            challenge.target_info.clone()
+        };
+        let resp = compute_ntlmv2_response(
+            &self.credentials,
+            &challenge.server_challenge,
+            &inputs.client_challenge,
+            time,
+            &server_name,
+            timestamp.is_some(),
+        )?;
+        // KXKEY for NTLM v2 is the session base key (MS-NLMP 3.4.5.1).
+        let kx = resp.session_base_key.expose();
+        let key_exch = challenge.flags & flag::NEGOTIATE_KEY_EXCH != 0
+            && challenge.flags & (flag::NEGOTIATE_SIGN | flag::NEGOTIATE_SEAL) != 0;
+        let (exported, encrypted) = if key_exch {
+            (
+                SecretKey::new(inputs.random_session_key),
+                crypto::rc4(kx, &inputs.random_session_key),
+            )
+        } else {
+            (SecretKey::new(*kx), Vec::new())
+        };
+        let flags = inputs.flags.unwrap_or(challenge.flags);
+        let mut auth = AuthenticateMessage {
+            lm_response: resp.lm_response.clone(),
+            nt_response: resp.nt_response.clone(),
+            domain: utf16le(self.credentials.domain()),
+            user: utf16le(self.credentials.user()),
+            workstation: utf16le(&self.workstation),
+            encrypted_session_key: encrypted,
+            flags,
+            version: self.version,
+            mic: inputs.with_mic.then_some([0; 16]),
+        };
+        let mut message = auth.encode()?;
+        if inputs.with_mic {
+            let mic = compute_mic(&exported, &self.negotiate, challenge_msg, &message);
+            auth.mic = Some(mic);
+            message = auth.encode()?;
+        }
+        Ok(AuthOutput {
+            message,
+            exported_session_key: exported,
+        })
+    }
+}
