@@ -904,8 +904,9 @@ impl ClipSession {
         if self.remote_formats.is_none() {
             return Err(ClipError::NotAvailable("no remote Format List"));
         }
-        if let Some(id) = req.clip_data_id
-            && !self.locks_sent.contains(&id)
+        if req
+            .clip_data_id
+            .is_some_and(|id| !self.locks_sent.contains(&id))
         {
             return Err(ClipError::NotAvailable("clipDataId was not locked"));
         }
