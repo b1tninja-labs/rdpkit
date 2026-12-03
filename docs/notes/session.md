@@ -156,8 +156,8 @@ Provider Ultimatum PDU layout, 3.2.5.9 beyond the fast-path reassembly the `fast
 
 FIPS (Triple DES) and X.509 chains for Standard RDP Security, licensing replies (MS-RDPELE), Persistent
 Key List, automatic auto-detect and heartbeat handling, Disconnect Provider Ultimatum, compressed PDUs, `VCChunkSize`
-negotiation, skipping the Channel Join exchange (`RNS_UD_CS_SUPPORT_SKIP_CHANNELJOIN`, 3.2.5.3.8: a caller must not set
-that flag in the Connect Initial, because the session always joins) and the Hyper-V socket transport itself.
+negotiation and the Hyper-V socket transport itself. (Skipping the Channel Join exchange was left out here and is built
+since 2026-12-02, see below.)
 
 ## Review of 2026-12-02 (findings A1 to A6 of `review-2026-12-02.md`)
 
@@ -298,3 +298,36 @@ Unverified, or inconsistent:
   signature of the proprietary certificate is checked; no policy on the key size beyond the 512 to 2048 bits `security` accepts.
 - The 40 and 56 bit MAC key size, still open in `docs/notes/security.md`.
 - MS-RDPELE (licensing bodies) is not read; replies stay the caller's job.
+
+## Determinism, held input, skipped joins and the Multitransport Response (2026-12-02)
+
+Read through `openspecs_read`: MS-RDPBCGR 3.2.5.3.8 (Channel Join; the skip rule), 2.2.1.3.2 (`earlyCapabilityFlags`,
+`RNS_UD_CS_SUPPORT_SKIP_CHANNELJOIN` 0x0800), 2.2.1.4.2 (`RNS_UD_SC_SKIP_CHANNELJOIN_SUPPORTED` 0x00000008), 2.2.15.2
+(Initiate Multitransport Response: message channel only, `SEC_TRANSPORT_RSP`, `requestId`, `hrResponse`).
+
+- **One error for octets before the security upgrade.** The same stream gave `octets after the Connection Confirm` when
+  the octets arrived in the read that carried the confirm and `octets before the security upgrade is done` when they
+  arrived later. They are one situation, so both paths now fail with `Invalid("octets before the security upgrade is
+  done")` (`SECURITY_UPGRADE_OCTETS` in `session.rs`), whichever way the stream is cut. Test:
+  `robustness::session_error_does_not_depend_on_how_the_stream_is_split` (exact error, steps 1 to 1000).
+- **Bounded hold in `AwaitClientRandom`.** Octets that arrive while the session waits for `provide_client_random` are held
+  unprocessed; the buffer is now capped at `MAX_HELD_AWAITING_CLIENT_RANDOM` = 131,070 octets (two maximal TPKTs, 2 x 65,535).
+  The server has little to send before the Client Info, so more is not a waiting server. One octet over fails the session
+  with `Error::TooLong("input held awaiting the client random")`, in one read or in pieces (the check is on the held
+  total, so the split does not matter). The number is this crate's choice, not the specification's. Test:
+  `session_flow::input_held_while_awaiting_the_client_random_is_bounded`.
+- **Skipping the Channel Join exchange.** 3.2.5.3.8 says that when the client set the flag in the Client Core Data and the
+  server set the flag in the Server Core Data, the Join Requests and Confirms SHOULD be skipped, all channels (user, I/O,
+  message, static) SHOULD be considered joined on the Attach User Confirm, and the client SHOULD proceed to Security
+  Commencement. The text is exact, so the session does it: the client side is read from the Connect Initial's decoded Client
+  Core Data (`earlyCapabilityFlags` & 0x0800, so the caller opts in by setting it there), the server side from the Connect
+  Response. With both set, the Attach User Confirm yields one `Event::ChannelJoined` per channel (the same list and order as
+  the real joins), `Event::ChannelsConnected`, and the sequence continues as after the last Join Confirm (Client Info, or
+  `ClientRandomRequired`). With one flag only, the joins run as before. A Connect Initial whose GCC data does not decode
+  never skips. Test: `session_flow::channel_join_is_skipped_only_when_both_sides_set_the_flag`. Unverified: no real server was
+  seen to omit the confirms, and the specification's SHOULD leaves a client free to join anyway.
+- **Multitransport Response.** `Session::send_multitransport_response(&InitiateMultitransportResponse)` queues the PDU on the
+  MCS message channel only (2.2.15.2), Basic header with `SEC_TRANSPORT_RSP` when unencrypted, protected like any client PDU
+  under Standard RDP Security. Refused before the channels are joined and without a message channel. `S_OK` is for a server
+  that advertised `SOFTSYNC_TCP_TO_UDP` in its multitransport block; the session does not check that. Nothing answers a
+  request automatically. Test: `session_flow::multitransport_response_goes_out_on_the_message_channel`.

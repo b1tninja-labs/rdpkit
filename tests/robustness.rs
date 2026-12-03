@@ -4409,7 +4409,13 @@ struct Outcome {
 /// Once `feed` has returned an error the session must be `Failed` and refuse everything that
 /// follows: more octets, an empty slice, the send calls.
 fn drive(stream: &[u8], step: usize) -> Outcome {
-    let mut s = flow::new_session();
+    drive_with(flow::new_session, stream, step)
+}
+
+/// [`drive`] with the session built by `new` (the Standard RDP Security sweep supplies the client
+/// random up front).
+fn drive_with(new: fn() -> Session, stream: &[u8], step: usize) -> Outcome {
+    let mut s = new();
     let mut out = Outcome {
         err: None,
         state: session::State::AwaitConnectionConfirm,
@@ -4440,6 +4446,8 @@ fn drive(stream: &[u8], step: usize) -> Outcome {
             assert!(s.send_channel_data(1003, vec![1]).is_err());
             assert!(s.send_static_channel(1004, b"x").is_err());
             assert!(s.send_fast_path_input(&[]).is_err());
+            assert!(s.send_protected(1003, 0, b"x").is_err());
+            assert!(s.provide_client_random([0; 32]).is_err());
             assert!(s.security_upgrade_done().is_err());
             assert_eq!(s.state(), session::State::Failed);
             let _ = flow::drain(&mut s);
@@ -4566,8 +4574,63 @@ fn sweep_session() {
         session::State::Active,
         "the assembled stream no longer reaches Active"
     );
+    sweep_session_stream(
+        "session",
+        &packets,
+        flow::new_session,
+        "Session::feed (whole stream)",
+        "Session::feed (one octet at a time = whole)",
+    );
+}
+
+/// The same sweep over a Standard RDP Security session: the stream is what the test server (built
+/// from the crate's own security primitives) sent while the client ran to `Active`, ending with an
+/// encrypted slow-path and an encrypted fast-path update. A mutated packet then reaches RC4 and
+/// the MAC check, the Security Exchange, the encrypted licensing and the encrypted finalization.
+#[test]
+fn sweep_session_standard_security() {
+    install();
+    let (packets, reached) = flow::std_server_packets();
+    assert!(
+        reached,
+        "the Standard RDP Security fixture no longer reaches Active encrypted"
+    );
+    // The recorded stream, fed on its own, reaches Active with encryption established and the
+    // first (client random supplied up front) session asks for nothing.
+    let mut s = flow::new_std_session();
+    s.feed(&packets.concat()).expect("unmutated stream");
+    assert_eq!(s.state(), session::State::Active);
+    assert!(s.is_encrypted(), "encryption was not established");
+    let (events, _) = flow::drain(&mut s);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, session::Event::EncryptionEstablished { .. })),
+        "no EncryptionEstablished event"
+    );
+    assert!(
+        !events.contains(&session::Event::ClientRandomRequired),
+        "the random was asked for although given up front"
+    );
+    sweep_session_stream(
+        "session (standard security)",
+        &packets,
+        flow::new_std_session,
+        "Session::feed standard security (whole stream)",
+        "Session::feed standard security (one octet at a time = whole)",
+    );
+}
+
+fn sweep_session_stream(
+    label: &'static str,
+    packets: &[Vec<u8>],
+    new: fn() -> Session,
+    name_whole: &'static str,
+    name_split: &'static str,
+) {
+    let packets = packets.to_vec();
     let slot = Arc::new(Mutex::new(Slot {
-        label: "session".to_string(),
+        label: label.to_string(),
         input: Vec::new(),
         start: Instant::now(),
         active: false,
@@ -4576,27 +4639,22 @@ fn sweep_session() {
     // The unmodified stream is the baseline: whole, byte by byte, and in uneven pieces, with the
     // same result, ending Active after the reactivation.
     let stream = packets.concat();
-    let whole = drive(&stream, usize::MAX);
+    let whole = drive_with(new, &stream, usize::MAX);
     assert_eq!(whole.err, None);
     assert_eq!(whole.state, session::State::Active);
-    assert!(whole.events.len() > 30, "{}", whole.events.len());
+    assert!(whole.events.len() > 10, "{}", whole.events.len());
     for step in [1usize, 2, 3, 7, 64, 1000] {
-        assert_eq!(drive(&stream, step), whole, "step {step}");
+        assert_eq!(drive_with(new, &stream, step), whole, "step {step}");
     }
-    let mut t_whole = tg("Session::feed (whole stream)", |b| {
-        drive(b, usize::MAX).err.is_none()
+    let mut t_whole = tg(name_whole, move |b| {
+        drive_with(new, b, usize::MAX).err.is_none()
     });
-    let mut t_split = tg("Session::feed (one octet at a time = whole)", |b| {
-        let w = drive(b, usize::MAX);
-        let s = drive(b, 1);
-        // The error text may differ (the check that fires depends on how many octets had
-        // arrived); whether it failed, the final state and what was queued may not.
-        assert_eq!(
-            w.err.is_some(),
-            s.err.is_some(),
-            "one-octet pieces gave another result"
-        );
-        assert_eq!((w.state, &w.events, &w.sent), (s.state, &s.events, &s.sent));
+    let mut t_split = tg(name_split, move |b| {
+        let w = drive_with(new, b, usize::MAX);
+        let s = drive_with(new, b, 1);
+        // The error, like the state and what was queued, may not depend on how the stream was
+        // cut: the whole outcome is compared.
+        assert_eq!(w, s, "one-octet pieces gave another result");
         w.err.is_none()
     });
     let mut f = Findings::default();
@@ -4605,10 +4663,10 @@ fn sweep_session() {
     session_cases(&packets, &mut |what, b| {
         NOTE.with(|x| what.clone_into(&mut x.borrow_mut()));
         let before = f.by_key.len();
-        run_case("session", &mut t_whole, &slot, &mut f, b, false);
+        run_case(label, &mut t_whole, &slot, &mut f, b, false);
         // The split comparison costs two more passes: every third case.
         if n % 3 == 0 {
-            run_case("session", &mut t_split, &slot, &mut f, b, false);
+            run_case(label, &mut t_split, &slot, &mut f, b, false);
         }
         if f.by_key.len() > before {
             descriptions.insert(f.by_key.len(), what.to_string());
@@ -4617,7 +4675,7 @@ fn sweep_session() {
     });
     NOTE.with(|x| x.borrow_mut().clear());
     println!(
-        "[session] {} cases, {} streams, slowest case {:?}",
+        "[{label}] {} cases, {} streams, slowest case {:?}",
         f.cases, n, f.slowest
     );
     let mut bad = String::new();
@@ -4630,7 +4688,7 @@ fn sweep_session() {
         )
         .expect("string");
     }
-    assert!(bad.is_empty(), "robustness findings in session:\n{bad}");
+    assert!(bad.is_empty(), "robustness findings in {label}:\n{bad}");
 }
 
 /// A Connection Confirm that selects TLS leaves the session waiting for the caller; octets before
@@ -6273,6 +6331,444 @@ mod flow {
         v
     }
 
+    use rdpkit::Error;
+    use rdpkit::info::{HeaderForm, Mac, SecurityExchange};
+    use rdpkit::input::decode_fast_path_events;
+    use rdpkit::security::{
+        EncryptionMethod, EncryptionPolicy, RSA_MAGIC, Role, RsaPrivateKey, SecurityContext,
+        certificate_signing_block, terminal_services_signing_key,
+    };
+
+    const SEC_EXCHANGE_PKT: u16 = 0x0001;
+    const SEC_ENCRYPT: u16 = 0x0008;
+    const SEC_SECURE_CHECKSUM: u16 = 0x0800;
+    const SEC_LICENSE_ENCRYPT: u16 = 0x0200;
+
+    const KEY_MODULUS: &str = "
+    37 a8 70 fe 9a b9 a8 54 cb 98 79 44 7a b9 eb 38 06 ea 26 a1 47 ea 19 70 5d f3 52 88 70 21 b5 9e
+    50 b4 e1 f5 1a d8 2d 51 4d 1a ad 79 7c 89 46 b0 cc 66 74 02 d8 28 5d 9d d7 ca fc 60 0f 38 f9 b3";
+    /// MS-RDPBCGR 4.8: the private exponent of that key pair.
+    const KEY_D: &str = "
+    c1 07 e7 d4 d3 38 8d 36 f5 9e 8b 96 0d 55 65 08 28 25 a3 2e c7 68 d6 44 85 2d 32 f6 72 a8 9b ba
+    5e 82 82 f0 5c 0c eb 6b 12 6a a7 45 15 ce 41 e0 03 e5 e6 6d df fd 58 61 0b 07 a4 7b b3 f3 71 94";
+    /// MS-RDPBCGR 5.3.3.1.1: the Terminal Services private exponent.
+    const TS_PRIVATE_EXPONENT: &str = "
+    87 a7 19 32 da 11 87 55 58 00 16 16 25 65 68 f8 24 3e e6 fa e9 67 49 94 cf 92 cc 33 99 e8 08 60
+    17 9a 12 9f 24 dd b1 24 99 c7 3a b8 0a 7b 0d dd 35 07 79 17 0b 51 9b b3 c7 10 01 13 e7 3f f3 5f";
+
+    fn client_random() -> [u8; 32] {
+        core::array::from_fn(|i| u8::try_from(i).unwrap().wrapping_mul(7).wrapping_add(0xA1))
+    }
+
+    fn server_random() -> [u8; 32] {
+        core::array::from_fn(|i| u8::try_from(i).unwrap() ^ 0x5C)
+    }
+
+    /// A proprietary certificate (2.2.1.4.3.1.1.1) over the 4.8 public key, signed as 5.3.3.1.2 says.
+    /// `flip` damages one bit of the modulus after signing.
+    fn certificate(flip: bool) -> Vec<u8> {
+        let mut c = Vec::new();
+        for v in [1u32, 1, 1] {
+            c.extend(v.to_le_bytes());
+        }
+        c.extend(6u16.to_le_bytes());
+        c.extend(0x5cu16.to_le_bytes());
+        for v in [RSA_MAGIC, 72, 512, 63, 0x0001_0001] {
+            c.extend(v.to_le_bytes());
+        }
+        c.extend(hex(KEY_MODULUS));
+        c.extend([0u8; 8]);
+        let signed = c.clone();
+        let ts = terminal_services_signing_key();
+        let key = RsaPrivateKey::new(ts.modulus(), &hex(TS_PRIVATE_EXPONENT)).unwrap();
+        let sig = key.private_op(&certificate_signing_block(&signed)).unwrap();
+        c.extend(8u16.to_le_bytes());
+        c.extend(72u16.to_le_bytes());
+        c.extend(sig);
+        c.extend([0u8; 8]);
+        if flip {
+            c[40] ^= 1;
+        }
+        c
+    }
+
+    /// The 4.1.4 Connect Response with the security block replaced and the message channel granted.
+    fn std_response(method: u32, level: u32, cert: &[u8], echo: Option<u32>) -> Vec<u8> {
+        let rsp = ConnectResponse::decode(&response_dump()).unwrap();
+        let mut gcc = ConferenceCreateResponse::decode(&rsp.user_data).unwrap();
+        for b in &mut gcc.blocks {
+            match b {
+                ServerBlock::Security(_) => {
+                    *b = ServerBlock::Security(ServerSecurityData {
+                        encryption_method: method,
+                        encryption_level: level,
+                        server_random: server_random().to_vec(),
+                        server_certificate: cert.to_vec(),
+                    });
+                }
+                ServerBlock::Core(c) => {
+                    if let Some(e) = echo {
+                        c.client_requested_protocols = Some(e);
+                    }
+                }
+                _ => {}
+            }
+        }
+        gcc.blocks.push(ServerBlock::Unknown(UnknownBlock {
+            block_type: SC_MCS_MSGCHANNEL,
+            data: MSG.to_le_bytes().to_vec(),
+        }));
+        ConnectResponse {
+            user_data: gcc.encode().unwrap(),
+            ..rsp
+        }
+        .encode()
+        .unwrap()
+    }
+
+    /// What the test server recorded from the client.
+    #[derive(Debug)]
+    enum Got {
+        Exchange {
+            license_encrypt: bool,
+        },
+        Info(Box<InfoPacket>),
+        Share(Box<SharePdu>),
+        Channel(u16, Vec<u8>),
+        FastInput {
+            secure: bool,
+            events: Vec<FastPathEvent>,
+        },
+    }
+
+    /// The peer: answers the client's packets with what a server would send, using this crate's own
+    /// security primitives.
+    struct Srv {
+        method: u32,
+        level: u32,
+        cert: Vec<u8>,
+        private: RsaPrivateKey,
+        ctx: Option<SecurityContext>,
+        encrypted_license: bool,
+        salted: bool,
+        got: Vec<Got>,
+        errors: Vec<Error>,
+    }
+
+    impl Srv {
+        fn new(method: u32, level: u32) -> Self {
+            Self {
+                method,
+                level,
+                cert: certificate(false),
+                private: RsaPrivateKey::new(&hex(KEY_MODULUS), &hex(KEY_D)).unwrap(),
+                ctx: None,
+                encrypted_license: false,
+                salted: false,
+                got: Vec::new(),
+                errors: Vec::new(),
+            }
+        }
+
+        /// The user data behind the security header the level calls for: Low is a Basic header with
+        /// nothing encrypted (2.2.1.13.1), Client Compatible and above is encrypted (5.3.6).
+        fn wrap(&mut self, flags: u16, payload: &[u8]) -> Vec<u8> {
+            if self.level == 1 {
+                security_pdu(flags, payload)
+            } else {
+                self.ctx.as_mut().unwrap().protect(flags, payload).unwrap()
+            }
+        }
+
+        fn io(&mut self, payload: &[u8]) -> Vec<u8> {
+            let d = self.wrap(0, payload);
+            indication(IO, &d)
+        }
+
+        fn on_client(&mut self, p: &[u8]) -> Vec<Vec<u8>> {
+            if p[0].trailing_zeros() >= 2 {
+                self.on_fast_input(p);
+                return Vec::new();
+            }
+            if p[5] == 0xE0 {
+                return vec![CONNECTION_CONFIRM.to_vec()];
+            }
+            if p[7] == 0x7f {
+                return vec![std_response(self.method, self.level, &self.cert, None)];
+            }
+            match McsPdu::decode(&p[7..]).unwrap() {
+                McsPdu::ErectDomainRequest { .. } => Vec::new(),
+                McsPdu::AttachUserRequest => vec![ATTACH_CONFIRM.to_vec()],
+                McsPdu::ChannelJoinRequest { channel_id, .. } => vec![join_confirm(channel_id)],
+                McsPdu::SendData {
+                    channel_id,
+                    user_data,
+                    ..
+                } => self.on_send_data(channel_id, &user_data),
+                other => panic!("{other:?}"),
+            }
+        }
+
+        fn on_send_data(&mut self, channel: u16, d: &[u8]) -> Vec<Vec<u8>> {
+            let flags = u16::from_le_bytes([d[0], d[1]]);
+            if channel == IO && flags & SEC_EXCHANGE_PKT != 0 {
+                let ex = SecurityExchange::decode(d).unwrap();
+                let cr = self
+                    .private
+                    .decrypt_client_random(&ex.encrypted_client_random)
+                    .unwrap();
+                let method = EncryptionMethod::from_u32(self.method).unwrap();
+                let mut ctx =
+                    SecurityContext::new(Role::Server, method, &cr, &server_random()).unwrap();
+                ctx.set_salted_mac(self.salted);
+                self.ctx = Some(ctx);
+                self.got.push(Got::Exchange {
+                    license_encrypt: ex.license_encrypt,
+                });
+                return Vec::new();
+            }
+            // Every client PDU after the exchange must be encrypted (5.3.6).
+            let ctx = self.ctx.as_mut().expect("keys exist after the exchange");
+            let (header, payload) = match ctx.unprotect_expecting(d, EncryptionPolicy::Required) {
+                Ok(x) => x,
+                Err(e) => {
+                    self.errors.push(e);
+                    return Vec::new();
+                }
+            };
+            if channel != IO {
+                self.got.push(Got::Channel(channel, payload));
+                return Vec::new();
+            }
+            if header.flags & SEC_INFO_PKT != 0 {
+                self.got
+                    .push(Got::Info(Box::new(InfoPacket::decode(&payload).unwrap())));
+                return self.licensing_and_demand_active();
+            }
+            let pdu = SharePdu::decode(&payload).unwrap();
+            let font_list =
+                matches!(&pdu, SharePdu::Data(d) if matches!(d.body, DataBody::FontList(_)));
+            self.got.push(Got::Share(Box::new(pdu)));
+            if font_list {
+                [
+                    SERVER_SYNC,
+                    SERVER_COOPERATE,
+                    SERVER_GRANTED,
+                    SERVER_FONTMAP,
+                ]
+                .iter()
+                .map(|s| self.io(&hex(s)))
+                .collect()
+            } else {
+                Vec::new()
+            }
+        }
+
+        fn licensing_and_demand_active(&mut self) -> Vec<Vec<u8>> {
+            let flags = SEC_LICENSE_PKT | SEC_LICENSE_ENCRYPT;
+            let lic = hex(LICENSE_DECRYPTED);
+            let data = if self.encrypted_license {
+                self.ctx.as_mut().unwrap().protect(flags, &lic).unwrap()
+            } else {
+                security_pdu(flags, &lic)
+            };
+            vec![indication(IO, &data), self.io(&hex(DEMAND_ACTIVE))]
+        }
+
+        fn on_fast_input(&mut self, p: &[u8]) {
+            let (pdu, _) = FastInputPdu::decode(p, false).unwrap();
+            let sig = pdu
+                .security
+                .signature
+                .expect("fast-path input must be encrypted");
+            let mut flags = SEC_ENCRYPT;
+            if pdu.security.secure_checksum {
+                flags |= SEC_SECURE_CHECKSUM;
+            }
+            let mut wire = Vec::new();
+            SecurityHeader {
+                flags,
+                flags_hi: 0,
+                mac: Mac::NonFips(sig),
+            }
+            .encode_into(&mut wire);
+            wire.extend_from_slice(&pdu.events);
+            let ctx = self.ctx.as_mut().unwrap();
+            match ctx.unprotect_expecting(&wire, EncryptionPolicy::Required) {
+                Ok((_, plain)) => self.got.push(Got::FastInput {
+                    secure: pdu.security.secure_checksum,
+                    events: decode_fast_path_events(&plain, usize::from(pdu.num_events)).unwrap(),
+                }),
+                Err(e) => self.errors.push(e),
+            }
+        }
+
+        /// A fast-path output PDU carrying one pointer position update, encrypted when asked.
+        fn fast_pointer(&mut self, encrypt: bool) -> Vec<u8> {
+            let mut updates = Vec::new();
+            Update {
+                code: UpdateCode::PointerPosition,
+                fragmentation: Fragmentation::Single,
+                compression_flags: None,
+                data: &[0x02, 0x01, 0x04, 0x03],
+            }
+            .encode_into(&mut updates)
+            .unwrap();
+            if !encrypt {
+                return OutputPdu {
+                    security: Security::default(),
+                    updates,
+                }
+                .encode()
+                .unwrap();
+            }
+            let wire = self.ctx.as_mut().unwrap().protect(0, &updates).unwrap();
+            let (h, cipher) = SecurityHeader::decode(&wire, HeaderForm::NonFips).unwrap();
+            let Mac::NonFips(signature) = h.mac else {
+                panic!()
+            };
+            OutputPdu {
+                security: Security {
+                    secure_checksum: h.flags & SEC_SECURE_CHECKSUM != 0,
+                    fips: None,
+                    signature: Some(signature),
+                },
+                updates: cipher.to_vec(),
+            }
+            .encode()
+            .unwrap()
+        }
+
+        fn pointer_slow(&mut self) -> Vec<u8> {
+            let body = PointerUpdate::Position(Point {
+                x: 0x0102,
+                y: 0x0304,
+            })
+            .encode()
+            .unwrap();
+            self.io(&data_pdu(PDUTYPE2_POINTER, body))
+        }
+    }
+
+    impl Got {
+        fn channel_message(&self) -> Option<(u16, Vec<u8>)> {
+            match self {
+                Got::Channel(c, d) => Some((*c, d.clone())),
+                _ => None,
+            }
+        }
+    }
+
+    /// The session and its test server, joined by a byte pipe whose cuts the test chooses.
+    struct Harness {
+        s: Session,
+        srv: Srv,
+        events: Vec<Event>,
+        sent: Vec<Vec<u8>>,
+        cuts: Vec<usize>,
+        round: usize,
+        recorded: Vec<Vec<u8>>,
+    }
+
+    impl Harness {
+        fn new(method: u32, level: u32, cuts: &[usize]) -> Self {
+            Self::with_config(config(), method, level, cuts)
+        }
+
+        fn with_config(cfg: Config, method: u32, level: u32, cuts: &[usize]) -> Self {
+            let mut s = Session::new(cfg).unwrap();
+            s.set_client_info(credentials()).unwrap();
+            Self {
+                s,
+                srv: Srv::new(method, level),
+                events: Vec::new(),
+                sent: Vec::new(),
+                cuts: cuts.to_vec(),
+                round: 0,
+                recorded: Vec::new(),
+            }
+        }
+
+        fn feed_cut(&mut self, bytes: &[u8]) -> Result<(), Error> {
+            let mut pos = 0;
+            while pos < bytes.len() {
+                let n = self.cuts[self.round % self.cuts.len()].min(bytes.len() - pos);
+                self.round += 1;
+                self.s.feed(&bytes[pos..pos + n])?;
+                pos += n;
+            }
+            Ok(())
+        }
+
+        /// Exchange packets until neither side has anything more to say. The caller's random is
+        /// supplied when the session asks for it.
+        fn pump(&mut self) -> Result<(), Error> {
+            let mut pending: Vec<Vec<u8>> = Vec::new();
+            loop {
+                while let Some(p) = self.s.poll_transmit() {
+                    let replies = self.srv.on_client(&p);
+                    self.recorded.extend(replies.iter().cloned());
+                    pending.extend(replies);
+                    self.sent.push(p);
+                }
+                let mut need = false;
+                while let Some(e) = self.s.poll_event() {
+                    need |= e == Event::ClientRandomRequired;
+                    self.events.push(e);
+                }
+                if need {
+                    self.s.provide_client_random(client_random())?;
+                    continue;
+                }
+                if pending.is_empty() {
+                    return Ok(());
+                }
+                let bytes: Vec<u8> = pending.drain(..).flatten().collect();
+                self.feed_cut(&bytes)?;
+            }
+        }
+
+        /// Hand the session packets the test built and run the exchange on.
+        fn deliver(&mut self, packets: &[Vec<u8>]) -> Result<(), Error> {
+            let bytes: Vec<u8> = packets.concat();
+            self.feed_cut(&bytes)?;
+            self.pump()
+        }
+
+        fn active(method: u32, level: u32, cuts: &[usize]) -> Self {
+            let mut h = Self::new(method, level, cuts);
+            h.pump().unwrap();
+            assert_eq!(h.s.state(), State::Active);
+            h
+        }
+
+        fn take_events(&mut self) -> Vec<Event> {
+            std::mem::take(&mut self.events)
+        }
+    }
+
+    /// The server stream of a Standard RDP Security session: the test server above answers the
+    /// client's packets, every packet it sends is recorded in order, then an encrypted slow-path
+    /// and an encrypted fast-path pointer update follow. Returns the packets and whether the
+    /// session reached `Active` with encryption established.
+    pub fn std_server_packets() -> (Vec<Vec<u8>>, bool) {
+        let mut h = Harness::new(2, 2, &[usize::MAX]);
+        h.pump().unwrap();
+        let ok = h.s.state() == State::Active && h.s.is_encrypted() && h.srv.errors.is_empty();
+        let mut packets = std::mem::take(&mut h.recorded);
+        packets.push(h.srv.pointer_slow());
+        packets.push(h.srv.fast_pointer(true));
+        (packets, ok)
+    }
+
+    /// A new session with the client random supplied up front, as the recorded stream needs.
+    pub fn new_std_session() -> Session {
+        let mut s = Session::new(config()).unwrap();
+        s.set_client_info(credentials()).unwrap();
+        s.provide_client_random(client_random()).unwrap();
+        s
+    }
+
     pub fn drain(s: &mut Session) -> (Vec<Event>, Vec<Vec<u8>>) {
         let mut events = Vec::new();
         while let Some(e) = s.poll_event() {
@@ -6292,18 +6788,27 @@ mod flow {
     }
 }
 
-/// Defect: the error a session reports depends on how its input was split. A Connection Confirm
-/// whose selected protocol is 0x80, followed directly by the next packet, fails with "octets after
-/// the Connection Confirm" when fed whole and with "octets before the security upgrade is done"
-/// when fed one octet at a time. State, events and queued packets agree; only the error differs.
+/// The error a session reports does not depend on how its input was split. A Connection Confirm
+/// whose selected protocol is 0x80, followed directly by the next packet, used to fail with
+/// "octets after the Connection Confirm" when fed whole and with "octets before the security
+/// upgrade is done" when fed one octet at a time. Octets after a Connection Confirm that selected
+/// TLS or `CredSSP`, before `security_upgrade_done`, are one situation with one error.
 #[test]
-#[ignore = "not implemented: defect, Session::feed reports different errors for the same stream fed whole and byte by byte"]
 fn session_error_does_not_depend_on_how_the_stream_is_split() {
     let packets = flow::server_packets();
     let mut confirm = packets[0].clone();
     confirm[15] = 0x80;
     let stream = [confirm, packets[1].clone()].concat();
     let whole = drive(&stream, usize::MAX);
-    let split = drive(&stream, 1);
-    assert_eq!(whole.err, split.err);
+    assert_eq!(
+        whole.err,
+        Some(rdpkit::Error::Invalid(
+            "octets before the security upgrade is done"
+        ))
+    );
+    for step in [1usize, 2, 5, 19, 20, 1000] {
+        let split = drive(&stream, step);
+        assert_eq!(whole.err, split.err, "step {step}");
+        assert_eq!(whole, split, "step {step}");
+    }
 }

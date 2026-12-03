@@ -77,8 +77,9 @@ use crate::mcs::{ConnectInitial, ConnectResponse, McsResult};
 use crate::orders::{Order, OrderDecoder, UPDATETYPE_ORDERS};
 use crate::redirect::{
     AutoDetectRequest, AutoDetectResponse, EnhancedServerRedirection, HeartbeatPdu,
-    InitiateMultitransportRequest, SEC_AUTODETECT_REQ, SEC_AUTODETECT_RSP, SEC_HEARTBEAT,
-    SEC_REDIRECTION_PKT, SEC_TRANSPORT_REQ, ServerRedirectionPacket,
+    InitiateMultitransportRequest, InitiateMultitransportResponse, SEC_AUTODETECT_REQ,
+    SEC_AUTODETECT_RSP, SEC_HEARTBEAT, SEC_REDIRECTION_PKT, SEC_TRANSPORT_REQ, SEC_TRANSPORT_RSP,
+    ServerRedirectionPacket,
 };
 use crate::security::{
     EncryptionMethod, EncryptionPolicy, ProprietaryCertificate, Role, RsaPublicKey, SecurityContext,
@@ -100,6 +101,25 @@ use crate::x224::{ConnectionConfirm, ConnectionRequest, NegData, TPKT_HEADER_LEN
 
 /// The X.224 Data TPDU that follows the TPKT header (`02 f0 80`), as in every section 4 dump.
 const X224_DATA: [u8; 3] = [0x02, 0xF0, 0x80];
+
+/// `RNS_UD_CS_SUPPORT_SKIP_CHANNELJOIN` of the Client Core Data `earlyCapabilityFlags`
+/// (MS-RDPBCGR 2.2.1.3.2).
+const RNS_UD_CS_SUPPORT_SKIP_CHANNELJOIN: u16 = 0x0800;
+/// `RNS_UD_SC_SKIP_CHANNELJOIN_SUPPORTED` of the Server Core Data `earlyCapabilityFlags`
+/// (MS-RDPBCGR 2.2.1.4.2).
+const RNS_UD_SC_SKIP_CHANNELJOIN_SUPPORTED: u32 = 0x0000_0008;
+
+/// The one error for octets that follow the Connection Confirm that selected TLS or `CredSSP`
+/// before [`Session::security_upgrade_done`] is called. Whether they arrive in the same read as
+/// the confirm or later, in one piece or one octet at a time, the situation is the same, so the
+/// error is the same.
+const SECURITY_UPGRADE_OCTETS: &str = "octets before the security upgrade is done";
+
+/// The most input held while [`State::AwaitClientRandom`] waits for the caller: two maximal TPKTs
+/// (2 x 65535 octets). The server has little to say before the client's Client Info PDU, so more
+/// than this is not a server waiting for the client. More fails the session with
+/// [`Error::TooLong`].
+pub const MAX_HELD_AWAITING_CLIENT_RANDOM: usize = 2 * 65535;
 /// `UserId` is carried as the value minus 1001 (T.125 `UserId`, dump 4.1.7).
 const USER_ID_BASE: u16 = 1001;
 const CHOICE_ERECT_DOMAIN: u8 = 1;
@@ -697,7 +717,8 @@ pub enum State {
     JoiningChannels,
     /// Standard RDP Security is in force and every channel is joined, but the caller has not yet
     /// supplied the client random: call [`Session::provide_client_random`]. Received octets are
-    /// held, not processed, until then.
+    /// held, not processed, until then, up to [`MAX_HELD_AWAITING_CLIENT_RANDOM`] octets (more fails
+    /// the session with [`Error::TooLong`]).
     AwaitClientRandom,
     /// All channels joined. The Client Info PDU goes out (when set with
     /// [`Session::set_client_info`]), licensing runs, and a Demand Active ends this state. Also
@@ -883,6 +904,10 @@ pub struct Session {
     policy: SecurityPolicy,
     /// The `encryptionMethods` flags of the Connect Initial's Client Security Data, when it decodes.
     offered_methods: Option<u32>,
+    /// Whether the Connect Initial's Client Core Data set `RNS_UD_CS_SUPPORT_SKIP_CHANNELJOIN`.
+    client_skip_join: bool,
+    /// Both sides set the skip flag: no Channel Join exchange (3.2.5.3.8).
+    skip_channel_join: bool,
     /// Set by the Connect Response when Standard RDP Security is to run.
     server_sec: Option<ServerSecurity>,
     /// The raw `encryptionLevel`; zero when nothing is encrypted.
@@ -928,6 +953,16 @@ impl Session {
                     _ => None,
                 })
             });
+        let client_skip_join = ConferenceCreateRequest::decode(&config.connect_initial.user_data)
+            .is_ok_and(|r| {
+                r.blocks.iter().any(|b| match b {
+                    ClientBlock::Core(c) => c
+                        .optional
+                        .early_capability_flags
+                        .is_some_and(|f| f & RNS_UD_CS_SUPPORT_SKIP_CHANNELJOIN != 0),
+                    _ => false,
+                })
+            });
         let requested_protocols = config
             .connection_request
             .neg_req
@@ -960,6 +995,8 @@ impl Session {
             server_fastpath_input: false,
             policy: SecurityPolicy::default(),
             offered_methods,
+            client_skip_join,
+            skip_channel_join: false,
             server_sec: None,
             level: 0,
             client_random: None,
@@ -1137,6 +1174,25 @@ impl Session {
         self.queue_protected(self.message_channel_id, SEC_AUTODETECT_RSP, &rsp.encode())
     }
 
+    /// Queue an Initiate Multitransport Response PDU (security header with `SEC_TRANSPORT_RSP`,
+    /// then `requestId` and `hrResponse`, 2.2.15.2) on the MCS message channel, the only channel
+    /// it may be sent on. The caller echoes the `requestId` of the
+    /// [`Event::Multitransport`] request. `S_OK` is for a server that advertised
+    /// `SOFTSYNC_TCP_TO_UDP`; the session does not check that.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] before the channels are joined or when no message channel was granted.
+    pub fn send_multitransport_response(
+        &mut self,
+        rsp: &InitiateMultitransportResponse,
+    ) -> Result<(), Error> {
+        if self.message_channel_id == 0 {
+            return Err(Error::Invalid("no message channel"));
+        }
+        self.check_joined()?;
+        self.queue_protected(self.message_channel_id, SEC_TRANSPORT_RSP, &rsp.encode())
+    }
+
     /// Queue one message on a static virtual channel, chunked with the Channel PDU Header.
     ///
     /// # Errors
@@ -1234,7 +1290,7 @@ impl Session {
         match self.state {
             State::Failed => return Err(Error::Invalid("session failed")),
             State::AwaitSecurityUpgrade => {
-                return self.fail(Error::Invalid("octets before the security upgrade is done"));
+                return self.fail(Error::Invalid(SECURITY_UPGRADE_OCTETS));
             }
             _ => {}
         }
@@ -1246,6 +1302,9 @@ impl Session {
     fn pump(&mut self) -> Result<(), Error> {
         loop {
             if self.state == State::AwaitClientRandom {
+                if self.rx.len() > MAX_HELD_AWAITING_CLIENT_RANDOM {
+                    return self.fail(Error::TooLong("input held awaiting the client random"));
+                }
                 return Ok(());
             }
             let Some(&first) = self.rx.first() else {
@@ -1281,7 +1340,7 @@ impl Session {
                 return self.fail(e);
             }
             if self.state == State::AwaitSecurityUpgrade && !self.rx.is_empty() {
-                return self.fail(Error::Invalid("octets after the Connection Confirm"));
+                return self.fail(Error::Invalid(SECURITY_UPGRADE_OCTETS));
             }
         }
     }
@@ -1359,6 +1418,10 @@ impl Session {
         for block in gcc.blocks {
             match block {
                 ServerBlock::Core(c) => {
+                    // 3.2.5.3.8: both flags set means the joins are skipped.
+                    self.skip_channel_join = self.client_skip_join
+                        && c.early_capability_flags
+                            .is_some_and(|f| f & RNS_UD_SC_SKIP_CHANNELJOIN_SUPPORTED != 0);
                     // 3.2.5.3.4: the server echoes the requested protocols, the check that
                     // nothing tampered with the negotiation; absent means PROTOCOL_RDP.
                     if c.client_requested_protocols.unwrap_or(PROTOCOL_RDP)
@@ -1524,6 +1587,17 @@ impl Session {
                     list.push(self.message_channel_id);
                 }
                 list.append(&mut self.join_list);
+                if self.skip_channel_join {
+                    // 3.2.5.3.8: on the Attach User Confirm every channel counts as joined and no
+                    // Channel Join Request is sent; the Security Commencement follows.
+                    for channel_id in list {
+                        self.events.push_back(Event::ChannelJoined { channel_id });
+                    }
+                    self.join_list = Vec::new();
+                    self.state = State::AwaitDemandActive;
+                    self.events.push_back(Event::ChannelsConnected);
+                    return self.on_channels_joined();
+                }
                 self.join_list = list;
                 self.join_next = 0;
                 self.state = State::JoiningChannels;

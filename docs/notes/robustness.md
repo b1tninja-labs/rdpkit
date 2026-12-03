@@ -155,13 +155,33 @@ empty result for zero iterations); the tests were corrected, not the code. One i
    Confirm whose octet 15 is 0x80 (selected protocol 0x80), directly followed by the Connect Response, fails with
    `Invalid("octets after the Connection Confirm")` when fed whole and with
    `Invalid("octets before the security upgrade is done")` when fed one octet at a time. State, events and queued
-   packets are identical, so the sweep's split comparison checks those and only whether it failed. Not fixed
-   (`session.rs` belongs to another agent); regression test, ignored:
-   `session_error_does_not_depend_on_how_the_stream_is_split`.
+   packets are identical, so the sweep's split comparison checked those and only whether it failed. Fixed
+   2026-12-02: octets after a Connection Confirm that selected TLS or CredSSP, before `security_upgrade_done`,
+   are one situation and give one error, `Invalid("octets before the security upgrade is done")`, in every
+   split (see `docs/notes/session.md`). The regression test
+   `session_error_does_not_depend_on_how_the_stream_is_split` is no longer ignored, and `sweep_session`
+   now compares the whole outcome, error included.
 
 Cost notes, not defects: `check_geometry` is quadratic in the number of monitors, and a layout is as large as the
 message the caller accepted (a 1 MiB message holds about 26,000 monitors); `SecurityContext` and the RSA
 operations are slow in debug (a 512-bit private operation takes milliseconds).
+
+### Standard RDP Security session sweep (2026-12-02)
+
+`sweep_session_standard_security` runs the `sweep_session` machinery over a Standard RDP Security stream. The
+stream is not hand-assembled: the test server `Srv` of `tests/session_flow.rs` (built from the crate's own
+security primitives, copied into `mod flow` with a `Harness` that records what the server sent) answers the
+client's packets up to `Active` (128-bit, client compatible), and every packet it sent is kept, followed by an
+encrypted slow-path and an encrypted fast-path pointer update. The client random is supplied up front, so the
+recorded keys match. The test first asserts that the unmutated stream reaches `Active` with
+`is_encrypted()` and an `EncryptionEstablished` event, then mutates per packet exactly as `sweep_session` does and
+feeds each stream whole (every case) and one octet at a time (every third case), asserting no panic, identical
+outcomes (error, state, events, queued packets) and that a failed session refuses `feed`, an empty slice, the
+send calls, `send_protected` and `provide_client_random`. 6,811 cases, about 5,100 streams, slowest case 12 ms;
+about 10 s in debug for the two session sweeps together.
+
+Not covered: a stream that stops in `AwaitClientRandom` (the random is given up front); the bound on input held
+there has its own test, `input_held_while_awaiting_the_client_random_is_bounded` in `tests/session_flow.rs`.
 
 ## Notes for the owners of the excluded files
 

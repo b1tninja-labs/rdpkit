@@ -36,9 +36,10 @@ use rdpkit::mcs::{ConnectInitial, ConnectResponse, McsResult};
 use rdpkit::orders::{Order, PrimaryOrder};
 use rdpkit::redirect::{
     AutoDetectRequest, AutoDetectResponse, DeactivateAll, EnhancedServerRedirection, HeartbeatPdu,
-    InitiateMultitransportRequest, RequestedProtocol, SEC_AUTODETECT_REQ, SEC_AUTODETECT_RSP,
-    SEC_HEARTBEAT, SEC_REDIRECTION_PKT, SEC_TRANSPORT_REQ, Secret, SecurityCookie,
-    ServerRedirectionPacket, encode_unicode_string,
+    InitiateMultitransportRequest, InitiateMultitransportResponse, MultitransportResult,
+    RequestedProtocol, SEC_AUTODETECT_REQ, SEC_AUTODETECT_RSP, SEC_HEARTBEAT, SEC_REDIRECTION_PKT,
+    SEC_TRANSPORT_REQ, SEC_TRANSPORT_RSP, Secret, SecurityCookie, ServerRedirectionPacket,
+    encode_unicode_string,
 };
 use rdpkit::session::{Config, Event, McsPdu, Session, State, client_info, default_capabilities};
 use rdpkit::share::{ConfirmActive, DataBody, DataPdu, DemandActive, SERVER_CHANNEL_ID, SharePdu};
@@ -2065,4 +2066,212 @@ fn standard_security_survives_the_key_update_in_both_directions() {
     }
     assert_eq!((pointers, got), (4100, 4100));
     assert_eq!(h.s.state(), State::Active);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Held input while the client random is awaited, skipping the Channel Join exchange, and the
+// Multitransport Response
+// ---------------------------------------------------------------------------------------------
+
+/// A session in `AwaitClientRandom` (Standard RDP Security, every channel joined, no random yet).
+fn awaiting_client_random() -> Harness {
+    let mut h = Harness::new(2, 3, &[usize::MAX]);
+    let mut pending: Vec<Vec<u8>> = Vec::new();
+    loop {
+        while let Some(p) = h.s.poll_transmit() {
+            pending.extend(h.srv.on_client(&p));
+        }
+        if pending.is_empty() {
+            break;
+        }
+        let bytes: Vec<u8> = pending.drain(..).flatten().collect();
+        h.s.feed(&bytes).unwrap();
+        if h.s.state() == State::AwaitClientRandom {
+            break;
+        }
+    }
+    assert_eq!(h.s.state(), State::AwaitClientRandom);
+    h
+}
+
+/// The input held while the random is awaited is bounded (`MAX_HELD_AWAITING_CLIENT_RANDOM`): the
+/// limit itself is accepted, one octet more fails the session with `TooLong`, whether it arrives
+/// in one read or in pieces, and the failed session refuses the random afterwards.
+#[test]
+fn input_held_while_awaiting_the_client_random_is_bounded() {
+    use rdpkit::session::MAX_HELD_AWAITING_CLIENT_RANDOM as LIMIT;
+    // A TPKT header that promises a 65535-octet packet, then filler: never a whole packet.
+    let filler = |n: usize| {
+        let mut v = vec![3u8, 0, 0xff, 0xff];
+        v.resize(n, 0);
+        v
+    };
+    // Exactly the limit is held.
+    let mut h = awaiting_client_random();
+    for chunk in filler(LIMIT).chunks(1000) {
+        h.s.feed(chunk).unwrap();
+    }
+    assert_eq!(h.s.state(), State::AwaitClientRandom);
+    // One octet more is refused, in the same way however the octets arrive.
+    let expect = Error::TooLong("input held awaiting the client random");
+    assert_eq!(h.s.feed(&[0]).unwrap_err(), expect);
+    assert_eq!(h.s.state(), State::Failed);
+    assert!(h.s.feed(&[0]).is_err());
+    assert!(h.s.provide_client_random(client_random()).is_err());
+    let mut h = awaiting_client_random();
+    assert_eq!(h.s.feed(&filler(LIMIT + 1)).unwrap_err(), expect);
+    assert_eq!(h.s.state(), State::Failed);
+    let mut h = awaiting_client_random();
+    let mut err = None;
+    for b in filler(LIMIT + 1) {
+        if let Err(e) = h.s.feed(&[b]) {
+            err = Some(e);
+            break;
+        }
+    }
+    assert_eq!(err, Some(expect));
+}
+
+/// Both flags set, `RNS_UD_CS_SUPPORT_SKIP_CHANNELJOIN` by the client (2.2.1.3.2) and
+/// `RNS_UD_SC_SKIP_CHANNELJOIN_SUPPORTED` by the server (2.2.1.4.2): on the Attach User Confirm
+/// every channel counts as joined and no Channel Join Request is sent (3.2.5.3.8). With only one
+/// of the two the joins go out as usual.
+#[test]
+fn channel_join_is_skipped_only_when_both_sides_set_the_flag() {
+    fn client_config(flag: bool) -> Config {
+        let mut cfg = config();
+        let mut req = ConferenceCreateRequest::decode(&cfg.connect_initial.user_data).unwrap();
+        for b in &mut req.blocks {
+            if let ClientBlock::Core(c) = b {
+                let o = &mut c.optional;
+                o.post_beta2_color_depth.get_or_insert(0xCA03);
+                o.client_product_id.get_or_insert(1);
+                o.serial_number.get_or_insert(0);
+                o.high_color_depth.get_or_insert(0x0010);
+                o.supported_color_depths.get_or_insert(2);
+                let early = o.early_capability_flags.get_or_insert(0);
+                *early = if flag {
+                    *early | 0x0800
+                } else {
+                    *early & !0x0800
+                };
+            }
+        }
+        cfg.connect_initial.user_data = req.encode().unwrap();
+        cfg
+    }
+    fn response(flag: bool) -> Vec<u8> {
+        let rsp = ConnectResponse::decode(&connect_response()).unwrap();
+        let mut gcc = ConferenceCreateResponse::decode(&rsp.user_data).unwrap();
+        for b in &mut gcc.blocks {
+            if let ServerBlock::Core(c) = b {
+                c.client_requested_protocols = Some(0);
+                c.early_capability_flags = Some(if flag { 0x08 } else { 0 });
+            }
+        }
+        ConnectResponse {
+            user_data: gcc.encode().unwrap(),
+            ..rsp
+        }
+        .encode()
+        .unwrap()
+    }
+    let all = [USER, IO, MSG, 1004, 1005, 1006];
+    for (client, server) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut s = Session::new(client_config(client)).unwrap();
+        s.set_client_info(credentials()).unwrap();
+        for p in [
+            CONNECTION_CONFIRM.to_vec(),
+            response(server),
+            ATTACH_CONFIRM.to_vec(),
+        ] {
+            s.feed(&p).unwrap();
+        }
+        let (events, out) = drain(&mut s);
+        let joined: Vec<u16> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::ChannelJoined { channel_id } => Some(*channel_id),
+                _ => None,
+            })
+            .collect();
+        let joins = out.iter().filter(|p| **p == join_req(USER)).count();
+        if client && server {
+            assert_eq!(joined, all, "{client} {server}");
+            assert!(events.contains(&Event::ChannelsConnected));
+            assert!(out.iter().all(|p| !all.iter().any(|c| *p == join_req(*c))));
+            assert_eq!(s.state(), State::AwaitDemandActive);
+            // The sequence goes on: the Client Info was queued and the Demand Active is taken.
+            assert!(events.contains(&Event::ClientInfoSent));
+            s.feed(&indication(IO, &hex(DEMAND_ACTIVE))).unwrap();
+            assert_eq!(s.state(), State::Finalizing);
+        } else {
+            assert!(joined.is_empty(), "{client} {server}");
+            assert_eq!(joins, 1, "{client} {server}: the first join goes out");
+            assert_eq!(s.state(), State::JoiningChannels);
+        }
+    }
+}
+
+/// The Initiate Multitransport Response (2.2.15.2) is sent on the message channel with
+/// `SEC_TRANSPORT_RSP` in a Basic security header (no encryption), `requestId` echoed, then
+/// `hrResponse`; both defined results encode; with Standard RDP Security it is encrypted; without
+/// a message channel, or before the channels are joined, the call is refused.
+#[test]
+fn multitransport_response_goes_out_on_the_message_channel() {
+    let mut s = joined_session();
+    for result in [MultitransportResult::Abort, MultitransportResult::Ok] {
+        let rsp = InitiateMultitransportResponse {
+            request_id: multitransport_request().request_id,
+            result,
+        };
+        s.send_multitransport_response(&rsp).unwrap();
+        let body = rsp.encode();
+        let hr: [u8; 4] = match result {
+            MultitransportResult::Ok => [0; 4],
+            MultitransportResult::Abort => 0x8000_4004u32.to_le_bytes(),
+        };
+        assert_eq!(body[..4], 0x0102_0304u32.to_le_bytes());
+        assert_eq!(body[4..], hr);
+        assert_eq!(
+            s.poll_transmit().unwrap(),
+            request_on(MSG, &security_pdu(SEC_TRANSPORT_RSP, &body))
+        );
+    }
+    let rsp = InitiateMultitransportResponse {
+        request_id: 1,
+        result: MultitransportResult::Abort,
+    };
+    // No message channel granted.
+    let mut cfg = config();
+    cfg.connect_initial = ConnectInitial::decode(&initial_dump()).unwrap();
+    let mut none = Session::new(cfg).unwrap();
+    assert!(none.send_multitransport_response(&rsp).is_err());
+    assert!(
+        new_session().send_multitransport_response(&rsp).is_err(),
+        "before the channels are joined"
+    );
+
+    // Under Standard RDP Security the PDU is encrypted: the server decrypts it with the flag set.
+    let mut h = Harness::active(2, 3, &[usize::MAX]);
+    h.s.send_multitransport_response(&rsp).unwrap();
+    let p = h.s.poll_transmit().unwrap();
+    let McsPdu::SendData {
+        channel_id,
+        user_data,
+        ..
+    } = McsPdu::decode(&p[7..]).unwrap()
+    else {
+        panic!("not a Send Data Request")
+    };
+    assert_eq!(channel_id, MSG);
+    let (header, payload) = h
+        .srv
+        .ctx
+        .as_mut()
+        .unwrap()
+        .unprotect_expecting(&user_data, EncryptionPolicy::Required)
+        .unwrap();
+    assert_ne!(header.flags & SEC_TRANSPORT_RSP, 0);
+    assert_eq!(payload, rsp.encode());
 }
