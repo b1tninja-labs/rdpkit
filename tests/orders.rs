@@ -16,12 +16,12 @@
 use rdpkit::Error;
 use rdpkit::orders::{
     BITMAPCACHE_WAITING_LIST_INDEX, Bounds, BrushData, CBR3_DO_NOT_CACHE, CBR3_IGNORABLE_FLAG,
-    CacheBitmapV3, CacheGlyphV1, Color, CompressedColorBrush, DeltaRect, EncodeOptions,
-    ExBitmapDataHeader, ExtendedBitmapData, FastGlyphData, FillMode, Order, OrderDecoder,
-    OrderEncoder, OrderSupport, PrimaryOrder, Rop2, Support, decode_delta_points,
+    CacheBitmapV3, CacheGlyphV1, Color, CompressedColorBrush, DeltaRect, EllipseFillMode,
+    EncodeOptions, ExBitmapDataHeader, ExtendedBitmapData, FastGlyphData, FillMode, Order,
+    OrderDecoder, OrderEncoder, OrderSupport, PrimaryOrder, Rop2, Support, decode_delta_points,
     decode_delta_rects, encode_delta_points, encode_delta_rects, negotiation_index, order_flags,
-    primary_type, read_four_byte_unsigned, read_two_byte_signed, read_two_byte_unsigned, rop3,
-    save_bitmap_area, save_bitmap_position_xy,
+    paired_negotiation_index, primary_type, read_four_byte_unsigned, read_two_byte_signed,
+    read_two_byte_unsigned, rop3, save_bitmap_area, save_bitmap_position_xy,
 };
 
 fn hex(s: &str) -> Vec<u8> {
@@ -95,6 +95,24 @@ fn rect(left: i16, top: i16, width: i16, height: i16) -> DeltaRect {
         width,
         height,
     }
+}
+
+#[test]
+fn a_zero_flagged_delta_rectangle_width_and_height_keep_the_previous_values() {
+    // MS-RDPEGDI 2.2.2.2.1.1.1.5: a set zero bit leaves the component "unchanged from the previous
+    // corresponding left, top, width, or height value", and the first rectangle starts from
+    // (0, 0, 0, 0). zeroBits 0x03: the first rectangle has all four components, the second has
+    // width and height flagged zero (0x2 | 0x1) and only left and top deltas on the wire.
+    let data = [0x03, 0x0A, 0x14, 0x05, 0x06, 0x01, 0x02];
+    assert_eq!(
+        decode_delta_rects(&data, 2).unwrap(),
+        vec![rect(10, 20, 5, 6), rect(11, 22, 5, 6)]
+    );
+    // A flagged width on the very first rectangle is the implicit 0.
+    assert_eq!(
+        decode_delta_rects(&[0x20, 0x01, 0x02, 0x03], 1).unwrap(),
+        vec![rect(1, 2, 0, 3)]
+    );
 }
 
 /// Every strict prefix of an order is an error, never a panic and never a short success.
@@ -591,6 +609,18 @@ fn fast_glyph_example_with_bounds_and_opaque_rect_flags() {
         (0x0d, 0x7ffe, i16::MIN)
     );
     assert_eq!(x.opaque_rect(), (139, 177, 32766, 190));
+    assert_eq!(x.opaque_rect_checked(), Some((139, 177, 32766, 190)));
+    // A flag combination the page does not define leaves a coordinate with no wire value: the
+    // placeholder is 0 in `opaque_rect`, and `opaque_rect_checked` says so.
+    let mut y = x.clone();
+    y.op_top = 0x09; // left and bottom absent, top present but carried nowhere
+    assert_eq!(y.opaque_rect().1, 0);
+    assert_eq!(y.opaque_rect_checked(), None);
+    y.op_top = 0x0F;
+    assert_eq!(
+        y.opaque_rect_checked(),
+        Some((y.bk_left, y.bk_top, y.bk_right, y.bk_bottom))
+    );
     assert_eq!(x.origin(), (139, 187));
     let FastGlyphData::Glyph { glyph, unicode } = x.fast_glyph_data().unwrap() else {
         panic!()
@@ -2002,6 +2032,8 @@ fn fill_mode_values() {
     // MS-RDPEGDI 2.2.2.2.1.1.1.9.
     assert_eq!(FillMode::from_u8(1), Some(FillMode::Alternate));
     assert_eq!(FillMode::from_u8(2), Some(FillMode::Winding));
+    // FILL_MODE itself lists two values; NOFILL 0x00 belongs to EllipseSC only (see
+    // `ellipse_sc_fill_mode_accepts_nofill`).
     assert_eq!(FillMode::from_u8(0), None);
     assert_eq!(FillMode::from_u8(3), None);
     assert_eq!(FillMode::try_from(3), Err(Error::Invalid("fill mode")));
@@ -2019,6 +2051,38 @@ fn fill_mode_values() {
         panic!()
     };
     assert_eq!(FillMode::from_u8(x.fill_mode), Some(FillMode::Winding));
+}
+
+#[test]
+fn ellipse_sc_fill_mode_accepts_nofill() {
+    // MS-RDPEGDI 2.2.2.2.1.1.2.19 lists NOFILL 0x00, ALTERNATE 0x01 and WINDING 0x02.
+    assert_eq!(EllipseFillMode::from_u8(0), Some(EllipseFillMode::NoFill));
+    assert_eq!(
+        EllipseFillMode::from_u8(1),
+        Some(EllipseFillMode::Alternate)
+    );
+    assert_eq!(EllipseFillMode::from_u8(2), Some(EllipseFillMode::Winding));
+    assert_eq!(EllipseFillMode::from_u8(3), None);
+    assert_eq!(
+        EllipseFillMode::try_from(3),
+        Err(Error::Invalid("ellipse fill mode"))
+    );
+    assert_eq!(EllipseFillMode::NoFill.value(), 0);
+    assert_eq!(EllipseFillMode::NoFill.name(), "NOFILL");
+    assert_eq!(EllipseFillMode::NoFill.fill_mode(), None);
+    assert_eq!(
+        EllipseFillMode::Winding.fill_mode(),
+        Some(FillMode::Winding)
+    );
+    // The 4.1.19 dump is WINDING.
+    let (_, o) = decoded("4.1.19 ");
+    let PrimaryOrder::EllipseSc(x) = o else {
+        panic!()
+    };
+    assert_eq!(
+        EllipseFillMode::from_u8(x.fill_mode),
+        Some(EllipseFillMode::Winding)
+    );
 }
 
 #[test]
@@ -2217,7 +2281,9 @@ fn order_support_answers_is_this_order_allowed() {
             Support::Denied
         );
     }
-    // One index at a time: exactly the orders that name that negotiation index are allowed.
+    // One index at a time: exactly the orders that name that negotiation index are allowed, and
+    // for the two pairs the Order Capability Set table lists at both indices (0x14 and 0x15,
+    // 0x19 and 0x1A) the other order of the pair as well (MS-RDPBCGR 2.2.7.1.3).
     for index in 0..32u8 {
         let s = OrderSupport::from_caps(&caps_with(flags, &[index], 0));
         let allowed: Vec<u8> = all
@@ -2228,18 +2294,37 @@ fn order_support_answers_is_this_order_allowed() {
         let expect: Vec<u8> = all
             .iter()
             .map(PrimaryOrder::order_type)
-            .filter(|t| negotiation_index(*t) == Some(index))
+            .filter(|t| {
+                let i = negotiation_index(*t).unwrap();
+                i == index || paired_negotiation_index(i) == Some(index)
+            })
             .collect();
         assert_eq!(allowed, expect, "index {index:#04x}");
     }
-    // PatBlt and OpaqueRect rise and fall together (index 1), PolygonSC and PolygonCB do not.
+    // PatBlt and OpaqueRect rise and fall together (index 1), and either index of a listed pair
+    // allows both orders of the pair.
     let s = OrderSupport::from_caps(&caps_with(flags, &[1], 0));
     assert_eq!(s.primary_type_allowed(primary_type::PATBLT), Some(true));
     assert_eq!(s.primary_type_allowed(primary_type::OPAQUERECT), Some(true));
+    for (index, pair) in [
+        (0x14, [primary_type::POLYGON_SC, primary_type::POLYGON_CB]),
+        (0x15, [primary_type::POLYGON_SC, primary_type::POLYGON_CB]),
+        (0x19, [primary_type::ELLIPSE_SC, primary_type::ELLIPSE_CB]),
+        (0x1A, [primary_type::ELLIPSE_SC, primary_type::ELLIPSE_CB]),
+    ] {
+        let s = OrderSupport::from_caps(&caps_with(flags, &[index], 0));
+        for t in pair {
+            assert_eq!(
+                s.primary_type_allowed(t),
+                Some(true),
+                "{index:#04x} {t:#04x}"
+            );
+        }
+    }
+    // The pairs do not leak into each other.
     let s = OrderSupport::from_caps(&caps_with(flags, &[0x14], 0));
-    assert_eq!(s.primary_type_allowed(primary_type::POLYGON_SC), Some(true));
     assert_eq!(
-        s.primary_type_allowed(primary_type::POLYGON_CB),
+        s.primary_type_allowed(primary_type::ELLIPSE_SC),
         Some(false)
     );
     // The bytes at the unused indices and a value other than 0x01 do not allow anything.
@@ -2371,6 +2456,37 @@ fn an_encoder_with_support_refuses_orders_the_peer_did_not_negotiate() {
         Err(Error::Invalid("order not allowed by the capability set"))
     );
     assert!(out.is_empty());
+}
+
+#[test]
+fn an_encoder_accepts_either_index_of_a_listed_pair() {
+    // MS-RDPBCGR 2.2.7.1.3 lists PolygonSC and PolygonCB at both 0x14 and 0x15, EllipseSC and
+    // EllipseCB at both 0x19 and 0x1A.
+    let flags = order_flags::NEGOTIATEORDERSUPPORT;
+    for (index, dump) in [
+        (0x15, "4.1.16 "),
+        (0x14, "4.1.16 "),
+        (0x1A, "4.1.19 "),
+        (0x19, "4.1.19 "),
+    ] {
+        let (_, o) = decoded(dump);
+        let s = OrderSupport::from_caps(&caps_with(flags, &[index], 0));
+        let mut out = Vec::new();
+        OrderEncoder::new()
+            .with_support(s)
+            .encode(None, &o, &mut out)
+            .unwrap_or_else(|e| panic!("{index:#04x}: {e:?}"));
+        assert!(!out.is_empty());
+    }
+    // The other pair's index does not help.
+    let (_, o) = decoded("4.1.16 ");
+    let s = OrderSupport::from_caps(&caps_with(flags, &[0x19], 0));
+    assert!(
+        OrderEncoder::new()
+            .with_support(s)
+            .encode(None, &o, &mut Vec::new())
+            .is_err()
+    );
 }
 
 // ---------------------------------------------------------------------------------------------

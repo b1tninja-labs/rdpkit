@@ -198,6 +198,8 @@ impl Rdp8Decompressor {
         let (&trailer, body) = data
             .split_last()
             .ok_or(Error::Invalid("empty bit stream"))?;
+        // 3.1.9.1.2.4: the value is 0 to 7 and the five high-order bits are "reserved" (no MUST be
+        // zero). They are ignored here; the sample code of 4.2.1.2 subtracts the whole octet.
         let unused = usize::from(trailer & 0x07);
         let total = body.len() * 8;
         if unused > total {

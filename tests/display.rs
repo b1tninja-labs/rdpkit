@@ -1,8 +1,9 @@
 //! Row `rdp.screenshot`, first half: framebuffer reconstruction from display updates.
 //!
 //! MS-RDPBCGR section 4 holds no Bitmap Update dump, and the pseudo-code of 3.1.9 comes with no
-//! worked example. So there is no specification vector and no recorded real-server session here.
-//! The updates below are built by hand from the layouts of 2.2.9.1.1.3.1.2.x and the order
+//! worked example, and there is no recorded real-server session here. MS-RDPEGDI 4.2.1 and 4.2.2
+//! do hold two verbatim Interleaved RLE vectors, used at the end of this file. The other updates
+//! below are built by hand from the layouts of 2.2.9.1.1.3.1.2.x and the order
 //! semantics of 2.2.9.1.1.3.1.2.4, and the expected pixels were worked out on paper from the
 //! pseudo-code in 3.1.9, not produced by running the decoder. The test covers: the update parser,
 //! uncompressed bottom-up rows with padding, every standard RLE order family, the first-line
@@ -318,8 +319,9 @@ fn recorded_server_session_renders() {}
 // ---------------------------------------------------------------------------------------------
 // Added with the planar codec, 8 bpp and the remaining RLE forms. Vectors marked SPEC are the
 // worked examples of MS-RDPEGDI 3.1.9.2.1 to 3.1.9.2.3, taken verbatim. Everything marked DERIVED
-// was worked out by hand from the layouts and the pseudo-code; no specification vector exists for
-// it, and none of it was checked against a real server.
+// was worked out by hand from the layouts and the pseudo-code; no specification vector was found
+// for it (MS-RDPEGDI 4.2.1 and 4.2.2 are the only RLE vectors, see the end of this file), and
+// none of it was checked against a real server.
 // ---------------------------------------------------------------------------------------------
 
 use rdpkit::display::{UPDATETYPE_PALETTE, decode_rle_plane};
@@ -766,4 +768,159 @@ fn rle_special_order_2_at_24_bpp_and_15_bpp() {
             vec![0x0000, 0x7FFF, 0x6DCB, 0x6DCB],
         ]
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// MS-RDPEGDI 4.2.1 and 4.2.2: verbatim Interleaved RLE vectors
+// ---------------------------------------------------------------------------------------------
+//
+// The annotated dumps of the Cache Bitmap (Revision 1) and (Revision 2) orders carry a compressed
+// bitmap stream and, for 4.2.2, the decompressed octets. The stream is the same RLE_BITMAP_STREAM
+// that a `TS_BITMAP_DATA` rectangle holds (MS-RDPEGDI 2.2.2.5 and MS-RDPBCGR 2.2.9.1.1.3.1.2.4),
+// and both dumps set the no-compression-header flag, so the vectors are fed through
+// `Framebuffer::apply_rect` as a compressed rectangle with `NO_BITMAP_COMPRESSION_HDR`. The
+// decompressed dump is the decoder output in stream order, which is bottom-up: stream row 0 is
+// the bottom scanline of the bitmap, so the framebuffer (top-down) holds the rows reversed.
+// Earlier text in this file and in docs/notes/display.md said that no specification vector exists
+// for the RLE decoder; that was wrong.
+
+use rdpkit::display::BitmapRect;
+
+fn hex_bytes(s: &str) -> Vec<u8> {
+    (0..s.len() / 2)
+        .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
+        .collect()
+}
+
+fn headerless_rect(w: u16, h: u16, bpp: u16, data: &[u8]) -> BitmapRect<'_> {
+    BitmapRect {
+        dest_left: 0,
+        dest_top: 0,
+        dest_right: w - 1,
+        dest_bottom: h - 1,
+        width: w,
+        height: h,
+        bits_per_pixel: bpp,
+        flags: BITMAP_COMPRESSION | NO_BITMAP_COMPRESSION_HDR,
+        data,
+    }
+}
+
+#[test]
+fn spec_4_2_1_eight_bpp_single_octet_stream() {
+    // 4.2.1: a 16 by 1, 8 bpp bitmap compressed to the single octet 0x10 (a background run of 16
+    // in the first line, which is black); the decompressed dump is sixteen zero octets.
+    let mut fb = Framebuffer::new(16, 1, 8).unwrap();
+    fb.apply_rect(&headerless_rect(16, 1, 8, &[0x10])).unwrap();
+    assert_eq!(fb.as_bytes(), &[0u8; 16]);
+    // The run must write the octets, not merely leave them: paint 0x55 first (a regular color
+    // image of 16 pixels, code 0x80 with run length 16), then apply the vector over it.
+    let mut paint = vec![0x90];
+    paint.extend([0x55u8; 16]);
+    let mut fb = Framebuffer::new(16, 1, 8).unwrap();
+    fb.apply_rect(&headerless_rect(16, 1, 8, &paint)).unwrap();
+    assert_eq!(fb.as_bytes(), &[0x55u8; 16]);
+    fb.apply_rect(&headerless_rect(16, 1, 8, &[0x10])).unwrap();
+    assert_eq!(fb.as_bytes(), &[0u8; 16]);
+}
+
+const SPEC_4_2_2_COMPRESSED: &str = concat!(
+    "85ffff99d699d699d699d6068b99d699d699d6108408420842108499d699d699",
+    "d699d6068499d699d699d6ffff166999d6066999d604cc8952036effff026e08",
+    "420170084271ffffce18c601810842ce662902cd89520388108499d699d699d6",
+    "0000000000000000d899d603f80100000000f06699d6056a99d600c4cc895203",
+    "6effff026e08420170084271ffffce18c601810842ce662902cd8952030004d6",
+    "99d6c3806100a58040ec52005a002d0024001200240012005a002d00a5805200",
+    "c380610000000000cc8952036effff02cb18c684084208420842ffff",
+);
+const SPEC_4_2_2_DECOMPRESSED: &str = concat!(
+    "ffff99d699d699d699d600000000000000000000000099d699d699d610840842",
+    "0842108499d699d699d699d600000000000000000000000099d699d699d6ffff",
+    "ffff99d699d699d699d600000000000000000000000099d699d699d610840842",
+    "0842108499d699d699d699d699d699d699d699d699d699d699d699d699d6ffff",
+    "ffff99d699d699d699d699d699d699d699d699d699d699d699d699d610840842",
+    "0842108410841084108410841084108410841084108410841084108499d6ffff",
+    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff0842",
+    "084208420842084208420842084208420842084208420842084208420842ffff",
+    "0842084208420842084208420842084208420842084208420842084208420842",
+    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "ffff108410841084108410841084108410841084108410841084108410840842",
+    "084299d699d699d699d699d699d699d699d699d699d699d699d699d699d6ffff",
+    "ffff99d699d699d699d699d699d699d699d699d699d699d699d699d610840842",
+    "0842108499d699d699d600000000000000000000000099d699d699d699d6ffff",
+    "ffff99d699d699d600000000000000000000000099d699d699d699d610840842",
+    "0842108499d699d699d600000000000000000000000099d699d699d699d6ffff",
+    "ffff99d699d699d600000000000000000000000099d699d699d699d610840842",
+    "0842108499d699d699d699d699d699d699d699d699d699d699d699d699d6ffff",
+    "ffff99d699d699d699d699d699d699d699d699d699d699d699d699d610840842",
+    "0842108499d699d699d699d699d699d699d699d699d699d699d699d699d6ffff",
+    "ffff99d699d699d699d699d699d699d699d699d699d699d699d699d610840842",
+    "0842108499d699d699d699d699d699d699d699d699d699d699d699d699d6ffff",
+    "ffff99d699d699d699d699d699d699d699d699d699d699d699d699d610840842",
+    "0842108499d699d699d699d699d699d699d699d699d699d699d699d699d6ffff",
+    "ffff99d699d699d699d699d699d699d699d699d699d699d699d699d610840842",
+    "0842108499d699d699d699d699d699d699d699d699d699d699d699d699d6ffff",
+    "ffff99d699d699d699d699d699d699d699d699d699d699d699d699d610840842",
+    "0842108499d699d699d699d699d699d699d699d699d699d699d699d699d6ffff",
+    "ffff99d699d699d699d699d699d699d699d699d699d699d699d699d610840842",
+    "0842108499d699d699d699d699d699d699d699d699d699d699d699d699d6ffff",
+    "ffff99d699d699d699d699d699d699d699d699d699d699d699d699d610840842",
+    "0842108499d699d699d699d699d699d699d699d699d699d699d699d699d6ffff",
+    "ffff99d699d699d699d699d699d699d699d699d699d699d699d699d610840842",
+    "0842108410841084108410841084108410841084108410841084108499d6ffff",
+    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff0842",
+    "084208420842084208420842084208420842084208420842084208420842ffff",
+    "0842084208420842084208420842084208420842084208420842084208420842",
+    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "ffff108410841084108410841084108410841084108410841084108410840842",
+    "084299d699d699d699d699d699d699d699d699d699d699d699d699d699d6ffff",
+    "ffff99d699d699d699d699d699d699d699d699d699d699d699d699d610840842",
+    "0842108499d699d699d699d699d699d699d699d699d699d699d699d699d6ffff",
+    "ffff99d699d699d699d699d699d699d699d699d699d699d699d699d610840842",
+    "0842108499d699d699d60000000099d699d699d699d60000000099d699d6ffff",
+    "ffff99d699d699d60000000099d699d699d699d60000000099d699d610840842",
+    "0842108499d699d699d699d60000000099d699d60000000099d699d699d6ffff",
+    "ffff99d699d699d699d60000000099d699d60000000099d699d699d610840842",
+    "0842108499d699d699d699d699d6000000000000000099d699d699d699d6ffff",
+    "ffff99d699d699d699d699d6000000000000000099d699d699d699d610840842",
+    "0842108499d699d699d699d699d699d60000000099d699d699d699d699d6ffff",
+    "ffff99d699d699d699d699d699d60000000099d699d699d699d699d610840842",
+    "0842108499d699d699d699d699d6000000000000000099d699d699d699d6ffff",
+    "ffff99d699d699d699d699d6000000000000000099d699d699d699d610840842",
+    "0842108499d699d699d699d60000000099d699d60000000099d699d699d6ffff",
+    "ffff99d699d699d699d60000000099d699d60000000099d699d699d610840842",
+    "0842108499d699d699d60000000099d699d699d699d60000000099d699d6ffff",
+    "ffff99d699d699d60000000099d699d699d699d60000000099d699d610840842",
+    "0842108499d699d699d699d699d699d699d699d699d699d699d699d699d6ffff",
+    "ffff99d699d699d699d699d699d699d699d699d699d699d699d699d610840842",
+    "0842108499d699d699d699d699d699d699d699d699d699d699d699d699d6ffff",
+    "ffff99d699d699d699d699d699d699d699d699d699d699d699d699d610840842",
+    "0842108410841084108410841084108410841084108410841084108499d6ffff",
+    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff0842",
+    "084208420842084208420842084208420842084208420842084208420842ffff",
+);
+
+#[test]
+fn spec_4_2_2_sixteen_bpp_32x32_flips_bottom_up() {
+    // 4.2.2: 32 by 32 at 16 bpp, 220 compressed octets to 2048 decompressed octets.
+    let comp = hex_bytes(SPEC_4_2_2_COMPRESSED);
+    let want = hex_bytes(SPEC_4_2_2_DECOMPRESSED);
+    assert_eq!(comp.len(), 220);
+    assert_eq!(want.len(), 2048);
+    let mut fb = Framebuffer::new(32, 32, 16).unwrap();
+    fb.apply_rect(&headerless_rect(32, 32, 16, &comp)).unwrap();
+    // The framebuffer is top-down; the specification's decompressed octets are bottom-up.
+    let row_bytes = 64;
+    let got = fb.as_bytes();
+    for y in 0..32 {
+        let stream_row = 31 - y;
+        assert_eq!(
+            &got[y * row_bytes..(y + 1) * row_bytes],
+            &want[stream_row * row_bytes..(stream_row + 1) * row_bytes],
+            "framebuffer row {y}"
+        );
+    }
+    // The first stream row (the bottom of the screen) starts ff ff 99 d6.
+    assert_eq!(fb.pixel(0, 31), Some(0xFFFF));
+    assert_eq!(fb.pixel(1, 31), Some(0xD699));
 }

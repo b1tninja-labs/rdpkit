@@ -665,6 +665,12 @@ impl FastText {
 
     /// The opaque rectangle (left, top, right, bottom), resolving the `OPRECT_*_ABSENT` flags
     /// that `OpTop` carries when `OpBottom` is -32768.
+    ///
+    /// When `OpBottom` is -32768 `OpTop` holds the flags, so the page gives no value for a top
+    /// (or bottom) coordinate whose flag is clear; only the combinations 0x0F and 0x0D are
+    /// defined. For such an undefined coordinate this returns 0, a placeholder the specification
+    /// does not give. Use [`FastText::opaque_rect_checked`] to learn whether the rectangle is
+    /// fully determined.
     #[must_use]
     pub fn opaque_rect(&self) -> (i16, i16, i16, i16) {
         if self.op_bottom != i16::MIN {
@@ -685,6 +691,21 @@ impl FastText {
             },
             if f & 0x01 != 0 { self.bk_bottom } else { 0 },
         )
+    }
+
+    /// Like [`FastText::opaque_rect`], but `None` when the rectangle is not determined by the
+    /// order: `OpBottom` is -32768 (so `OpTop` holds flags) and the top flag (0x04) or the bottom
+    /// flag (0x01) is clear, which leaves no wire value for that coordinate.
+    #[must_use]
+    pub fn opaque_rect_checked(&self) -> Option<(i16, i16, i16, i16)> {
+        if self.op_bottom != i16::MIN {
+            return Some((self.op_left, self.op_top, self.op_right, self.op_bottom));
+        }
+        let f = self.op_top & 0x0F;
+        if f & 0x05 != 0x05 {
+            return None;
+        }
+        Some(self.opaque_rect())
     }
 
     /// For a `FastGlyph`: the `VariableBytes` as either a bare cache index or glyph data.
@@ -2265,6 +2286,61 @@ impl TryFrom<u8> for FillMode {
     }
 }
 
+/// The `FillMode` octet of EllipseSC (2.2.2.2.1.1.2.19), which lists NOFILL 0x00 (the page spells
+/// it `NOFILLL`) besides the two values of `FILL_MODE` (2.2.2.2.1.1.1.9). [`FillMode`] stays the
+/// two-valued structure of 2.2.2.2.1.1.1.9; this is the order-specific view. EllipseCB points at
+/// `FILL_MODE` only, so for it and for the polygons the zero value is not listed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum EllipseFillMode {
+    /// A polyline ellipse (not filled) is drawn.
+    NoFill = 0x00,
+    Alternate = 0x01,
+    Winding = 0x02,
+}
+
+impl EllipseFillMode {
+    /// The typed value of an EllipseSC `FillMode` octet; `None` for anything above 0x02.
+    #[must_use]
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0x00 => Some(EllipseFillMode::NoFill),
+            0x01 => Some(EllipseFillMode::Alternate),
+            0x02 => Some(EllipseFillMode::Winding),
+            _ => None,
+        }
+    }
+
+    /// The wire value.
+    #[must_use]
+    pub fn value(self) -> u8 {
+        self as u8
+    }
+
+    /// The specification's constant name (`NOFILL` for the page's `NOFILLL`).
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            EllipseFillMode::NoFill => "NOFILL",
+            EllipseFillMode::Alternate => "ALTERNATE",
+            EllipseFillMode::Winding => "WINDING",
+        }
+    }
+
+    /// The `FILL_MODE` value, `None` for NOFILL.
+    #[must_use]
+    pub fn fill_mode(self) -> Option<FillMode> {
+        FillMode::from_u8(self as u8)
+    }
+}
+
+impl TryFrom<u8> for EllipseFillMode {
+    type Error = Error;
+    fn try_from(v: u8) -> Result<Self, Error> {
+        Self::from_u8(v).ok_or(Error::Invalid("ellipse fill mode"))
+    }
+}
+
 /// The low 16 bits of the ROP3 code and the RPN of each `rop3Index` (2.2.2.2.1.1.1.7). The high
 /// 16 bits of the code are the index itself in the low octet of the high word (the page lists
 /// `0x00F00021` for index 0xF0), so the table stores only the low word.
@@ -2570,6 +2646,19 @@ pub fn negotiation_index(order_type: u8) -> Option<u8> {
     })
 }
 
+/// The other index of a pair that the Order Capability Set table (MS-RDPBCGR 2.2.7.1.3) lists
+/// for both orders: 0x14 and 0x15 (PolygonSC, PolygonCB), 0x19 and 0x1A (EllipseSC, EllipseCB).
+#[must_use]
+pub fn paired_negotiation_index(index: u8) -> Option<u8> {
+    match index {
+        neg_index::POLYGON_SC => Some(neg_index::POLYGON_CB),
+        neg_index::POLYGON_CB => Some(neg_index::POLYGON_SC),
+        neg_index::ELLIPSE_SC => Some(neg_index::ELLIPSE_CB),
+        neg_index::ELLIPSE_CB => Some(neg_index::ELLIPSE_SC),
+        _ => None,
+    }
+}
+
 /// Whether an order is allowed by the Order Capability Set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Support {
@@ -2641,9 +2730,18 @@ impl OrderSupport {
 
     /// Whether the primary order type (an `orderType`, not a negotiation index) is allowed;
     /// `None` for a type this module does not know.
+    ///
+    /// The table of MS-RDPBCGR 2.2.7.1.3 lists PolygonSC and PolygonCB at both 0x14 and 0x15,
+    /// and EllipseSC and EllipseCB at both 0x19 and 0x1A, each row naming the pair. Each
+    /// order's own page gives only its own index as its negotiation number. The table is read
+    /// as the wider rule: a byte set at either index of a pair allows both orders of the pair,
+    /// so a peer that sets only one of the two is not refused the other order. This is a reading
+    /// of an inconsistency between two pages, not a stated rule.
     #[must_use]
     pub fn primary_type_allowed(&self, order_type: u8) -> Option<bool> {
-        negotiation_index(order_type).map(|i| self.index_set(i))
+        negotiation_index(order_type).map(|i| {
+            self.index_set(i) || paired_negotiation_index(i).is_some_and(|j| self.index_set(j))
+        })
     }
 
     /// Whether a decoded primary order is allowed.

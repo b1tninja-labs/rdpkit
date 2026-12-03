@@ -74,3 +74,7 @@ whoever updates `docs/sources.md` and `ROADMAP.md`; neither was edited.
   all RDP 6.1 error rules beyond the example (they are the decoder's own bounds).
 - Self-consistency only (derived by hand, not from a specification vector): the two-message EGFX history test, the
   RDP 6.1 malformed-match tests, the ClearCodec sequence tests, `bgra_to_rgba`.
+
+## Independent review follow-up (2026-12-02, finding D4)
+
+MS-RDPEGFX 3.1.9.1.2.4 says the last octet gives the number of unused bits (0 to 7) and that its five high-order bits are reserved; it does not say they MUST be zero. The sample code of 4.2.1.2 subtracts the whole octet from `8 * (cbEncoded - 1)`, so a trailer above 7 would make it drop more bits than the text allows. Decision: keep `trailer & 7` and ignore the reserved bits (the usual rule for a reserved field), and say so in the source; rejection would refuse a segment the text does not call invalid. Test `trailer_reserved_high_bits_are_ignored` pins it, and also that the low three bits still count.

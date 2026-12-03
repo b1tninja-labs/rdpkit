@@ -52,6 +52,33 @@ fn example_1_literals_and_overlapping_match() {
 }
 
 #[test]
+fn trailer_reserved_high_bits_are_ignored() {
+    // MS-RDPEGFX 3.1.9.1.2.4: the trailer value is 0 to 7 and "the five high-order bits in the
+    // last byte of the compressed segment are reserved"; the text does not say they MUST be zero.
+    // The decoder reads the low three bits and ignores the reserved ones, the usual rule for a
+    // reserved field. (The sample code of 4.2.1.2 subtracts the whole octet, so a sender that set
+    // them would differ from this reading; no such sender is documented.) Example 1 with the
+    // reserved bits set decodes as it does with a zero trailer.
+    for trailer in [0x00u8, 0x08, 0x80, 0xF8] {
+        let mut d = Rdp8Decompressor::new();
+        let out = d
+            .decompress(&[0xE0, 0x24, 0xCE, 0x9B, 0x19, 0x62, 0x18, trailer], BIG)
+            .unwrap();
+        assert_eq!(
+            out,
+            [0x01, 0x02, 0xFF, 0x65, 0x65, 0x65, 0x65, 0x65],
+            "trailer {trailer:#04x}"
+        );
+    }
+    // The low three bits still count: 7 unused bits leave too few bits for the last token.
+    let mut d = Rdp8Decompressor::new();
+    assert!(
+        d.decompress(&[0xE0, 0x24, 0xCE, 0x9B, 0x19, 0x62, 0x18, 0x07], BIG)
+            .is_err()
+    );
+}
+
+#[test]
 fn example_2_unencoded_segment_is_copied() {
     let text = b"The quick brown fox jumps over the lazy dog";
     let mut v = vec![0xE0, 0x04];
