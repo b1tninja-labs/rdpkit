@@ -644,6 +644,17 @@ fn capability_gating() {
         caps(CB_STREAM_FILECLIP_ENABLED | CB_HUGE_FILE_SUPPORT_ENABLED).allows(&range(1 << 40))
     );
     assert!(caps(CB_FILECLIP_NO_FILE_PATHS).no_file_paths());
+    // MS-RDPECLIP 2.2.5.3 and 3.1.5.4.6 say a request may carry `clipDataId` (the ID of an earlier
+    // Lock) but not that it needs `CB_CAN_LOCK_CLIPDATA`, so the helper does not demand it. The
+    // offset rule is on the combined 64-bit offset: nPositionHigh non-zero is above 2^31 too.
+    let with_id = ClipPdu::FileContentsRequest(FileContentsRequest {
+        stream_id: 1,
+        index: 0,
+        op: FileContentsOp::Size,
+        clip_data_id: Some(7),
+    });
+    assert!(caps(CB_STREAM_FILECLIP_ENABLED).allows(&with_id));
+    assert!(!caps(CB_STREAM_FILECLIP_ENABLED).allows(&range(1 << 32)));
 }
 
 #[test]

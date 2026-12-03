@@ -11,9 +11,10 @@ use rdpkit::Error;
 use rdpkit::credssp::{
     AuthInputs, AuthenticateMessage, AvPair, ChallengeMessage, CredSsp, CredSspConfig, Credentials,
     NegotiateMessage, NtlmClient, NtlmSession, Role, SecretKey, TsCredentials, TsPasswordCreds,
-    TsRequest, Version, av, client_binding_hash, compute_mic, compute_ntlmv2_response, crypto,
-    encode_av_pairs, flag, ntowf_v2, parse_av_pairs, public_key_plus_one, seal_key,
-    server_binding_hash, sign_key, subject_public_key,
+    TsRequest, Version, av, channel_bindings_hash, client_binding_hash, compute_mic,
+    compute_ntlmv2_response, crypto, encode_av_pairs, flag, gss_channel_bindings, ntowf_v2,
+    parse_av_pairs, public_key_plus_one, seal_key, server_binding_hash, sign_key,
+    subject_public_key,
 };
 use rdpkit::spnego::{
     NegState, NegTokenResp, NegotiationToken, OID_KERBEROS_V5, OID_NTLM,
@@ -1712,6 +1713,37 @@ fn c4_user_name_is_upper_cased_per_utf16_code_unit() {
         ntowf_v2(&Credentials::new("Dom", "stra\u{df}e", "Pass")).expose(),
         &expect("STRASSE", "Dom", "Pass")
     );
+}
+
+/// RFC 4121 4.1.1.2: integers and lengths are four little-endian octets in order of declaration,
+/// every length present even when zero, values only when not empty. The expected octets are
+/// written out by hand from that text (no specification vector exists).
+#[test]
+fn gss_channel_bindings_layout_derived_from_rfc4121() {
+    let none = gss_channel_bindings(0, &[], 0, &[], &[]).unwrap();
+    assert_eq!(none, vec![0; 20]);
+    let b = gss_channel_bindings(
+        2,
+        &[1, 2, 3, 4],
+        0x0102_0304,
+        &[9],
+        b"tls-server-end-point:ab",
+    )
+    .unwrap();
+    let mut want = hex("02 00 00 00 04 00 00 00 01 02 03 04");
+    want.extend(hex("04 03 02 01 01 00 00 00 09"));
+    want.extend(hex("17 00 00 00"));
+    want.extend_from_slice(b"tls-server-end-point:ab");
+    assert_eq!(b, want);
+    // Only the application data, the usual use: type and length words are zero.
+    let app = gss_channel_bindings(0, &[], 0, &[], b"xyz").unwrap();
+    assert_eq!(
+        app,
+        [vec![0; 16], hex("03 00 00 00"), b"xyz".to_vec()].concat()
+    );
+    // The Bnd field is the MD5 of it; no bindings at all is 16 zero octets, not this hash.
+    assert_eq!(channel_bindings_hash(&app), crypto::md5(&app));
+    assert_ne!(channel_bindings_hash(&none), [0; 16]);
 }
 
 #[test]

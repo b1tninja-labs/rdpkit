@@ -6,7 +6,8 @@
 //! `NegotiationToken` ([`NegTokenResp::encode`], [`decode_negotiation_token`]).
 //!
 //! Decoding is bounded ([`MAX_TOKEN`], [`MAX_MECHS`]) and returns [`Error`] for anything else: it
-//! never panics. Encodings are canonical DER, so decode then encode returns the input.
+//! never panics. Encodings are canonical DER, so decode then encode returns the input, except that
+//! unknown extension fields (RFC 4178 section 6) are skipped on decode.
 //!
 //! The `mechListMIC` input is [`mech_list_der`]. Computing and checking the MIC itself belongs to
 //! the NTLM session (`credssp::NtlmSession::sign_restoring_handle`). See `docs/notes/spnego.md`.
@@ -313,9 +314,28 @@ impl NegTokenInit {
         if mic_tag == 4 {
             out.mech_list_mic = optional_octets(&mut r, 4, "mechListMIC")?;
         }
+        skip_unknown_fields(&mut r, 4)?;
         r.finish()?;
         Ok(out)
     }
+}
+
+/// RFC 4178 section 6: "Implementations receiving unknown fields MUST ignore these fields."
+/// Extensions of a `SEQUENCE` come after the known fields with higher tag numbers, so what is
+/// left once the known fields have been read, if it is context-tagged `[n]` with `n` above
+/// `highest_known`, is skipped (as a whole TLV, so it must still be well-formed DER). A repeated
+/// or out-of-order known field has a tag at or below `highest_known` and stays an error, as does
+/// anything that is not a context tag.
+fn skip_unknown_fields(r: &mut Reader<'_>, highest_known: u8) -> Result<(), Error> {
+    while let Some(t) = r.peek() {
+        // Constructed, context class, single-octet tag number (X.690 8.1.2).
+        let number = t & 0x1f;
+        if t & 0xe0 != 0xa0 || number == 0x1f || number <= highest_known {
+            break;
+        }
+        r.take_tlv()?;
+    }
+    Ok(())
 }
 
 fn optional_octets(
@@ -410,6 +430,8 @@ impl NegTokenResp {
         }
         out.response_token = optional_octets(&mut r, 2, "responseToken")?;
         out.mech_list_mic = optional_octets(&mut r, 3, "mechListMIC")?;
+        // `[4]` is the MS-SPNG Late Fallback `mechTypes`: known, not built, so not skipped.
+        skip_unknown_fields(&mut r, 4)?;
         r.finish()?;
         Ok(out)
     }
@@ -420,8 +442,10 @@ impl NegTokenResp {
 /// # Errors
 ///
 /// [`Error::Truncated`], [`Error::Invalid`] for anything not strict DER of RFC 4178 4.2 (wrong
-/// order, repeated or unknown fields, trailing octets, non-minimal lengths), and
-/// [`Error::TooLong`] above [`MAX_TOKEN`]. Never panics.
+/// order, repeated fields, trailing octets, non-minimal lengths), and [`Error::TooLong`] above
+/// [`MAX_TOKEN`]. Unknown extension fields (context tags above the known ones) are skipped, as
+/// RFC 4178 section 6 requires; the MS-SPNG Late Fallback field `[4]` of a `NegTokenResp` is not
+/// skipped but refused. Never panics.
 pub fn decode_negotiation_token(buf: &[u8]) -> Result<NegotiationToken, Error> {
     if buf.len() > MAX_TOKEN {
         return Err(Error::TooLong("SPNEGO token"));

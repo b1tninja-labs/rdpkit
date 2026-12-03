@@ -551,7 +551,8 @@ impl ClipCaps {
         self.general_flags() & CB_FILECLIP_NO_FILE_PATHS != 0
     }
 
-    /// `CB_HUGE_FILE_SUPPORT_ENABLED` is set: files over 4 GiB - 1 are supported.
+    /// `CB_HUGE_FILE_SUPPORT_ENABLED` is set: files over 4 GiB - 1 are supported (2.2.2.1.1.1),
+    /// and range requests at offsets of 2^31 or more are not discouraged (2.2.5.3).
     #[must_use]
     pub fn huge_file_support(&self) -> bool {
         self.general_flags() & CB_HUGE_FILE_SUPPORT_ENABLED != 0
@@ -561,7 +562,8 @@ impl ClipCaps {
     /// cannot process are not sent). Lock and Unlock need `CB_CAN_LOCK_CLIPDATA`; File Contents
     /// PDUs need `CB_STREAM_FILECLIP_ENABLED`; a File Contents range request whose offset is 2^31
     /// or more also needs `CB_HUGE_FILE_SUPPORT_ENABLED` (a SHOULD in 2.2.5.3, applied here as a
-    /// refusal). Every other PDU is allowed. Receiving is not gated: decode never consults this.
+    /// refusal; a request carrying `clipDataId` needs no extra flag because the text does not say
+    /// so). Every other PDU is allowed. Receiving is not gated: decode never consults this.
     #[must_use]
     pub fn allows(&self, pdu: &ClipPdu) -> bool {
         match pdu {

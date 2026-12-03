@@ -1820,22 +1820,69 @@ fn kerberos_gss_token_layouts_derived() {
     assert_eq!(&mic2[8..16], &200u64.to_be_bytes());
 
     let sealed = ini.wrap(b"payload", true, &conf_for(18, 1)).unwrap();
+    // MS-KILE 3.4.5.4.1: sealed EC is 16 (not zero), RRC is 28.
     assert_eq!(
         &sealed[..8],
-        &hex("05 04 02 ff 00 00 00 00"),
-        "Sealed, EC 0, RRC 0"
+        &hex("05 04 02 ff 00 10 00 1c"),
+        "Sealed, EC 16, RRC 28"
     );
     assert_eq!(&sealed[8..16], &101u64.to_be_bytes());
-    // 16 (confounder) + 7 + 16 (header copy) + 12 (HMAC) after the header.
-    assert_eq!(sealed.len(), 16 + 16 + 7 + 16 + 12);
+    // 16 (confounder) + 7 + 16 (filler) + 16 (header copy) + 12 (HMAC) after the header.
+    assert_eq!(sealed.len(), 16 + 16 + 7 + 16 + 16 + 12);
     let clear = ini.wrap(b"payload", false, &[]).unwrap();
+    // Not sealed: EC is the checksum length (RFC 4121 4.2.3), RRC is 12 (MS-KILE 3.4.5.4.1).
     assert_eq!(
         &clear[..8],
-        &hex("05 04 00 ff 00 0c 00 00"),
-        "EC is the checksum length"
+        &hex("05 04 00 ff 00 0c 00 0c"),
+        "EC is the checksum length, RRC 12"
     );
-    assert_eq!(&clear[16..23], b"payload");
+    // The 12 checksum octets were rotated in front of the data.
+    assert_eq!(&clear[28..35], b"payload");
     assert_eq!(clear.len(), 16 + 7 + 12);
+}
+
+#[test]
+fn kerberos_gss_unwrap_sealed_refuses_an_unsealed_token_without_consuming_it() {
+    let (mut ini, mut acc) = contexts(18);
+    let clear = ini.wrap(b"x", false, &[]).unwrap();
+    assert_eq!(
+        acc.unwrap_sealed(&clear),
+        Err(Error::Invalid("Wrap token is not sealed"))
+    );
+    // The sequence number was not consumed: the plain unwrap still takes it.
+    assert_eq!(acc.unwrap(&clear).unwrap(), b"x");
+    let sealed = ini.wrap(b"y", true, &conf_for(18, 1)).unwrap();
+    assert_eq!(acc.unwrap_sealed(&sealed).unwrap(), b"y");
+}
+
+#[test]
+fn kerberos_gss_wrap_sender_rotation_matches_ms_kile() {
+    // MS-KILE 3.4.5.4.1: sealed EC 16 and RRC 28; unsealed RRC 12. RFC 4121 4.2.5: the body after
+    // the header is rotated right by RRC. Undo it by hand and open the pieces with the key.
+    let key = key_of(18, 150);
+    let (mut ini, _) = contexts(18);
+    let w = ini.wrap(b"rotated", true, &conf_for(18, 1)).unwrap();
+    assert_eq!(u16::from_be_bytes([w[4], w[5]]), 16, "EC");
+    assert_eq!(u16::from_be_bytes([w[6], w[7]]), 28, "RRC");
+    let body = &w[16..];
+    let mut unrotated = body[28..].to_vec();
+    unrotated.extend_from_slice(&body[..28]);
+    let plain = key.decrypt(24, &unrotated).unwrap();
+    assert_eq!(&plain[..7], b"rotated");
+    assert_eq!(&plain[7..23], &[0u8; 16], "filler");
+    assert_eq!(&plain[23..27], &w[..4]);
+    assert_eq!(&plain[27..29], &[0, 16], "encrypted copy keeps EC");
+    assert_eq!(&plain[29..31], &[0, 0], "encrypted copy has RRC zero");
+    assert_eq!(plain.len(), 7 + 16 + 16);
+    let c = ini.wrap(b"rotated", false, &[]).unwrap();
+    assert_eq!(u16::from_be_bytes([c[6], c[7]]), 12);
+    assert_eq!(&c[28..35], b"rotated");
+    // An all-zero-length message still rotates cleanly.
+    let (mut i2, mut a2) = contexts(18);
+    for seal in [true, false] {
+        let e = i2.wrap(b"", seal, &conf_for(18, 4)).unwrap();
+        assert_eq!(a2.unwrap(&e).unwrap(), b"");
+    }
 }
 
 #[test]
@@ -1848,7 +1895,14 @@ fn kerberos_gss_accepts_rotated_tokens() {
             let w = ini
                 .wrap(b"rotate me please", seal, &conf_for(17, 3))
                 .unwrap();
-            let body = &w[16..];
+            // The sender already rotated by its own RRC (28 sealed, 12 not); undo that to get
+            // the canonical body, then rotate by the count under test.
+            let sent = usize::from(u16::from_be_bytes([w[6], w[7]]));
+            let sent_body = &w[16..];
+            let sr = sent % sent_body.len();
+            let mut canon = sent_body[sr..].to_vec();
+            canon.extend_from_slice(&sent_body[..sr]);
+            let body = &canon[..];
             let r = rrc % body.len();
             let mut rotated = w[..16].to_vec();
             rotated[6..8].copy_from_slice(&u16::try_from(rrc).unwrap().to_be_bytes());
@@ -2032,9 +2086,16 @@ fn kerberos_gss_key_usages_are_the_numbers_of_rfc4121_2() {
     // Sealed: encrypt(plaintext | header-with-RRC-0), seal usages 24 (initiator) and 22 (acceptor).
     for (ctx, seal_usage, sign_usage) in [(&mut ini, 24u32, 25u32), (&mut acc, 22, 23)] {
         let w = ctx.wrap(b"pinned", true, &conf_for(18, 1)).unwrap();
-        let plain = key.decrypt(seal_usage, &w[16..]).unwrap();
+        // Undo the sender's RRC 28 rotation (RFC 4121 4.2.5) before decrypting.
+        let mut body = w[16 + 28..].to_vec();
+        body.extend_from_slice(&w[16..16 + 28]);
+        let plain = key.decrypt(seal_usage, &body).unwrap();
         assert_eq!(&plain[..6], b"pinned");
-        assert_eq!(&plain[6..], &w[..16]);
+        assert_eq!(&plain[6..22], &[0u8; 16], "EC filler");
+        // The encrypted header copy has RRC zero; the clear one carries 28.
+        let mut copy = w[..16].to_vec();
+        copy[6..8].copy_from_slice(&[0, 0]);
+        assert_eq!(&plain[22..], &copy[..]);
         // MIC: checksum usages 25 (initiator) and 23 (acceptor).
         let mic = ctx.get_mic(b"pinned").unwrap();
         let mut input = b"pinned".to_vec();
@@ -2046,10 +2107,11 @@ fn kerberos_gss_key_usages_are_the_numbers_of_rfc4121_2() {
         input.extend_from_slice(&[0; 4]);
         input.extend_from_slice(&clear[8..16]);
         // RFC 4121 2: an unsealed Wrap token uses the Wrap (seal) usage, 24 or 22, not the MIC one.
-        key.verify_checksum(seal_usage, &input, &clear[clear.len() - 12..])
+        // RRC 12: the checksum is the first 12 octets after the header.
+        key.verify_checksum(seal_usage, &input, &clear[16..28])
             .unwrap();
         assert!(
-            key.verify_checksum(sign_usage, &input, &clear[clear.len() - 12..])
+            key.verify_checksum(sign_usage, &input, &clear[16..28])
                 .is_err()
         );
     }

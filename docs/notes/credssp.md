@@ -140,10 +140,12 @@ specification vector exists for any of these tokens.
   (`ctime`, `cusec`, `seq-number`, subkey), an AP-REQ without `mutual-required` or with another etype.
 - Message 1: SPNEGO `NegTokenInit` with `mechTypes` = chosen OID then the other, `mechToken` = the AP-REQ framed
   with `gss_frame(chosen, TOK_AP_REQ, ..)`.
-- Message 2 in: `NegTokenResp` with `accept-incomplete` or `request-mic`, `supportedMech` (if present) equal to the
+- Message 2 in: `NegTokenResp` with `accept-incomplete`, `request-mic` or `accept-completed` (see the review notes
+  below for when the MIC may be absent), `supportedMech` (if present) equal to the
   chosen OID (otherwise `Unsupported`, there is no fallback), a framed AP-REP with `TOK_AP_REP` (a `TOK_ERROR` is an
   error), `process_ap_rep` for the mutual-authentication check, the acceptor's sequence number required, and the
-  acceptor's `mechListMIC` required and verified with `GssContext::verify_mic` over the `MechTypeList` DER.
+  acceptor's `mechListMIC` verified with `GssContext::verify_mic` over the `MechTypeList` DER (required unless the state is
+  `accept-completed`).
 - Message 2 out: `NegTokenResp` (`accept-completed`, `mechListMIC` from `GssContext::get_mic`) and, in the same
   `TSRequest`, `pubKeyAuth` = `GssContext::wrap` (sealed) of the version 5/6 hash or the version 2 to 4 public key,
   plus `clientNonce` for 5 and 6. The context key is the acceptor subkey, else the initiator subkey, else the session
@@ -172,12 +174,41 @@ of step); restored.
 
 ### Unverified or policy
 
+- Review of 2026-12-02, item 2 (confirmed). The first acceptor reply used to have to be `accept-incomplete` or
+  `request-mic` with a MIC. RFC 4178 5 case b: when the preferred mechanism is chosen the exchange is optional and the
+  acceptor may send `accept-completed` with no MIC (III; legacy Windows form, MS-SPNG note 8) or a MIC (I). Now:
+  `accept-completed` is accepted with or without a MIC, a MIC that is present is verified (II) and answered with the
+  client's own MIC and `accept-completed` (I); `accept-incomplete` and `request-mic` still need the MIC (IV, V); a
+  `supportedMech` other than the chosen OID is still `Unsupported`, so a non-preferred mechanism never gets the
+  optional path. A MIC that is not exchanged uses no sequence number: the `pubKeyAuth` wrap then carries the
+  authenticator's `seq-number` and the server's reply the AP-REP's. In that path the client has no SPNEGO output
+  token, so its `TSRequest` carries `pubKeyAuth` without `negoTokens`; MS-CSSP 3.1.5 step 3 says both MUST be present
+  when the client sends the last SPNEGO token, and here the last token (the AP-REQ) went in the first message. How a
+  Windows server treats that is unverified. Tests: `kerberos_credssp_accept_completed_with_or_without_a_mic`,
+  `kerberos_credssp_no_mic_uses_no_sequence_number`, `kerberos_credssp_mic_is_still_required_where_rfc4178_requires_it`.
+- Item 3 (confirmed). MS-CSSP 2.2.1 says `pubKeyAuth` is encrypted (and `authInfo` encrypted under the negotiated
+  key). The client now opens the server's `pubKeyAuth` with `GssContext::unwrap_sealed`, which refuses a token without
+  the Sealed flag before any sequence number is consumed. Test: `kerberos_credssp_unsealed_pub_key_auth_is_refused`.
+- Item 4 (confirmed). `KerberosConfig::validate` now also requires the authenticator checksum: type 0x8003, at least
+  24 octets, `Lgth` 16 (RFC 4121 4.1.1), and the flags `GSS_C_INTEG`, `CONF`, `MUTUAL` and `SEQUENCE` set (the services
+  this client relies on and MS-KILE 3.2.5.2 has the client announce; RFC 4121 4.1.1.1 says flags of services in use MUST
+  be set) and `DELEG` clear (not built). Test: `kerberos_credssp_authenticator_checksum_is_checked`.
+- Item 6. `gss_channel_bindings` packs the `gss_channel_bindings_struct` per RFC 4121 4.1.1.2 (read from the local
+  mirror text, `rfc_read` failing again): in order of declaration, integers and lengths as four little-endian octets,
+  lengths always present, values only when non-empty. That is interleaved (type, length, value per member), not four
+  words followed by the data as the review described; RFC 2743 has no octet layout. `channel_bindings_hash` is the
+  MD5 for the Kerberos `Bnd`; `NtlmPolicy::channel_bindings` takes the packed form (the client hashes it). MS-CSSP has no
+  text on channel bindings (searched again), so what goes in `application_data` for TLS is the caller's choice.
+  MS-KILE 3.2.5.8 also has a client with channel binding set add `AD-AUTH-DATA-AP-OPTIONS` (143) with
+  `KERB_AP_OPTIONS_CBT` (0x4000) to the authenticator; not built. Test:
+  `gss_channel_bindings_layout_derived_from_rfc4121`.
+- Item 8. The `confounders` reuse hazard is documented on the field with an example, and `CredSsp::start` has a
+  `debug_assert!` that the two values differ (test `kerberos_credssp_identical_confounders_are_refused_in_debug_builds`,
+  skipped in release). The type is unchanged.
 - Whether Windows sends the acceptor `mechListMIC` in its AP-REP reply and with which state, whether it sends an
-  acceptor reply after the client's MIC, and the order of MIC and `pubKeyAuth` wrap: the first is demanded here (a
-  policy; RFC 4178 5 b makes it optional when the exchange is not required, and then the client would have no token
-  to send with `pubKeyAuth`, which MS-CSSP 3.1.5 step 3 requires).
-- Sealed Wrap tokens are sent with RRC 0 and no filler; Windows reportedly sends a non-zero RRC (not confirmed). Any
-  RRC is accepted on receipt.
+  acceptor reply after the client's MIC, and the order of MIC and `pubKeyAuth` wrap, is still unverified.
+- Sealed Wrap tokens are sent as MS-KILE 3.4.5.4.1 has the sender do it (review item 1): `EC` 16, `RRC` 28 (unsealed:
+  `RRC` 12). See `docs/notes/kerberos.md`. Any RRC is accepted on receipt.
 - The first sequence numbers (authenticator `seq-number`, AP-REP `seq-number`) are this crate's reading of RFC 4121.
 - The service principal for RDP (`TERMSRV/host`) is the caller's business and was not read.
 - RC4-HMAC session keys: `GssContext` refuses them, so a Kerberos CredSSP over an RC4 key fails at the AP-REP step

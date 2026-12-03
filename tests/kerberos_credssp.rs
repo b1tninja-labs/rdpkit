@@ -24,6 +24,9 @@ use rdpkit::spnego::{
     decode_negotiation_token,
 };
 
+/// A checksum (type and body, or none) and the error text it must provoke.
+type Case = (Option<(i32, Vec<u8>)>, &'static str);
+
 const PASSWORD: &str = "hunter2-DISTINCT";
 const CUSEC: u32 = 31_337;
 const CLIENT_SEQ: u32 = 0x0102_0304;
@@ -186,6 +189,18 @@ struct Acceptor {
     first_mic: Vec<u8>,
     /// Compute the first MIC over this instead of the offered list.
     mic_input: Option<Vec<u8>>,
+    /// The shape of the first reply (RFC 4178 section 5 case b).
+    shape: Shape,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    /// accept-incomplete with the MIC.
+    Normal,
+    /// accept-completed with the MIC.
+    CompletedWithMic,
+    /// accept-completed without a MIC (the legacy Windows form, MS-SPNG note 8).
+    CompletedNoMic,
 }
 
 fn resp_of(req: &TsRequest) -> NegTokenResp {
@@ -208,6 +223,7 @@ impl Acceptor {
             session: None,
             first_mic: Vec::new(),
             mic_input: None,
+            shape: Shape::Normal,
         }
     }
 
@@ -265,13 +281,18 @@ impl Acceptor {
             u64::from(auth.seq_number.unwrap()),
         )
         .unwrap();
-        let mic = ctx
-            .get_mic(self.mic_input.as_ref().unwrap_or(&self.mech_list))
-            .unwrap();
-        self.first_mic.clone_from(&mic);
+        let mic = (self.shape != Shape::CompletedNoMic).then(|| {
+            ctx.get_mic(self.mic_input.as_ref().unwrap_or(&self.mech_list))
+                .unwrap()
+        });
+        self.first_mic = mic.clone().unwrap_or_default();
         self.ctx = Some(ctx);
         let token = NegTokenResp {
-            neg_state: Some(NegState::AcceptIncomplete),
+            neg_state: Some(if self.shape == Shape::Normal {
+                NegState::AcceptIncomplete
+            } else {
+                NegState::AcceptCompleted
+            }),
             supported_mech: Some(self.oid.clone()),
             response_token: Some(ap_rep_token(
                 &session,
@@ -279,7 +300,7 @@ impl Acceptor {
                 self.asub.as_ref(),
                 &self.oid,
             )),
-            mech_list_mic: Some(mic),
+            mech_list_mic: mic,
         }
         .encode()
         .unwrap();
@@ -292,12 +313,17 @@ impl Acceptor {
     /// Check the client's MIC and `pubKeyAuth`; answer with the server's.
     fn step2(&mut self, bytes: &[u8]) -> TsRequest {
         let req = TsRequest::decode(bytes).unwrap();
-        let resp = resp_of(&req);
-        assert_eq!(resp.neg_state, Some(NegState::AcceptCompleted));
-        assert!(resp.response_token.is_none());
         let ctx = self.ctx.as_mut().unwrap();
-        ctx.verify_mic(&resp.mech_list_mic.unwrap(), &self.mech_list)
-            .unwrap();
+        if self.shape == Shape::CompletedNoMic {
+            // RFC 4178 5 case b III: the initiator has no output token and sends no MIC.
+            assert!(req.nego_tokens.is_none(), "no MIC, no SPNEGO token");
+        } else {
+            let resp = resp_of(&req);
+            assert_eq!(resp.neg_state, Some(NegState::AcceptCompleted));
+            assert!(resp.response_token.is_none());
+            ctx.verify_mic(&resp.mech_list_mic.unwrap(), &self.mech_list)
+                .unwrap();
+        }
         let got = ctx.unwrap(&req.pub_key_auth.unwrap()).unwrap();
         let pk = public_key();
         let reply = if req.version >= 5 {
@@ -332,9 +358,21 @@ impl Acceptor {
 }
 
 fn run(version: u32, etype: i32, init_sub: bool, acc_sub: bool, oid: KerberosOid) {
+    run_shaped(version, etype, init_sub, acc_sub, oid, Shape::Normal);
+}
+
+fn run_shaped(
+    version: u32,
+    etype: i32,
+    init_sub: bool,
+    acc_sub: bool,
+    oid: KerberosOid,
+    shape: Shape,
+) {
     let fx = Fixture::new(etype, init_sub);
     let mut c = client(version, fx.config(oid));
     let mut a = Acceptor::new(&fx, acc_sub);
+    a.shape = shape;
     let first = c.start().unwrap();
     let r1 = a.step1(&first, version).encode().unwrap();
     let second = c.receive(&r1).unwrap();
@@ -728,4 +766,196 @@ fn kerberos_credssp_secrets_never_appear_in_debug() {
         }
     }
     assert!(texts[0].contains("<redacted"));
+}
+
+#[test]
+fn kerberos_credssp_accept_completed_with_or_without_a_mic() {
+    // RFC 4178 5 case b: with the preferred mechanism chosen the MIC exchange is optional, so an
+    // acceptor may answer accept-completed with no MIC (III) or with one (I, verified and
+    // answered). Without a MIC no sequence number is used for it: the wraps are the first tokens.
+    for shape in [Shape::CompletedNoMic, Shape::CompletedWithMic] {
+        for version in [6, 5, 2] {
+            for (isub, asub) in [(false, false), (true, true)] {
+                for oid in [KerberosOid::Microsoft, KerberosOid::Standard] {
+                    run_shaped(
+                        version,
+                        ETYPE_AES256_CTS_HMAC_SHA1_96,
+                        isub,
+                        asub,
+                        oid,
+                        shape,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn kerberos_credssp_no_mic_uses_no_sequence_number() {
+    let fx = Fixture::new(ETYPE_AES256_CTS_HMAC_SHA1_96, true);
+    let mut c = client(6, fx.config(KerberosOid::Microsoft));
+    let mut a = Acceptor::new(&fx, true);
+    a.shape = Shape::CompletedNoMic;
+    let first = c.start().unwrap();
+    let r1 = a.step1(&first, 6);
+    let second = TsRequest::decode(&c.receive(&r1.encode().unwrap()).unwrap()).unwrap();
+    let w = second.pub_key_auth.unwrap();
+    assert_eq!(
+        u64::from_be_bytes(w[8..16].try_into().unwrap()),
+        u64::from(CLIENT_SEQ),
+        "the pubKeyAuth wrap is the first token"
+    );
+}
+
+#[test]
+fn kerberos_credssp_mic_is_still_required_where_rfc4178_requires_it() {
+    // accept-incomplete and request-mic without a MIC: case b IV.
+    for st in [NegState::AcceptIncomplete, NegState::RequestMic] {
+        let (_fx, mut c, _a, r1) = after_start(6);
+        let bad = with_resp(&r1, |r| {
+            r.neg_state = Some(st);
+            r.mech_list_mic = None;
+        });
+        expect_failure(&mut c, &bad, "mechListMIC missing");
+    }
+    // accept-completed with a wrong MIC: case b II.
+    let (_fx, mut c, _a, r1) = after_start(6);
+    let bad = with_resp(&r1, |r| {
+        r.neg_state = Some(NegState::AcceptCompleted);
+        let m = r.mech_list_mic.as_mut().unwrap();
+        let n = m.len();
+        m[n - 1] ^= 1;
+    });
+    expect_failure(&mut c, &bad, "Invalid");
+    // A non-preferred mechanism is not accepted even when completed (fallback is not built).
+    let (_fx, mut c, _a, r1) = after_start(6);
+    let bad = with_resp(&r1, |r| {
+        r.neg_state = Some(NegState::AcceptCompleted);
+        r.mech_list_mic = None;
+        r.supported_mech = Some(OID_KERBEROS_V5.to_vec());
+    });
+    expect_failure(&mut c, &bad, "Unsupported");
+    // accept-completed without a MIC but with no responseToken is not an AP-REP.
+    let (_fx, mut c, _a, r1) = after_start(6);
+    let bad = with_resp(&r1, |r| {
+        r.neg_state = Some(NegState::AcceptCompleted);
+        r.mech_list_mic = None;
+        r.response_token = None;
+    });
+    expect_failure(&mut c, &bad, "responseToken missing");
+}
+
+#[test]
+fn kerberos_credssp_unsealed_pub_key_auth_is_refused() {
+    // MS-CSSP 2.2.1: pubKeyAuth is encrypted. A correctly checksummed but unsealed Wrap is not.
+    for version in [6u32, 2] {
+        let (_fx, mut c, mut a, r1) = after_start(version);
+        let second_bytes = c.receive(&r1.encode().unwrap()).unwrap();
+        let req = TsRequest::decode(&second_bytes).unwrap();
+        let ctx = a.ctx.as_mut().unwrap();
+        ctx.verify_mic(&resp_of(&req).mech_list_mic.unwrap(), &a.mech_list)
+            .unwrap();
+        ctx.unwrap(&req.pub_key_auth.unwrap()).unwrap();
+        let pk = public_key();
+        let reply = if version >= 5 {
+            server_binding_hash(&[0x5a; 32], &pk).to_vec()
+        } else {
+            public_key_plus_one(&pk)
+        };
+        let mut out = TsRequest::new(version);
+        out.pub_key_auth = Some(ctx.wrap(&reply, false, &[]).unwrap());
+        expect_failure(&mut c, &out, "not sealed");
+    }
+}
+
+#[test]
+fn kerberos_credssp_authenticator_checksum_is_checked() {
+    // Authenticators that decrypt and match the configuration but carry a bad checksum.
+    let fx = Fixture::new(ETYPE_AES256_CTS_HMAC_SHA1_96, true);
+    let good = gss_flag::MUTUAL | gss_flag::SEQUENCE | gss_flag::CONF | gss_flag::INTEG;
+    let body = |lgth: u32, flags: u32, len: usize| {
+        let mut v = lgth.to_le_bytes().to_vec();
+        v.extend_from_slice(&[0; 16]);
+        v.extend_from_slice(&flags.to_le_bytes());
+        v.resize(len, 0);
+        v
+    };
+    let cases: Vec<Case> = vec![
+        (None, "checksum missing"),
+        (Some((0x8004, body(16, good, 24))), "GSS checksum"),
+        (Some((0x8003, body(16, good, 23))), "GSS checksum"),
+        (Some((0x8003, body(15, good, 24))), "GSS checksum"),
+        (
+            Some((0x8003, body(16, good & !gss_flag::INTEG, 24))),
+            "GSS flags",
+        ),
+        (
+            Some((0x8003, body(16, good & !gss_flag::CONF, 24))),
+            "GSS flags",
+        ),
+        (
+            Some((0x8003, body(16, good & !gss_flag::MUTUAL, 24))),
+            "GSS flags",
+        ),
+        (
+            Some((0x8003, body(16, good & !gss_flag::SEQUENCE, 24))),
+            "GSS flags",
+        ),
+        (
+            Some((0x8003, body(16, good | gss_flag::DELEG, 24))),
+            "GSS flags",
+        ),
+    ];
+    for (cksum, msg) in cases {
+        let auth = Authenticator {
+            crealm: "EXAMPLE.COM".into(),
+            cname: PrincipalName::new(name_type::PRINCIPAL, &["alice"]),
+            cksum: cksum.map(|(t, c)| rdpkit::kerberos::Checksum {
+                cksumtype: t,
+                checksum: c,
+            }),
+            cusec: CUSEC,
+            ctime: ctime(),
+            subkey: fx.isub.clone(),
+            seq_number: Some(CLIENT_SEQ),
+            authorization_data: None,
+        };
+        let ap = ApReq {
+            ap_options: rdpkit::kerberos::flag::MUTUAL_REQUIRED,
+            ticket: fx.ticket.clone(),
+            authenticator: EncryptedData {
+                etype: fx.etype,
+                kvno: None,
+                cipher: fx
+                    .session
+                    .encrypt(
+                        usage::AP_REQ_AUTH,
+                        &conf_for(fx.etype, 11),
+                        &auth.encode().unwrap(),
+                    )
+                    .unwrap(),
+            },
+        };
+        let cfg = KerberosConfig {
+            ap_req: ap.encode().unwrap(),
+            ..fx.config(KerberosOid::Microsoft)
+        };
+        let err = client(6, cfg).start().unwrap_err();
+        assert!(format!("{err:?}").contains(msg), "{err:?} vs {msg:?}");
+    }
+}
+
+#[test]
+fn kerberos_credssp_identical_confounders_are_refused_in_debug_builds() {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let fx = Fixture::new(ETYPE_AES256_CTS_HMAC_SHA1_96, true);
+    let cfg = KerberosConfig {
+        confounders: [[0x44; 16], [0x44; 16]],
+        ..fx.config(KerberosOid::Microsoft)
+    };
+    let r = std::panic::catch_unwind(move || client(6, cfg).start());
+    assert!(r.is_err(), "debug_assert on equal confounders");
 }

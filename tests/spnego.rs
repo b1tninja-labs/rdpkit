@@ -268,3 +268,73 @@ fn c7_negtokenresp_with_late_fallback_mech_types_is_refused() {
     decode_negotiation_token(&wrap(&plain)).unwrap();
     assert!(decode_negotiation_token(&wrap(&with_field)).is_err());
 }
+
+/// RFC 4178 section 6: "Implementations receiving unknown fields MUST ignore these fields."
+/// Unknown context fields after the known ones are skipped; known-field order and DER strictness
+/// stay.
+#[test]
+fn spnego_unknown_extension_fields_are_ignored() {
+    let resp = NegTokenResp {
+        neg_state: Some(NegState::AcceptIncomplete),
+        supported_mech: Some(OID_NTLM.to_vec()),
+        response_token: Some(vec![1, 2]),
+        mech_list_mic: Some(vec![3]),
+    };
+    let base = resp.encode().unwrap();
+    let body = base[4..].to_vec();
+    let wrap = |body: &[u8]| {
+        let mut t = vec![0xa1, u8::try_from(body.len() + 2).unwrap(), 0x30];
+        t.push(u8::try_from(body.len()).unwrap());
+        t.extend_from_slice(body);
+        t
+    };
+    assert_eq!(wrap(&body), base);
+    // Unknown [5] and [9] (one holding a nested structure) after the known fields.
+    let mut ext = body.clone();
+    ext.extend_from_slice(&hex("a5 03 04 01 ff"));
+    ext.extend_from_slice(&hex("a9 04 30 02 05 00"));
+    assert_eq!(
+        decode_negotiation_token(&wrap(&ext)).unwrap(),
+        NegotiationToken::Resp(resp)
+    );
+    // Unknown fields with no optional known field present.
+    let only_state = hex("a0 03 0a 01 01 a6 00");
+    assert_eq!(
+        decode_negotiation_token(&wrap(&only_state)).unwrap(),
+        NegotiationToken::Resp(NegTokenResp {
+            neg_state: Some(NegState::AcceptIncomplete),
+            ..NegTokenResp::default()
+        })
+    );
+    // Still strict: the unknown field must be well-formed DER, a primitive or application tag is
+    // not an extension, a known field after an unknown one is out of order, and a repeat fails.
+    assert!(decode_negotiation_token(&wrap(&hex("a0 03 0a 01 01 a5 05 04"))).is_err());
+    assert!(decode_negotiation_token(&wrap(&hex("a0 03 0a 01 01 85 01 00"))).is_err());
+    assert!(decode_negotiation_token(&wrap(&hex("a0 03 0a 01 01 45 01 00"))).is_err());
+    assert!(decode_negotiation_token(&wrap(&hex("a0 03 0a 01 01 a5 00 a2 03 04 01 01"))).is_err());
+    assert!(decode_negotiation_token(&wrap(&hex("a0 03 0a 01 01 a5 00 a0 03 0a 01 01"))).is_err());
+    // A NegTokenInit takes the same rule.
+    let init = NegTokenInit {
+        mech_types: vec![OID_NTLM.to_vec()],
+        mech_token: Some(vec![9]),
+        ..NegTokenInit::default()
+    };
+    let der = init.encode().unwrap();
+    // a0 L 30 L2 body: rebuild with an unknown [6] appended.
+    let mut inner = der[4..].to_vec();
+    inner.extend_from_slice(&hex("a6 02 05 00"));
+    let mut t = vec![0xa0, u8::try_from(inner.len() + 2).unwrap(), 0x30];
+    t.push(u8::try_from(inner.len()).unwrap());
+    t.extend_from_slice(&inner);
+    assert_eq!(
+        decode_negotiation_token(&t).unwrap(),
+        NegotiationToken::Init(init)
+    );
+    // No byte flip or truncation of such a token panics.
+    for n in 0..t.len() {
+        let _ = decode_negotiation_token(&t[..n]);
+        let mut f = t.clone();
+        f[n] ^= 0xff;
+        let _ = decode_negotiation_token(&f);
+    }
+}

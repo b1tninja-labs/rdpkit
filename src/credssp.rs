@@ -36,9 +36,9 @@ use core::fmt;
 
 use crate::Error;
 use crate::kerberos::{
-    ApReq, Authenticator, EncryptionKey, GssContext, KerberosTime, OID_MS_KERBEROS_V5, Reply,
-    TOK_AP_REP, TOK_AP_REQ, TOK_ERROR, flag as krb_flag, gss_frame, gss_unframe, process_ap_rep,
-    usage as krb_usage,
+    ApReq, Authenticator, CKSUM_GSS, EncryptionKey, GssContext, KerberosTime, OID_MS_KERBEROS_V5,
+    Reply, TOK_AP_REP, TOK_AP_REQ, TOK_ERROR, flag as krb_flag, gss_flag, gss_frame, gss_unframe,
+    process_ap_rep, usage as krb_usage,
 };
 use crate::spnego::{
     NegState, NegTokenInit, NegTokenResp, NegotiationToken, OID_KERBEROS_V5, OID_NTLM,
@@ -2452,6 +2452,56 @@ pub fn server_binding_hash(nonce: &[u8; 32], subject_public_key: &[u8]) -> [u8; 
     binding_hash(SERVER_CLIENT_HASH_MAGIC, nonce, subject_public_key)
 }
 
+/// Pack a `gss_channel_bindings_struct` the way RFC 4121 4.1.1.2 has it hashed: in order of
+/// declaration (`initiator_addrtype`, `initiator_address`, `acceptor_addrtype`,
+/// `acceptor_address`, `application_data`), each integer and each length as four little-endian
+/// octets, each length present even when zero, and each value only when its length is not zero.
+/// (RFC 2743 gives no octet layout; RFC 4121 does.)
+///
+/// The result is what [`NtlmPolicy::channel_bindings`] takes (the client hashes it, MS-NLMP
+/// 3.1.1.2) and what [`channel_bindings_hash`] turns into the 16-octet `Bnd` of
+/// [`crate::kerberos::ApReqParams::channel_bindings`]. MS-CSSP says nothing about channel bindings
+/// for the TLS channel, so what goes into `application_data`, and whether any bindings are sent
+/// at all, is the caller's decision. MS-KILE 3.2.5.8 adds that a client with channel binding set
+/// also puts `AD-AUTH-DATA-AP-OPTIONS` with `KERB_AP_OPTIONS_CBT` in the authenticator; this crate
+/// does not build that authorization data.
+///
+/// # Errors
+///
+/// [`Error::TooLong`] if a component is longer than `u32::MAX` octets.
+pub fn gss_channel_bindings(
+    initiator_addrtype: u32,
+    initiator_address: &[u8],
+    acceptor_addrtype: u32,
+    acceptor_address: &[u8],
+    application_data: &[u8],
+) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::with_capacity(
+        20 + initiator_address.len() + acceptor_address.len() + application_data.len(),
+    );
+    for (addrtype, data) in [
+        (Some(initiator_addrtype), initiator_address),
+        (Some(acceptor_addrtype), acceptor_address),
+        (None, application_data),
+    ] {
+        if let Some(t) = addrtype {
+            out.extend_from_slice(&t.to_le_bytes());
+        }
+        let len = u32::try_from(data.len()).map_err(|_| Error::TooLong("channel bindings"))?;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(data);
+    }
+    Ok(out)
+}
+
+/// The `Bnd` field of RFC 4121 4.1.1.2: the MD5 of the packed structure from
+/// [`gss_channel_bindings`]. For no channel bindings use sixteen zero octets instead (RFC 4121
+/// 4.1.1.2 (3)), not the hash of an empty structure.
+#[must_use]
+pub fn channel_bindings_hash(packed: &[u8]) -> [u8; 16] {
+    crypto::md5(packed)
+}
+
 /// The version 2 to 4 server reply: the public key with 1 added to its first octet (3.1.5, step 4).
 #[must_use]
 pub fn public_key_plus_one(subject_public_key: &[u8]) -> Vec<u8> {
@@ -2543,6 +2593,26 @@ pub struct KerberosConfig {
     /// The OID the optimistic token is framed with.
     pub oid: KerberosOid,
     /// Randomness: 16 octets for each of the two sealed tokens, `pubKeyAuth` then `authInfo`.
+    ///
+    /// # Reuse hazard
+    ///
+    /// Each value is the confounder of one AES-CTS encryption (RFC 3961) under the context key.
+    /// Draw both from a cryptographically secure generator, afresh for every connection, and never
+    /// give the two the same value or reuse a value across connections or retries: the confounder
+    /// is what makes equal plaintexts encrypt differently under one key, so a repeated one under
+    /// the same key gives equal leading plaintext an equal ciphertext prefix. The type is plain arrays so that the crate
+    /// stays free of an RNG; the caller owns this. A debug build refuses identical values in
+    /// [`CredSsp::start`]; a release build cannot tell.
+    ///
+    /// ```
+    /// # fn fill(_: &mut [u8]) {}
+    /// // `fill` stands for the caller's secure random source.
+    /// let mut confounders = [[0u8; 16]; 2];
+    /// for c in &mut confounders {
+    ///     fill(c);
+    /// }
+    /// # let _ = confounders;
+    /// ```
     pub confounders: [[u8; 16]; 2],
 }
 
@@ -2576,6 +2646,22 @@ impl KerberosConfig {
             || auth.subkey != self.subkey
         {
             return Err(Error::Invalid("AP-REQ does not match the configuration"));
+        }
+        // RFC 4121 4.1.1: the checksum is type 0x8003, at least 24 octets (`Lgth` = 16, `Bnd`,
+        // `Flags`), and the flags of the services in use MUST be set. This client relies on
+        // integrity, confidentiality, mutual authentication and sequence detection, which
+        // MS-KILE 3.2.5.2 has the client announce; delegation is not built.
+        let cksum = auth
+            .cksum
+            .ok_or(Error::Invalid("authenticator checksum missing"))?;
+        let c = &cksum.checksum;
+        if cksum.cksumtype != CKSUM_GSS || c.len() < 24 || c[..4] != 16u32.to_le_bytes() {
+            return Err(Error::Invalid("authenticator GSS checksum"));
+        }
+        let flags = u32::from_le_bytes([c[20], c[21], c[22], c[23]]);
+        let needed = gss_flag::INTEG | gss_flag::CONF | gss_flag::MUTUAL | gss_flag::SEQUENCE;
+        if flags & needed != needed || flags & gss_flag::DELEG != 0 {
+            return Err(Error::Invalid("authenticator GSS flags"));
         }
         Ok(())
     }
@@ -2925,6 +3011,10 @@ impl CredSsp {
     fn start_kerberos(&mut self) -> Result<Vec<u8>, Error> {
         let krb = self.krb.as_ref().ok_or(Error::Invalid("CredSSP state"))?;
         krb.config.validate()?;
+        debug_assert!(
+            krb.config.confounders[0] != krb.config.confounders[1],
+            "KerberosConfig::confounders must be distinct random values"
+        );
         let chosen = krb.config.oid;
         let init = NegTokenInit {
             mech_types: alloc::vec![chosen.content().to_vec(), chosen.other().to_vec()],
@@ -2938,12 +3028,14 @@ impl CredSsp {
         req.encode()
     }
 
-    /// The acceptor's first `NegTokenResp` under Kerberos: the AP-REP, and the `mechListMIC` that
-    /// RFC 4178 section 5 case b has the acceptor send when the MIC exchange is required (for AES
-    /// keys MS-SPNG note 8 says Windows processes it). This client demands it. It answers with its
-    /// own `mechListMIC` and `accept-completed` (case b I) and, in the same `TSRequest`, the sealed
-    /// `pubKeyAuth` (MS-CSSP 3.1.5 step 3). The MIC is the first token of the context, the
-    /// `pubKeyAuth` wrap the second, `authInfo` the third.
+    /// The acceptor's first `NegTokenResp` under Kerberos: the AP-REP, and usually the
+    /// `mechListMIC` of RFC 4178 section 5 case b. With `accept-incomplete` or `request-mic` the
+    /// MIC is required; with `accept-completed` it may be absent (case b III, the preferred
+    /// mechanism was chosen; MS-SPNG note 8 says older servers send none). A MIC that is present is
+    /// verified; this client then answers with its own `mechListMIC` and `accept-completed`
+    /// (case b I) and, in the same `TSRequest`, the sealed `pubKeyAuth` (MS-CSSP 3.1.5 step 3). With
+    /// the MIC exchanged, the MIC is the first token of the context, the `pubKeyAuth` wrap the
+    /// second, `authInfo` the third; with no MIC the wraps are the first and second.
     fn on_ap_rep(&mut self, req: &TsRequest) -> Result<Vec<u8>, Error> {
         self.negotiated = self.version.min(req.version);
         let tokens = req
@@ -2958,10 +3050,11 @@ impl CredSsp {
         };
         if !matches!(
             resp.neg_state,
-            Some(NegState::AcceptIncomplete | NegState::RequestMic)
+            Some(NegState::AcceptIncomplete | NegState::RequestMic | NegState::AcceptCompleted)
         ) {
             return Err(Error::Invalid("SPNEGO negState"));
         }
+        let completed = resp.neg_state == Some(NegState::AcceptCompleted);
         let krb = self.krb.as_mut().ok_or(Error::Invalid("CredSSP state"))?;
         let chosen = krb.config.oid.content();
         if resp.supported_mech.as_deref().is_some_and(|m| m != chosen) {
@@ -3001,12 +3094,19 @@ impl CredSsp {
             u64::from(cfg.seq_number),
             u64::from(acc_seq),
         )?;
-        let smic = resp
-            .mech_list_mic
-            .as_deref()
-            .ok_or(Error::Invalid("server mechListMIC missing"))?;
-        ctx.verify_mic(smic, &self.mech_list)?;
-        let mic = ctx.get_mic(&self.mech_list)?;
+        // RFC 4178 section 5 case b: a MIC that is present must verify (I, II), and then ours is
+        // sent back. With none, accept-completed is case III (the exchange is optional because the
+        // preferred mechanism was chosen, the legacy Windows form of MS-SPNG note 8) and nothing
+        // is sent and no sequence number is used; accept-incomplete and request-mic need the
+        // MIC (IV).
+        let mic = match resp.mech_list_mic.as_deref() {
+            Some(smic) => {
+                ctx.verify_mic(smic, &self.mech_list)?;
+                Some(ctx.get_mic(&self.mech_list)?)
+            }
+            None if completed => None,
+            None => return Err(Error::Invalid("server mechListMIC missing")),
+        };
         let mut plain = if self.negotiated >= 5 {
             client_binding_hash(&self.nonce, &self.public_key).to_vec()
         } else {
@@ -3015,14 +3115,16 @@ impl CredSsp {
         let sealed = ctx.wrap(&plain, true, &cfg.confounders[0]);
         wipe(&mut plain);
         let mut next = TsRequest::new(self.negotiated);
-        next.nego_tokens = Some(alloc::vec![
-            NegTokenResp {
-                neg_state: Some(NegState::AcceptCompleted),
-                mech_list_mic: Some(mic),
-                ..NegTokenResp::default()
-            }
-            .encode()?
-        ]);
+        if let Some(mic) = mic {
+            next.nego_tokens = Some(alloc::vec![
+                NegTokenResp {
+                    neg_state: Some(NegState::AcceptCompleted),
+                    mech_list_mic: Some(mic),
+                    ..NegTokenResp::default()
+                }
+                .encode()?
+            ]);
+        }
         next.pub_key_auth = Some(sealed?);
         if self.negotiated >= 5 {
             next.client_nonce = Some(self.nonce);
@@ -3057,7 +3159,8 @@ impl CredSsp {
             .pub_key_auth
             .as_deref()
             .ok_or(Error::Invalid("pubKeyAuth missing"))?;
-        let mut got = ctx.unwrap(sealed)?;
+        // MS-CSSP 2.2.1: pubKeyAuth is encrypted; an unsealed Wrap is not accepted.
+        let mut got = ctx.unwrap_sealed(sealed)?;
         let expected = if self.negotiated >= 5 {
             server_binding_hash(&self.nonce, &self.public_key).to_vec()
         } else {

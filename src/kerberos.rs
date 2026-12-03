@@ -3401,6 +3401,12 @@ pub fn gss_unframe(token: &[u8]) -> Result<GssToken, Error> {
 const FLAG_SENT_BY_ACCEPTOR: u8 = 0x01;
 const FLAG_SEALED: u8 = 0x02;
 const FLAG_ACCEPTOR_SUBKEY: u8 = 0x04;
+/// `EC` of a sealed Wrap token this side sends: one AES block of filler (MS-KILE 3.4.5.4.1).
+const SEAL_EC: u16 = 16;
+/// `RRC` of a sealed Wrap token this side sends (MS-KILE 3.4.5.4.1).
+const SEAL_RRC: u16 = 28;
+/// `RRC` of an unsealed Wrap token this side sends (MS-KILE 3.4.5.4.1).
+const UNSEALED_RRC: u16 = 12;
 
 /// RFC 4121 per-message tokens (4.2) over an AES key: `GSS_GetMIC`, `GSS_VerifyMIC`, `GSS_Wrap`
 /// and `GSS_Unwrap`. Sequence numbers are checked strictly: a token must carry exactly the next
@@ -3547,9 +3553,16 @@ impl GssContext {
         Ok(())
     }
 
-    /// `GSS_Wrap` (RFC 4121 4.2.6.2). With `seal` the data is encrypted; without, it is sent in
-    /// the clear followed by a checksum. `confounder` is used only when sealing and must be 16
-    /// random octets. The token is sent with `RRC` 0 and no filler.
+    /// `GSS_Wrap` (RFC 4121 4.2.6.2) as MS-KILE 3.4.5.4.1 has the sender build it for the AES
+    /// types. With `seal` the data is encrypted; without, it is sent in the clear with a
+    /// checksum. `confounder` is used only when sealing and must be 16 random octets.
+    ///
+    /// Sealed: `EC` is 16 (one block of filler between the data and the encrypted header copy;
+    /// MS-KILE says `EC` must not be zero and the sender should use 16) and `RRC` is 28. Not
+    /// sealed: `EC` is the checksum length (RFC 4121 4.2.3) and `RRC` is 12. The body after the
+    /// 16-octet header is rotated right by `RRC` octets as RFC 4121 4.2.5 defines, so the
+    /// trailing 28 (sealed) or 12 (not sealed) octets come first. MS-KILE's remark that the
+    /// trailer is "rotated by RRC+EC" is not read as a second rotation: the field is the count.
     ///
     /// # Errors
     ///
@@ -3567,15 +3580,16 @@ impl GssContext {
             .ok_or(Error::Invalid("sequence number"))?;
         let mut hdr = vec![0x05, 0x04, self.flags(seal), 0xff, 0, 0, 0, 0];
         hdr.extend_from_slice(&seq.to_be_bytes());
-        if seal {
+        let (body, rrc) = if seal {
+            // The encrypted copy of the header carries EC but RRC zero (RFC 4121 4.2.4).
+            hdr[4..6].copy_from_slice(&SEAL_EC.to_be_bytes());
             let mut plain = Scratch(data.to_vec());
+            plain.0.extend_from_slice(&[0; SEAL_EC as usize]);
             plain.0.extend_from_slice(&hdr);
             let cipher = self
                 .key
                 .encrypt(self.usage(true, true), confounder, &plain.0)?;
-            hdr.extend_from_slice(&cipher);
-            self.send_seq = next;
-            Ok(hdr)
+            (cipher, SEAL_RRC)
         } else {
             let mut input = data.to_vec();
             input.extend_from_slice(&hdr);
@@ -3583,11 +3597,16 @@ impl GssContext {
             let mac = self.key.checksum(self.usage(true, true), &input)?;
             // EC carries the checksum length when not sealing.
             hdr[4..6].copy_from_slice(&u16::try_from(mac.len()).unwrap_or(0).to_be_bytes());
-            hdr.extend_from_slice(data);
-            hdr.extend_from_slice(&mac);
-            self.send_seq = next;
-            Ok(hdr)
-        }
+            let mut body = data.to_vec();
+            body.extend_from_slice(&mac);
+            (body, UNSEALED_RRC)
+        };
+        hdr[6..8].copy_from_slice(&rrc.to_be_bytes());
+        let r = usize::from(rrc) % body.len();
+        hdr.extend_from_slice(&body[body.len() - r..]);
+        hdr.extend_from_slice(&body[..body.len() - r]);
+        self.send_seq = next;
+        Ok(hdr)
     }
 
     /// `GSS_Unwrap`: accepts any `RRC`, sealed or not.
@@ -3596,6 +3615,21 @@ impl GssContext {
     ///
     /// [`Error::Invalid`] for a wrong header, direction, flags, integrity check or sequence number.
     pub fn unwrap(&mut self, token: &[u8]) -> Result<Vec<u8>, Error> {
+        self.unwrap_checked(token, false)
+    }
+
+    /// `GSS_Unwrap` that refuses a token without the Sealed flag, for callers whose protocol
+    /// demands confidentiality (MS-CSSP 2.2.1: `pubKeyAuth` and `authInfo` are encrypted). Nothing
+    /// is consumed on refusal.
+    ///
+    /// # Errors
+    ///
+    /// As [`GssContext::unwrap`], and [`Error::Invalid`] if the token is not sealed.
+    pub fn unwrap_sealed(&mut self, token: &[u8]) -> Result<Vec<u8>, Error> {
+        self.unwrap_checked(token, true)
+    }
+
+    fn unwrap_checked(&mut self, token: &[u8], require_sealed: bool) -> Result<Vec<u8>, Error> {
         if token.len() < 16 {
             return Err(Error::Truncated);
         }
@@ -3608,6 +3642,9 @@ impl GssContext {
         }
         self.check_flags(hdr[2], true)?;
         let sealed = hdr[2] & FLAG_SEALED != 0;
+        if require_sealed && !sealed {
+            return Err(Error::Invalid("Wrap token is not sealed"));
+        }
         let ec = usize::from(u16::from_be_bytes([hdr[4], hdr[5]]));
         let rrc = usize::from(u16::from_be_bytes([hdr[6], hdr[7]]));
         let body = &token[16..];

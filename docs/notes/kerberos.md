@@ -49,8 +49,9 @@ into `CredSsp`. What was read, by reference. No specification text is held here.
 - `build_ap_req` (checksum type 0x8003 with `Bnd` and flags, sequence number, optional subkey, usage 11, optional
   `mutual-required`), `process_ap_rep` (usage 12, `ctime` and `cusec` must match), `gss_frame` and `gss_unframe`
   (`[APPLICATION 0]` with the mechanism OID and `TOK_ID`).
-- `GssContext`: RFC 4121 MIC and Wrap tokens for the AES types, sealed and unsealed, any RRC accepted on receipt (0 sent,
-  no filler), strict sequence numbers, direction and `AcceptorSubkey` flags checked.
+- `GssContext`: RFC 4121 MIC and Wrap tokens for the AES types, sealed and unsealed, any RRC accepted on receipt (sent as
+  MS-KILE 3.4.5.4.1 says: sealed EC 16 and RRC 28, unsealed RRC 12 and EC the checksum length; the body is rotated right
+  by RRC on send), `unwrap_sealed` for callers that require confidentiality, strict sequence numbers, direction and `AcceptorSubkey` flags checked.
 - Secrets: `EncryptionKey`, `ClientSecret`, `GssContext` print `<redacted>`; keys and passwords are wiped on drop on a
   best-effort basis (`black_box`, as in `credssp`); derived keys live in a wiping wrapper. Errors are `&'static str`.
 
@@ -117,8 +118,21 @@ GSS authenticator checksum. AES decryption is verified only by the CTS vectors (
   `concat(Confounder, Data)`. The code does the latter in both directions. The verified errata of RFC 4757 were read on 2026-12-02 (1372 salt 13 for WRAP, 1646, 1674, 1675, 2628, 1647, 1651 concern section 7 and 5 pseudo-code; 2562 is the usage 9 point above); 2628 agrees with the code here.
 - RFC 3962 5 leaves the padding of an input shorter than one block unspecified; Kerberos always has a 16-octet
   confounder, so `cts_encrypt` refuses shorter input instead of choosing a padding.
-- RFC 4121 4.2.4 allows a filler in sealed Wrap tokens; this crate sends none (EC 0) and accepts any EC on receipt.
-  RRC is sent as 0 although Windows sends a non-zero count (not confirmed here); all counts are accepted on receipt.
+- Review of 2026-12-02, item 1 (confirmed against MS-KILE 3.4.5.4.1, read from the local Open Specifications
+  database). For AES-SHA1 "the extra count (EC) must not be zero. The sender should set extra count (EC) to 1 block -
+  16 bytes", and "The RRC field ... is 12 if no encryption is requested or 28 if encryption is requested". The sender
+  now does that: sealed tokens carry EC 16 (16 zero filler octets between the data and the encrypted header copy, which
+  keeps EC and has RRC zero, RFC 4121 4.2.4) and RRC 28; unsealed tokens carry RRC 12 and keep EC as the checksum
+  length (RFC 4121 4.2.3; MS-KILE's "EC must not be zero" is met and the receiver here requires EC equal to the
+  checksum length when not sealed). The body after the 16-octet header is rotated right by RRC as RFC 4121 4.2.5
+  defines (the trailing 28, or 12, octets first). MS-KILE also says the trailer is "rotated by RRC+EC bytes"; that is not
+  read as a second rotation, because RRC is the rotation count by RFC 4121 and 28 already is 12 plus 16. Whether this
+  matches Windows byte for byte is unverified (no capture); the receiver accepts any EC and RRC. Tests changed: the pinned
+  `05 04 02 ff 00 00 00 00` and `05 04 00 ff 00 0c 00 00` headers of `kerberos_gss_token_layouts_derived`, the sealed
+  and unsealed layout reads of `kerberos_gss_key_usages_are_the_numbers_of_rfc4121_2` (they now undo the sender's
+  rotation first), and `kerberos_gss_accepts_rotated_tokens` (it now undoes the sender's rotation before rotating by
+  the count under test). New: `kerberos_gss_wrap_sender_rotation_matches_ms_kile`,
+  `kerberos_gss_unwrap_sealed_refuses_an_unsealed_token_without_consuming_it`.
 - The RFC 4121 per-message sequence numbers start where the caller says. What a real peer starts from (the authenticator
   `seq-number` for the initiator, the AP-REP `seq-number` for the acceptor) is this crate's reading, unverified against
   a peer.
