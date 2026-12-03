@@ -23,7 +23,7 @@ Read through `openspecs_read` on 2026-12-02. No specification text is held here;
 | MS-RDPBCGR 4.1.12 (Server Demand Active dump) | read | Vector of `capability_sets_round_trip`: 13 sets, 337 octets. The Font set in it is 4 octets (the page calls it a bug); it decodes as `Font` with no flags. Windowing is 11 octets, so sets are not aligned. |
 | MS-RDPBCGR 4.1.13 (Client Confirm Active dump) | read in full | Vector of `confirm_active_dump_4_1_13_round_trips`: the 18 annotated sets, taken one by one (the combined `lengthCombinedCapabilities` of 470 is reproduced from them). The raw encrypted PDU and the decrypted hex block were not copied; the per-set hex of the annotations was. |
 | MS-RDPERP 2.2.1.1.1, 2.2.1.1.2 (RAIL, Window List capability sets) | not read | The server reported the document catalogued but not downloaded. These stay `Unknown`. |
-| MS-RDPNSC, MS-RDPRFX 2.2.1.1/2.2.1.2 (codec property structures) | not read | Codec properties are opaque bytes. |
+| MS-RDPNSC, MS-RDPRFX 2.2.1.1/2.2.1.2 (codec property structures) | read in the codec pass below | Typed in `caps.rs`; the `BitmapCodec.properties` field itself stays raw bytes. |
 | Compression Host, Bitmap Cache v3, Monitor, Monitor Layout/Remote as capability sets | not found | No type value for them appears in the 2.2.1.13.1.1.1 table, and searches of MS-RDPBCGR found no capability set of those names. Not implemented and not guessed; the Monitor and Monitor Layout structures are GCC and PDU data, not capability sets. Bitmap Cache v3 is a secondary order, advertised by `orderSupportExFlags` 0x0002 in the Order set. |
 | MS-RDPBCGR 2.2.8.1.1.1.1 (Share Control Header), T.128 8.4.x | not read | Not needed for the list. |
 
@@ -54,3 +54,20 @@ Read through `openspecs_read` on 2026-12-02. No specification text is held here;
 - **`TS_CACHE_DEFINITION`** (MS-RDPBCGR 2.2.7.1.8.1): diagram `CacheEntries` and `CacheMaximumCellSize`, 16 bits each, maxima 254 entries and 2048 octets. Glyph Cache set diagram: `GlyphCache` 40 octets, `FragCache` 4, `GlyphSupportLevel` 2, `pad2octets` 2. Matches the code.
 - **GDI+** (MS-RDPEGDI 2.2.1.3 to 2.2.1.3.3): diagram widths `GdipCacheEntries` 10 octets (five `u16`), `GdipCacheChunkSize` 8 (four `u16`), `GdipImageCacheProperties` 6 (three `u16`), set length 40. Matches `DrawGdiPlus`. Unchanged.
 - **Demand Active header form** is settled by 2.2.1.13.1 (Basic header at `ENCRYPTION_LEVEL_LOW`, non-FIPS for methods 40, 56 and 128 bit, FIPS for method 0x10, none at level and method none); applied in `session.rs`, not here.
+
+## Codec pass, 2026-12-02 (`NsCodecProperties`, `RfxCapsContainer`, `Order::supporting`)
+
+| Section | Status | Facts taken |
+| --- | --- | --- |
+| MS-RDPNSC 2.2.1 (`TS_NSCODEC_CAPABILITYSET`) | read | Three octets: `fAllowDynamicFidelity`, `fAllowSubsampling` (each FALSE 0 or TRUE 1) and `colorLossLevel` (1 to 7). The specification has no dump of this structure (section 4 is the bitmap stream), so the tests are DERIVED from the field table: `nscodec_properties_are_three_octets_in_the_field_order`. A flag other than 0 or 1, or a level outside 1 to 7, is refused on both encode and decode (a reading of the value tables, not a stated rule). |
+| MS-RDPRFX 2.2.1.1 (`TS_RFX_CLNT_CAPS_CONTAINER`) | read | `length`, `captureFlags` (`CARDP_CAPS_CAPTURE_NON_CAC` 0x01), `capsLength`, then `TS_RFX_CAPS`. |
+| MS-RDPRFX 2.2.1.1.1, 2.2.1.1.1.1, 2.2.1.1.1.1.1 | read | `TS_RFX_CAPS`: `CBY_CAPS` 0xCBC0, `blockLen` 8, `numCapsets` 1. `TS_RFX_CAPSET`: `CBY_CAPSET` 0xCBC1, `blockLen` (13 plus the icaps), `codecId` 1, `capsetType` `CLY_CAPSET` 0xCFC0, `numIcaps` and `icapLen` both 16 bits. `TS_RFX_ICAP`: version 0x0100, tile 0x0040, `flags` (`CODEC_MODE` 0x02), colour conversion 1, DWT 1, `entropyBits` RLGR1 1 or RLGR3 4. Verified byte for byte against the 49-octet capture of MS-RDPRFX 4.2.1 (`rfx_caps_container_matches_the_4_2_1_capture`). That test found a real bug in the first draft (`icapLen` coded as one octet instead of two) before anything else ran. |
+| MS-RDPRFX 2.2.1.2 (`TS_RFX_SRVR_CAPS_CONTAINER`) | read | All octets zero, `codecPropertiesLength` of them; nothing to decode, so a server entry is `Invalid` for `rfx_properties`. |
+| MS-RDPBCGR 2.2.7.2.10, 2.2.7.2.10.1.1 | read again | `NSCodec` `codecID` MUST be 1 and 1 MUST NOT be any other codec's; the client chooses the other IDs (this crate uses 3 for `RemoteFX`, an arbitrary pick). `CODEC_GUID_IMAGE_REMOTEFX` entries carry the same container (read-back accepts it; nothing builds it). |
+| MS-RDPBCGR 2.2.7.2.9 | read again | Surface Commands flags 0x02, 0x10, 0x40; the client MUST set `FASTPATH_OUTPUT_SUPPORTED` with them. |
+| MS-RDPBCGR 2.2.7.2.7, 2.2.7.2.6 | read again | Large Pointer needs Multifragment Update with `MaxRequestSize` of at least 38,055 (96x96) or 608,299 (384x384). |
+| MS-RDPBCGR 2.2.7.1.1, 2.2.7.1.6, 2.2.7.1.10 | read again | `FASTPATH_OUTPUT_SUPPORTED` 0x0001; `INPUT_FLAG_FASTPATH_INPUT2` 0x0020 (a client without it cannot use fast-path input with RDP 5.2 and later servers); `VCChunkSize` is ignored when the client sends it and is 1600 to 16256. |
+
+`caps::Order::supporting(indices)` builds an Order set from negotiation indices with the other values of the 4.1.13 dump; it is
+a convenience, not a new reading. The profile builder that uses these (`session::CapabilityProfile`) is described in
+`docs/notes/session.md`.

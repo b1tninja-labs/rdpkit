@@ -8,7 +8,9 @@
 //! (Bitmap Cache Host Support, Control, Window Activation, Share, Font, Multifragment Update,
 //! Large Pointer, Desktop Composition, Surface Commands, Bitmap Codecs), MS-RDPEGDI 2.2.1.1 to
 //! 2.2.1.3 (Color Table Cache, `DrawNineGrid`, Draw GDI+) and MS-RDPRFX 2.2.1.3 (Frame
-//! Acknowledge). Every other type, among them Remote Programs and Window List (MS-RDPERP, not
+//! Acknowledge), plus the codec property structures carried inside a Bitmap Codecs set:
+//! MS-RDPNSC 2.2.1 ([`NsCodecProperties`]) and MS-RDPRFX 2.2.1.1 to 2.2.1.1.1.1.1
+//! ([`RfxCapsContainer`]). Every other type, among them Remote Programs and Window List (MS-RDPERP, not
 //! readable here), is carried as [`CapabilitySet::Unknown`] and round-trips byte for byte. All
 //! multi-octet fields are little-endian, as the 4.1.12 dump shows. Padding and fields the
 //! specification says to ignore are written as zero and are not kept on decode, so a typed set
@@ -206,6 +208,37 @@ pub struct Order {
     pub desktop_save_size: u32,
     /// `textANSICodePage`.
     pub text_ansi_code_page: u16,
+}
+
+impl Order {
+    /// An Order set that advertises the primary orders at the given negotiation indices
+    /// ([`crate::orders::neg_index`]) as supported, with the other values of the MS-RDPBCGR 4.1.13
+    /// dump (granularity 1 by 20, order level 1, `orderFlags` 0x002a, no extended flags). A
+    /// caller that wants Cache Bitmap Revision 3 or the Frame Marker order sets
+    /// `ORDERFLAGS_EXTRA_FLAGS` (0x0080) in `order_flags` and the bits in `order_support_ex_flags`
+    /// itself. An index outside the array is ignored.
+    ///
+    /// [`crate::orders::OrderSupport::from_caps`] reads the result back.
+    #[must_use]
+    pub fn supporting(neg_indices: &[u8]) -> Self {
+        let mut order_support = [0; ORDER_SUPPORT_LEN];
+        for &i in neg_indices {
+            if let Some(b) = order_support.get_mut(usize::from(i)) {
+                *b = 1;
+            }
+        }
+        Self {
+            desktop_save_x_granularity: 1,
+            desktop_save_y_granularity: 20,
+            maximum_order_level: 1,
+            number_fonts: 0,
+            order_flags: 0x002a,
+            order_support,
+            order_support_ex_flags: 0,
+            desktop_save_size: 0,
+            text_ansi_code_page: 0,
+        }
+    }
 }
 
 /// The Input Capability Set (MS-RDPBCGR 2.2.7.1.6).
@@ -536,9 +569,10 @@ impl CodecGuid {
     }
 }
 
-/// One `TS_BITMAPCODEC` (MS-RDPBCGR 2.2.7.2.10.1.1). `properties` is opaque: an `NSCodec`
-/// Capability Set (MS-RDPNSC) or a `RemoteFX` caps container (MS-RDPRFX 2.2.1.1 or 2.2.1.2), none
-/// of which was read for this crate.
+/// One `TS_BITMAPCODEC` (MS-RDPBCGR 2.2.7.2.10.1.1). `properties` stays the raw octets so any
+/// peer's set round-trips; [`BitmapCodec::nscodec`] and [`BitmapCodec::remotefx`] build one
+/// whose properties are the typed structures ([`NsCodecProperties`], [`RfxCapsContainer`]), and
+/// [`BitmapCodec::nscodec_properties`] and [`BitmapCodec::rfx_properties`] read them back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BitmapCodec {
     /// `codecGUID`.
@@ -547,6 +581,323 @@ pub struct BitmapCodec {
     pub codec_id: u8,
     /// `codecProperties`, `codecPropertiesLength` octets.
     pub properties: Vec<u8>,
+}
+
+/// The `codecID` MS-RDPBCGR 2.2.7.2.10.1.1 requires for `CODEC_GUID_NSCODEC` (and forbids for any
+/// other codec).
+pub const CODEC_ID_NSCODEC: u8 = 0x01;
+/// The `codecID` this crate gives `RemoteFX` when it builds the entry. The client chooses it
+/// (2.2.7.2.10.1.1); 1 is taken by `NSCodec`. The value 3 is this crate's arbitrary choice.
+pub const CODEC_ID_REMOTEFX: u8 = 0x03;
+
+/// `TS_NSCODEC_CAPABILITYSET` (MS-RDPNSC 2.2.1), the `codecProperties` of the `NSCodec` entry:
+/// three octets.
+///
+/// The example in MS-RDPNSC section 4 is of the bitmap stream, not of this structure, so its
+/// layout is tested against the field table only (DERIVED vectors in `tests/caps.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NsCodecProperties {
+    /// `fAllowDynamicFidelity`: lossy compression by reducing colour fidelity is supported.
+    pub allow_dynamic_fidelity: bool,
+    /// `fAllowSubsampling`: chroma subsampling is supported.
+    pub allow_subsampling: bool,
+    /// `colorLossLevel`: the maximum supported Color Loss Level, 1 to 7 inclusive.
+    pub color_loss_level: u8,
+}
+
+impl NsCodecProperties {
+    /// Octets in the structure.
+    pub const LEN: usize = 3;
+    /// The least the structure can say: no lossy fidelity, no subsampling, level 1 (the lowest
+    /// value the specification allows).
+    pub const LOSSLESS: Self = Self {
+        allow_dynamic_fidelity: false,
+        allow_subsampling: false,
+        color_loss_level: 1,
+    };
+
+    /// Encode the three octets.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] if `color_loss_level` is outside 1 to 7.
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        if !(1..=7).contains(&self.color_loss_level) {
+            return Err(Error::Invalid("NSCodec colorLossLevel"));
+        }
+        Ok(alloc::vec![
+            u8::from(self.allow_dynamic_fidelity),
+            u8::from(self.allow_subsampling),
+            self.color_loss_level,
+        ])
+    }
+
+    /// Decode exactly three octets.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] for another length, a flag other than 0 or 1, or a level outside 1 to
+    /// 7.
+    pub fn decode(buf: &[u8]) -> Result<Self, Error> {
+        let [dynamic, subsampling, level] = *buf else {
+            return Err(Error::Invalid("NSCodec capability set length"));
+        };
+        if dynamic > 1 || subsampling > 1 || !(1..=7).contains(&level) {
+            return Err(Error::Invalid("NSCodec capability set value"));
+        }
+        Ok(Self {
+            allow_dynamic_fidelity: dynamic == 1,
+            allow_subsampling: subsampling == 1,
+            color_loss_level: level,
+        })
+    }
+}
+
+/// `CBY_CAPS` (MS-RDPRFX 2.2.1.1.1): the block type of `TS_RFX_CAPS`.
+pub const RFX_CBY_CAPS: u16 = 0xCBC0;
+/// `CBY_CAPSET` (MS-RDPRFX 2.2.1.1.1.1): the block type of `TS_RFX_CAPSET`.
+pub const RFX_CBY_CAPSET: u16 = 0xCBC1;
+/// `CLY_CAPSET` (MS-RDPRFX 2.2.1.1.1.1): the `capsetType` of `TS_RFX_CAPSET`.
+pub const RFX_CLY_CAPSET: u16 = 0xCFC0;
+/// `CLW_VERSION_1_0` (MS-RDPRFX 2.2.1.1.1.1.1).
+pub const RFX_CLW_VERSION_1_0: u16 = 0x0100;
+/// `CT_TILE_64x64` (MS-RDPRFX 2.2.1.1.1.1.1).
+pub const RFX_CT_TILE_64X64: u16 = 0x0040;
+/// `CODEC_MODE` (MS-RDPRFX 2.2.1.1.1.1.1): only image mode is supported by the decoder.
+pub const RFX_CODEC_MODE: u8 = 0x02;
+/// `CARDP_CAPS_CAPTURE_NON_CAC` (MS-RDPRFX 2.2.1.1): `RemoteFX` data may be mixed with data of
+/// other codecs.
+pub const RFX_CAPTURE_NON_CAC: u32 = 0x0000_0001;
+
+const RFX_CAPS_BLOCK_LEN: u32 = 8;
+const RFX_CAPSET_FIXED_LEN: u32 = 13;
+const RFX_ICAP_LEN: u32 = 8;
+const RFX_CONTAINER_FIXED_LEN: u32 = 12;
+
+/// The entropy algorithm of a `TS_RFX_ICAP` (`entropyBits`, MS-RDPRFX 2.2.1.1.1.1.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RfxEntropy {
+    /// `CLW_ENTROPY_RLGR1`, 0x01.
+    Rlgr1,
+    /// `CLW_ENTROPY_RLGR3`, 0x04.
+    Rlgr3,
+}
+
+impl RfxEntropy {
+    fn bits(self) -> u8 {
+        match self {
+            Self::Rlgr1 => 0x01,
+            Self::Rlgr3 => 0x04,
+        }
+    }
+}
+
+/// `TS_RFX_ICAP` (MS-RDPRFX 2.2.1.1.1.1.1), eight octets: the codec properties a decoder supports.
+/// `version`, `tileSize`, `colConvBits` and `transformBits` have one legal value each and are not
+/// fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RfxIcap {
+    /// `flags`: [`RFX_CODEC_MODE`] set means only image mode is supported; clear means the decoder
+    /// supports image and video mode. The specification defines no other bit; they are kept as
+    /// read.
+    pub flags: u8,
+    /// `entropyBits`.
+    pub entropy: RfxEntropy,
+}
+
+impl RfxIcap {
+    fn encode(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&RFX_CLW_VERSION_1_0.to_le_bytes());
+        out.extend_from_slice(&RFX_CT_TILE_64X64.to_le_bytes());
+        out.extend_from_slice(&[self.flags, 0x01, 0x01, self.entropy.bits()]);
+    }
+
+    fn decode(b: &[u8]) -> Result<Self, Error> {
+        let [v0, v1, t0, t1, flags, col, xform, ent] = *b else {
+            return Err(Error::Invalid("RemoteFX TS_RFX_ICAP length"));
+        };
+        if u16::from_le_bytes([v0, v1]) != RFX_CLW_VERSION_1_0
+            || u16::from_le_bytes([t0, t1]) != RFX_CT_TILE_64X64
+            || col != 0x01
+            || xform != 0x01
+        {
+            return Err(Error::Invalid("RemoteFX TS_RFX_ICAP value"));
+        }
+        let entropy = match ent {
+            0x01 => RfxEntropy::Rlgr1,
+            0x04 => RfxEntropy::Rlgr3,
+            _ => return Err(Error::Invalid("RemoteFX entropyBits")),
+        };
+        Ok(Self { flags, entropy })
+    }
+}
+
+/// `TS_RFX_CLNT_CAPS_CONTAINER` (MS-RDPRFX 2.2.1.1) with its `TS_RFX_CAPS` (2.2.1.1.1) and the
+/// one `TS_RFX_CAPSET` (2.2.1.1.1.1) that `numCapsets` MUST describe: the `codecProperties` of
+/// the `RemoteFX` entry a client sends. Verified byte for byte against the specification's own
+/// 49-octet capture (MS-RDPRFX 4.2.1, test `rfx_caps_container_matches_the_4_2_1_capture`).
+///
+/// The server's counterpart, `TS_RFX_SRVR_CAPS_CONTAINER` (2.2.1.2), is `codecPropertiesLength`
+/// zero octets and has no structure to decode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RfxCapsContainer {
+    /// `captureFlags`; see [`RFX_CAPTURE_NON_CAC`].
+    pub capture_flags: u32,
+    /// The `TS_RFX_ICAP` array: the encoder picks one (3.1.5.1). Must not be empty.
+    pub icaps: Vec<RfxIcap>,
+}
+
+impl RfxCapsContainer {
+    /// Both entropy algorithms, video mode, [`RFX_CAPTURE_NON_CAC`] set: the values of the
+    /// MS-RDPRFX 4.2.1 capture.
+    #[must_use]
+    pub fn rlgr1_and_rlgr3() -> Self {
+        Self {
+            capture_flags: RFX_CAPTURE_NON_CAC,
+            icaps: alloc::vec![
+                RfxIcap {
+                    flags: 0,
+                    entropy: RfxEntropy::Rlgr1
+                },
+                RfxIcap {
+                    flags: 0,
+                    entropy: RfxEntropy::Rlgr3
+                },
+            ],
+        }
+    }
+
+    /// Encode the container.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] for an empty `icaps`; [`Error::TooLong`] if the lengths do not fit
+    /// their fields.
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        if self.icaps.is_empty() {
+            return Err(Error::Invalid("RemoteFX needs one TS_RFX_ICAP"));
+        }
+        let n = u16::try_from(self.icaps.len()).map_err(|_| Error::TooLong("RemoteFX icaps"))?;
+        // At most 65535 * 8 plus a few octets: no overflow in u32.
+        let capset_len = RFX_CAPSET_FIXED_LEN + u32::from(n) * RFX_ICAP_LEN;
+        let caps_len = RFX_CAPS_BLOCK_LEN + capset_len;
+        let length = RFX_CONTAINER_FIXED_LEN + caps_len;
+        let mut out = Vec::new();
+        out.extend_from_slice(&length.to_le_bytes());
+        out.extend_from_slice(&self.capture_flags.to_le_bytes());
+        out.extend_from_slice(&caps_len.to_le_bytes());
+        out.extend_from_slice(&RFX_CBY_CAPS.to_le_bytes());
+        out.extend_from_slice(&RFX_CAPS_BLOCK_LEN.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&RFX_CBY_CAPSET.to_le_bytes());
+        out.extend_from_slice(&capset_len.to_le_bytes());
+        out.push(0x01);
+        out.extend_from_slice(&RFX_CLY_CAPSET.to_le_bytes());
+        out.extend_from_slice(&n.to_le_bytes());
+        out.extend_from_slice(&8u16.to_le_bytes());
+        for icap in &self.icaps {
+            (*icap).encode(&mut out);
+        }
+        Ok(out)
+    }
+
+    /// Decode a client container that is exactly `buf` (the `codecProperties` octets).
+    ///
+    /// # Errors
+    /// [`Error::Truncated`] if `buf` ends early; [`Error::Invalid`] if a length, block type,
+    /// `numCapsets` (MUST be 1), `codecId` (MUST be 1), `capsetType`, `icapLen` (8) or a
+    /// `TS_RFX_ICAP` value disagrees with the specification, or octets are left over.
+    pub fn decode(buf: &[u8]) -> Result<Self, Error> {
+        let mut r = Reader(buf);
+        let length = r.u32()?;
+        let capture_flags = r.u32()?;
+        let caps_len = r.u32()?;
+        if usize::try_from(length) != Ok(buf.len())
+            || length != RFX_CONTAINER_FIXED_LEN.saturating_add(caps_len)
+        {
+            return Err(Error::Invalid("RemoteFX container length"));
+        }
+        if r.u16()? != RFX_CBY_CAPS || r.u32()? != RFX_CAPS_BLOCK_LEN || r.u16()? != 1 {
+            return Err(Error::Invalid("RemoteFX TS_RFX_CAPS"));
+        }
+        if r.u16()? != RFX_CBY_CAPSET {
+            return Err(Error::Invalid("RemoteFX TS_RFX_CAPSET block type"));
+        }
+        let capset_len = r.u32()?;
+        if caps_len != RFX_CAPS_BLOCK_LEN.saturating_add(capset_len) {
+            return Err(Error::Invalid("RemoteFX capsLength"));
+        }
+        if r.u8()? != 0x01 || r.u16()? != RFX_CLY_CAPSET {
+            return Err(Error::Invalid("RemoteFX TS_RFX_CAPSET codec"));
+        }
+        let n = r.u16()?;
+        if u32::from(r.u16()?) != RFX_ICAP_LEN || n == 0 {
+            return Err(Error::Invalid("RemoteFX icapLen or numIcaps"));
+        }
+        if capset_len != RFX_CAPSET_FIXED_LEN + u32::from(n) * RFX_ICAP_LEN {
+            return Err(Error::Invalid("RemoteFX TS_RFX_CAPSET length"));
+        }
+        let mut icaps = Vec::new();
+        for _ in 0..n {
+            icaps.push(RfxIcap::decode(r.take(8)?)?);
+        }
+        Ok(Self {
+            capture_flags,
+            icaps,
+        })
+    }
+}
+
+impl BitmapCodec {
+    /// The `NSCodec` entry: `CODEC_GUID_NSCODEC`, `codecID` 1, the three-octet properties.
+    ///
+    /// # Errors
+    /// As [`NsCodecProperties::encode`].
+    pub fn nscodec(props: &NsCodecProperties) -> Result<Self, Error> {
+        Ok(Self {
+            guid: CodecGuid::NSCODEC,
+            codec_id: CODEC_ID_NSCODEC,
+            properties: props.encode()?,
+        })
+    }
+
+    /// The `RemoteFX` entry: `CODEC_GUID_REMOTEFX`, `codec_id` as given (the client chooses it;
+    /// not 1), the client capability container.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] for `codec_id` 1 (reserved for `NSCodec`); otherwise as
+    /// [`RfxCapsContainer::encode`].
+    pub fn remotefx(codec_id: u8, caps: &RfxCapsContainer) -> Result<Self, Error> {
+        if codec_id == CODEC_ID_NSCODEC {
+            return Err(Error::Invalid("codecID 1 is NSCodec's"));
+        }
+        Ok(Self {
+            guid: CodecGuid::REMOTEFX,
+            codec_id,
+            properties: caps.encode()?,
+        })
+    }
+
+    /// The typed `NSCodec` properties, for an entry with `CODEC_GUID_NSCODEC`.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] if the GUID is not `NSCodec`'s or the properties do not decode.
+    pub fn nscodec_properties(&self) -> Result<NsCodecProperties, Error> {
+        if self.guid != CodecGuid::NSCODEC {
+            return Err(Error::Invalid("not an NSCodec entry"));
+        }
+        NsCodecProperties::decode(&self.properties)
+    }
+
+    /// The typed client `RemoteFX` container, for an entry with `CODEC_GUID_REMOTEFX` or
+    /// `CODEC_GUID_IMAGE_REMOTEFX` sent by a client.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] if the GUID is neither or the properties do not decode (a server's
+    /// `TS_RFX_SRVR_CAPS_CONTAINER` is zero octets and does not).
+    pub fn rfx_properties(&self) -> Result<RfxCapsContainer, Error> {
+        if self.guid != CodecGuid::REMOTEFX && self.guid != CodecGuid::IMAGE_REMOTEFX {
+            return Err(Error::Invalid("not a RemoteFX entry"));
+        }
+        RfxCapsContainer::decode(&self.properties)
+    }
 }
 
 /// The Bitmap Codecs Capability Set (MS-RDPBCGR 2.2.7.2.10 and 2.2.7.2.10.1).

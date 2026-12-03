@@ -10,8 +10,9 @@ use rdpkit::caps::{
     Brush, CacheDefinition, CapabilitySet, CellCacheInfo, CodecGuid, ColorCache, CompDesk, Control,
     DrawGdiPlus, DrawNineGrid, Font, FrameAcknowledge, General, INPUT_FLAG_FASTPATH_INPUT2,
     INPUT_FLAG_MOUSEX, INPUT_FLAG_SCANCODES, INPUT_FLAG_UNICODE, Input, LargePointer,
-    MultifragmentUpdate, OffscreenCache, Pointer, Share, Sound, SurfaceCommands, VirtualChannel,
-    WindowActivation, decode_list, encode_list,
+    MultifragmentUpdate, NsCodecProperties, OffscreenCache, Order, Pointer, RfxCapsContainer,
+    RfxEntropy, RfxIcap, Share, Sound, SurfaceCommands, VirtualChannel, WindowActivation,
+    decode_list, encode_list,
 };
 
 const COMBINED: [u8; 337] = [
@@ -853,4 +854,163 @@ fn large_pointer_is_six_octets_by_the_text() {
     let set = CapabilitySet::LargePointer(LargePointer { flags: 2 });
     assert_eq!(enc(&set), hex("1b 00 06 00 02 00"));
     assert!(CapabilitySet::decode(&hex("1b 00 08 00 02 00 00 00")).is_err());
+}
+
+// ---- codec property structures (MS-RDPNSC 2.2.1, MS-RDPRFX 2.2.1.1) ----------------------------
+
+/// MS-RDPRFX 4.2.1: the annotated `TS_RFX_CLNT_CAPS_CONTAINER` capture, 49 octets, verbatim.
+const RFX_CAPTURE: &str = "31 00 00 00 01 00 00 00 25 00 00 00 c0 cb 08 00
+     00 00 01 00 c1 cb 1d 00 00 00 01 c0 cf 02 00 08
+     00 00 01 40 00 00 01 01 01 00 01 40 00 00 01 01
+     04";
+
+#[test]
+fn rfx_caps_container_matches_the_4_2_1_capture() {
+    let raw = hex(RFX_CAPTURE);
+    assert_eq!(raw.len(), 49);
+    let parsed = RfxCapsContainer::decode(&raw).unwrap();
+    assert_eq!(parsed, RfxCapsContainer::rlgr1_and_rlgr3());
+    assert_eq!(parsed.capture_flags, 1);
+    assert_eq!(
+        parsed.icaps,
+        [
+            RfxIcap {
+                flags: 0,
+                entropy: RfxEntropy::Rlgr1
+            },
+            RfxIcap {
+                flags: 0,
+                entropy: RfxEntropy::Rlgr3
+            }
+        ]
+    );
+    assert_eq!(parsed.encode().unwrap(), raw);
+}
+
+#[test]
+fn rfx_caps_container_lengths_follow_the_icap_count() {
+    // DERIVED from the layout: one image-mode-only RLGR3 icap is 12 + 8 + 13 + 8 = 41 octets.
+    let one = RfxCapsContainer {
+        capture_flags: 0,
+        icaps: vec![RfxIcap {
+            flags: 0x02,
+            entropy: RfxEntropy::Rlgr3,
+        }],
+    };
+    let raw = one.encode().unwrap();
+    assert_eq!(raw.len(), 41);
+    assert_eq!(&raw[..4], &41u32.to_le_bytes());
+    assert_eq!(&raw[8..12], &29u32.to_le_bytes(), "capsLength");
+    assert_eq!(&raw[22..26], &21u32.to_le_bytes(), "TS_RFX_CAPSET blockLen");
+    assert_eq!(&raw[raw.len() - 8..], hex("00 01 40 00 02 01 01 04"));
+    assert_eq!(RfxCapsContainer::decode(&raw).unwrap(), one);
+    assert!(
+        RfxCapsContainer {
+            capture_flags: 0,
+            icaps: vec![]
+        }
+        .encode()
+        .is_err()
+    );
+}
+
+#[test]
+fn rfx_caps_container_rejects_what_the_specification_forbids() {
+    let good = hex(RFX_CAPTURE);
+    // (offset, replacement) pairs: each breaks one MUST of 2.2.1.1 to 2.2.1.1.1.1.1.
+    let breaks: [(usize, u8); 12] = [
+        (0, 0x30),  // length
+        (8, 0x24),  // capsLength
+        (12, 0xc1), // TS_RFX_CAPS blockType
+        (14, 0x09), // TS_RFX_CAPS blockLen
+        (18, 0x02), // numCapsets
+        (20, 0xc0), // TS_RFX_CAPSET blockType
+        (22, 0x1e), // TS_RFX_CAPSET blockLen
+        (26, 0x02), // codecId
+        (27, 0xc1), // capsetType
+        (31, 0x07), // icapLen
+        (33, 0x02), // ICAP version
+        (48, 0x02), // entropyBits
+    ];
+    for (at, v) in breaks {
+        let mut bad = good.clone();
+        bad[at] = v;
+        assert!(
+            matches!(RfxCapsContainer::decode(&bad), Err(Error::Invalid(_))),
+            "offset {at}"
+        );
+    }
+    assert!(RfxCapsContainer::decode(&good[..48]).is_err());
+    let mut longer = good.clone();
+    longer.push(0);
+    assert!(RfxCapsContainer::decode(&longer).is_err());
+}
+
+#[test]
+fn nscodec_properties_are_three_octets_in_the_field_order() {
+    // DERIVED from the field table of MS-RDPNSC 2.2.1 (the specification has no dump of it).
+    let p = NsCodecProperties {
+        allow_dynamic_fidelity: true,
+        allow_subsampling: false,
+        color_loss_level: 7,
+    };
+    assert_eq!(p.encode().unwrap(), hex("01 00 07"));
+    assert_eq!(NsCodecProperties::decode(&hex("01 00 07")).unwrap(), p);
+    assert_eq!(
+        NsCodecProperties::LOSSLESS.encode().unwrap(),
+        hex("00 00 01")
+    );
+    for bad in [
+        "00 00 00",
+        "00 00 08",
+        "02 00 01",
+        "00 02 01",
+        "00 00",
+        "00 00 01 00",
+    ] {
+        assert!(NsCodecProperties::decode(&hex(bad)).is_err(), "{bad}");
+    }
+    let low = NsCodecProperties {
+        color_loss_level: 0,
+        ..p
+    };
+    assert!(low.encode().is_err());
+}
+
+#[test]
+fn typed_codec_entries_carry_their_guid_id_and_properties() {
+    let ns = BitmapCodec::nscodec(&NsCodecProperties::LOSSLESS).unwrap();
+    assert_eq!((ns.guid, ns.codec_id), (CodecGuid::NSCODEC, 1));
+    assert_eq!(
+        ns.nscodec_properties().unwrap(),
+        NsCodecProperties::LOSSLESS
+    );
+    assert!(ns.rfx_properties().is_err());
+    let rfx = BitmapCodec::remotefx(3, &RfxCapsContainer::rlgr1_and_rlgr3()).unwrap();
+    assert_eq!((rfx.guid, rfx.codec_id), (CodecGuid::REMOTEFX, 3));
+    assert_eq!(rfx.properties, hex(RFX_CAPTURE));
+    assert_eq!(
+        rfx.rfx_properties().unwrap(),
+        RfxCapsContainer::rlgr1_and_rlgr3()
+    );
+    assert!(rfx.nscodec_properties().is_err());
+    // codecID 1 belongs to NSCodec alone (MS-RDPBCGR 2.2.7.2.10.1.1).
+    assert!(BitmapCodec::remotefx(1, &RfxCapsContainer::rlgr1_and_rlgr3()).is_err());
+    // A server's container is zero octets and is not a client container.
+    let server = BitmapCodec {
+        guid: CodecGuid::REMOTEFX,
+        codec_id: 0,
+        properties: vec![0; 16],
+    };
+    assert!(server.rfx_properties().is_err());
+}
+
+#[test]
+fn order_supporting_sets_exactly_the_named_indices() {
+    let o = Order::supporting(&[0x00, 0x02, 0x1f, 0xff]);
+    for (i, b) in o.order_support.iter().enumerate() {
+        assert_eq!(*b, u8::from(matches!(i, 0 | 2 | 0x1f)), "index {i}");
+    }
+    let set = CapabilitySet::Order(o);
+    assert_eq!(CapabilitySet::decode(&enc(&set)).unwrap().0, set);
 }

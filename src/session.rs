@@ -29,6 +29,9 @@
 //! The MCS message channel (2.2.1.4.5) is joined when the server grants it, after the I/O
 //! channel and before the static channels (3.2.5.3.8), provided the Connect Initial carried
 //! `CS_MCS_MSGCHANNEL`; the heartbeat, auto-detect and multitransport PDUs are read from it only.
+//! An optional pre-connection PDU (MS-RDPEPS, [`crate::preconnect`]) can be queued ahead of the
+//! Connection Request with [`Session::set_preconnection`]; it is the one transmit item that is not
+//! a whole TPKT.
 //! The Connect Initial is sent with the `serverSelectedProtocol` the server returned (2.2.1.3.2).
 //! The server's finalization PDUs must arrive in the order of 1.3.1.1.
 //!
@@ -77,6 +80,7 @@ use crate::info::{
 use crate::input::{FastPathEvent, InputPduData};
 use crate::mcs::{ConnectInitial, ConnectResponse, McsResult};
 use crate::orders::{Order, OrderDecoder, UPDATETYPE_ORDERS};
+use crate::preconnect::PreconnectionPdu;
 use crate::redirect::{
     AutoDetectRequest, AutoDetectResponse, EnhancedServerRedirection, HeartbeatPdu,
     InitiateMultitransportRequest, InitiateMultitransportResponse, SEC_AUTODETECT_REQ,
@@ -714,6 +718,332 @@ pub fn default_capabilities(desktop_width: u16, desktop_height: u16) -> Vec<Capa
     ]
 }
 
+/// `SURFCMDS_SETSURFACEBITS` (MS-RDPBCGR 2.2.7.2.9): the Set Surface Bits command is supported.
+pub const SURFCMDS_SETSURFACEBITS: u32 = 0x0000_0002;
+/// `SURFCMDS_FRAMEMARKER` (MS-RDPBCGR 2.2.7.2.9): the Frame Marker command is supported.
+pub const SURFCMDS_FRAMEMARKER: u32 = 0x0000_0010;
+/// `SURFCMDS_STREAMSURFACEBITS` (MS-RDPBCGR 2.2.7.2.9): the Stream Surface Bits command is
+/// supported.
+pub const SURFCMDS_STREAMSURFACEBITS: u32 = 0x0000_0040;
+/// `FASTPATH_OUTPUT_SUPPORTED`, bit 0 of the General set's `extraFlags` (MS-RDPBCGR 2.2.7.1.1).
+const FASTPATH_OUTPUT_SUPPORTED: u16 = 0x0001;
+/// The least `MaxRequestSize` the specification allows with `LARGE_POINTER_FLAG_96x96` only
+/// (MS-RDPBCGR 2.2.7.2.7).
+const MAX_REQUEST_96: u32 = 38_055;
+/// The least `MaxRequestSize` with `LARGE_POINTER_FLAG_384x384` (MS-RDPBCGR 2.2.7.2.7).
+const MAX_REQUEST_384: u32 = 608_299;
+/// The smallest `VCChunkSize` the specification allows (`CHANNEL_CHUNK_LENGTH`, 2.2.7.1.10).
+const VC_CHUNK_MIN: u32 = 1600;
+/// The largest `VCChunkSize` the specification allows (2.2.7.1.10).
+const VC_CHUNK_MAX: u32 = 16256;
+
+/// How large a pointer shape the client says it accepts (`largePointerSupportFlags`,
+/// MS-RDPBCGR 2.2.7.2.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LargePointerSize {
+    /// `LARGE_POINTER_FLAG_96x96`: shapes up to 96 by 96. `MaxRequestSize` is 38,055, the least
+    /// the specification allows for it.
+    Up96,
+    /// `LARGE_POINTER_FLAG_384x384` (with the 96 bit also set, this crate's choice: the text does
+    /// not say whether the larger flag implies the smaller): shapes up to 384 by 384 and the
+    /// Fast-Path Large Pointer Update. `MaxRequestSize` is 608,299.
+    Up384,
+}
+
+/// Which bitmap codecs [`CapabilityProfile::with_bitmap_codecs`] advertises. A `None` leaves the
+/// codec out. The entries are built with [`crate::caps::BitmapCodec::nscodec`] and
+/// [`crate::caps::BitmapCodec::remotefx`], `NSCodec` first with `codecID` 1 and `RemoteFX` with
+/// [`crate::caps::CODEC_ID_REMOTEFX`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodecSelection {
+    /// `NSCodec` (MS-RDPNSC), with its three-octet capability set.
+    pub nscodec: Option<crate::caps::NsCodecProperties>,
+    /// `RemoteFX` (MS-RDPRFX), with its client capability container.
+    pub remotefx: Option<crate::caps::RfxCapsContainer>,
+}
+
+impl CodecSelection {
+    /// `NSCodec` without lossy fidelity or subsampling
+    /// ([`crate::caps::NsCodecProperties::LOSSLESS`]) and `RemoteFX` with both entropy algorithms
+    /// ([`crate::caps::RfxCapsContainer::rlgr1_and_rlgr3`]).
+    #[must_use]
+    pub fn nscodec_and_remotefx() -> Self {
+        Self {
+            nscodec: Some(crate::caps::NsCodecProperties::LOSSLESS),
+            remotefx: Some(crate::caps::RfxCapsContainer::rlgr1_and_rlgr3()),
+        }
+    }
+}
+
+/// A builder for the capability list a client answers a Demand Active with. Every option is off
+/// until asked for: [`CapabilityProfile::bitmap_only`] is exactly [`default_capabilities`].
+///
+/// # What each option advertises, and what the crate can do with the answer
+///
+/// A capability set is a promise that the peer may send the matching traffic. The crate decodes
+/// the traffic below into typed values; it **renders** none of it (the caller applies it, see
+/// [`crate::display::Framebuffer`]). Per option:
+///
+/// | Option | Sets and flags (MS-RDPBCGR) | Server traffic it permits | Decoders in this crate |
+/// | --- | --- | --- | --- |
+/// | [`bitmap_only`](Self::bitmap_only) | General `FASTPATH_OUTPUT_SUPPORTED` (2.2.7.1.1), Bitmap (2.2.7.1.2), Order with no order (2.2.7.1.3) | slow-path and fast-path Bitmap Updates | [`crate::display`]: uncompressed at 8, 15, 16, 24 and 32 bits, interleaved RLE at 8, 15, 16 and 24, the planar codec at 32. The bulk decompressors of [`crate::bulk`] (MPPC, RDP 6, RDP 8) exist, but the session refuses compressed Data PDUs and fast-path updates and does not ask for compression, so no profile needs them |
+/// | [`with_fast_path_output`](Self::with_fast_path_output) `(false)` | clears `FASTPATH_OUTPUT_SUPPORTED` | slow-path output only | as above |
+/// | [`with_fast_path_input`](Self::with_fast_path_input) | Input `INPUT_FLAG_FASTPATH_INPUT2` (2.2.7.1.6; on in the default) | lets the client send fast-path input; the text says a client without the flag cannot use it with RDP 5.2 and later servers | [`crate::input`] encoders |
+/// | [`with_surface_commands`](Self::with_surface_commands) | Surface Commands (2.2.7.2.9) with `SURFCMDS_SETSURFACEBITS` and `SURFCMDS_FRAMEMARKER`; the text requires `FASTPATH_OUTPUT_SUPPORTED` with it | fast-path Surface Commands updates: Set Surface Bits and Frame Marker | `SurfaceCommand::decode_all` ([`crate::update`]) parses them; the bits are opaque until a codec is advertised |
+/// | [`with_stream_surface_bits`](Self::with_stream_surface_bits) | adds `SURFCMDS_STREAMSURFACEBITS` | Stream Surface Bits | parsed by the same decoder |
+/// | [`with_bitmap_codecs`](Self::with_bitmap_codecs) | Bitmap Codecs (2.2.7.2.10) with the `NSCodec` and `RemoteFX` GUIDs (2.2.7.2.10.1.1); implies surface commands, since the codecs are used by Set Surface Bits | surface bits and Cache Bitmap Revision 3 data encoded with those codecs | [`crate::nscodec`] decodes an `NSCODEC_BITMAP_STREAM` to RGBA; [`crate::rfx`] parses the message framing and decodes tiles as far as its own module documentation says (check it before advertising `RemoteFX` to a server that will send it) |
+/// | [`with_virtual_channel_chunk`](Self::with_virtual_channel_chunk) | Virtual Channel `VCChunkSize` (2.2.7.1.10) | none; the server ignores the client's value and chooses | [`crate::channel`] |
+/// | [`with_large_pointer`](Self::with_large_pointer) | Large Pointer (2.2.7.2.7) and Multifragment Update (2.2.7.2.6, which the text requires with it, with a `MaxRequestSize` of at least 38,055 or 608,299) | pointer shapes up to 96 or 384 pixels, Fast-Path Large Pointer Update | [`crate::update::PointerUpdate`]; fast-path reassembly up to [`crate::fastpath::DEFAULT_MAX_REASSEMBLED`] |
+/// | [`with_orders`](Self::with_orders) | the caller's Order set, plus Bitmap Cache Revision 2 and Glyph Cache sets | drawing orders (primary, secondary, alternate secondary) | [`crate::orders::OrderDecoder`] decodes every order type into [`crate::orders::Order`] |
+///
+/// Not advertised by any option: Frame Acknowledge (this crate does not send the acknowledgement),
+/// Bitmap Codecs for `ClearCodec` and the planar codec (those are graphics-pipeline codecs,
+/// negotiated by MS-RDPEGFX over the `drdynvc` channel, [`crate::egfx`], [`crate::clearcodec`]),
+/// Desktop Composition, RAIL and Window List. `drdynvc` is a static channel named in the Client
+/// Network Data, not a capability set, so no profile adds it.
+///
+/// # Drawing orders are not rendered
+///
+/// [`with_orders`](Self::with_orders) makes the server draw with orders. The crate decodes them
+/// into typed values and nothing more: it holds no bitmap cache, glyph cache or brush state to
+/// execute them. A consumer that turns orders on must expect an incomplete picture unless it
+/// renders them itself. Orders are an explicit opt-in for that reason.
+///
+/// # Not verified against a server
+///
+/// Which of these a Windows server honours in practice is unverified. The specification text
+/// read says what each set means; it does not say which options make a server choose fast-path
+/// bitmap updates or `RemoteFX`. `docs/notes/session.md` ("Capability profiles") records that.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilityProfile {
+    fast_path_output: bool,
+    fast_path_input: bool,
+    surface_commands: Option<u32>,
+    codecs: Option<CodecSelection>,
+    vc_chunk: Option<u32>,
+    large_pointer: Option<LargePointerSize>,
+    orders: Option<crate::caps::Order>,
+}
+
+impl Default for CapabilityProfile {
+    fn default() -> Self {
+        Self::bitmap_only()
+    }
+}
+
+impl CapabilityProfile {
+    /// Bitmap updates only: [`default_capabilities`], unchanged. Fast-path output and input on, no
+    /// orders, no surface commands, no codecs.
+    #[must_use]
+    pub fn bitmap_only() -> Self {
+        Self {
+            fast_path_output: true,
+            fast_path_input: true,
+            surface_commands: None,
+            codecs: None,
+            vc_chunk: None,
+            large_pointer: None,
+            orders: None,
+        }
+    }
+
+    /// Set `FASTPATH_OUTPUT_SUPPORTED` in the General set (on in [`Self::bitmap_only`]). Turning
+    /// it off while surface commands are on makes [`Self::build`] fail, because 2.2.7.2.9 requires
+    /// the flag with them.
+    #[must_use]
+    pub fn with_fast_path_output(mut self, enabled: bool) -> Self {
+        self.fast_path_output = enabled;
+        self
+    }
+
+    /// Set `INPUT_FLAG_FASTPATH_INPUT2` in the Input set (on in [`Self::bitmap_only`]).
+    #[must_use]
+    pub fn with_fast_path_input(mut self, enabled: bool) -> Self {
+        self.fast_path_input = enabled;
+        self
+    }
+
+    /// Advertise Surface Commands with Set Surface Bits and Frame Marker
+    /// ([`SURFCMDS_SETSURFACEBITS`] | [`SURFCMDS_FRAMEMARKER`]).
+    #[must_use]
+    pub fn with_surface_commands(mut self) -> Self {
+        let flags = self.surface_commands.unwrap_or(0);
+        self.surface_commands = Some(flags | SURFCMDS_SETSURFACEBITS | SURFCMDS_FRAMEMARKER);
+        self
+    }
+
+    /// Also advertise Stream Surface Bits ([`SURFCMDS_STREAMSURFACEBITS`]); implies
+    /// [`Self::with_surface_commands`].
+    #[must_use]
+    pub fn with_stream_surface_bits(mut self) -> Self {
+        self = self.with_surface_commands();
+        let flags = self.surface_commands.unwrap_or(0);
+        self.surface_commands = Some(flags | SURFCMDS_STREAMSURFACEBITS);
+        self
+    }
+
+    /// Advertise the Bitmap Codecs set with the chosen codecs; implies
+    /// [`Self::with_surface_commands`]. Choosing no codec at all leaves the set out.
+    #[must_use]
+    pub fn with_bitmap_codecs(mut self, codecs: CodecSelection) -> Self {
+        self = self.with_surface_commands();
+        self.codecs = Some(codecs);
+        self
+    }
+
+    /// Put `VCChunkSize` in the Virtual Channel set. The server ignores the client's value and
+    /// the session sends chunks of `CHANNEL_CHUNK_LENGTH` regardless; [`Self::build`] fails
+    /// unless the size is 1600 to 16256 (2.2.7.1.10). No compression flag is ever set: the
+    /// channel reassembler does not decompress.
+    #[must_use]
+    pub fn with_virtual_channel_chunk(mut self, size: u32) -> Self {
+        self.vc_chunk = Some(size);
+        self
+    }
+
+    /// Advertise large pointer shapes, with the Multifragment Update set the specification
+    /// requires alongside.
+    #[must_use]
+    pub fn with_large_pointer(mut self, size: LargePointerSize) -> Self {
+        self.large_pointer = Some(size);
+        self
+    }
+
+    /// Opt in to drawing orders: `orders` replaces the Order set (see
+    /// [`crate::caps::Order::supporting`]; [`crate::orders::OrderSupport::from_caps`] reads it
+    /// back), and a Bitmap Cache Revision 2 set and a Glyph Cache set are added, because order
+    /// support without caches is not sound. **The crate does not render orders**; see the type
+    /// documentation.
+    ///
+    /// The cache sets carry the values of the MS-RDPBCGR 4.1.13 dump (three cells of 120, 120 and
+    /// 2555 entries, the glyph caches and `GlyphSupportLevel` of the dump), with the cells not
+    /// persistent and the waiting list flag only, since this crate sends no Persistent Key List.
+    #[must_use]
+    pub fn with_orders(mut self, orders: crate::caps::Order) -> Self {
+        self.orders = Some(orders);
+        self
+    }
+
+    /// The capability list for a `desktop_width` by `desktop_height` desktop.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] for a `VCChunkSize` outside 1600 to 16256, surface commands without
+    /// fast-path output, or an `NSCodec` level outside 1 to 7; [`Error::TooLong`] if an entry
+    /// does not fit its field.
+    pub fn build(
+        &self,
+        desktop_width: u16,
+        desktop_height: u16,
+    ) -> Result<Vec<CapabilitySet>, Error> {
+        use crate::caps::{
+            BitmapCodec, BitmapCodecs, LargePointer, MultifragmentUpdate, SurfaceCommands,
+        };
+        if self.surface_commands.is_some() && !self.fast_path_output {
+            return Err(Error::Invalid("surface commands need fast-path output"));
+        }
+        let mut sets = default_capabilities(desktop_width, desktop_height);
+        let mut extra = Vec::new();
+        for set in &mut sets {
+            match set {
+                CapabilitySet::General(g) if !self.fast_path_output => {
+                    g.extra_flags &= !FASTPATH_OUTPUT_SUPPORTED;
+                }
+                CapabilitySet::Input(i) if !self.fast_path_input => {
+                    i.input_flags &= !INPUT_FLAG_FASTPATH_INPUT2;
+                }
+                CapabilitySet::VirtualChannel(v) => {
+                    if let Some(size) = self.vc_chunk {
+                        if !(VC_CHUNK_MIN..=VC_CHUNK_MAX).contains(&size) {
+                            return Err(Error::Invalid("VCChunkSize"));
+                        }
+                        v.vc_chunk_size = Some(size);
+                    }
+                }
+                CapabilitySet::Order(o) => {
+                    if let Some(orders) = &self.orders {
+                        *o = *orders;
+                        extra.extend(order_cache_sets());
+                    }
+                }
+                _ => {}
+            }
+        }
+        // The extra sets follow the Order set, as in the dump.
+        if let Some(at) = sets
+            .iter()
+            .position(|s| matches!(s, CapabilitySet::Order(_)))
+        {
+            for (k, set) in extra.into_iter().enumerate() {
+                sets.insert(at + 1 + k, set);
+            }
+        }
+        if let Some(size) = self.large_pointer {
+            let (flags, max_request_size) = match size {
+                LargePointerSize::Up96 => (0x0001, MAX_REQUEST_96),
+                LargePointerSize::Up384 => (0x0003, MAX_REQUEST_384),
+            };
+            sets.push(CapabilitySet::MultifragmentUpdate(MultifragmentUpdate {
+                max_request_size,
+            }));
+            sets.push(CapabilitySet::LargePointer(LargePointer { flags }));
+        }
+        if let Some(cmd_flags) = self.surface_commands {
+            sets.push(CapabilitySet::SurfaceCommands(SurfaceCommands {
+                cmd_flags,
+            }));
+        }
+        if let Some(sel) = &self.codecs {
+            let mut codecs = Vec::new();
+            if let Some(ns) = &sel.nscodec {
+                codecs.push(BitmapCodec::nscodec(ns)?);
+            }
+            if let Some(rfx) = &sel.remotefx {
+                codecs.push(BitmapCodec::remotefx(crate::caps::CODEC_ID_REMOTEFX, rfx)?);
+            }
+            if !codecs.is_empty() {
+                sets.push(CapabilitySet::BitmapCodecs(BitmapCodecs { codecs }));
+            }
+        }
+        Ok(sets)
+    }
+}
+
+/// The cache sets that go with drawing orders: Bitmap Cache Revision 2 with the cell sizes of the
+/// MS-RDPBCGR 4.1.13 dump but not persistent, and the Glyph Cache set of that dump.
+fn order_cache_sets() -> [CapabilitySet; 2] {
+    use crate::caps::{BitmapCacheRev2, CacheDefinition, CellCacheInfo, GlyphCache};
+    let cell = |num_entries| CellCacheInfo {
+        num_entries,
+        persistent: false,
+    };
+    let cache = |entries, max_cell_size| CacheDefinition {
+        entries,
+        max_cell_size,
+    };
+    [
+        CapabilitySet::BitmapCacheRev2(BitmapCacheRev2 {
+            cache_flags: 0x0002,
+            cells: alloc::vec![cell(120), cell(120), cell(2555)],
+        }),
+        CapabilitySet::GlyphCache(GlyphCache {
+            glyph_cache: [
+                cache(254, 4),
+                cache(254, 4),
+                cache(254, 8),
+                cache(254, 8),
+                cache(254, 16),
+                cache(254, 32),
+                cache(254, 64),
+                cache(254, 128),
+                cache(254, 256),
+                cache(64, 2048),
+            ],
+            frag_cache: cache(256, 256),
+            glyph_support_level: 3,
+        }),
+    ]
+}
+
 /// A Client Info packet for `user_name`, `domain` and `password`, with `INFO_UNICODE`,
 /// `INFO_MOUSE`, `INFO_DISABLECTRLALTDEL`, `INFO_LOGONNOTIFY` and `INFO_ENABLEWINDOWSKEY`, the
 /// en-US language identifier (0x0409) as `CodePage`, no shell or working directory and an
@@ -955,6 +1285,8 @@ pub struct Session {
     count_mode: SaltedCountMode,
     /// A licensing PDU with `STATUS_VALID_CLIENT` was seen: no licensing PDU may follow.
     licensing_done: bool,
+    /// [`Session::set_preconnection`] queued a pre-connection PDU.
+    preconnection_set: bool,
 }
 
 /// `Debug` shows the state and sizes, never a buffer: the queued packets can hold a Client Info
@@ -1070,7 +1402,39 @@ impl Session {
             sec: None,
             count_mode: SaltedCountMode::Cumulative,
             licensing_done: false,
+            preconnection_set: false,
         })
+    }
+
+    /// Send a pre-connection PDU (MS-RDPEPS 2.2.1) before the X.224 Connection Request.
+    ///
+    /// The PDU becomes the first item of [`Self::poll_transmit`], ahead of the Connection Request,
+    /// and the two are **separate items**: the pre-connection PDU is not TPKT framed (its own
+    /// `cbSize` is its length, see [`crate::preconnect`]) and is a distinct PDU from the X.224
+    /// request, which is still one whole TPKT. A caller that writes the items to the stream in
+    /// order, back to back, sends what the specification describes; a caller that must not split
+    /// them may concatenate the first two items. Nothing is expected back for it: the first
+    /// octets fed to the session are still the Connection Confirm.
+    ///
+    /// The Hyper-V form is `PreconnectionPdu::hyperv(guid, enhanced_mode)`; the GUID reaches the
+    /// wire only in the encoded item, never in `Debug` output or an error.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] if a pre-connection PDU was already set, or once anything has been
+    /// drained with [`Self::poll_transmit`] or the Connection Confirm has been processed; the
+    /// encode errors of [`crate::preconnect::PreconnectionPdu::encode`].
+    pub fn set_preconnection(&mut self, pdu: &PreconnectionPdu) -> Result<(), Error> {
+        if self.preconnection_set {
+            return Err(Error::Invalid("pre-connection PDU already set"));
+        }
+        if self.state != State::AwaitConnectionConfirm || self.tx.len() != 1 {
+            return Err(Error::Invalid(
+                "pre-connection PDU must precede the Connection Request",
+            ));
+        }
+        self.tx.push_front(pdu.encode()?);
+        self.preconnection_set = true;
+        Ok(())
     }
 
     /// Set the [`SecurityPolicy`]. Takes effect at the Connect Response, so call it before
@@ -1161,6 +1525,10 @@ impl Session {
     }
 
     /// The next packet to send (one whole TPKT or fast-path PDU), if any.
+    ///
+    /// One exception: when [`Self::set_preconnection`] was called, the first item is the
+    /// pre-connection PDU, which is not TPKT framed, and the X.224 Connection Request is the
+    /// second item.
     pub fn poll_transmit(&mut self) -> Option<Vec<u8>> {
         self.tx.pop_front()
     }

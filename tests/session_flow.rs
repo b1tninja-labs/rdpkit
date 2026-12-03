@@ -17,6 +17,7 @@
     clippy::similar_names
 )]
 
+use rdpkit::caps::CapabilitySet;
 use rdpkit::channel;
 use rdpkit::display::parse_bitmap_update;
 use rdpkit::dvc::{self, CapsRequest, DvcPdu};
@@ -42,7 +43,10 @@ use rdpkit::redirect::{
     SEC_TRANSPORT_REQ, SEC_TRANSPORT_RSP, Secret, SecurityCookie, ServerRedirectionPacket,
     encode_unicode_string,
 };
-use rdpkit::session::{Config, Event, McsPdu, Session, State, client_info, default_capabilities};
+use rdpkit::session::{
+    CapabilityProfile, CodecSelection, Config, Event, LargePointerSize, McsPdu, Session, State,
+    client_info, default_capabilities,
+};
 use rdpkit::share::{ConfirmActive, DataBody, DataPdu, DemandActive, SERVER_CHANNEL_ID, SharePdu};
 use rdpkit::update::{
     ErrorInfo, PDUTYPE2_POINTER, PDUTYPE2_SET_ERROR_INFO, PDUTYPE2_UPDATE, Point, PointerUpdate,
@@ -2902,4 +2906,286 @@ fn fips_session_rejects_replay_stripped_flag_and_the_wrong_header_form() {
     let wire = ctx.protect(0, &body).unwrap();
     assert!(h.deliver(&[indication(IO, &wire)]).is_err());
     assert_eq!(h.s.state(), State::Failed);
+}
+
+// ---- capability profiles -------------------------------------------------------------------------
+
+/// The Confirm Active capability lists a session sends for `caps`, after the assembled server
+/// stream ran it to `Active`.
+fn confirmed_capabilities(
+    caps: Vec<rdpkit::caps::CapabilitySet>,
+) -> Vec<Vec<rdpkit::caps::CapabilitySet>> {
+    let mut s = Session::new(Config {
+        capabilities: caps,
+        ..config()
+    })
+    .unwrap();
+    s.set_client_info(credentials()).unwrap();
+    s.feed(&server_packets().concat()).unwrap();
+    assert_eq!(s.state(), State::Active);
+    drain(&mut s)
+        .1
+        .iter()
+        .filter_map(|p| {
+            let McsPdu::SendData { user_data, .. } = McsPdu::decode(p.get(7..)?).ok()? else {
+                return None;
+            };
+            match SharePdu::decode(&user_data).ok()? {
+                SharePdu::ConfirmActive(c) => Some(c.capabilities),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// The sets of `list` that `default_capabilities` does not contain, encoded and in hex: what the
+/// profile added or changed.
+fn delta_hex(list: &[rdpkit::caps::CapabilitySet]) -> String {
+    let base = default_capabilities(1024, 768);
+    let mut octets = Vec::new();
+    for set in list.iter().filter(|s| !base.contains(s)) {
+        set.encode(&mut octets).unwrap();
+    }
+    spaced(&octets)
+}
+
+/// The set of `type` in `list`, encoded.
+fn encoded_set(list: &[rdpkit::caps::CapabilitySet], cap_type: u16) -> Vec<u8> {
+    let set = list.iter().find(|s| s.cap_type() == cap_type).unwrap();
+    let mut b = Vec::new();
+    set.encode(&mut b).unwrap();
+    b
+}
+
+fn spaced(b: &[u8]) -> String {
+    b.iter()
+        .map(|o| format!("{o:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+const NSCODEC_ENTRY: &str = "b9 1b 8d ca 0f 00 4f 15 58 9f ae 2d 1a 87 e2 d6 01 03 00 00 00 01";
+const RFX_ENTRY_HEAD: &str = "12 2f 77 76 72 bd 63 44 af b3 b7 3c 9c 6f 78 86 03 31 00";
+/// MS-RDPRFX 4.2.1, the 49 octets of the client capability container.
+const RFX_CONTAINER: &str = "31 00 00 00 01 00 00 00 25 00 00 00 c0 cb 08 00 00 00 01 00 c1 cb 1d 00 00 00 \
+     01 c0 cf 02 00 08 00 00 01 40 00 00 01 01 01 00 01 40 00 00 01 01 04";
+const SURFACE_SET: &str = "1c 00 0c 00 12 00 00 00 00 00 00 00";
+
+#[test]
+fn bitmap_only_is_default_capabilities_and_every_profile_survives_the_session() {
+    let sets_of = |p: &CapabilityProfile| p.build(1024, 768).unwrap();
+    assert_eq!(
+        sets_of(&CapabilityProfile::bitmap_only()),
+        default_capabilities(1024, 768)
+    );
+    assert_eq!(delta_hex(&default_capabilities(1024, 768)), "");
+
+    let orders = rdpkit::caps::Order::supporting(&[
+        rdpkit::orders::neg_index::PATBLT,
+        rdpkit::orders::neg_index::SCRBLT,
+        rdpkit::orders::neg_index::MEMBLT,
+    ]);
+    let profiles = [
+        CapabilityProfile::bitmap_only(),
+        CapabilityProfile::bitmap_only().with_fast_path_input(false),
+        CapabilityProfile::bitmap_only().with_fast_path_output(false),
+        CapabilityProfile::bitmap_only().with_surface_commands(),
+        CapabilityProfile::bitmap_only().with_stream_surface_bits(),
+        CapabilityProfile::bitmap_only().with_bitmap_codecs(CodecSelection::nscodec_and_remotefx()),
+        CapabilityProfile::bitmap_only().with_virtual_channel_chunk(1600),
+        CapabilityProfile::bitmap_only().with_large_pointer(LargePointerSize::Up96),
+        CapabilityProfile::bitmap_only().with_large_pointer(LargePointerSize::Up384),
+        CapabilityProfile::bitmap_only().with_orders(orders),
+        CapabilityProfile::bitmap_only()
+            .with_stream_surface_bits()
+            .with_bitmap_codecs(CodecSelection::nscodec_and_remotefx())
+            .with_virtual_channel_chunk(16256)
+            .with_large_pointer(LargePointerSize::Up384)
+            .with_orders(orders),
+    ];
+    for profile in &profiles {
+        let sets = sets_of(profile);
+        // The list encodes and decodes to itself.
+        let wire = rdpkit::caps::encode_list(&sets).unwrap();
+        assert_eq!(
+            rdpkit::caps::decode_list(&wire).unwrap(),
+            sets,
+            "{profile:?}"
+        );
+        // The session sends it unchanged, in both the activation and the reactivation of the
+        // assembled stream, and the stream still reaches Active.
+        let confirms = confirmed_capabilities(sets.clone());
+        assert_eq!(confirms.len(), 2, "{profile:?}");
+        for c in &confirms {
+            assert_eq!(*c, sets, "{profile:?}");
+        }
+    }
+}
+
+#[test]
+fn profile_capability_bytes_are_pinned() {
+    let build = |p: CapabilityProfile| p.build(1024, 768).unwrap();
+
+    // Surface commands: 2.2.7.2.9, SETSURFACEBITS 0x02 | FRAMEMARKER 0x10, reserved zero.
+    let surface = build(CapabilityProfile::bitmap_only().with_surface_commands());
+    assert_eq!(delta_hex(&surface), SURFACE_SET);
+    // Stream Surface Bits adds 0x40.
+    let stream = build(CapabilityProfile::bitmap_only().with_stream_surface_bits());
+    assert_eq!(delta_hex(&stream), "1c 00 0c 00 52 00 00 00 00 00 00 00");
+
+    // Bitmap codecs: implies surface commands; NSCodec first with codecID 1 and the three octets
+    // of MS-RDPNSC 2.2.1 (derived); RemoteFX with the 4.2.1 container; the GUIDs are the page's
+    // values with the first three components little-endian.
+    let codecs = build(
+        CapabilityProfile::bitmap_only().with_bitmap_codecs(CodecSelection::nscodec_and_remotefx()),
+    );
+    let rfx_entry = format!("{RFX_ENTRY_HEAD} {RFX_CONTAINER}");
+    let entries = format!("02 {NSCODEC_ENTRY} {rfx_entry}");
+    let body_len = 4 + entries.split_whitespace().count();
+    assert_eq!(
+        delta_hex(&codecs),
+        format!("{SURFACE_SET} 1d 00 {body_len:02x} 00 {entries}")
+    );
+    // Only NSCodec, only RemoteFX.
+    let only_ns = build(
+        CapabilityProfile::bitmap_only().with_bitmap_codecs(CodecSelection {
+            nscodec: Some(rdpkit::caps::NsCodecProperties {
+                allow_dynamic_fidelity: true,
+                allow_subsampling: true,
+                color_loss_level: 3,
+            }),
+            remotefx: None,
+        }),
+    );
+    assert_eq!(
+        delta_hex(&only_ns),
+        format!(
+            "{SURFACE_SET} 1d 00 1b 00 01 b9 1b 8d ca 0f 00 4f 15 58 9f ae 2d 1a 87 e2 d6 01 03 00 01 01 03"
+        )
+    );
+    // No codec chosen: no Bitmap Codecs set (surface commands remain).
+    let none = build(
+        CapabilityProfile::bitmap_only().with_bitmap_codecs(CodecSelection {
+            nscodec: None,
+            remotefx: None,
+        }),
+    );
+    assert_eq!(delta_hex(&none), SURFACE_SET);
+
+    // Large pointer: Multifragment Update (2.2.7.2.6) with the least MaxRequestSize 2.2.7.2.7
+    // allows (38,055 and 608,299), then the Large Pointer set (flags are 2 octets).
+    assert_eq!(
+        delta_hex(&build(
+            CapabilityProfile::bitmap_only().with_large_pointer(LargePointerSize::Up96)
+        )),
+        "1a 00 08 00 a7 94 00 00 1b 00 06 00 01 00"
+    );
+    assert_eq!(
+        delta_hex(&build(
+            CapabilityProfile::bitmap_only().with_large_pointer(LargePointerSize::Up384)
+        )),
+        "1a 00 08 00 2b 48 09 00 1b 00 06 00 03 00"
+    );
+
+    // Virtual Channel with VCChunkSize (2.2.7.1.10): flags 0, then the size.
+    assert_eq!(
+        delta_hex(&build(
+            CapabilityProfile::bitmap_only().with_virtual_channel_chunk(1600)
+        )),
+        "14 00 0c 00 00 00 00 00 40 06 00 00"
+    );
+
+    // Fast-path input and output toggle one bit each.
+    let no_input = build(CapabilityProfile::bitmap_only().with_fast_path_input(false));
+    assert_eq!(encoded_set(&no_input, 0x000d)[4..6], [0x15, 0x00]);
+    assert_eq!(
+        encoded_set(&build(CapabilityProfile::bitmap_only()), 0x000d)[4..6],
+        [0x35, 0x00]
+    );
+    let no_output = build(CapabilityProfile::bitmap_only().with_fast_path_output(false));
+    assert_eq!(encoded_set(&no_output, 0x0001)[14..16], [0x0c, 0x04]);
+    assert_eq!(
+        encoded_set(&build(CapabilityProfile::bitmap_only()), 0x0001)[14..16],
+        [0x0d, 0x04]
+    );
+
+    // Orders: the Order set the caller gave, a Revision 2 cache with the 4.1.13 cell sizes but
+    // not persistent, and the 4.1.13 Glyph Cache set verbatim.
+    let orders = rdpkit::caps::Order::supporting(&[rdpkit::orders::neg_index::MEMBLT]);
+    let with_orders = build(CapabilityProfile::bitmap_only().with_orders(orders));
+    assert_eq!(
+        spaced(&encoded_set(&with_orders, 0x0013)),
+        "13 00 28 00 02 00 00 03 78 00 00 00 78 00 00 00 fb 09 00 00 \
+         00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+    );
+    assert_eq!(
+        spaced(&encoded_set(&with_orders, 0x0010)),
+        "10 00 34 00 fe 00 04 00 fe 00 04 00 fe 00 08 00 fe 00 08 00 fe 00 10 00 fe 00 20 00 fe 00 40 00 \
+         fe 00 80 00 fe 00 00 01 40 00 00 08 00 01 00 01 03 00 00 00"
+    );
+    let order_bytes = encoded_set(&with_orders, 0x0003);
+    assert_eq!(order_bytes.len(), 88);
+    // orderSupport starts after 4 + 16 octets of header, terminal descriptor, pad, granularity, pad,
+    // level, fonts and flags; index 3 is MemBlt.
+    let support = &order_bytes[36..][..32];
+    assert_eq!(support[rdpkit::orders::neg_index::MEMBLT as usize], 1);
+    assert_eq!(support.iter().map(|b| u32::from(*b)).sum::<u32>(), 1);
+    let CapabilitySet::Order(back) = with_orders.iter().find(|s| s.cap_type() == 0x0003).unwrap()
+    else {
+        unreachable!()
+    };
+    let support = rdpkit::orders::OrderSupport::from_caps(back);
+    assert_eq!(
+        support.primary_type_allowed(rdpkit::orders::primary_type::MEMBLT),
+        Some(true),
+        "MemBlt"
+    );
+    assert_eq!(support.primary_type_allowed(0x00), Some(false), "DstBlt");
+}
+
+#[test]
+fn profile_options_are_validated_before_anything_is_sent() {
+    let p = CapabilityProfile::bitmap_only;
+    // 2.2.7.2.9: surface commands need FASTPATH_OUTPUT_SUPPORTED.
+    assert!(
+        p().with_fast_path_output(false)
+            .with_surface_commands()
+            .build(1, 1)
+            .is_err()
+    );
+    assert!(
+        p().with_fast_path_output(false)
+            .with_bitmap_codecs(CodecSelection::nscodec_and_remotefx())
+            .build(1, 1)
+            .is_err()
+    );
+    // 2.2.7.1.10: VCChunkSize is 1600 to 16256.
+    for size in [0, 1599, 16257, u32::MAX] {
+        assert!(
+            p().with_virtual_channel_chunk(size).build(1, 1).is_err(),
+            "{size}"
+        );
+    }
+    for size in [1600, 16256] {
+        assert!(
+            p().with_virtual_channel_chunk(size).build(1, 1).is_ok(),
+            "{size}"
+        );
+    }
+    // MS-RDPNSC 2.2.1: colorLossLevel is 1 to 7.
+    let bad_level = CodecSelection {
+        nscodec: Some(rdpkit::caps::NsCodecProperties {
+            allow_dynamic_fidelity: false,
+            allow_subsampling: false,
+            color_loss_level: 8,
+        }),
+        remotefx: None,
+    };
+    assert!(p().with_bitmap_codecs(bad_level).build(1, 1).is_err());
+    // The desktop size reaches the Bitmap set.
+    let sets = p().build(1920, 1080).unwrap();
+    assert!(sets.iter().any(|s| matches!(
+        s,
+        CapabilitySet::Bitmap(b) if (b.desktop_width, b.desktop_height) == (1920, 1080)
+    )));
 }

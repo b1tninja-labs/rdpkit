@@ -365,3 +365,62 @@ Existing assertions changed (both are consequences of F3 and F7, with the specif
   none, so it now fails with the new error (still proving the PDU is recognised as a security PDU, not a share PDU).
 - `session_flow::standard_security_rejects_forgery_replay_and_stripped_encryption`: a forged `SEC_LICENSE_PKT` on a verified
   pointer update at Active used to be swallowed without a failure; it now fails with "licensing PDU after the licensing phase".
+
+## Pre-connection PDU and capability profiles (2026-12-02)
+
+### Pre-connection PDU
+
+`Session::set_preconnection(&PreconnectionPdu)` queues the MS-RDPEPS PDU (layouts and rules: `docs/notes/preconnect.md`,
+`src/preconnect.rs`) **ahead of** the X.224 Connection Request. `Config` is untouched, so existing struct literals still
+compile; a field would have broken them.
+
+- The PDU and the Connection Request are **two separate `poll_transmit` items**, in that order. The first item is the one
+  exception to "one whole TPKT or fast-path PDU per item": it is not TPKT framed (its own `cbSize` is its length, MS-RDPEPS
+  3.1.5, 3.2.5.1). The rustdoc of `poll_transmit` and the module says so. A caller that must put both in one write
+  concatenates the first two items.
+- Nothing is read back for it; the first octets fed are still the Connection Confirm.
+- Refused with `Error::Invalid` when already set, or once the Connection Request has been polled or the Confirm processed
+  (checked by state and queue length), and nothing is queued on a refusal or an encode error.
+- `Debug` of `Session` shows packet counts only, so a Hyper-V VM GUID in the queued item is not printed
+  (`the_vm_guid_is_not_in_debug_output`).
+- The Hyper-V example of MS-RDPEPS section 4 (122 octets, verbatim) is the expected first item
+  (`transport::preconnection_pdu_is_the_first_transmit_item_and_not_tpkt_framed`). Whether a Hyper-V host accepts the whole
+  stream is untested here.
+- The 10 second window of MS-RDPEPS 3.1.2 and the transport are the caller's.
+
+### Capability profiles
+
+`session::CapabilityProfile` builds the list for `Config::capabilities` (`build(w, h)`; an invalid combination is an
+`Error::Invalid` before anything is sent). `bitmap_only()` equals `default_capabilities` exactly (test
+`bitmap_only_is_default_capabilities_and_every_profile_survives_the_session`). The options, what the specification says each
+sets, and which decoder in this crate takes the traffic are tabled in the rustdoc of `CapabilityProfile`.
+
+Read through `openspecs_read` (see `docs/notes/caps.md`, codec pass): MS-RDPBCGR 2.2.7.1.1, 2.2.7.1.6, 2.2.7.1.10, 2.2.7.2.6,
+2.2.7.2.7, 2.2.7.2.9, 2.2.7.2.10, 2.2.7.2.10.1.1, 2.2.9.2.3; MS-RDPNSC 2.2.1; MS-RDPRFX 2.2.1.1 to 2.2.1.2, 3.1.5.1, 4.2.1.
+
+Decisions, not specification text:
+
+- `with_surface_commands()` advertises Set Surface Bits and Frame Marker (0x12). Stream Surface Bits (0x40) is a separate
+  opt-in although `SurfaceCommand::decode_all` parses it, because nothing here has seen a server send it.
+- `with_bitmap_codecs` implies surface commands (2.2.7.2.10 says the codecs serve Set Surface Bits and Cache Bitmap Revision 3).
+- Large Pointer at 384 also sets the 96 bit (0x0003), a superset the text neither requires nor forbids. Multifragment
+  `MaxRequestSize` is the least the text allows for each size; the session's fast-path reassembly bound is 4 MiB, above both.
+- `with_orders` adds Bitmap Cache Revision 2 (cells 120, 120, 2555 as in the 4.1.13 dump, not persistent, waiting-list flag
+  only, because no Persistent Key List is sent) and the 4.1.13 Glyph Cache set. Without them order support is not sound.
+  **The crate decodes orders and renders none**; the type documentation says a consumer must expect unrendered output.
+- `with_virtual_channel_chunk` only sets a value the server ignores; the session still sends 1600-octet chunks and never
+  advertises virtual channel compression (the reassembler does not decompress).
+- `drdynvc` is a static channel in the Client Network Data, not a capability set, so no profile touches it.
+- Frame Acknowledge is not advertised: the session does not send frame acknowledgements.
+
+Unverified: which of these a Windows server honours (that fast-path bitmap updates, surface commands or `RemoteFX` follow from
+a given flag) is not in the specification text read, and no server was available. The `RemoteFX` entry advertises a decoder
+whose pixel path is whatever `src/rfx.rs` provides at the commit in use (at the base of this change the tileset-to-pixels step
+was unbuilt, `docs/notes/rfx.md`); do not advertise it to a server that will send it before that is settled.
+
+Tests: `session_flow::profile_capability_bytes_are_pinned` (bytes of every option's added sets),
+`session_flow::bitmap_only_is_default_capabilities_and_every_profile_survives_the_session` (`decode_list` round trip and the
+Confirm Active of the assembled server stream, activation and reactivation, for eleven profiles),
+`session_flow::profile_options_are_validated_before_anything_is_sent`. Mutation check: moving the pre-connection item to the
+back of the queue failed the two transport tests that pin the order, and changing `SURFCMDS_FRAMEMARKER` failed the byte pin.
+No existing assertion was changed.

@@ -14,6 +14,7 @@ use rdpkit::gcc::{
     ServerSecurityData, with_server_selected_protocol,
 };
 use rdpkit::mcs::{ConnectInitial, ConnectResponse, McsResult};
+use rdpkit::preconnect::PreconnectionPdu;
 use rdpkit::session::{Config, Event, McsPdu, Session, State};
 use rdpkit::share::{ConfirmActive, SharePdu};
 use rdpkit::x224::{ConnectionConfirm, ConnectionRequest, NegData, NegReq};
@@ -799,4 +800,126 @@ fn echoed_protocols_must_match_a_tls_request() {
 #[ignore = "not implemented: transport outside the codec core; no official Hyper-V document found"]
 fn stream_reaches_active_session_over_hv_socket() {
     unimplemented!("rdp.transport: the Hyper-V socket route");
+}
+
+// ---- the pre-connection PDU (MS-RDPEPS) ahead of the Connection Request ---------------------------
+
+/// MS-RDPEPS 4, third example: the Hyper-V pre-connection PDU (122 octets), verbatim; the same
+/// octets as `tests/preconnect.rs::V2_HYPERV`.
+const PRECONNECT_HYPERV: &str = "7a 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 \
+    34 00 42 00 41 00 31 00 42 00 36 00 44 00 42 00 44 00 2d 00 38 00 39 00 41 00 43 00 2d 00 34 00 \
+    36 00 33 00 30 00 2d 00 41 00 37 00 33 00 37 00 2d 00 43 00 34 00 42 00 43 00 43 00 33 00 42 00 \
+    42 00 39 00 39 00 46 00 42 00 3b 00 45 00 6e 00 68 00 61 00 6e 00 63 00 65 00 64 00 4d 00 6f 00 \
+    64 00 65 00 3d 00 31 00 00 00";
+const VM_GUID: &str = "BA1B6DBD-89AC-4630-A737-C4BCC3BB99FB";
+
+#[test]
+fn preconnection_pdu_is_the_first_transmit_item_and_not_tpkt_framed() {
+    let blob = hex(PRECONNECT_HYPERV);
+    assert_eq!(blob.len(), 122);
+    let mut s = Session::new(config()).unwrap();
+    s.set_preconnection(&PreconnectionPdu::hyperv(VM_GUID, true).unwrap())
+        .unwrap();
+    let (_, out) = drain(&mut s);
+    // Two separate items: the PDU, then the unchanged Connection Request as one whole TPKT.
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0], blob);
+    assert_eq!(out[1], x224_request().encode().unwrap());
+    // The first item is not a TPKT (version octet 3): its own cbSize is its length.
+    assert_ne!(out[0][0], 3);
+    assert_eq!(
+        usize::try_from(u32::from_le_bytes([
+            out[0][0], out[0][1], out[0][2], out[0][3]
+        ]))
+        .unwrap(),
+        out[0].len()
+    );
+    assert_eq!(out[1][0], 3);
+    assert_eq!(
+        usize::from(u16::from_be_bytes([out[1][2], out[1][3]])),
+        out[1].len()
+    );
+    // Nothing is expected back: the first octets fed are still the Connection Confirm, and the
+    // session goes on to the Connect Initial as it would without the PDU.
+    let cc = ConnectionConfirm::with_neg_data(
+        0,
+        0x1234,
+        NegData::Response {
+            flags: 0,
+            selected_protocol: 0,
+        },
+    )
+    .encode()
+    .unwrap();
+    s.feed(&cc).unwrap();
+    assert_eq!(s.state(), State::AwaitConnectResponse);
+    let (_, out) = drain(&mut s);
+    assert_eq!(out.len(), 1);
+    assert!(ConnectInitial::decode(&out[0]).is_ok());
+}
+
+#[test]
+fn without_a_preconnection_pdu_the_first_item_is_the_connection_request() {
+    let mut s = Session::new(config()).unwrap();
+    let (_, out) = drain(&mut s);
+    assert_eq!(out, [x224_request().encode().unwrap()]);
+}
+
+#[test]
+fn a_v1_preconnection_pdu_is_sent_the_same_way() {
+    let mut s = Session::new(config()).unwrap();
+    let v1 = PreconnectionPdu::V1 { id: 0xEEC6_99EB };
+    s.set_preconnection(&v1).unwrap();
+    let (_, out) = drain(&mut s);
+    // MS-RDPEPS 4, first example, verbatim.
+    assert_eq!(
+        out[0],
+        hex("10 00 00 00 00 00 00 00 01 00 00 00 eb 99 c6 ee")
+    );
+    assert_eq!(out.len(), 2);
+}
+
+#[test]
+fn the_preconnection_pdu_must_precede_everything_and_only_once() {
+    let pdu = PreconnectionPdu::hyperv(VM_GUID, false).unwrap();
+    // Twice.
+    let mut s = Session::new(config()).unwrap();
+    s.set_preconnection(&pdu).unwrap();
+    assert!(matches!(s.set_preconnection(&pdu), Err(Error::Invalid(_))));
+    assert_eq!(drain(&mut s).1.len(), 2, "the refused call queued nothing");
+    // After the Connection Request was taken from the queue.
+    let mut s = Session::new(config()).unwrap();
+    assert!(s.poll_transmit().is_some());
+    assert!(matches!(s.set_preconnection(&pdu), Err(Error::Invalid(_))));
+    assert!(s.poll_transmit().is_none());
+    // After the Connection Confirm, even with the queue full again.
+    let mut s = Session::new(config()).unwrap();
+    let cc = ConnectionConfirm::with_neg_data(
+        0,
+        0x1234,
+        NegData::Response {
+            flags: 0,
+            selected_protocol: 0,
+        },
+    )
+    .encode()
+    .unwrap();
+    s.feed(&cc).unwrap();
+    assert!(matches!(s.set_preconnection(&pdu), Err(Error::Invalid(_))));
+    // A blob that cannot be encoded is an error and queues nothing.
+    let mut s = Session::new(config()).unwrap();
+    let bad = PreconnectionPdu::V2 {
+        id: 0,
+        pcb: "a\0b".into(),
+    };
+    assert!(s.set_preconnection(&bad).is_err());
+    assert_eq!(drain(&mut s).1.len(), 1);
+}
+
+#[test]
+fn the_vm_guid_is_not_in_debug_output() {
+    let mut s = Session::new(config()).unwrap();
+    s.set_preconnection(&PreconnectionPdu::hyperv(VM_GUID, true).unwrap())
+        .unwrap();
+    assert!(!format!("{s:?}").contains("BA1B6DBD"));
 }
