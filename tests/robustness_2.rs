@@ -1831,6 +1831,7 @@ const DVC_LIMITS: DvcLimits = DvcLimits {
     max_channels: 4,
     max_pdu: 1600,
     max_queued: 64 << 10,
+    compress: false,
 };
 
 enum Step {
