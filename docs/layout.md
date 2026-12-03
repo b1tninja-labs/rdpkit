@@ -83,6 +83,7 @@ notes file is added):
 - `usb.md`: MS-RDPEUSB device channel messages (`usb`).
 - `webauthn.md`: MS-RDPEWA WebAuthn redirection (`webauthn`).
 - `x224.md`: TPKT, X.224 Connection Request and Confirm and the Data TPDU header (`x224`).
+- `trace.md`: the redacted trace recorder for lab captures, its redaction rules and the lab procedure (`trace`).
 - `x509.md`: X.509 server certificate chains for Standard RDP Security (`x509`).
 
 `provenance` and `error` have no notes file.
