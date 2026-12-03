@@ -91,6 +91,8 @@ pub const CKSUM_GSS: i32 = 0x8003;
 pub mod usage {
     /// AS-REQ `PA-ENC-TIMESTAMP`.
     pub const AS_REQ_PA_ENC_TIMESTAMP: u32 = 1;
+    /// The encrypted part of a ticket, under the service key (RFC 4120 5.3).
+    pub const TICKET: u32 = 2;
     /// AS-REP encrypted part, under the client key.
     pub const AS_REP_ENC_PART: u32 = 3;
     /// TGS-REQ `PA-TGS-REQ` authenticator checksum, under the TGS session key.
@@ -1819,6 +1821,11 @@ pub mod flag {
     pub const FORWARDED: u32 = 1 << 29;
     /// `proxiable` (bit 3).
     pub const PROXIABLE: u32 = 1 << 28;
+    /// `invalid` (bit 7): the ticket must be validated by the KDC before use; application servers
+    /// reject it (RFC 4120 5.3).
+    pub const INVALID: u32 = 1 << 24;
+    /// `transited-policy-checked` (bit 12): the KDC checked the transited field (RFC 4120 5.3).
+    pub const TRANSITED_POLICY_CHECKED: u32 = 1 << 19;
     /// `renewable` (bit 8).
     pub const RENEWABLE: u32 = 1 << 23;
     /// `initial` (bit 9, ticket flags).
@@ -1892,6 +1899,175 @@ impl Ticket {
             enc_part,
         })
     }
+}
+
+/// `TransitedEncoding` (RFC 4120 5.3). The contents are kept as octets: this crate does not
+/// expand `DOMAIN-X500-COMPRESS` (RFC 4120 3.3.3.2), so it cannot check a non-empty list itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransitedEncoding {
+    /// `tr-type`: 1 is `DOMAIN-X500-COMPRESS` (RFC 4120 3.3.3.2).
+    pub tr_type: i32,
+    /// `contents`. Empty means no realm was transited beyond the two endpoints (RFC 4120
+    /// 3.3.3.2: local and single-hop inter-realm authentication both give an empty field).
+    pub contents: Vec<u8>,
+}
+
+/// `EncTicketPart` (`[APPLICATION 3]`, RFC 4120 5.3): what is inside a ticket, readable only
+/// with the service key. The session key never appears in `Debug`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncTicketPart {
+    /// `flags` (`TicketFlags`; masks in [`flag`]).
+    pub flags: u32,
+    /// `key`: the session key the client and the service share.
+    pub key: EncryptionKey,
+    /// `crealm`.
+    pub crealm: String,
+    /// `cname`.
+    pub cname: PrincipalName,
+    /// `transited`.
+    pub transited: TransitedEncoding,
+    /// `authtime`.
+    pub authtime: KerberosTime,
+    /// `starttime`; when absent RFC 4120 5.3 says `authtime` stands in for it.
+    pub starttime: Option<KerberosTime>,
+    /// `endtime`.
+    pub endtime: KerberosTime,
+    /// `renew-till`.
+    pub renew_till: Option<KerberosTime>,
+    /// `caddr`: the addresses the ticket may be used from, if restricted.
+    pub caddr: Option<Vec<HostAddress>>,
+    /// `authorization-data`: carries the PAC of an Active Directory ticket inside
+    /// `AD-IF-RELEVANT` ([`AD_IF_RELEVANT`]); this crate does not interpret it.
+    pub authorization_data: Option<Vec<AuthorizationDatum>>,
+}
+
+impl EncTicketPart {
+    /// DER of the part (what goes under `enc-part` of the [`Ticket`] once encrypted with key
+    /// usage [`usage::TICKET`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLong`] when a field exceeds this module's bounds.
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        let key_der = Scratch(self.key.der()?);
+        let mut p = Wiping(vec![
+            field(0, &der_flags(self.flags)?)?,
+            field(1, &key_der.0)?,
+            field(2, &der_string(&self.crealm)?)?,
+            field(3, &self.cname.der()?)?,
+            field(
+                4,
+                &der_seq(&[
+                    field(0, &der_int(i64::from(self.transited.tr_type))?)?,
+                    field(1, &der_octets(&self.transited.contents)?)?,
+                ])?,
+            )?,
+            field(5, &self.authtime.der()?)?,
+        ]);
+        push_opt(&mut p, 6, self.starttime.map(KerberosTime::der))?;
+        p.push(field(7, &self.endtime.der()?)?);
+        push_opt(&mut p, 8, self.renew_till.map(KerberosTime::der))?;
+        push_opt(
+            &mut p,
+            9,
+            self.caddr.as_ref().map(|a| der_seq_of(a, HostAddress::der)),
+        )?;
+        push_opt(
+            &mut p,
+            10,
+            self.authorization_data
+                .as_ref()
+                .map(|a| der_seq_of(a, AuthorizationDatum::der)),
+        )?;
+        let body = Scratch(der_seq(&p)?);
+        tlv(app(3), &body.0)
+    }
+
+    /// Decode the plaintext of a ticket's `enc-part`. Unknown trailing fields (extensions of
+    /// later RFCs) are skipped; the order and tags of the known ones are strict.
+    ///
+    /// # Errors
+    ///
+    /// [`Error`] for any deviation from strict DER or the ASN.1 of RFC 4120 5.3.
+    pub fn decode(buf: &[u8]) -> Result<Self, Error> {
+        let mut f = Fields::new(one(
+            application(buf, 3, "EncTicketPart")?,
+            TAG_SEQUENCE,
+            "EncTicketPart",
+        )?);
+        let flags = flags(f.req(0)?)?;
+        let key = EncryptionKey::parse(f.req(1)?)?;
+        let crealm = string(f.req(2)?)?;
+        let cname = PrincipalName::parse(f.req(3)?)?;
+        let mut t = Fields::new(one(f.req(4)?, TAG_SEQUENCE, "TransitedEncoding")?);
+        let tr_type = int32(t.req(0)?)?;
+        let contents = octets(t.req(1)?)?;
+        t.finish(1)?;
+        let authtime = time(f.req(5)?)?;
+        let starttime = f.opt(6)?.map(time).transpose()?;
+        let endtime = time(f.req(7)?)?;
+        let renew_till = f.opt(8)?.map(time).transpose()?;
+        let caddr = f.opt(9)?.map(addresses).transpose()?;
+        let authorization_data = f.opt(10)?.map(authz).transpose()?;
+        f.finish(10)?;
+        Ok(Self {
+            flags,
+            key,
+            crealm,
+            cname,
+            transited: TransitedEncoding { tr_type, contents },
+            authtime,
+            starttime,
+            endtime,
+            renew_till,
+            caddr,
+            authorization_data,
+        })
+    }
+
+    /// Decrypt `ticket.enc_part` with the service key (key usage [`usage::TICKET`], RFC 4120
+    /// 5.3) and decode it. Nothing about the ticket's contents is judged here; see
+    /// [`EncTicketPart::check_validity`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when the ticket's `etype` is not the key's, the integrity check fails
+    /// or the plaintext is not an `EncTicketPart`; [`Error::Unsupported`] for an unknown key type.
+    pub fn open(ticket: &Ticket, service_key: &EncryptionKey) -> Result<Self, Error> {
+        if ticket.enc_part.etype != service_key.keytype {
+            return Err(Error::Invalid("ticket encryption type"));
+        }
+        let plain = service_key.decrypt(usage::TICKET, &ticket.enc_part.cipher)?;
+        Self::decode(&plain)
+    }
+
+    /// The checks of RFC 4120 3.2.3 on the ticket's own times and flags, against the caller's
+    /// clock: the `INVALID` flag, or a start time (`authtime` when absent) later than `now` by
+    /// more than `skew_secs`, is [`TicketTime::NotYetValid`]; an `endtime` earlier than `now` by
+    /// more than `skew_secs` is [`TicketTime::Expired`].
+    #[must_use]
+    pub fn check_validity(&self, now: KerberosTime, skew_secs: u64) -> TicketTime {
+        let skew = i64::try_from(skew_secs).unwrap_or(i64::MAX);
+        let start = self.starttime.unwrap_or(self.authtime).unix();
+        if self.flags & flag::INVALID != 0 || start.saturating_sub(now.unix()) > skew {
+            TicketTime::NotYetValid
+        } else if now.unix().saturating_sub(self.endtime.unix()) > skew {
+            TicketTime::Expired
+        } else {
+            TicketTime::Valid
+        }
+    }
+}
+
+/// The verdict of [`EncTicketPart::check_validity`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TicketTime {
+    /// Within its life, allowing the skew.
+    Valid,
+    /// `KRB_AP_ERR_TKT_NYV` ([`KRB_AP_ERR_TKT_NYV`]): not yet valid, or flagged `INVALID`.
+    NotYetValid,
+    /// `KRB_AP_ERR_TKT_EXPIRED` ([`KRB_AP_ERR_TKT_EXPIRED`]).
+    Expired,
 }
 
 /// Which exchange a KDC request or reply belongs to.
@@ -2380,6 +2556,30 @@ pub const KDC_ERR_PREAUTH_FAILED: i32 = 24;
 pub const KDC_ERR_ETYPE_NOSUPP: i32 = 14;
 /// `KRB_AP_ERR_SKEW`.
 pub const KRB_AP_ERR_SKEW: i32 = 37;
+/// `KRB_AP_ERR_BAD_INTEGRITY`, RFC 4120 7.5.9.
+pub const KRB_AP_ERR_BAD_INTEGRITY: i32 = 31;
+/// `KRB_AP_ERR_TKT_EXPIRED`, RFC 4120 7.5.9.
+pub const KRB_AP_ERR_TKT_EXPIRED: i32 = 32;
+/// `KRB_AP_ERR_TKT_NYV`, RFC 4120 7.5.9.
+pub const KRB_AP_ERR_TKT_NYV: i32 = 33;
+/// `KRB_AP_ERR_REPEAT`, RFC 4120 7.5.9.
+pub const KRB_AP_ERR_REPEAT: i32 = 34;
+/// `KRB_AP_ERR_NOT_US`, RFC 4120 7.5.9.
+pub const KRB_AP_ERR_NOT_US: i32 = 35;
+/// `KRB_AP_ERR_BADMATCH`, RFC 4120 7.5.9.
+pub const KRB_AP_ERR_BADMATCH: i32 = 36;
+/// `KRB_AP_ERR_MSG_TYPE`, RFC 4120 7.5.9.
+pub const KRB_AP_ERR_MSG_TYPE: i32 = 40;
+/// `KRB_AP_ERR_BADKEYVER`, RFC 4120 7.5.9.
+pub const KRB_AP_ERR_BADKEYVER: i32 = 44;
+/// `KRB_AP_ERR_NOKEY`, RFC 4120 7.5.9.
+pub const KRB_AP_ERR_NOKEY: i32 = 45;
+/// `KRB_AP_ERR_INAPP_CKSUM`, RFC 4120 7.5.9.
+pub const KRB_AP_ERR_INAPP_CKSUM: i32 = 50;
+/// `KRB_AP_PATH_NOT_ACCEPTED`, RFC 4120 7.5.9.
+pub const KRB_AP_PATH_NOT_ACCEPTED: i32 = 51;
+/// `KRB_ERR_GENERIC`, RFC 4120 7.5.9.
+pub const KRB_ERR_GENERIC: i32 = 60;
 /// `KDC_ERR_C_PRINCIPAL_UNKNOWN`, RFC 4120 7.5.9.
 pub const KDC_ERR_C_PRINCIPAL_UNKNOWN: i32 = 6;
 /// `KDC_ERR_S_PRINCIPAL_UNKNOWN`, RFC 4120 7.5.9.
@@ -4284,6 +4484,14 @@ impl GssContext {
 
     fn is_rc4(&self) -> bool {
         self.key.keytype == ETYPE_RC4_HMAC
+    }
+
+    /// The confounder length [`GssContext::wrap`] needs when sealing: 8 octets for an RC4-HMAC
+    /// context key (RFC 4757 7.3), 16 for an AES key (RFC 4121 4.2.4). A caller that holds one
+    /// 16-octet random block slices it to this length.
+    #[must_use]
+    pub fn wrap_confounder_len(&self) -> usize {
+        if self.is_rc4() { 8 } else { 16 }
     }
 
     /// Choose how this side rotates the Wrap tokens it sends; see [`WrapStyle`]. Receiving is

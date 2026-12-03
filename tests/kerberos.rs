@@ -3461,3 +3461,257 @@ fn pbkdf2_bounds_length_and_iterations() {
         crypto::pbkdf2_hmac_sha1(b"password", b"salt", 2, 20)
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// EncTicketPart (RFC 4120 5.3)
+// ---------------------------------------------------------------------------------------------
+
+/// `EncTicketPart` assembled by hand from the ASN.1 of RFC 4120 5.3 (not by this crate's encoder):
+/// flags forwardable, renewable, initial; an RC4 session key `10 11 .. 1f`; EXAMPLE.COM; alice;
+/// an empty `DOMAIN-X500-COMPRESS` transited field; 2026-06-01 12:00:00Z to 22:00:00Z. The layout
+/// is from the RFC, the bytes are derived, no specification dump exists for this message.
+const ENC_TICKET_PART_HAND_DER: &str = "63 7e 30 7c a0 07 03 05 00 40 c0 00 00 a1 1b 30 19 a0 03 \
+    02 01 17 a1 12 04 10 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f a2 0d 1b 0b 45 58 41 \
+    4d 50 4c 45 2e 43 4f 4d a3 12 30 10 a0 03 02 01 01 a1 09 30 07 1b 05 61 6c 69 63 65 a4 0b \
+    30 09 a0 03 02 01 01 a1 02 04 00 a5 11 18 0f 32 30 32 36 30 36 30 31 31 32 30 30 30 30 5a \
+    a7 11 18 0f 32 30 32 36 30 36 30 31 32 32 30 30 30 30 5a";
+
+fn full_part() -> rdpkit::kerberos::EncTicketPart {
+    use rdpkit::kerberos::{EncTicketPart, TransitedEncoding};
+    EncTicketPart {
+        flags: flag::FORWARDABLE | flag::RENEWABLE | flag::INITIAL,
+        key: EncryptionKey::new(ETYPE_AES256_CTS_HMAC_SHA1_96, (0..32).collect()),
+        crealm: "EXAMPLE.COM".into(),
+        cname: PrincipalName::new(name_type::PRINCIPAL, &["alice"]),
+        transited: TransitedEncoding {
+            tr_type: 1,
+            contents: b"EDU,MIT.".to_vec(),
+        },
+        authtime: KerberosTime::from_unix(1_780_315_200).unwrap(),
+        starttime: Some(KerberosTime::from_unix(1_780_315_260).unwrap()),
+        endtime: KerberosTime::from_unix(1_780_351_200).unwrap(),
+        renew_till: Some(KerberosTime::from_unix(1_780_920_000).unwrap()),
+        caddr: Some(vec![HostAddress {
+            addr_type: 2,
+            address: vec![192, 0, 2, 7],
+        }]),
+        authorization_data: Some(vec![AuthorizationDatum {
+            ad_type: 1,
+            ad_data: vec![0x30, 0x00],
+        }]),
+    }
+}
+
+#[test]
+fn enc_ticket_part_decodes_a_hand_assembled_der_and_encodes_it_back() {
+    use rdpkit::kerberos::EncTicketPart;
+    let der = hex(ENC_TICKET_PART_HAND_DER);
+    let part = EncTicketPart::decode(&der).unwrap();
+    assert_eq!(
+        part.flags,
+        flag::FORWARDABLE | flag::RENEWABLE | flag::INITIAL
+    );
+    assert_eq!(part.key.keytype, ETYPE_RC4_HMAC);
+    assert_eq!(part.key.expose_value(), (0x10..0x20).collect::<Vec<u8>>());
+    assert_eq!(part.crealm, "EXAMPLE.COM");
+    assert_eq!(part.cname.name_string, ["alice"]);
+    assert_eq!(part.cname.name_type, name_type::PRINCIPAL);
+    assert_eq!(
+        (part.transited.tr_type, part.transited.contents.len()),
+        (1, 0)
+    );
+    assert_eq!(part.authtime.unix(), 1_780_315_200);
+    assert_eq!(part.starttime, None);
+    assert_eq!(part.endtime.unix(), 1_780_351_200);
+    assert_eq!(
+        (part.renew_till, &part.caddr, &part.authorization_data),
+        (None, &None, &None)
+    );
+    // The encoder is the inverse, byte for byte.
+    assert_eq!(part.encode().unwrap(), der);
+}
+
+#[test]
+fn enc_ticket_part_round_trips_every_field_and_never_prints_the_key() {
+    use rdpkit::kerberos::EncTicketPart;
+    let part = full_part();
+    let der = part.encode().unwrap();
+    assert_eq!(EncTicketPart::decode(&der).unwrap(), part);
+    let shown = format!("{part:?}{part:#?}");
+    let key_hex = to_hex(part.key.expose_value());
+    assert!(
+        !shown.contains(&key_hex) && !shown.contains("0, 1, 2, 3"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn enc_ticket_part_decoder_is_strict_and_skips_later_extensions() {
+    use rdpkit::kerberos::EncTicketPart;
+    let der = hex(ENC_TICKET_PART_HAND_DER);
+    // Wrong application tag (EncTGSRepPart is 26, a Ticket is 1).
+    let mut bad = der.clone();
+    bad[0] = 0x7a;
+    assert!(EncTicketPart::decode(&bad).is_err());
+    // Trailing octet after the application element.
+    let mut bad = der.clone();
+    bad.push(0);
+    assert!(EncTicketPart::decode(&bad).is_err());
+    // Truncated at every length.
+    for n in 0..der.len() {
+        assert!(EncTicketPart::decode(&der[..n]).is_err(), "prefix {n}");
+    }
+    // A required field removed: make [0] flags look like [1] (field order is ascending).
+    let mut bad = der.clone();
+    bad[4] = 0xa9;
+    assert!(EncTicketPart::decode(&bad).is_err());
+    // KerberosFlags shorter than 32 bits are refused, as everywhere in this module.
+    let short = hex(
+        "63 7c 30 7a a0 05 03 03 00 40 c0 a1 1b 30 19 a0 03 02 01 17 a1 12 04 10 10 11 12 13 14 \
+         15 16 17 18 19 1a 1b 1c 1d 1e 1f a2 0d 1b 0b 45 58 41 4d 50 4c 45 2e 43 4f 4d a3 12 30 \
+         10 a0 03 02 01 01 a1 09 30 07 1b 05 61 6c 69 63 65 a4 0b 30 09 a0 03 02 01 01 a1 02 04 \
+         00 a5 11 18 0f 32 30 32 36 30 36 30 31 31 32 30 30 30 30 5a a7 11 18 0f 32 30 32 36 30 \
+         36 30 31 32 32 30 30 30 30 5a",
+    );
+    assert!(EncTicketPart::decode(&short).is_err());
+    // A field above 10 (a later extension) is skipped; one out of order is not.
+    let tlv = |tag: u8, body: &[u8]| {
+        let mut v = vec![tag, 0x81, u8::try_from(body.len()).unwrap()];
+        v.extend_from_slice(body);
+        v
+    };
+    let mut inner = der[4..].to_vec();
+    inner.extend_from_slice(&[0xab, 0x03, 0x02, 0x01, 0x07]);
+    assert!(EncTicketPart::decode(&tlv(0x63, &tlv(0x30, &inner))).is_ok());
+    let mut inner = der[4..].to_vec();
+    inner.extend_from_slice(&[0xa8, 0x03, 0x02, 0x01, 0x07]);
+    assert!(EncTicketPart::decode(&tlv(0x63, &tlv(0x30, &inner))).is_err());
+    // Non-minimal long-form lengths are refused: the same body with 0x81 where a short form fits.
+    let tiny = hex("63 81 02 30 00");
+    assert!(EncTicketPart::decode(&tiny).is_err());
+}
+
+#[test]
+fn enc_ticket_part_open_needs_the_service_key_and_its_etype() {
+    use rdpkit::kerberos::EncTicketPart;
+    let part = full_part();
+    let key = EncryptionKey::new(
+        ETYPE_AES256_CTS_HMAC_SHA1_96,
+        (0..32).map(|i| 0x80 + i).collect(),
+    );
+    let ticket = Ticket {
+        realm: "EXAMPLE.COM".into(),
+        sname: PrincipalName::new(name_type::SRV_HST, &["TERMSRV", "srv.example.com"]),
+        enc_part: EncryptedData {
+            etype: key.keytype,
+            kvno: Some(2),
+            cipher: key
+                .encrypt(usage::TICKET, &[0x5a; 16], &part.encode().unwrap())
+                .unwrap(),
+        },
+    };
+    assert_eq!(usage::TICKET, 2);
+    assert_eq!(EncTicketPart::open(&ticket, &key).unwrap(), part);
+    // Another key: the integrity check fails.
+    let other = EncryptionKey::new(key.keytype, vec![9; 32]);
+    assert!(EncTicketPart::open(&ticket, &other).is_err());
+    // Another etype: refused before decryption.
+    let rc4 = EncryptionKey::new(ETYPE_RC4_HMAC, vec![9; 16]);
+    assert_eq!(
+        EncTicketPart::open(&ticket, &rc4),
+        Err(Error::Invalid("ticket encryption type"))
+    );
+    // Another key usage (the AS-REP one): no.
+    let mut wrong_usage = ticket.clone();
+    wrong_usage.enc_part.cipher = key
+        .encrypt(usage::AS_REP_ENC_PART, &[0x5a; 16], &part.encode().unwrap())
+        .unwrap();
+    assert!(EncTicketPart::open(&wrong_usage, &key).is_err());
+    // Plaintext that is not an EncTicketPart.
+    let mut junk = ticket;
+    junk.enc_part.cipher = key.encrypt(usage::TICKET, &[0x5a; 16], b"not der").unwrap();
+    assert!(EncTicketPart::open(&junk, &key).is_err());
+    // RC4-HMAC tickets open too (8-octet confounder).
+    let rc4_ticket = Ticket {
+        realm: "EXAMPLE.COM".into(),
+        sname: PrincipalName::new(name_type::SRV_HST, &["TERMSRV", "srv.example.com"]),
+        enc_part: EncryptedData {
+            etype: ETYPE_RC4_HMAC,
+            kvno: None,
+            cipher: rc4
+                .encrypt(
+                    usage::TICKET,
+                    &[1, 2, 3, 4, 5, 6, 7, 8],
+                    &part.encode().unwrap(),
+                )
+                .unwrap(),
+        },
+    };
+    assert_eq!(EncTicketPart::open(&rc4_ticket, &rc4).unwrap(), part);
+}
+
+#[test]
+fn enc_ticket_part_validity_follows_rfc4120_3_2_3() {
+    use rdpkit::kerberos::TicketTime;
+    let mut part = full_part();
+    let t = |s: i64| KerberosTime::from_unix(s).unwrap();
+    let (start, end) = (part.starttime.unwrap().unix(), part.endtime.unix());
+    let skew = 300u64;
+    // In life.
+    assert_eq!(
+        part.check_validity(t(start + 1000), skew),
+        TicketTime::Valid
+    );
+    // Start later than now by exactly the skew is still valid; one second more is not yet valid.
+    assert_eq!(part.check_validity(t(start - 300), skew), TicketTime::Valid);
+    assert_eq!(
+        part.check_validity(t(start - 301), skew),
+        TicketTime::NotYetValid
+    );
+    // The end: now later than endtime by more than the skew is expired.
+    assert_eq!(part.check_validity(t(end + 300), skew), TicketTime::Valid);
+    assert_eq!(part.check_validity(t(end + 301), skew), TicketTime::Expired);
+    // Without a starttime `authtime` stands in (RFC 4120 5.3).
+    part.starttime = None;
+    let auth = part.authtime.unix();
+    assert_eq!(
+        part.check_validity(t(auth - 301), skew),
+        TicketTime::NotYetValid
+    );
+    assert_eq!(part.check_validity(t(auth - 300), skew), TicketTime::Valid);
+    // The INVALID flag is "not yet valid" whatever the clock says (RFC 4120 3.2.3).
+    part.flags |= flag::INVALID;
+    assert_eq!(
+        part.check_validity(t(auth + 10), skew),
+        TicketTime::NotYetValid
+    );
+    // The largest skew does not overflow.
+    part.flags &= !flag::INVALID;
+    assert_eq!(
+        part.check_validity(t(auth + 10), u64::MAX),
+        TicketTime::Valid
+    );
+    // The flag masks are bits 7 and 12 of RFC 4120 5.3 counted from the most significant bit.
+    assert_eq!(flag::INVALID, 0x0100_0000);
+    assert_eq!(flag::TRANSITED_POLICY_CHECKED, 0x0008_0000);
+}
+
+#[test]
+fn pbkdf2_default_function_never_allocates_for_a_refused_request() {
+    // The plain function maps a refusal to an empty vector for every extreme argument.
+    for (iterations, len) in [
+        (0, 16),
+        (1, usize::MAX),
+        (1, usize::MAX - 20),
+        (u32::MAX, 32),
+    ] {
+        assert_eq!(
+            crypto::pbkdf2_hmac_sha1(b"p", b"s", iterations, len),
+            Vec::<u8>::new()
+        );
+    }
+    assert_eq!(
+        crypto::pbkdf2_hmac_sha1(b"p", b"s", 1, crypto::MAX_PBKDF2_LEN).len(),
+        crypto::MAX_PBKDF2_LEN
+    );
+}

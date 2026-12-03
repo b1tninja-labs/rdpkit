@@ -13,8 +13,8 @@
 //! * [`CredentialLookup`] answers, per account, with the `NTOWFv2` key (MS-NLMP 3.3.2), never the
 //!   password, and the server validates the `NTLMv2_RESPONSE` and the MIC against it.
 //! * [`KerberosAcceptor`] opens the ticket with the service key ([`AcceptedTicket`]) and keeps the
-//!   replay cache. The crate has no `EncTicketPart` decoder, so ticket decryption, the ticket's
-//!   validity period and flags, and the PAC are the implementor's (`docs/notes/credssp-server.md`).
+//!   replay cache. [`ServiceKeyAcceptor`] does both with [`crate::kerberos::EncTicketPart`]; the PAC
+//!   and any authorization are the caller's (`docs/notes/credssp-server.md`).
 //!
 //! SPNEGO is detected from the first token: a framed `NegTokenInit` selects SPNEGO (RFC 4178), a
 //! bare `NTLMSSP` NEGOTIATE selects bare NTLM. The acceptor takes the first mechanism of the
@@ -30,6 +30,8 @@
 //! and the readings of the specifications. Nothing was checked against a Windows client.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeSet;
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -42,8 +44,12 @@ use crate::credssp::{
     public_key_plus_one, server_binding_hash,
 };
 use crate::kerberos::{
-    ApRep, ApReq, Authenticator, CKSUM_GSS, EncApRepPart, EncryptedData, EncryptionKey, GssContext,
-    KerberosTime, OID_MS_KERBEROS_V5, PrincipalName, TOK_AP_REP, TOK_AP_REQ, Ticket, WrapStyle,
+    ApRep, ApReq, Authenticator, CKSUM_GSS, EncApRepPart, EncTicketPart, EncryptedData,
+    EncryptionKey, GssContext, KRB_AP_ERR_BAD_INTEGRITY, KRB_AP_ERR_BADKEYVER, KRB_AP_ERR_BADMATCH,
+    KRB_AP_ERR_INAPP_CKSUM, KRB_AP_ERR_MSG_TYPE, KRB_AP_ERR_NOKEY, KRB_AP_ERR_NOT_US,
+    KRB_AP_ERR_REPEAT, KRB_AP_ERR_SKEW, KRB_AP_ERR_TKT_EXPIRED, KRB_AP_ERR_TKT_NYV,
+    KRB_AP_PATH_NOT_ACCEPTED, KRB_ERR_GENERIC, KerberosTime, KrbError, OID_MS_KERBEROS_V5,
+    PrincipalName, TOK_AP_REP, TOK_AP_REQ, TOK_ERROR, Ticket, TicketTime, WrapStyle,
     flag as krb_flag, gss_flag, gss_frame, gss_unframe, names_eq, principals_eq, usage,
 };
 use crate::spnego::{
@@ -131,6 +137,251 @@ pub trait KerberosAcceptor {
         ctime: KerberosTime,
         cusec: u32,
     ) -> bool;
+
+    /// The `KRB-ERROR` code ([`crate::kerberos::KRB_AP_ERR_TKT_EXPIRED`] and the other codes of
+    /// RFC 4120 7.5.9) of the last [`KerberosAcceptor::open_ticket`] refusal, if the implementor
+    /// can name one. The server sends it to the client; without one it sends
+    /// `KRB_AP_ERR_BAD_INTEGRITY`, the code RFC 4120 3.2.3 gives for a ticket that does not open.
+    fn failure_code(&self) -> Option<i32> {
+        None
+    }
+
+    /// The realm and name of the service this acceptor is, used in a `KRB-ERROR` when the ticket
+    /// could not be read far enough to copy them from it. Without one such an error is not sent.
+    fn service_name(&self) -> Option<(String, PrincipalName)> {
+        None
+    }
+}
+
+/// A [`KerberosAcceptor`] that opens tickets itself: the service keys, the ticket checks of
+/// RFC 4120 3.2.3 and 5.3, and a bounded replay cache. It has no clock; [`Self::set_now`] gives
+/// it the same instant as [`KerberosServerConfig::now`].
+///
+/// What it checks, in order: the ticket is for this service ([`Self::with_service`], when set),
+/// a key of the ticket's `etype` and key version is held, the ticket decrypts under it
+/// ([`EncTicketPart::open`]), a non-empty `transited` has the `transited-policy-checked` flag
+/// (RFC 4120 5.3: an application server that cannot check the field itself must reject, and this
+/// crate does not expand `DOMAIN-X500-COMPRESS`), and the start and end times and the `invalid`
+/// flag ([`EncTicketPart::check_validity`], skew from [`Self::new`]).
+///
+/// What it does not check: the client's address against `caddr` (the crate has no peer
+/// address; RFC 4120 5.3 itself calls addresses unreliable behind NAT), the PAC, and any
+/// authorization. [`Self::take_ticket`] hands the whole `EncTicketPart` to the caller for those.
+///
+/// # Replay cache
+///
+/// RFC 4120 3.2.3 requires a replay cache and says a server that loses it must reject every
+/// request until the skew interval has passed. A new acceptor therefore refuses every
+/// authenticator until `now` is `skew_secs` past its construction time;
+/// [`Self::without_startup_hold`] switches that off, which is only right when the cache is
+/// restored from storage or the application has its own replay protection. The cache is bounded:
+/// when it is full of unexpired entries a new authenticator is refused, never admitted unrecorded.
+/// One acceptor serves one service principal; its entries do not carry the server name.
+pub struct ServiceKeyAcceptor {
+    keys: Vec<(Option<i32>, EncryptionKey)>,
+    service: Option<(String, PrincipalName)>,
+    now: KerberosTime,
+    skew_secs: u64,
+    hold_until: i64,
+    seen: BTreeSet<(String, i64, u32)>,
+    capacity: usize,
+    newest: i64,
+    failure: Option<i32>,
+    opened: Option<EncTicketPart>,
+}
+
+/// The default bound of the replay cache of a [`ServiceKeyAcceptor`].
+pub const DEFAULT_REPLAY_CAPACITY: usize = 4096;
+
+impl fmt::Debug for ServiceKeyAcceptor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServiceKeyAcceptor")
+            .field("keys", &self.keys.len())
+            .field("service", &self.service)
+            .field("now", &self.now)
+            .field("skew_secs", &self.skew_secs)
+            .field("replay_entries", &self.seen.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ServiceKeyAcceptor {
+    /// An acceptor with no keys, at `now`, allowing `skew_secs` of clock difference.
+    #[must_use]
+    pub fn new(now: KerberosTime, skew_secs: u64) -> Self {
+        Self {
+            keys: Vec::new(),
+            service: None,
+            now,
+            skew_secs,
+            hold_until: now
+                .unix()
+                .saturating_add(i64::try_from(skew_secs).unwrap_or(i64::MAX)),
+            seen: BTreeSet::new(),
+            capacity: DEFAULT_REPLAY_CAPACITY,
+            newest: i64::MIN,
+            failure: None,
+            opened: None,
+        }
+    }
+
+    /// Add a service key, with its key version number when the KDC numbers them. A ticket whose
+    /// `enc-part` carries a `kvno` is tried only against keys with that number, or none.
+    #[must_use]
+    pub fn with_key(mut self, kvno: Option<i32>, key: EncryptionKey) -> Self {
+        self.keys.push((kvno, key));
+        self
+    }
+
+    /// The service principal this acceptor is: a ticket for another realm or name is refused
+    /// with `KRB_AP_ERR_NOT_US`, and the name is what a `KRB-ERROR` is sent in when the ticket
+    /// could not be read.
+    #[must_use]
+    pub fn with_service(mut self, realm: &str, name: PrincipalName) -> Self {
+        self.service = Some((String::from(realm), name));
+        self
+    }
+
+    /// Bound the replay cache to `entries` (at least 1).
+    #[must_use]
+    pub fn with_replay_capacity(mut self, entries: usize) -> Self {
+        self.capacity = entries.max(1);
+        self
+    }
+
+    /// Do not refuse requests during the first `skew_secs` (see the type documentation).
+    #[must_use]
+    pub fn without_startup_hold(mut self) -> Self {
+        self.hold_until = i64::MIN;
+        self
+    }
+
+    /// The current time, for the ticket checks and the startup hold. Call it with the value of
+    /// [`KerberosServerConfig::now`] before each exchange.
+    pub fn set_now(&mut self, now: KerberosTime) {
+        self.now = now;
+    }
+
+    /// The decoded `EncTicketPart` of the last ticket that [`KerberosAcceptor::open_ticket`]
+    /// accepted, once: its flags, `authtime`, `caddr` and `authorization-data` (the PAC) are the
+    /// caller's to judge. It holds the session key; the value wipes it when dropped.
+    pub fn take_ticket(&mut self) -> Option<EncTicketPart> {
+        self.opened.take()
+    }
+
+    fn open_checked(&mut self, ticket: &Ticket) -> Result<AcceptedTicket, (i32, Error)> {
+        if let Some((realm, name)) = &self.service {
+            if !names_eq(realm, &ticket.realm) || !principals_eq(name, &ticket.sname) {
+                return Err((
+                    KRB_AP_ERR_NOT_US,
+                    Error::Invalid("ticket is not for this service"),
+                ));
+            }
+        }
+        let etype = ticket.enc_part.etype;
+        if !self.keys.iter().any(|(_, k)| k.keytype == etype) {
+            return Err((KRB_AP_ERR_NOKEY, Error::Invalid("no service key for etype")));
+        }
+        let wanted = ticket.enc_part.kvno;
+        let mut candidates = self
+            .keys
+            .iter()
+            .filter(|(v, k)| {
+                k.keytype == etype && (wanted.is_none() || v.is_none() || *v == wanted)
+            })
+            .peekable();
+        if candidates.peek().is_none() {
+            return Err((
+                KRB_AP_ERR_BADKEYVER,
+                Error::Invalid("no service key of that version"),
+            ));
+        }
+        let part = candidates
+            .find_map(|(_, k)| EncTicketPart::open(ticket, k).ok())
+            .ok_or((
+                KRB_AP_ERR_BAD_INTEGRITY,
+                Error::Invalid("ticket does not open"),
+            ))?;
+        if part.key.enc_type().is_err() {
+            return Err((
+                KRB_ERR_GENERIC,
+                Error::Unsupported("ticket session key type"),
+            ));
+        }
+        if !part.transited.contents.is_empty()
+            && part.flags & krb_flag::TRANSITED_POLICY_CHECKED == 0
+        {
+            return Err((
+                KRB_AP_PATH_NOT_ACCEPTED,
+                Error::Invalid("transited realms not checked"),
+            ));
+        }
+        match part.check_validity(self.now, self.skew_secs) {
+            TicketTime::Valid => {}
+            TicketTime::NotYetValid => {
+                return Err((KRB_AP_ERR_TKT_NYV, Error::Invalid("ticket not yet valid")));
+            }
+            TicketTime::Expired => {
+                return Err((KRB_AP_ERR_TKT_EXPIRED, Error::Invalid("ticket expired")));
+            }
+        }
+        let accepted = AcceptedTicket {
+            session_key: part.key.clone(),
+            crealm: part.crealm.clone(),
+            cname: part.cname.clone(),
+        };
+        self.opened = Some(part);
+        Ok(accepted)
+    }
+}
+
+impl KerberosAcceptor for ServiceKeyAcceptor {
+    fn open_ticket(&mut self, ticket: &Ticket) -> Result<AcceptedTicket, Error> {
+        self.failure = None;
+        self.opened = None;
+        self.open_checked(ticket).map_err(|(code, e)| {
+            self.failure = Some(code);
+            e
+        })
+    }
+
+    fn replayed(
+        &mut self,
+        crealm: &str,
+        cname: &PrincipalName,
+        ctime: KerberosTime,
+        cusec: u32,
+    ) -> bool {
+        if self.now.unix() < self.hold_until {
+            return true;
+        }
+        let t = ctime.unix();
+        self.newest = self.newest.max(t);
+        // An entry older than twice the skew behind the newest authenticator is outside the
+        // window of any authenticator that can still pass the skew check: the caller only asks
+        // after that check, so `newest` is within the skew of the true time.
+        let skew = i64::try_from(self.skew_secs).unwrap_or(i64::MAX);
+        let floor = self.newest.saturating_sub(skew.saturating_mul(2));
+        self.seen.retain(|(_, ts, _)| *ts >= floor);
+        let id = (
+            format!("{crealm}/{}", cname.name_string.join("/")).to_lowercase(),
+            t,
+            cusec,
+        );
+        if self.seen.contains(&id) || self.seen.len() >= self.capacity {
+            return true;
+        }
+        self.seen.insert(id);
+        false
+    }
+
+    fn failure_code(&self) -> Option<i32> {
+        self.failure
+    }
+
+    fn service_name(&self) -> Option<(String, PrincipalName)> {
+        self.service.clone()
+    }
 }
 
 /// The NTLM leg of a [`CredSspServer`].
@@ -285,6 +536,29 @@ pub struct CredSspServer {
     mic_exchanged: bool,
     identity: Option<PeerIdentity>,
     credentials: Option<TsCredentials>,
+    /// The SPNEGO `reject` token with a `KRB-ERROR`, made when a Kerberos failure has a code.
+    error_token: Option<Vec<u8>>,
+}
+
+/// A Kerberos acceptance failure: the error, and the `KRB-ERROR` code when one is defined for it.
+struct KrbFailure {
+    code: Option<i32>,
+    error: Error,
+}
+
+impl KrbFailure {
+    fn coded(code: i32, error: Error) -> Self {
+        Self {
+            code: Some(code),
+            error,
+        }
+    }
+}
+
+impl From<Error> for KrbFailure {
+    fn from(error: Error) -> Self {
+        Self { code: None, error }
+    }
 }
 
 impl fmt::Debug for CredSspServer {
@@ -356,6 +630,7 @@ impl CredSspServer {
             mic_exchanged: false,
             identity: None,
             credentials: None,
+            error_token: None,
         })
     }
 
@@ -385,15 +660,24 @@ impl CredSspServer {
         self.credentials.as_ref()
     }
 
-    /// The `TSRequest` with `errorCode` to send after [`CredSspServer::receive`] failed, if the
-    /// client's version was 3 or higher (MS-CSSP 3.1.5 step 2: the server SHOULD).
+    /// The `TSRequest` to send after [`CredSspServer::receive`] failed: with `errorCode` if the
+    /// client's version was 3 or higher (MS-CSSP 3.1.5 step 2: the server SHOULD), and, when the
+    /// failure was a Kerberos one that RFC 4120 7.5.9 has a code for, with a SPNEGO `reject`
+    /// token carrying the `KRB-ERROR` in `negoTokens` (RFC 4178 4.2.2 and 3.2 c I: the token is
+    /// optional; RFC 4121 4.1: `TOK_ID` 0x0300). That token is sent to a version 2 client too,
+    /// which has no `errorCode`. The `KRB-ERROR` states the code, not the reason in words; whether
+    /// a Windows client accepts such a token beside `errorCode` is not checked.
     #[must_use]
     pub fn error_response(&self) -> Option<Vec<u8>> {
-        if self.state != State::Failed || self.client_version.is_none_or(|v| v < 3) {
+        let version = self.client_version?;
+        if self.state != State::Failed || (version < 3 && self.error_token.is_none()) {
             return None;
         }
         let mut t = TsRequest::new(self.negotiated);
-        t.error_code = Some(STATUS_LOGON_FAILURE);
+        t.nego_tokens = self.error_token.clone().map(|tok| alloc::vec![tok]);
+        if version >= 3 {
+            t.error_code = Some(STATUS_LOGON_FAILURE);
+        }
         t.encode().ok()
     }
 
@@ -759,58 +1043,160 @@ impl CredSspServer {
 
     // ----- Kerberos ------------------------------------------------------------------------
 
+    /// Accept the AP-REQ. A failure that RFC 4120 or RFC 4121 gives an error code for is turned
+    /// into the `KRB-ERROR` token that [`CredSspServer::error_response`] sends.
     fn kerberos_accept(&mut self, token: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut names = None;
+        match self.kerberos_accept_checked(token, &mut names) {
+            Ok(v) => Ok(v),
+            Err(f) => {
+                if let Some(code) = f.code {
+                    self.error_token = self.krb_error_token(code, names).ok().flatten();
+                }
+                Err(f.error)
+            }
+        }
+    }
+
+    /// The SPNEGO reject token carrying a `KRB-ERROR` of `code` (RFC 4178 4.2.2 `reject`, RFC 4121
+    /// 4.1 `TOK_ID` 0x0300). `names` is the realm and server name of the ticket as sent; with none
+    /// the acceptor's own name is used, and with neither no token is made (the `KRB-ERROR` needs
+    /// both). No `e-text`: nothing about why goes beyond the code.
+    fn krb_error_token(
+        &self,
+        code: i32,
+        names: Option<(String, PrincipalName)>,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let Some(cfg) = self.krb.as_ref() else {
+            return Ok(None);
+        };
+        let Some((realm, sname)) = names.or_else(|| cfg.acceptor.service_name()) else {
+            return Ok(None);
+        };
+        let err = KrbError {
+            ctime: None,
+            cusec: None,
+            stime: cfg.now,
+            susec: 0,
+            error_code: code,
+            crealm: None,
+            cname: None,
+            realm,
+            sname,
+            e_text: None,
+            e_data: None,
+        };
+        let framed = gss_frame(&self.chosen_oid, TOK_ERROR, &err.encode()?)?;
+        let supported_mech = self.first_reply_pending.then(|| self.chosen_oid.clone());
+        Ok(Some(
+            NegTokenResp {
+                neg_state: Some(NegState::Reject),
+                supported_mech,
+                response_token: Some(framed),
+                mech_list_mic: None,
+            }
+            .encode()?,
+        ))
+    }
+
+    #[allow(clippy::too_many_lines)] // one linear run of the RFC 4120 3.2.3 checks
+    fn kerberos_accept_checked(
+        &mut self,
+        token: &[u8],
+        names: &mut Option<(String, PrincipalName)>,
+    ) -> Result<Vec<u8>, KrbFailure> {
         let cfg = self
             .krb
             .as_mut()
             .ok_or(Error::Invalid("Kerberos not offered"))?;
         let g = gss_unframe(token)?;
         if g.mech != OID_KERBEROS_V5 && g.mech != OID_MS_KERBEROS_V5 {
-            return Err(Error::Invalid("AP-REQ mechanism"));
+            return Err(Error::Invalid("AP-REQ mechanism").into());
         }
         if g.tok_id != TOK_AP_REQ {
-            return Err(Error::Invalid("AP-REQ token id"));
+            // RFC 4121 4.1: an unknown TOK_ID in the first token is answered with a KRB-ERROR
+            // of KRB_AP_ERR_MSG_TYPE.
+            return Err(KrbFailure::coded(
+                KRB_AP_ERR_MSG_TYPE,
+                Error::Invalid("AP-REQ token id"),
+            ));
         }
         let ap = ApReq::decode(&g.message)?;
+        *names = Some((ap.ticket.realm.clone(), ap.ticket.sname.clone()));
         // CredSSP needs the AP-REP: mutual authentication is the only mode served.
         if ap.ap_options & krb_flag::MUTUAL_REQUIRED == 0 {
-            return Err(Error::Invalid("AP-REQ without mutual-required"));
+            return Err(KrbFailure::coded(
+                KRB_ERR_GENERIC,
+                Error::Invalid("AP-REQ without mutual-required"),
+            ));
         }
-        let opened = cfg.acceptor.open_ticket(&ap.ticket)?;
+        let opened = match cfg.acceptor.open_ticket(&ap.ticket) {
+            Ok(o) => o,
+            Err(e) => {
+                // The acceptor says which code its refusal is; without one the ticket did not
+                // check out, which RFC 4120 3.2.3 calls an integrity failure.
+                let code = cfg
+                    .acceptor
+                    .failure_code()
+                    .unwrap_or(KRB_AP_ERR_BAD_INTEGRITY);
+                return Err(KrbFailure::coded(code, e));
+            }
+        };
         let session = &opened.session_key;
         if ap.authenticator.etype != session.keytype {
-            return Err(Error::Invalid("AP-REQ encryption type"));
+            return Err(KrbFailure::coded(
+                KRB_AP_ERR_BAD_INTEGRITY,
+                Error::Invalid("AP-REQ encryption type"),
+            ));
         }
-        let plain = session.decrypt(usage::AP_REQ_AUTH, &ap.authenticator.cipher)?;
+        let plain = session
+            .decrypt(usage::AP_REQ_AUTH, &ap.authenticator.cipher)
+            .map_err(|e| KrbFailure::coded(KRB_AP_ERR_BAD_INTEGRITY, e))?;
         let auth = Authenticator::decode(&plain)?;
         if !names_eq(&auth.crealm, &opened.crealm) || !principals_eq(&auth.cname, &opened.cname) {
-            return Err(Error::Invalid("authenticator does not match the ticket"));
+            return Err(KrbFailure::coded(
+                KRB_AP_ERR_BADMATCH,
+                Error::Invalid("authenticator does not match the ticket"),
+            ));
         }
         if cfg.now.unix().abs_diff(auth.ctime.unix()) > cfg.max_skew_secs.unsigned_abs() {
-            return Err(Error::Invalid("Kerberos clock skew"));
+            return Err(KrbFailure::coded(
+                KRB_AP_ERR_SKEW,
+                Error::Invalid("Kerberos clock skew"),
+            ));
         }
         // RFC 4121 4.1.1: checksum type 0x8003, `Lgth` 16, and the flags of the services in use.
-        let ck = auth
-            .cksum
-            .as_ref()
-            .ok_or(Error::Invalid("authenticator checksum missing"))?;
+        let ck = auth.cksum.as_ref().ok_or(KrbFailure::coded(
+            KRB_AP_ERR_INAPP_CKSUM,
+            Error::Invalid("authenticator checksum missing"),
+        ))?;
         let c = &ck.checksum;
         if ck.cksumtype != CKSUM_GSS || c.len() < 24 || c[..4] != 16u32.to_le_bytes() {
-            return Err(Error::Invalid("authenticator GSS checksum"));
+            return Err(KrbFailure::coded(
+                KRB_AP_ERR_INAPP_CKSUM,
+                Error::Invalid("authenticator GSS checksum"),
+            ));
         }
         let gflags = u32::from_le_bytes([c[20], c[21], c[22], c[23]]);
         let needed = gss_flag::INTEG | gss_flag::CONF | gss_flag::MUTUAL;
         if gflags & needed != needed || gflags & gss_flag::DELEG != 0 {
-            return Err(Error::Invalid("authenticator GSS flags"));
+            return Err(KrbFailure::coded(
+                KRB_ERR_GENERIC,
+                Error::Invalid("authenticator GSS flags"),
+            ));
         }
-        let client_seq = auth
-            .seq_number
-            .ok_or(Error::Invalid("authenticator sequence number missing"))?;
+        let client_seq = auth.seq_number.ok_or(KrbFailure::coded(
+            KRB_ERR_GENERIC,
+            Error::Invalid("authenticator sequence number missing"),
+        ))?;
         if cfg
             .acceptor
             .replayed(&auth.crealm, &auth.cname, auth.ctime, auth.cusec)
         {
-            return Err(Error::Invalid("replayed authenticator"));
+            return Err(KrbFailure::coded(
+                KRB_AP_ERR_REPEAT,
+                Error::Invalid("replayed authenticator"),
+            ));
         }
         // The AP-REP (RFC 4120 5.5.2), encrypted under the session key with usage 12.
         let part = EncApRepPart {
@@ -856,7 +1242,7 @@ impl CredSspServer {
         self.ctx = Some(Ctx::Kerberos(ctx, n));
         self.state = State::AwaitKerberosFinal;
         let t = self.spnego_resp(NegState::AcceptIncomplete, Some(framed), Some(mic))?;
-        self.reply(Some(t), None)
+        Ok(self.reply(Some(t), None)?)
     }
 
     fn on_kerberos_final(&mut self, req: &TsRequest) -> Result<Vec<u8>, Error> {

@@ -603,9 +603,12 @@ impl Krb {
 
 #[test]
 fn credssp_server_accepts_a_kerberos_ap_req_for_every_key_type() {
-    // RC4-HMAC is not driven by `CredSsp`: its client passes 16-octet confounders, which an RC4
-    // Wrap refuses (`invalid confounder length`); `credssp_server_kerberos_by_hand_*` covers RC4.
-    for etype in [ETYPE_AES128_CTS_HMAC_SHA1_96, ETYPE_AES256_CTS_HMAC_SHA1_96] {
+    // RC4-HMAC too: the client slices its confounders to the key type's length.
+    for etype in [
+        ETYPE_AES128_CTS_HMAC_SHA1_96,
+        ETYPE_AES256_CTS_HMAC_SHA1_96,
+        ETYPE_RC4_HMAC,
+    ] {
         for (isub, asub) in [(false, false), (true, false), (false, true), (true, true)] {
             for version in [6, 4, 2] {
                 let k = Krb::new(etype, isub);
@@ -905,4 +908,612 @@ fn credssp_server_kerberos_by_hand_rc4_and_late_fallback() {
     )
     .unwrap();
     assert_eq!(s.identity().unwrap().mechanism, Mechanism::Kerberos);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Real tickets (`EncTicketPart`), the `ServiceKeyAcceptor`, KRB-ERROR replies, client fallback
+// ---------------------------------------------------------------------------------------------
+
+use rdpkit::credssp_server::ServiceKeyAcceptor;
+use rdpkit::kerberos::{
+    EncTicketPart, KRB_AP_ERR_BAD_INTEGRITY, KRB_AP_ERR_BADKEYVER, KRB_AP_ERR_BADMATCH,
+    KRB_AP_ERR_MSG_TYPE, KRB_AP_ERR_NOKEY, KRB_AP_ERR_NOT_US, KRB_AP_ERR_REPEAT, KRB_AP_ERR_SKEW,
+    KRB_AP_ERR_TKT_EXPIRED, KRB_AP_ERR_TKT_NYV, KRB_AP_PATH_NOT_ACCEPTED, KrbError, TOK_ERROR,
+    TransitedEncoding, flag as tkt_flag, usage as key_usage,
+};
+
+fn at(offset: i64) -> KerberosTime {
+    KerberosTime::from_unix(ktime().unix() + offset).unwrap()
+}
+
+fn service_name() -> PrincipalName {
+    PrincipalName::new(name_type::SRV_HST, &["TERMSRV", "srv.example.com"])
+}
+
+/// A ticket whose encrypted part is a real `EncTicketPart` under the service key.
+fn real_part(session: &EncryptionKey) -> EncTicketPart {
+    EncTicketPart {
+        flags: tkt_flag::FORWARDABLE | tkt_flag::RENEWABLE | tkt_flag::INITIAL,
+        key: session.clone(),
+        crealm: "EXAMPLE.COM".into(),
+        cname: PrincipalName::new(name_type::PRINCIPAL, &["alice"]),
+        transited: TransitedEncoding {
+            tr_type: 1,
+            contents: Vec::new(),
+        },
+        authtime: at(-3600),
+        starttime: None,
+        endtime: at(36_000),
+        renew_till: None,
+        caddr: None,
+        authorization_data: None,
+    }
+}
+
+fn seal_ticket(krb: &Krb, part: &EncTicketPart, kvno: Option<i32>) -> Ticket {
+    Ticket {
+        realm: "EXAMPLE.COM".into(),
+        sname: service_name(),
+        enc_part: EncryptedData {
+            etype: krb.etype,
+            kvno,
+            cipher: krb
+                .service_key
+                .encrypt(
+                    key_usage::TICKET,
+                    &conf_for(krb.etype, 7),
+                    &part.encode().unwrap(),
+                )
+                .unwrap(),
+        },
+    }
+}
+
+/// A fixture whose ticket is real, and the part it holds, for tests that alter it.
+fn real_krb(etype: i32, init_subkey: bool, edit: impl FnOnce(&mut EncTicketPart)) -> Krb {
+    let mut k = Krb::new(etype, init_subkey);
+    let mut part = real_part(&k.session);
+    edit(&mut part);
+    k.ticket = seal_ticket(&k, &part, Some(3));
+    k
+}
+
+/// The acceptor behind a shared handle, so a test can keep it across exchanges and read it back.
+struct Shared(Rc<RefCell<ServiceKeyAcceptor>>);
+
+impl KerberosAcceptor for Shared {
+    fn open_ticket(&mut self, ticket: &Ticket) -> Result<AcceptedTicket, Error> {
+        self.0.borrow_mut().open_ticket(ticket)
+    }
+
+    fn replayed(
+        &mut self,
+        crealm: &str,
+        cname: &PrincipalName,
+        ctime: KerberosTime,
+        cusec: u32,
+    ) -> bool {
+        self.0.borrow_mut().replayed(crealm, cname, ctime, cusec)
+    }
+
+    fn failure_code(&self) -> Option<i32> {
+        self.0.borrow().failure_code()
+    }
+
+    fn service_name(&self) -> Option<(String, PrincipalName)> {
+        self.0.borrow().service_name()
+    }
+}
+
+fn acceptor_for(krb: &Krb) -> ServiceKeyAcceptor {
+    ServiceKeyAcceptor::new(ktime(), 300)
+        .without_startup_hold()
+        .with_key(Some(3), krb.service_key.clone())
+        .with_service("EXAMPLE.COM", service_name())
+}
+
+fn server_with(krb: &Krb, acceptor: impl KerberosAcceptor + 'static) -> CredSspServer {
+    let mut cfg = krb.server_cfg(ktime(), None);
+    cfg.acceptor = Box::new(acceptor);
+    server(6, None, Some(cfg))
+}
+
+/// Start the exchange, let the server refuse the AP-REQ, and hand back both ends and the
+/// `TSRequest` the server would send.
+fn refused(
+    krb: &Krb,
+    acceptor: impl KerberosAcceptor + 'static,
+) -> (CredSsp, CredSspServer, Vec<u8>) {
+    let mut client = krb.client(6, ktime(), true);
+    let mut s = server_with(krb, acceptor);
+    let first = client.start().unwrap();
+    s.receive(&first).unwrap_err();
+    let resp = s.error_response().expect("an error response");
+    (client, s, resp)
+}
+
+fn krb_error_in(resp: &[u8]) -> KrbError {
+    let req = TsRequest::decode(resp).unwrap();
+    assert_eq!(req.error_code, Some(STATUS_LOGON_FAILURE));
+    let token = &req.nego_tokens.expect("a SPNEGO token")[0];
+    let NegotiationToken::Resp(r) = decode_negotiation_token(token).unwrap() else {
+        panic!("not a NegTokenResp")
+    };
+    assert_eq!(r.neg_state, Some(NegState::Reject));
+    assert_eq!(r.supported_mech.as_deref(), Some(OID_MS_KERBEROS_V5));
+    assert!(r.mech_list_mic.is_none());
+    let g = gss_unframe(&r.response_token.expect("a mechanism token")).unwrap();
+    assert_eq!(g.tok_id, TOK_ERROR);
+    assert_eq!(g.mech, OID_MS_KERBEROS_V5);
+    KrbError::decode(&g.message).unwrap()
+}
+
+#[test]
+fn credssp_server_opens_real_tickets_for_every_key_type() {
+    for etype in [
+        ETYPE_AES128_CTS_HMAC_SHA1_96,
+        ETYPE_AES256_CTS_HMAC_SHA1_96,
+        ETYPE_RC4_HMAC,
+    ] {
+        for isub in [false, true] {
+            let k = real_krb(etype, isub, |_| {});
+            let shared = Rc::new(RefCell::new(acceptor_for(&k)));
+            let s = server_with(&k, Shared(Rc::clone(&shared)));
+            let (client, server) = run(k.client(6, ktime(), true), s)
+                .unwrap_or_else(|e| panic!("etype {etype} isub {isub}: {e}"));
+            assert!(client.is_complete() && server.is_complete());
+            assert_delegated(&server, &alice());
+            let id = server.identity().unwrap();
+            assert_eq!(id.mechanism, Mechanism::Kerberos);
+            assert_eq!(
+                (id.realm_or_domain.as_str(), id.name.as_str()),
+                ("EXAMPLE.COM", "alice")
+            );
+            // The decoded part is the caller's, for flags, the PAC and the rest.
+            let part = shared.borrow_mut().take_ticket().expect("opened ticket");
+            assert_eq!(part.crealm, "EXAMPLE.COM");
+            assert_eq!(
+                part.flags,
+                tkt_flag::FORWARDABLE | tkt_flag::RENEWABLE | tkt_flag::INITIAL
+            );
+            assert!(shared.borrow_mut().take_ticket().is_none(), "taken once");
+        }
+    }
+}
+
+type Edit = Box<dyn Fn(&mut EncTicketPart)>;
+
+#[test]
+fn credssp_server_refuses_what_rfc4120_3_2_3_refuses_and_names_the_code() {
+    let etype = ETYPE_AES256_CTS_HMAC_SHA1_96;
+    let cases: Vec<(&str, i32, Edit)> = vec![
+        (
+            "expired",
+            KRB_AP_ERR_TKT_EXPIRED,
+            Box::new(|p| p.endtime = at(-301)),
+        ),
+        (
+            "not yet valid",
+            KRB_AP_ERR_TKT_NYV,
+            Box::new(|p| p.starttime = Some(at(301))),
+        ),
+        (
+            "authtime in the future, no starttime",
+            KRB_AP_ERR_TKT_NYV,
+            Box::new(|p| p.authtime = at(400)),
+        ),
+        (
+            "invalid flag",
+            KRB_AP_ERR_TKT_NYV,
+            Box::new(|p| p.flags |= tkt_flag::INVALID),
+        ),
+        (
+            "transited realms unchecked",
+            KRB_AP_PATH_NOT_ACCEPTED,
+            Box::new(|p| p.transited.contents = b"EDU,MIT.".to_vec()),
+        ),
+    ];
+    for (what, code, edit) in cases {
+        let k = real_krb(etype, true, edit);
+        let (_, _, resp) = refused(&k, acceptor_for(&k));
+        let e = krb_error_in(&resp);
+        assert_eq!(e.error_code, code, "{what}");
+        // The error is in the ticket's realm and for the ticket's service (RFC 4120 5.9.1).
+        assert_eq!(e.realm, "EXAMPLE.COM", "{what}");
+        assert_eq!(e.sname, service_name(), "{what}");
+        assert_eq!(e.stime, ktime(), "{what}");
+        assert!(e.e_text.is_none() && e.e_data.is_none(), "{what}");
+    }
+    // Inside the skew the same times are fine: 300 s late, 300 s early.
+    for edit in [
+        Box::new(|p: &mut EncTicketPart| p.endtime = at(-300)) as Edit,
+        Box::new(|p: &mut EncTicketPart| p.starttime = Some(at(300))),
+        // Unchecked but empty transited is the local case, and a checked one is trusted.
+        Box::new(|p: &mut EncTicketPart| {
+            p.transited.contents = b"EDU,MIT.".to_vec();
+            p.flags |= tkt_flag::TRANSITED_POLICY_CHECKED;
+        }),
+    ] {
+        let k = real_krb(etype, true, edit);
+        let s = server_with(&k, acceptor_for(&k));
+        run(k.client(6, ktime(), true), s).unwrap();
+    }
+}
+
+#[test]
+fn credssp_server_kerberos_error_codes_for_keys_names_and_integrity() {
+    let etype = ETYPE_AES256_CTS_HMAC_SHA1_96;
+    // Not for this service.
+    let k = real_krb(etype, true, |_| {});
+    let other = ServiceKeyAcceptor::new(ktime(), 300)
+        .without_startup_hold()
+        .with_key(Some(3), k.service_key.clone())
+        .with_service(
+            "EXAMPLE.COM",
+            PrincipalName::new(name_type::SRV_HST, &["HTTP", "web"]),
+        );
+    let (_, _, resp) = refused(&k, other);
+    assert_eq!(krb_error_in(&resp).error_code, KRB_AP_ERR_NOT_US);
+    // No key of that encryption type (an RC4 key only, an AES ticket).
+    let rc4_only = ServiceKeyAcceptor::new(ktime(), 300)
+        .without_startup_hold()
+        .with_key(Some(3), key_of(ETYPE_RC4_HMAC, 90));
+    let (_, _, resp) = refused(&k, rc4_only);
+    assert_eq!(krb_error_in(&resp).error_code, KRB_AP_ERR_NOKEY);
+    // A key of the type but another version: the ticket says kvno 3.
+    let old = ServiceKeyAcceptor::new(ktime(), 300)
+        .without_startup_hold()
+        .with_key(Some(2), k.service_key.clone());
+    let (_, _, resp) = refused(&k, old);
+    assert_eq!(krb_error_in(&resp).error_code, KRB_AP_ERR_BADKEYVER);
+    // The right version, the wrong key.
+    let wrong = ServiceKeyAcceptor::new(ktime(), 300)
+        .without_startup_hold()
+        .with_key(Some(3), key_of(etype, 77));
+    let (_, _, resp) = refused(&k, wrong);
+    assert_eq!(krb_error_in(&resp).error_code, KRB_AP_ERR_BAD_INTEGRITY);
+    // An unversioned key serves any kvno, and a ticket with no kvno tries every key of its type.
+    let loose = ServiceKeyAcceptor::new(ktime(), 300)
+        .without_startup_hold()
+        .with_key(None, k.service_key.clone());
+    run(k.client(6, ktime(), true), server_with(&k, loose)).unwrap();
+    let k2 = {
+        let mut k2 = real_krb(etype, true, |_| {});
+        let part = real_part(&k2.session);
+        k2.ticket = seal_ticket(&k2, &part, None);
+        k2
+    };
+    let two = ServiceKeyAcceptor::new(ktime(), 300)
+        .without_startup_hold()
+        .with_key(Some(1), key_of(etype, 11))
+        .with_key(Some(9), k2.service_key.clone());
+    run(k2.client(6, ktime(), true), server_with(&k2, two)).unwrap();
+}
+
+#[test]
+fn credssp_server_kerberos_error_codes_for_the_authenticator() {
+    let etype = ETYPE_AES256_CTS_HMAC_SHA1_96;
+    // Skew: an authenticator 301 s old against a 300 s allowance, from the server's own check.
+    let k = real_krb(etype, true, |_| {});
+    let mut client = k.client(6, at(-301), true);
+    let mut s = server_with(&k, acceptor_for(&k));
+    s.receive(&client.start().unwrap()).unwrap_err();
+    assert_eq!(
+        krb_error_in(&s.error_response().unwrap()).error_code,
+        KRB_AP_ERR_SKEW
+    );
+    // The client name in the authenticator is not the ticket's.
+    let k = real_krb(etype, true, |p| {
+        p.cname = PrincipalName::new(name_type::PRINCIPAL, &["mallory"]);
+    });
+    let (_, _, resp) = refused(&k, acceptor_for(&k));
+    assert_eq!(krb_error_in(&resp).error_code, KRB_AP_ERR_BADMATCH);
+}
+
+#[test]
+fn credssp_server_service_key_acceptor_keeps_a_bounded_replay_cache() {
+    let etype = ETYPE_AES256_CTS_HMAC_SHA1_96;
+    let k = real_krb(etype, true, |_| {});
+    let shared = Rc::new(RefCell::new(acceptor_for(&k)));
+    run(
+        k.client(6, ktime(), true),
+        server_with(&k, Shared(Rc::clone(&shared))),
+    )
+    .unwrap();
+    // The same authenticator again: a replay, with the right code.
+    let (_, _, resp) = refused(&k, Shared(Rc::clone(&shared)));
+    assert_eq!(krb_error_in(&resp).error_code, KRB_AP_ERR_REPEAT);
+    // Capacity: one entry, a second distinct authenticator is refused rather than unrecorded.
+    let tiny = Rc::new(RefCell::new(acceptor_for(&k).with_replay_capacity(1)));
+    let alice_name = PrincipalName::new(name_type::PRINCIPAL, &["alice"]);
+    assert!(
+        !tiny
+            .borrow_mut()
+            .replayed("EXAMPLE.COM", &alice_name, ktime(), 1)
+    );
+    assert!(
+        tiny.borrow_mut()
+            .replayed("EXAMPLE.COM", &alice_name, ktime(), 2)
+    );
+    assert!(
+        tiny.borrow_mut()
+            .replayed("EXAMPLE.COM", &alice_name, ktime(), 1)
+    );
+    // The same user under another case of name and realm is the same principal.
+    let big = Rc::new(RefCell::new(acceptor_for(&k)));
+    assert!(
+        !big.borrow_mut()
+            .replayed("EXAMPLE.COM", &alice_name, ktime(), 5)
+    );
+    let shouting = PrincipalName::new(name_type::PRINCIPAL, &["ALICE"]);
+    assert!(
+        big.borrow_mut()
+            .replayed("example.com", &shouting, ktime(), 5)
+    );
+    // Entries older than twice the skew behind the newest are forgotten, so a full cache frees.
+    assert!(
+        !tiny
+            .borrow_mut()
+            .replayed("EXAMPLE.COM", &alice_name, at(601), 3)
+    );
+}
+
+#[test]
+fn credssp_server_service_key_acceptor_holds_off_after_a_cache_loss() {
+    // RFC 4120 3.2.3: a server without its replay cache rejects everything until the skew
+    // interval has passed. A fresh acceptor does, unless told otherwise.
+    let alice_name = PrincipalName::new(name_type::PRINCIPAL, &["alice"]);
+    let mut a = ServiceKeyAcceptor::new(ktime(), 300);
+    assert!(a.replayed("EXAMPLE.COM", &alice_name, ktime(), 1));
+    a.set_now(at(299));
+    assert!(a.replayed("EXAMPLE.COM", &alice_name, at(299), 1));
+    a.set_now(at(300));
+    assert!(!a.replayed("EXAMPLE.COM", &alice_name, at(300), 1));
+    assert!(a.replayed("EXAMPLE.COM", &alice_name, at(300), 1));
+}
+
+#[test]
+fn credssp_server_kerberos_error_on_an_unknown_token_id_and_without_a_name() {
+    // RFC 4121 4.1: an unknown TOK_ID in the first token is answered with KRB_AP_ERR_MSG_TYPE.
+    // The ticket was never read, so the error is in the acceptor's own service name.
+    let k = real_krb(ETYPE_AES256_CTS_HMAC_SHA1_96, true, |_| {});
+    let framed = gss_frame(OID_MS_KERBEROS_V5, [0x09, 0x00], &[0x30, 0x00]).unwrap();
+    let first = |framed: &[u8]| {
+        let init = NegTokenInit {
+            mech_types: vec![OID_MS_KERBEROS_V5.to_vec(), OID_KERBEROS_V5.to_vec()],
+            mech_token: Some(framed.to_vec()),
+            ..NegTokenInit::default()
+        };
+        let mut r = TsRequest::new(6);
+        r.nego_tokens = Some(vec![init.encode_initial_context_token().unwrap()]);
+        r.encode().unwrap()
+    };
+    let mut s = server_with(&k, acceptor_for(&k));
+    s.receive(&first(&framed)).unwrap_err();
+    let e = krb_error_in(&s.error_response().unwrap());
+    assert_eq!(e.error_code, KRB_AP_ERR_MSG_TYPE);
+    assert_eq!(
+        (e.realm.as_str(), &e.sname),
+        ("EXAMPLE.COM", &service_name())
+    );
+    // An acceptor with no service name has nothing to put in the error: only the errorCode goes.
+    let nameless = ServiceKeyAcceptor::new(ktime(), 300)
+        .without_startup_hold()
+        .with_key(Some(3), k.service_key.clone());
+    let mut s = server_with(&k, nameless);
+    s.receive(&first(&framed)).unwrap_err();
+    let t = TsRequest::decode(&s.error_response().unwrap()).unwrap();
+    assert_eq!(t.error_code, Some(STATUS_LOGON_FAILURE));
+    assert!(t.nego_tokens.is_none());
+    // A plain refusal with no code (a malformed GSS wrapper) sends no KRB-ERROR either.
+    let mut s = server_with(&k, acceptor_for(&k));
+    s.receive(&first(&[0x01, 0x02])).unwrap_err();
+    let t = TsRequest::decode(&s.error_response().unwrap()).unwrap();
+    assert!(t.nego_tokens.is_none());
+}
+
+#[test]
+fn credssp_server_version_2_client_gets_the_krb_error_without_an_error_code() {
+    let k = real_krb(ETYPE_AES256_CTS_HMAC_SHA1_96, true, |p| {
+        p.endtime = at(-1000);
+    });
+    let mut client = k.client(2, ktime(), true);
+    let mut s = server_with(&k, acceptor_for(&k));
+    s.receive(&client.start().unwrap()).unwrap_err();
+    let t = TsRequest::decode(&s.error_response().unwrap()).unwrap();
+    assert_eq!(
+        t.error_code, None,
+        "MS-CSSP 3.1.5: errorCode is for version 3 and up"
+    );
+    let NegotiationToken::Resp(r) = decode_negotiation_token(&t.nego_tokens.unwrap()[0]).unwrap()
+    else {
+        panic!("not a NegTokenResp")
+    };
+    assert_eq!(r.neg_state, Some(NegState::Reject));
+    // The client reads it without an errorCode, from the reject itself.
+    let err = client.receive(&s.error_response().unwrap()).unwrap_err();
+    assert!(format!("{err:?}").contains("KRB-ERROR"), "{err:?}");
+    assert_eq!(
+        client.kerberos_error().map(|e| e.error_code),
+        Some(KRB_AP_ERR_TKT_EXPIRED)
+    );
+}
+
+#[test]
+fn credssp_client_keeps_the_krb_error_that_comes_beside_an_error_code() {
+    let k = real_krb(ETYPE_AES256_CTS_HMAC_SHA1_96, true, |p| {
+        p.starttime = Some(at(900));
+    });
+    let (mut client, _, resp) = refused(&k, acceptor_for(&k));
+    let err = client.receive(&resp).unwrap_err();
+    assert!(format!("{err:?}").contains("errorCode"), "{err:?}");
+    assert_eq!(client.server_error(), Some(STATUS_LOGON_FAILURE));
+    let e = client.kerberos_error().expect("the KRB-ERROR is kept");
+    assert_eq!(e.error_code, KRB_AP_ERR_TKT_NYV);
+    // No panic and no state recovery afterwards.
+    assert!(client.receive(&resp).is_err());
+    // A client that never sent Kerberos has nowhere to keep it: nothing is recorded.
+    let mut ntlm = CredSsp::new(client_cfg(6, alice()))
+        .unwrap()
+        .with_spnego(true);
+    ntlm.start().unwrap();
+    ntlm.receive(&resp).unwrap_err();
+    assert!(ntlm.kerberos_error().is_none());
+}
+
+#[test]
+fn credssp_server_service_key_acceptor_never_prints_a_key() {
+    let k = real_krb(ETYPE_AES256_CTS_HMAC_SHA1_96, true, |_| {});
+    let a = acceptor_for(&k);
+    let shown = format!("{a:?}{a:#?}");
+    let key_hex: String = k
+        .service_key
+        .expose_value()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert!(
+        !shown.contains(&key_hex) && shown.contains("ServiceKeyAcceptor"),
+        "{shown}"
+    );
+}
+
+// ----- client-side mechanism fallback -----------------------------------------------------------
+
+#[test]
+fn credssp_client_falls_back_to_ntlm_when_the_acceptor_only_does_ntlm() {
+    for version in [6, 5, 3, 2] {
+        let k = Krb::new(ETYPE_AES256_CTS_HMAC_SHA1_96, true);
+        let client = k.client(version, ktime(), true).with_ntlm_fallback(true);
+        let s = server(version, Some(ntlm_cfg(None)), None);
+        let (client, server) = run(client, s).unwrap_or_else(|e| panic!("version {version}: {e}"));
+        assert!(client.is_complete() && server.is_complete());
+        assert_delegated(&server, &alice());
+        let id = server.identity().unwrap();
+        assert_eq!(id.mechanism, Mechanism::Ntlm);
+        assert_eq!(
+            (id.realm_or_domain.as_str(), id.name.as_str()),
+            ("DOM", "alice")
+        );
+        // The Kerberos secrets are gone with the fallback.
+        assert!(client.kerberos_error().is_none());
+    }
+}
+
+#[test]
+fn credssp_client_with_fallback_still_uses_kerberos_when_the_acceptor_does() {
+    let k = real_krb(ETYPE_AES256_CTS_HMAC_SHA1_96, true, |_| {});
+    let client = k.client(6, ktime(), true).with_ntlm_fallback(true);
+    let s = server_with(&k, acceptor_for(&k));
+    let (_, done) = run(client, s).unwrap();
+    assert_eq!(done.identity().unwrap().mechanism, Mechanism::Kerberos);
+    // And with both mechanisms on the server, Kerberos is first in the list and is taken.
+    let k = real_krb(ETYPE_RC4_HMAC, false, |_| {});
+    let client = k.client(6, ktime(), true).with_ntlm_fallback(true);
+    let mut cfg = k.server_cfg(ktime(), None);
+    cfg.acceptor = Box::new(acceptor_for(&k));
+    let s = server(6, Some(ntlm_cfg(None)), Some(cfg));
+    let (_, done) = run(client, s).unwrap();
+    assert_eq!(done.identity().unwrap().mechanism, Mechanism::Kerberos);
+}
+
+#[test]
+fn credssp_client_offers_ntlm_only_when_asked_and_refuses_a_fallback_it_did_not_offer() {
+    let k = Krb::new(ETYPE_AES256_CTS_HMAC_SHA1_96, true);
+    let mech_list = |c: &mut CredSsp| {
+        let req = TsRequest::decode(&c.start().unwrap()).unwrap();
+        let init =
+            rdpkit::spnego::decode_initial_context_token(&req.nego_tokens.unwrap()[0]).unwrap();
+        init.mech_types
+    };
+    let mut plain = k.client(6, ktime(), true);
+    assert_eq!(mech_list(&mut plain).len(), 2);
+    let mut with = k.client(6, ktime(), true).with_ntlm_fallback(true);
+    let list = mech_list(&mut with);
+    assert_eq!(list.len(), 3);
+    assert_eq!(
+        list[2], OID_NTLM,
+        "NTLM comes last: Kerberos stays preferred"
+    );
+    // Not offered, but an acceptor answers with NTLM anyway: refused, not followed.
+    let mut c = k.client(6, ktime(), true);
+    c.start().unwrap();
+    let mut r = TsRequest::new(6);
+    r.nego_tokens = Some(vec![
+        NegTokenResp {
+            neg_state: Some(NegState::AcceptIncomplete),
+            supported_mech: Some(OID_NTLM.to_vec()),
+            ..NegTokenResp::default()
+        }
+        .encode()
+        .unwrap(),
+    ]);
+    assert_eq!(
+        c.receive(&r.encode().unwrap()),
+        Err(Error::Unsupported("SPNEGO mechanism fallback"))
+    );
+    // The builder before `with_kerberos` has nothing to attach to and changes nothing.
+    let c = CredSsp::new(client_cfg(6, alice()))
+        .unwrap()
+        .with_ntlm_fallback(true);
+    assert!(format!("{c:?}").contains("kerberos: None"));
+}
+
+#[test]
+fn credssp_client_fallback_refuses_a_malformed_ntlm_choice() {
+    let k = Krb::new(ETYPE_AES256_CTS_HMAC_SHA1_96, true);
+    let bad = |edit: &dyn Fn(&mut NegTokenResp)| {
+        let mut resp = NegTokenResp {
+            neg_state: Some(NegState::AcceptIncomplete),
+            supported_mech: Some(OID_NTLM.to_vec()),
+            ..NegTokenResp::default()
+        };
+        edit(&mut resp);
+        let mut c = k.client(6, ktime(), true).with_ntlm_fallback(true);
+        c.start().unwrap();
+        let mut r = TsRequest::new(6);
+        r.nego_tokens = Some(vec![resp.encode().unwrap()]);
+        let e = c.receive(&r.encode().unwrap()).unwrap_err();
+        assert!(!c.is_complete());
+        e
+    };
+    // The acceptor claims it is done, or answers with a token or a MIC for a context that
+    // does not exist.
+    for edit in [
+        (&|r: &mut NegTokenResp| r.neg_state = Some(NegState::AcceptCompleted))
+            as &dyn Fn(&mut NegTokenResp),
+        &|r: &mut NegTokenResp| r.response_token = Some(vec![1, 2, 3]),
+        &|r: &mut NegTokenResp| r.mech_list_mic = Some(vec![0; 16]),
+    ] {
+        assert_eq!(bad(edit), Error::Invalid("SPNEGO fallback reply"));
+    }
+}
+
+#[test]
+fn credssp_client_fallback_mech_list_mic_catches_a_downgrade() {
+    // An attacker who removes Kerberos from the list so that the acceptor picks NTLM changes the
+    // list the MIC covers; the client's MIC is over its own three-entry list, so the NTLM
+    // acceptor behind the attacker rejects it (RFC 4178 section 5).
+    let k = Krb::new(ETYPE_AES256_CTS_HMAC_SHA1_96, true);
+    let mut client = k.client(6, ktime(), true).with_ntlm_fallback(true);
+    let mut s = server(6, Some(ntlm_cfg(None)), None);
+    let first = TsRequest::decode(&client.start().unwrap()).unwrap();
+    let init =
+        rdpkit::spnego::decode_initial_context_token(&first.nego_tokens.unwrap()[0]).unwrap();
+    let stripped = NegTokenInit {
+        mech_types: vec![OID_NTLM.to_vec()],
+        mech_token: None,
+        ..NegTokenInit::default()
+    };
+    assert_eq!(init.mech_types.len(), 3);
+    let mut forged = TsRequest::new(6);
+    forged.nego_tokens = Some(vec![stripped.encode_initial_context_token().unwrap()]);
+    // The server (as the attacker's accomplice) picks NTLM from the stripped list: the client sees
+    // the same supportedMech as in an honest fallback, and carries on.
+    let reply = s.receive(&forged.encode().unwrap()).unwrap().unwrap();
+    let second = client.receive(&reply).unwrap();
+    let challenge = s.receive(&second).unwrap().unwrap();
+    let third = client.receive(&challenge).unwrap();
+    // The server checks the client's MIC over the list it saw, the stripped one, and it fails.
+    let _ = s.receive(&third).unwrap_err();
 }

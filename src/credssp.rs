@@ -2627,7 +2627,8 @@ pub struct KerberosConfig {
     /// The OID the optimistic token is framed with. The acceptor's `supportedMech` may be either
     /// Kerberos OID.
     pub oid: KerberosOid,
-    /// Randomness: 16 octets for each of the two sealed tokens, `pubKeyAuth` then `authInfo`.
+    /// Randomness: 16 octets for each of the two sealed tokens, `pubKeyAuth` then `authInfo`. An
+    /// RC4-HMAC context key uses the first 8 octets of each (RFC 4757 7.3).
     ///
     /// # Reuse hazard
     ///
@@ -2707,6 +2708,8 @@ struct KrbClient {
     ctx: Option<GssContext>,
     style: WrapStyle,
     error: Option<KrbError>,
+    /// NTLM is offered after the Kerberos OIDs and taken when the acceptor picks it.
+    ntlm_fallback: bool,
 }
 
 impl fmt::Debug for KrbClient {
@@ -2716,7 +2719,18 @@ impl fmt::Debug for KrbClient {
             .field("ctx", &self.ctx)
             .field("style", &self.style)
             .field("error", &self.error)
+            .field("ntlm_fallback", &self.ntlm_fallback)
             .finish()
+    }
+}
+
+/// The `KRB-ERROR` a GSS Kerberos token carries (RFC 4121 4.1, `TOK_ID` 0x0300), if it is one.
+fn krb_error_of_token(token: &[u8]) -> Option<KrbError> {
+    let g = gss_unframe(token).ok()?;
+    if g.tok_id == TOK_ERROR {
+        KrbError::decode(&g.message).ok()
+    } else {
+        None
     }
 }
 
@@ -2846,8 +2860,8 @@ impl CredSsp {
     /// is still what `authInfo` delegates. The configuration is checked by [`CredSsp::start`].
     /// Call before [`CredSsp::start`]; a later call has no effect.
     ///
-    /// Not built: falling back to NTLM when the acceptor picks another mechanism, and delegation
-    /// of a ticket (`TSRemoteGuardCreds`).
+    /// Falling back to NTLM when the acceptor picks another mechanism is opt-in:
+    /// [`CredSsp::with_ntlm_fallback`]. Not built: delegation of a ticket (`TSRemoteGuardCreds`).
     ///
     /// # Decision required before use against Windows
     ///
@@ -2866,7 +2880,31 @@ impl CredSsp {
                 ctx: None,
                 style: WrapStyle::default(),
                 error: None,
+                ntlm_fallback: false,
             });
+        }
+        self
+    }
+
+    /// Offer NTLM after the Kerberos mechanisms in the same SPNEGO `NegTokenInit`, and carry on
+    /// with NTLM when the acceptor answers with NTLM as `supportedMech` and no token (RFC 4178
+    /// section 3.2 steps c II: the optimistic Kerberos token is then ignored). This is the client
+    /// half of the fallback; it needs the NTLM inputs of [`CredSspConfig`] (`workstation`,
+    /// `ntlm_version`, `auth_inputs`, and `credentials`), which are otherwise unused under
+    /// Kerberos. The NTLM exchange is the one [`CredSsp::with_spnego`] does, with the
+    /// `mechListMIC` over the whole three-entry list, so a downgrade by an attacker who edits the
+    /// list is caught by the MIC (RFC 4178 section 5). Without this call an acceptor that picks
+    /// NTLM is an error ([`Error::Unsupported`]), which is the safe default: an `NTLM` exchange
+    /// sends an `NTLMv2` response, a password-derived proof, where a Kerberos one does not.
+    ///
+    /// Call after [`CredSsp::with_kerberos`] and before [`CredSsp::start`]; with no Kerberos
+    /// configuration it has no effect.
+    #[must_use]
+    pub fn with_ntlm_fallback(mut self, on: bool) -> Self {
+        if self.state == CsState::Start {
+            if let Some(k) = self.krb.as_mut() {
+                k.ntlm_fallback = on;
+            }
         }
         self
     }
@@ -2984,6 +3022,10 @@ impl CredSsp {
         let req = TsRequest::decode(bytes)?;
         if let Some(code) = req.error_code {
             self.server_error = Some(code);
+            // An acceptor may send its KRB-ERROR beside the errorCode; keep it for the caller.
+            if self.state == CsState::AwaitChallenge {
+                self.note_rejection(&req);
+            }
             return Err(Error::Invalid("server errorCode"));
         }
         match (self.state, self.krb.is_some()) {
@@ -3096,8 +3138,12 @@ impl CredSsp {
             "KerberosConfig::confounders must be distinct random values"
         );
         let chosen = krb.config.oid;
+        let mut mech_types = alloc::vec![chosen.content().to_vec(), chosen.other().to_vec()];
+        if krb.ntlm_fallback {
+            mech_types.push(OID_NTLM.to_vec());
+        }
         let init = NegTokenInit {
-            mech_types: alloc::vec![chosen.content().to_vec(), chosen.other().to_vec()],
+            mech_types,
             mech_token: Some(gss_frame(chosen.content(), TOK_AP_REQ, &krb.config.ap_req)?),
             ..NegTokenInit::default()
         };
@@ -3116,6 +3162,7 @@ impl CredSsp {
     /// (case b I) and, in the same `TSRequest`, the sealed `pubKeyAuth` (MS-CSSP 3.1.5 step 3). With
     /// the MIC exchanged, the MIC is the first token of the context, the `pubKeyAuth` wrap the
     /// second, `authInfo` the third; with no MIC the wraps are the first and second.
+    #[allow(clippy::too_many_lines)] // one linear run of the RFC 4178 section 5 cases
     fn on_ap_rep(&mut self, req: &TsRequest) -> Result<Vec<u8>, Error> {
         self.negotiated = self.version.min(req.version);
         let tokens = req
@@ -3128,11 +3175,17 @@ impl CredSsp {
         let NegotiationToken::Resp(resp) = decode_negotiation_token(token)? else {
             return Err(Error::Invalid("SPNEGO reply is not NegTokenResp"));
         };
+        if resp.neg_state == Some(NegState::Reject) {
+            return Err(self.on_reject(&resp));
+        }
         if !matches!(
             resp.neg_state,
             Some(NegState::AcceptIncomplete | NegState::RequestMic | NegState::AcceptCompleted)
         ) {
             return Err(Error::Invalid("SPNEGO negState"));
+        }
+        if resp.supported_mech.as_deref() == Some(OID_NTLM) {
+            return self.fall_back_to_ntlm(&resp);
         }
         let completed = resp.neg_state == Some(NegState::AcceptCompleted);
         let krb = self.krb.as_mut().ok_or(Error::Invalid("CredSSP state"))?;
@@ -3200,7 +3253,8 @@ impl CredSsp {
         } else {
             self.public_key.clone()
         };
-        let sealed = ctx.wrap(&plain, true, &cfg.confounders[0]);
+        let n = ctx.wrap_confounder_len();
+        let sealed = ctx.wrap(&plain, true, &cfg.confounders[0][..n]);
         wipe(&mut plain);
         let mut next = TsRequest::new(self.negotiated);
         if let Some(mic) = mic {
@@ -3219,6 +3273,64 @@ impl CredSsp {
         }
         krb.ctx = Some(ctx);
         self.state = CsState::AwaitPubKeyAuth;
+        next.encode()
+    }
+
+    /// RFC 4178 4.2.2: reject ends the negotiation; a mechanism token may come with it (section
+    /// 3.2 c I says it is optional), and for Kerberos it is a `KRB-ERROR`, which is kept.
+    fn on_reject(&mut self, resp: &NegTokenResp) -> Error {
+        let Some(krb) = self.krb.as_mut() else {
+            return Error::Invalid("CredSSP state");
+        };
+        krb.error = resp.response_token.as_deref().and_then(krb_error_of_token);
+        Error::Invalid(if krb.error.is_some() {
+            "acceptor sent a KRB-ERROR"
+        } else {
+            "acceptor rejected the mechanism"
+        })
+    }
+
+    /// Best effort: keep the `KRB-ERROR` of the first token of a rejecting `TSRequest`.
+    fn note_rejection(&mut self, req: &TsRequest) {
+        let Some(krb) = self.krb.as_mut() else {
+            return;
+        };
+        let Some([token]) = req.nego_tokens.as_deref() else {
+            return;
+        };
+        if let Ok(NegotiationToken::Resp(resp)) = decode_negotiation_token(token) {
+            krb.error = resp.response_token.as_deref().and_then(krb_error_of_token);
+        }
+    }
+
+    /// The acceptor chose NTLM (`supportedMech`) with no token of its own: it ignored the
+    /// optimistic AP-REQ (RFC 4178 section 3.2 step c II). Send the NTLM NEGOTIATE as the first
+    /// token of a `NegTokenResp`, and let `on_challenge` take it from there; the
+    /// mechanism list the MIC covers is the three-entry one sent first.
+    fn fall_back_to_ntlm(&mut self, resp: &NegTokenResp) -> Result<Vec<u8>, Error> {
+        let krb = self.krb.as_ref().ok_or(Error::Invalid("CredSSP state"))?;
+        if !krb.ntlm_fallback {
+            return Err(Error::Unsupported("SPNEGO mechanism fallback"));
+        }
+        // Nothing of Kerberos is in play: no token, no MIC, and not an `accept-completed` that
+        // would say the context is already done.
+        if resp.neg_state == Some(NegState::AcceptCompleted)
+            || resp.response_token.is_some()
+            || resp.mech_list_mic.is_some()
+        {
+            return Err(Error::Invalid("SPNEGO fallback reply"));
+        }
+        let negotiate = self.ntlm.negotiate()?;
+        let token = NegTokenResp {
+            response_token: Some(negotiate),
+            ..NegTokenResp::default()
+        }
+        .encode()?;
+        let mut next = TsRequest::new(self.negotiated);
+        next.nego_tokens = Some(alloc::vec![token]);
+        // From here the exchange is the NTLM one under SPNEGO; the Kerberos secrets go.
+        self.krb = None;
+        self.state = CsState::AwaitChallenge;
         next.encode()
     }
 
@@ -3262,7 +3374,8 @@ impl CredSsp {
         let mut creds =
             TsCredentials::from_password(&TsPasswordCreds::from_credentials(&self.credentials))?
                 .encode()?;
-        let sealed = ctx.wrap(&creds, true, &krb.config.confounders[1]);
+        let n = ctx.wrap_confounder_len();
+        let sealed = ctx.wrap(&creds, true, &krb.config.confounders[1][..n]);
         wipe(&mut creds);
         let mut next = TsRequest::new(self.negotiated);
         next.auth_info = Some(sealed?);

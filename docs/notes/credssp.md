@@ -234,3 +234,8 @@ of step); restored.
 
 - `clientNonce` is sent only when the negotiated version (the minimum of the two) is 5 or higher; 2.2.1 says it is "only used in version 5 or higher". The binding is the hash for 5 and 6, the key itself (client) and key plus one (server) for 2 to 4. Test: `error_code_aborts_at_every_version_and_nonce_follows_the_negotiated_version`.
 - `errorCode`: 2.2.1 names versions 3, 4 and 6 and a SHOULD for the server; 3.1.5 says a client that receives it MUST fail at once. The client aborts at any version. A peer's errorCode integer may be signed or unsigned 32-bit (see above); both decode.
+
+
+## Client mechanism fallback (2026-12-03)
+
+`CredSsp::with_ntlm_fallback(true)`, after `with_kerberos`, offers `[Kerberos, Kerberos (other OID), NTLM]`. When the acceptor answers `supportedMech` NTLM with `accept-incomplete` or `request-mic` and no token or MIC (RFC 4178 3.2 c II: the optimistic token is ignored), the Kerberos state is dropped and the NTLM NEGOTIATE goes in a `NegTokenResp`; the CHALLENGE, AUTHENTICATE with `mechListMIC`, `pubKeyAuth` and the server's closing MIC are the existing NTLM-under-SPNEGO path. Tests in `tests/credssp_server.rs` (`credssp_client_*`). Unverified: what a Windows acceptor does with an unsupported optimistic token.

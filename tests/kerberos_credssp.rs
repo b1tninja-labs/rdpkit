@@ -337,7 +337,8 @@ impl Acceptor {
         };
         assert!(req.auth_info.is_none());
         let mut out = TsRequest::new(req.version);
-        out.pub_key_auth = Some(ctx.wrap(&reply, true, &[0x33; 16]).unwrap());
+        let n = ctx.wrap_confounder_len();
+        out.pub_key_auth = Some(ctx.wrap(&reply, true, &[0x33; 16][..n]).unwrap());
         out
     }
 
@@ -396,6 +397,19 @@ fn kerberos_credssp_exchange_versions_6_5_2() {
                 for oid in [KerberosOid::Microsoft, KerberosOid::Standard] {
                     run(version, etype, isub, asub, oid);
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn kerberos_credssp_exchange_with_an_rc4_session_key() {
+    // Regression: the client sealed `pubKeyAuth` and `authInfo` with 16-octet confounders, which the
+    // RC4-HMAC Wrap (8 octets, RFC 4757 7.3) refuses, so every RC4 exchange failed after the AP-REP.
+    for version in [6, 5, 2] {
+        for (isub, asub) in [(false, false), (true, false), (true, true), (false, true)] {
+            for oid in [KerberosOid::Microsoft, KerberosOid::Standard] {
+                run(version, ETYPE_RC4_HMAC, isub, asub, oid);
             }
         }
     }
@@ -521,9 +535,12 @@ fn kerberos_credssp_other_acceptor_answers_fail() {
     let (_fx, mut c, _a, r1) = after_start(6);
     let bad = with_resp(&r1, |r| r.supported_mech = Some(OID_NTLM.to_vec()));
     expect_failure(&mut c, &bad, "Unsupported");
-    // Wrong negState.
+    // A reject without a KRB-ERROR ends it; no negState at all is not a valid first reply.
     let (_fx, mut c, _a, r1) = after_start(6);
     let bad = with_resp(&r1, |r| r.neg_state = Some(NegState::Reject));
+    expect_failure(&mut c, &bad, "rejected the mechanism");
+    let (_fx, mut c, _a, r1) = after_start(6);
+    let bad = with_resp(&r1, |r| r.neg_state = None);
     expect_failure(&mut c, &bad, "negState");
     // A server errorCode ends it at once.
     let (_fx, mut c, _a, _r1) = after_start(6);
