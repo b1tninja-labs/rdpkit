@@ -54,7 +54,7 @@
 //! | Codecs | [`nscodec`], [`rfx`], [`clearcodec`], [`bulk`], [`egfx`] |
 //! | Channels | [`channel`], [`dvc`], [`clip`], [`disp`], [`webauthn`], [`usb`] |
 //! | Authentication | [`credssp`], [`spnego`], [`kerberos`] |
-//! | Support | [`provenance`] |
+//! | Support | [`provenance`], [`screen`] |
 //!
 //! # Errors
 //!
@@ -183,6 +183,7 @@ pub mod preconnect;
 pub mod provenance;
 pub mod redirect;
 pub mod rfx;
+pub mod screen;
 pub mod security;
 pub mod session;
 pub mod share;
