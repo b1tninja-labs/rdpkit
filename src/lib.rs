@@ -29,6 +29,7 @@ pub mod redirect;
 pub mod rfx;
 pub mod session;
 pub mod share;
+pub mod spnego;
 pub mod update;
 pub mod usb;
 pub mod webauthn;
