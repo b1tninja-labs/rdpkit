@@ -2377,3 +2377,58 @@ fn tileset_amplification_is_capped() {
     assert_eq!(taken.len(), 2);
     assert!(taken.iter().all(Result::is_ok));
 }
+
+// Reduce-Extrapolate inverse DWT (MS-RDPEGFX 3.3.8.2.2). No specification vector carries pixels for it, so
+// these are derived by hand from the lifting equations of MS-RDPRFX Figure 14 with the rounding fitted in
+// docs/notes/rfx.md, and what they pin is the structure the text does state: 33 + 31 coefficients, a zero
+// appended as the 32nd high sample, the 65th result dropped, mirroring at the left end.
+fn re_hl1_row0(col: usize, v: i32) -> Vec<i32> {
+    // HL1 is the first band, 33 rows of 31 columns.
+    let mut bands = vec![0i32; TILE_COEFFS];
+    bands[col] = v;
+    bands
+}
+
+#[test]
+fn re_inverse_dwt_appends_a_zero_high_sample_and_drops_the_65th_derived() {
+    use rdpkit::rfx::inverse_dwt_reduce_extrapolate;
+    // The last coded high sample (index 30) of row 0 is 16. Even outputs: X[60] = -8, X[62] = -8, X[64] =
+    // 0 (the appended zero, mirrored); odd: X[59] = -4, X[61] = 2 * 16 + (-16 / 2) = 24, X[63] =
+    // (-8 + 0) / 2 = -4. If the 32nd high sample were a mirror of the 31st instead, X[64] would be -16 and
+    // X[63] -12.
+    let out = inverse_dwt_reduce_extrapolate(&re_hl1_row0(30, 16));
+    assert_eq!(out.len(), TILE_COEFFS);
+    assert_eq!(&out[58..64], &[0, -4, -8, 24, -8, -4]);
+    // The first row of the vertical pass sees only the zero high rows: the sample is kept, the one
+    // below is its half towards zero.
+    assert_eq!(&out[64 + 58..64 + 64], &[0, -2, -4, 12, -4, -2]);
+}
+
+#[test]
+fn re_inverse_dwt_mirrors_the_first_high_sample_derived() {
+    use rdpkit::rfx::inverse_dwt_reduce_extrapolate;
+    // H[0] = 16: X[0] = -((16 + 16 + 1) >> 1) = -16 (H[-1] is H[0]), X[2] = -8, X[1] = 32 + (-16 - 8) / 2 =
+    // 20, X[3] = -4.
+    let out = inverse_dwt_reduce_extrapolate(&re_hl1_row0(0, 16));
+    assert_eq!(&out[0..5], &[-16, 20, -8, -4, 0]);
+    assert!(out[5..64].iter().all(|&v| v == 0));
+}
+
+#[test]
+fn re_all_dc_tile_is_flat_and_uses_the_9_by_9_ll3_derived() {
+    use rdpkit::rfx::{RE_BAND_LENS, inverse_dwt_reduce_extrapolate};
+    assert_eq!(RE_BAND_LENS.iter().sum::<usize>(), TILE_COEFFS);
+    for c in [-2048i32, -64, -2, 0, 2, 32, 1000, 2046] {
+        let mut bands = vec![0i32; TILE_COEFFS];
+        bands[4096 - 81..].fill(c);
+        let out = inverse_dwt_reduce_extrapolate(&bands);
+        assert!(out.iter().all(|&v| v == c), "DC {c}");
+    }
+    // The 81st LL3 value (row 8, column 8) must reach the bottom right corner region; the 82nd
+    // coefficient from the end is HH3, which must not.
+    let mut bands = vec![0i32; TILE_COEFFS];
+    bands[4095] = 64;
+    let out = inverse_dwt_reduce_extrapolate(&bands);
+    assert_ne!(out[63 * 64 + 63], 0);
+    assert_eq!(out[0], 0);
+}

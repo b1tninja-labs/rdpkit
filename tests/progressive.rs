@@ -780,13 +780,12 @@ fn tile_pixels_derived() {
     let px = d.tile(0, 0).unwrap().pixels().unwrap();
     assert_eq!(px.len(), 4096);
     assert!(px.iter().all(|&p| p == 0x0080_8080));
-    // Reduce-Extrapolate tiles have no inverse DWT here.
+    // A Reduce-Extrapolate tile of zeros is the same grey.
     let mut d = Decoder::new();
     d.process(&one_region_stream(1, &[t], &[])).unwrap();
-    assert!(matches!(
-        d.tile(0, 0).unwrap().pixels(),
-        Err(Error::Unsupported(_))
-    ));
+    let px = d.tile(0, 0).unwrap().pixels().unwrap();
+    assert_eq!(px.len(), 4096);
+    assert!(px.iter().all(|&p| p == 0x0080_8080));
     // A regular quantisation factor of zero has no stated meaning.
     let t0 = tile_first([0; 3], 0, 0, 0, FULL_QUALITY, [&ZEROS, &ZEROS, &ZEROS]);
     let mut s = frame_begin(0, 1);
@@ -907,8 +906,85 @@ fn dwt_coefficients_saturate_instead_of_overflowing() {
 }
 
 #[test]
-#[ignore = "not implemented: Reduce-Extrapolate inverse DWT, the quantVals plus progressive table mapping and colour conversion of progressive tiles have no specification vector (4.1.2 stops at DWT coefficients); needs a live peer, docs/notes/progressive.md"]
+#[ignore = "not implemented: verification of the progressive pixel path has no specification vector (4.1.2 stops at DWT coefficients, MS-RDPRFX 4.2.4 is the original method with a one-unit colour residue); a live peer capture must decide the lifting rounding of Reduce-Extrapolate, the colour residue and the meaning of quantisation factors 0 to 5, docs/notes/progressive.md"]
 fn tile_pixels_match_a_live_peer() {}
+
+/// A DC-only tile built the way a peer builds it: a first pass at bit position 3 (all bands zero), then an
+/// upgrade to bit position 1 carrying two raw bits (0b11) for every LL element; a region quantisation
+/// factor of 7. The LL element is `3 * (1 << 1) = 6` in the region's quantised domain (3.3.8.2.1.2), and
+/// dequantising with the region factor shifts it left by 6 (11.5 fixed point), so every plane is the
+/// flat 384 and every pixel is the conversion of that triple. Derived by hand; no specification vector.
+#[test]
+fn progressive_dc_maps_quant_vals_and_bit_positions_to_pixels_derived() {
+    let progs = [prog_all(10, 3), prog_all(50, 1)];
+    for (re, ll) in [(0u8, 64usize), (1, 81)] {
+        let first = tile_first([0; 3], 0, 0, 0, 0, [&ZEROS, &ZEROS, &ZEROS]);
+        let mut d = Decoder::new();
+        let mut s = frame_begin(0, 1);
+        s.extend(region(
+            re,
+            &[[0, 0, 64, 64]],
+            &[quant_all(7)],
+            &progs,
+            &[first],
+        ));
+        s.extend(frame_end());
+        d.process(&s).unwrap();
+        // After the first pass nothing but zeros: neutral grey whatever the factor.
+        let px = d.tile(0, 0).unwrap().pixels().unwrap();
+        assert!(px.iter().all(|&p| p == 0x0080_8080));
+        let raw = bits(&"11".repeat(ll));
+        let up = tile_upgrade(
+            [0; 3],
+            0,
+            0,
+            1,
+            [&ZEROS, &ZEROS, &ZEROS],
+            [&raw, &raw, &raw],
+        );
+        let mut s = frame_begin(0, 1);
+        s.extend(region(
+            re,
+            &[[0, 0, 64, 64]],
+            &[quant_all(7)],
+            &progs,
+            &[up],
+        ));
+        s.extend(frame_end());
+        d.process(&s).unwrap();
+        let t = d.tile(0, 0).unwrap();
+        assert!(t.components[0].dwt[4096 - ll..].iter().all(|&v| v == 6));
+        assert!(t.components[0].dwt[..4096 - ll].iter().all(|&v| v == 0));
+        let want = rdpkit::rfx::ycbcr_to_xrgb(384, 384, 384);
+        let px = t.pixels().unwrap();
+        assert!(px.iter().all(|&p| p == want), "re={re}");
+    }
+}
+
+/// The Reduce-Extrapolate layout is the one of Figure 3 of MS-RDPEGFX: ten bands that sum to the 4096
+/// coefficients of a tile, HL1 and LH1 33 x 31 and 31 x 33, LL3 9 x 9.
+#[test]
+fn reduce_extrapolate_layout_is_figure_3() {
+    let l = progressive::tile_layout(true);
+    let lens: Vec<usize> = l.iter().map(|s| s.len).collect();
+    assert_eq!(
+        lens,
+        [
+            33 * 31,
+            31 * 33,
+            31 * 31,
+            17 * 16,
+            16 * 17,
+            16 * 16,
+            9 * 8,
+            8 * 9,
+            8 * 8,
+            9 * 9
+        ]
+    );
+    assert_eq!(lens.iter().sum::<usize>(), 4096);
+    assert!(l[9].ll && !l[..9].iter().any(|s| s.ll));
+}
 
 #[test]
 #[ignore = "not implemented: Screen counts WIRE_TO_SURFACE_PDU_2 as unrendered; per-surface Decoder, region clipping and delete-encoding-context handling are not wired"]

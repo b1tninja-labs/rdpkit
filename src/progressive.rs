@@ -730,7 +730,7 @@ pub struct Segment {
 #[must_use]
 pub fn tile_layout(reduce_extrapolate: bool) -> [Segment; 10] {
     let lens: [usize; 10] = if reduce_extrapolate {
-        [1023, 1023, 961, 272, 272, 256, 72, 72, 64, 81]
+        rfx::RE_BAND_LENS
     } else {
         Band::ALL.map(|b| b.side() * b.side())
     };
@@ -928,40 +928,44 @@ impl TileState {
         self.bit_pos.iter().all(|c| c.iter().all(|&b| b == 0))
     }
 
-    /// The tile as XRGB pixels, for a tile coded without Reduce-Extrapolate.
+    /// The tile as XRGB pixels.
     ///
     /// Each component is dequantised (a left shift by the region's factor minus one, the rule of
-    /// [`rfx::decode_subbands`]), run through [`rfx::inverse_dwt`] and converted with
-    /// [`rfx::ycbcr_to_xrgb`], all of which [`rfx`] documents as exact or within one on its own example.
-    /// UNVERIFIED for progressive: the specification gives no pixel example for it, and whether the
-    /// progressive dequantisation matches the shift used here is not stated.
+    /// [`rfx::decode_subbands`]), run through the inverse DWT ([`rfx::inverse_dwt`], or
+    /// [`rfx::inverse_dwt_reduce_extrapolate`] for a Reduce-Extrapolate tile) and converted with
+    /// [`rfx::ycbcr_to_xrgb`].
+    ///
+    /// What the specification fixes: the band sizes and the 33 + 31 first pass with its appended zero and
+    /// dropped 65th sample (3.2.8.1.2.2, 3.3.8.2.2, Figure 3), that the progressive values are added to the
+    /// region's `quantVals` (2.2.4.2.1.5.2), and that the colour conversion is MS-RDPRFX's (3.3.8.2.3).
+    /// UNVERIFIED: the specification gives no pixel example for progressive, the lifting rounding and the
+    /// colour conversion are [`rfx`]'s (the first a fit to the MS-RDPRFX dumps, the second within one of
+    /// them), and the fixed-point format and the meaning of a factor of 0 to 5 are not stated.
     ///
     /// # Errors
     ///
-    /// [`Error::Unsupported`] for a Reduce-Extrapolate tile (3.3.8.2.2 is not built);
     /// [`Error::Invalid`] for a quantisation factor of zero.
     pub fn pixels(&self) -> Result<Vec<u32>, Error> {
-        if self.reduce_extrapolate {
-            return Err(Error::Unsupported(
-                "progressive Reduce-Extrapolate inverse DWT",
-            ));
-        }
+        let layout = tile_layout(self.reduce_extrapolate);
         let mut planes = Vec::with_capacity(3);
         for (c, q) in self.components.iter().zip(&self.quant) {
             let mut bands = c.dwt.clone();
             let mut at = 0;
-            for band in Band::ALL {
+            for (band, seg) in Band::ALL.into_iter().zip(&layout) {
                 let factor = q.get(band);
                 if factor == 0 {
                     return Err(Error::Invalid("progressive quantization factor of zero"));
                 }
-                let len = band.side() * band.side();
-                for v in &mut bands[at..at + len] {
+                for v in &mut bands[at..at + seg.len] {
                     *v = sat32(i64::from(*v) << (factor - 1));
                 }
-                at += len;
+                at += seg.len;
             }
-            planes.push(rfx::inverse_dwt(&bands));
+            planes.push(if self.reduce_extrapolate {
+                rfx::inverse_dwt_reduce_extrapolate(&bands)
+            } else {
+                rfx::inverse_dwt(&bands)
+            });
         }
         Ok((0..TILE_COEFFS)
             .map(|i| rfx::ycbcr_to_xrgb(planes[0][i], planes[1][i], planes[2][i]))

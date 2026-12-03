@@ -997,6 +997,135 @@ pub fn inverse_dwt(bands: &[i32]) -> Vec<i32> {
 }
 
 // ---------------------------------------------------------------------------
+// Reduce-Extrapolate inverse DWT (MS-RDPEGFX 3.2.8.1.2.2, 3.3.8.2.2)
+
+/// Side of a Reduce-Extrapolate band: the low-pass count at each level is 9, 17 and 33, the high-pass
+/// count one less (8, 16 and 32, the last one a zero that is not coded: 31 coded values).
+const RE_LL3: usize = 9;
+
+/// Coefficient counts of the ten bands of a Reduce-Extrapolate tile component, in coefficient order
+/// (HL1, LH1, HH1, HL2, LH2, HH2, HL3, LH3, HH3, LL3), from Figure 3 of MS-RDPEGFX.
+pub const RE_BAND_LENS: [usize; 10] = [1023, 1023, 961, 272, 272, 256, 72, 72, 64, 81];
+
+/// One inverse 5/3 lifting pass over `nl` low samples and `nl - 1` high samples, giving `2 * nl - 1`.
+///
+/// `high` may be shorter than `nl - 1`; the missing trailing samples read as zero (the level-1 pass
+/// adds a zero as the 32nd high sample, 3.3.8.2.2). The ends are mirrored: `H[-1]` is `H[0]` and
+/// `H[nl - 1]` is `H[nl - 2]`. The rounding is that of [`idwt_1d`] (the fit to the dumps of
+/// MS-RDPRFX 4.2.4.3; no Reduce-Extrapolate vector exists, so it is carried over unverified).
+fn idwt_1d_re(low: &[i32], high: &[i32], out: &mut [i32], pass: Pass) {
+    let n = low.len();
+    let h = |i: usize| i64::from(high.get(i).copied().unwrap_or(0));
+    for k in 0..n {
+        let prev = if k == 0 { h(0) } else { h(k - 1) };
+        let next = if k + 1 < n { h(k) } else { h(n - 2) };
+        out[2 * k] = sat32(i64::from(low[k]) - ((prev + next + 1) >> 1));
+    }
+    for k in 0..n - 1 {
+        let a = i64::from(out[2 * k]);
+        let b = i64::from(out[2 * k + 2]);
+        let half = match pass {
+            Pass::Horizontal => half_toward_zero(a + b),
+            Pass::Vertical => half_toward_zero(a) + half_toward_zero(b),
+        };
+        out[2 * k + 1] = sat32(2 * h(k) + half);
+    }
+}
+
+/// One Reduce-Extrapolate level: an `n x n` low band, `hl` (`n` rows of `n - 1`), `lh` (`n - 1` rows
+/// of `n`) and `hh` (`n - 1` square) to a square plane of `2 * n - 1` samples, or, with `drop_last`
+/// (level 1, whose high bands hold `n - 2`), of `2 * n - 2`: the 65th sample is dropped.
+fn idwt_level_re(
+    ll: &[i32],
+    hl: &[i32],
+    lh: &[i32],
+    hh: &[i32],
+    n: usize,
+    hn: usize,
+    drop_last: bool,
+) -> Vec<i32> {
+    let full = 2 * n - 1;
+    let w = if drop_last { full - 1 } else { full };
+    // Horizontal: LL|HL rows (n of them) and LH|HH rows (n - 1 of them, `hn` stored).
+    let mut l = vec![0i32; n * full];
+    let mut hrows = vec![0i32; hn * full];
+    for r in 0..n {
+        idwt_1d_re(
+            &ll[r * n..(r + 1) * n],
+            &hl[r * hn..(r + 1) * hn],
+            &mut l[r * full..(r + 1) * full],
+            Pass::Horizontal,
+        );
+    }
+    for r in 0..hn {
+        idwt_1d_re(
+            &lh[r * n..(r + 1) * n],
+            &hh[r * hn..(r + 1) * hn],
+            &mut hrows[r * full..(r + 1) * full],
+            Pass::Horizontal,
+        );
+    }
+    // Vertical, the columns that are kept.
+    let mut out = vec![0i32; w * w];
+    let mut lc = vec![0i32; n];
+    let mut hc = vec![0i32; hn];
+    let mut oc = vec![0i32; full];
+    for c in 0..w {
+        for (r, v) in lc.iter_mut().enumerate() {
+            *v = l[r * full + c];
+        }
+        for (r, v) in hc.iter_mut().enumerate() {
+            *v = hrows[r * full + c];
+        }
+        idwt_1d_re(&lc, &hc, &mut oc, Pass::Vertical);
+        for r in 0..w {
+            out[r * w + c] = oc[r];
+        }
+    }
+    out
+}
+
+/// The three-level inverse DWT of one dequantised Reduce-Extrapolate component to the 64 x 64 plane,
+/// row-major (still level-shifted).
+///
+/// `bands` is 4096 values in the coefficient order of [`RE_BAND_LENS`]; HL bands are stored with
+/// `n` rows of `n - 1` columns (horizontal high pass, Figure 3 of MS-RDPEGFX), LH bands with `n - 1`
+/// rows of `n`. Levels 3 and 2 take `N` low and `N - 1` high samples (9 + 8, 17 + 16) and give
+/// `2N - 1`; level 1 takes 33 low and 31 high, appends a zero as the 32nd high sample, and drops the
+/// 65th result (3.3.8.2.2).
+///
+/// What the text fixes: the sample counts, the zero, the dropped sample and mirroring at the ends.
+/// What it does not: the lifting equations are Figure 14 of MS-RDPRFX and the rounding is the fit
+/// documented on `idwt_1d`, carried over here without a Reduce-Extrapolate vector to check it.
+///
+/// # Panics
+///
+/// When `bands` is not 4096 long.
+#[must_use]
+pub fn inverse_dwt_reduce_extrapolate(bands: &[i32]) -> Vec<i32> {
+    assert_eq!(bands.len(), TILE_COEFFS);
+    let mut at = 0;
+    let mut take = |len: usize| {
+        let s = &bands[at..at + len];
+        at += len;
+        s
+    };
+    let hl1 = take(RE_BAND_LENS[0]);
+    let lh1 = take(RE_BAND_LENS[1]);
+    let hh1 = take(RE_BAND_LENS[2]);
+    let hl2 = take(RE_BAND_LENS[3]);
+    let lh2 = take(RE_BAND_LENS[4]);
+    let hh2 = take(RE_BAND_LENS[5]);
+    let hl3 = take(RE_BAND_LENS[6]);
+    let lh3 = take(RE_BAND_LENS[7]);
+    let hh3 = take(RE_BAND_LENS[8]);
+    let ll3 = take(RE_BAND_LENS[9]);
+    let l2 = idwt_level_re(ll3, hl3, lh3, hh3, RE_LL3, 8, false);
+    let l1 = idwt_level_re(&l2, hl2, lh2, hh2, 17, 16, false);
+    idwt_level_re(&l1, hl1, lh1, hh1, 33, 31, true)
+}
+
+// ---------------------------------------------------------------------------
 // Colour conversion (3.1.8.2.5) and tiles
 
 /// Fixed-point scale (bits) of the colour matrix constants.
