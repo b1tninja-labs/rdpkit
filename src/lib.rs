@@ -178,6 +178,7 @@ pub mod kerberos;
 pub mod mcs;
 pub mod nscodec;
 pub mod orders;
+pub mod preconnect;
 pub mod provenance;
 pub mod redirect;
 pub mod rfx;
