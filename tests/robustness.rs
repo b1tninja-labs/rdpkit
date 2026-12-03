@@ -6746,6 +6746,40 @@ mod flow {
             .unwrap()
         }
 
+        /// The FIPS form of `fast_pointer(true)`: `fipsInformation` and the 8-octet signature
+        /// of the FIPS security header in the fast-path header, the padded ciphertext as updates.
+        fn fast_pointer_fips(&mut self) -> Vec<u8> {
+            let mut updates = Vec::new();
+            Update {
+                code: UpdateCode::PointerPosition,
+                fragmentation: Fragmentation::Single,
+                compression_flags: None,
+                data: &[0x02, 0x01, 0x04, 0x03],
+            }
+            .encode_into(&mut updates)
+            .unwrap();
+            let wire = self.ctx.as_mut().unwrap().protect(0, &updates).unwrap();
+            let (h, cipher) = SecurityHeader::decode(&wire, HeaderForm::Fips).unwrap();
+            let Mac::Fips {
+                version,
+                pad_len,
+                data_signature,
+            } = h.mac
+            else {
+                panic!()
+            };
+            OutputPdu {
+                security: Security {
+                    secure_checksum: false,
+                    fips: Some(rdpkit::fastpath::FipsInfo { version, pad_len }),
+                    signature: Some(data_signature),
+                },
+                updates: cipher.to_vec(),
+            }
+            .encode()
+            .unwrap()
+        }
+
         fn pointer_slow(&mut self) -> Vec<u8> {
             let body = PointerUpdate::Position(Point {
                 x: 0x0102,
@@ -6866,6 +6900,40 @@ mod flow {
         packets.push(h.srv.pointer_slow());
         packets.push(h.srv.fast_pointer(true));
         (packets, ok)
+    }
+
+    /// The server stream of a FIPS session (MS-RDPBCGR 5.3.6.2): as `std_server_packets`, with
+    /// Triple DES and the FIPS security header, ending with an encrypted slow-path and an
+    /// encrypted fast-path pointer update.
+    pub fn fips_server_packets() -> (Vec<Vec<u8>>, bool) {
+        let mut h = Harness::new(0x10, 4, &[usize::MAX]);
+        h.pump().unwrap();
+        let ok = h.s.state() == State::Active && h.s.is_encrypted() && h.srv.errors.is_empty();
+        let mut packets = std::mem::take(&mut h.recorded);
+        packets.push(h.srv.pointer_slow());
+        packets.push(h.srv.fast_pointer_fips());
+        (packets, ok)
+    }
+
+    /// A session and its test server for a method and level the caller picks.
+    pub struct Probe {
+        h: Harness,
+    }
+
+    impl Probe {
+        pub fn pump(&mut self) -> Result<(), Error> {
+            self.h.pump()
+        }
+
+        pub fn active(&self) -> bool {
+            self.h.s.state() == State::Active
+        }
+    }
+
+    pub fn fips_harness(method: u32, level: u32) -> Probe {
+        Probe {
+            h: Harness::new(method, level, &[usize::MAX]),
+        }
     }
 
     /// A new session with the client random supplied up front, as the recorded stream needs.
@@ -9796,5 +9864,3808 @@ fn session_multitransport_response_and_random_wiping_in_every_state() {
                 assert_eq!(flow::drain(&mut s).1.len(), 1);
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Third wave: x509, screen, preconnect, capability profiles, FIPS, framebuffer caps, bounded
+// PBKDF2, and sessions with the pre-connection PDU and FIPS
+// ---------------------------------------------------------------------------------------------
+
+mod third {
+    use super::*;
+    use rdpkit::egfx::{CodecId, Color32, PixelFormat, Point16, Rect16, Segment, WireToSurface1};
+    use rdpkit::info;
+    use rdpkit::kerberos::crypto as kcrypto;
+    use rdpkit::preconnect::{self, PreconnectionPdu};
+    use rdpkit::screen::{self, PointerState, Screen, Unsupported};
+    use rdpkit::security::EncryptionPolicy;
+    use rdpkit::security::{Des, TripleDes};
+    use rdpkit::session::Event;
+    use rdpkit::session::{CapabilityProfile, CodecSelection, LargePointerSize};
+    use rdpkit::update::SurfaceBits;
+    use rdpkit::update::{
+        ColorPointer, ExBitmapData, FrameAction, LargePointer, NewPointer, Point,
+    };
+    use rdpkit::x509::{Certificate, ChainError, ServerCertificateChain, validate_chain};
+
+    /// Run `target` over every input `produce` hands out, under the harness's checks (panic, one
+    /// second, 64 MiB, watchdog), and assert that nothing was found. Returns the case count.
+    fn run_inputs(
+        label: &'static str,
+        mut target: Target,
+        produce: &mut dyn FnMut(&mut dyn FnMut(&[u8])),
+    ) -> usize {
+        install();
+        let slot = Arc::new(Mutex::new(Slot {
+            label: label.to_string(),
+            input: Vec::new(),
+            start: Instant::now(),
+            active: false,
+        }));
+        WATCH.lock().expect("watch").push(Arc::clone(&slot));
+        let mut f = Findings::default();
+        produce(&mut |b| {
+            run_case(label, &mut target, &slot, &mut f, b, false);
+        });
+        println!("[{label}] {} cases, slowest case {:?}", f.cases, f.slowest);
+        let mut bad = String::new();
+        for ((t, kind), (input, count, detail)) in &f.by_key {
+            writeln!(
+                bad,
+                "  {t}: {kind} x{count}: {detail}\n    first input ({} bytes): {}",
+                input.len(),
+                hex(input)
+            )
+            .expect("string");
+        }
+        assert!(bad.is_empty(), "robustness findings in {label}:\n{bad}");
+        f.cases
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // x509
+    // -----------------------------------------------------------------------------------------
+
+    // Copied from tests/x509.rs (generated by openssl there; see that file).
+    const X509_ROOT: &str = concat!(
+        "308201ee30820157a003020102020203e9300d06092a864886f70d01010b0500302a31143012060355040a0c0b7264706b69",
+        "7420746573743112301006035504030c095465737420526f6f74301e170d3236303130313030303030305a170d3336303130",
+        "313030303030305a302a31143012060355040a0c0b7264706b697420746573743112301006035504030c095465737420526f",
+        "6f7430819f300d06092a864886f70d010101050003818d0030818902818100b8636525a703e2d86d917c456449e5c3a70936",
+        "0c46eb96ed2899d78acfdcd009ccae9d76fff3edfde27d8e47be2750c9121c64a83b2d8433dbecbbb8b13ada19be5d35aa2e",
+        "4103a0228d6c98cd52df65cb1239d510374249174203574272298bbfc41480661c264f346d79365b346e161870cbac62b691",
+        "5b7010e5f516eb03030203010001a3233021300f0603551d130101ff040530030101ff300e0603551d0f0101ff0404030201",
+        "06300d06092a864886f70d01010b050003818100a4e67fbae7f02fb475f6693266ec8910b9502a0b7923f9593aef13021206",
+        "a4e26c7887f0016ec991d34d68b5c6cbff1df4c8da651404e603890d75637e42e085fa71b237b9ac0fa5392ca5eca115a06f",
+        "ecc8305ab64651e2d7fd107ea0b61137eabf8dcd76a982a24dae4f8967b5fd0a7c5fef860cce0eb6075b4033201a79ac"
+    );
+
+    const X509_INTER: &str = concat!(
+        "308201f930820162a003020102020203ea300d06092a864886f70d01010b0500302a31143012060355040a0c0b7264706b69",
+        "7420746573743112301006035504030c095465737420526f6f74301e170d3236303130313030303030305a170d3331303130",
+        "313030303030305a303231143012060355040a0c0b7264706b69742074657374311a301806035504030c115465737420496e",
+        "7465726d65646961746530819f300d06092a864886f70d010101050003818d0030818902818100dc42e5f3cf0c15d66384b6",
+        "d72155b6cc09f75df67469b80d1bf960e227942b55dedd2538cc273bc84afc35d90b1203949d1d4b52d559a49bb284a63114",
+        "a4e2978e683e55ca648df0350549e5fc1f21deafd6b2866428cf82928e7adac3c0e6825d245c52604cd10e32d3557a8fd02a",
+        "776b5d9cf66bf12c7d140e64237ae0748b0203010001a326302430120603551d130101ff040830060101ff020101300e0603",
+        "551d0f0101ff040403020106300d06092a864886f70d01010b0500038181004ee322a29f916d8b7bee24ba6292d2b7fbae8e",
+        "49107f08da8235cba7e95a4b2be0c0cf91c9eda298d313064ba6012948d84950aedb0147d7febae37852dfc78c429e064896",
+        "3863ca54dd0f3d19ba29b98093c13a9de9d45ed3fa5ca5b669a21d140d39fa377fbdfac31648596120b92897bceb34d40a43",
+        "aba4d7216e69d29870"
+    );
+
+    const X509_LEAF: &str = concat!(
+        "308202323082019ba003020102020203eb300d06092a864886f70d01010b0500303231143012060355040a0c0b7264706b69",
+        "742074657374311a301806035504030c115465737420496e7465726d656469617465301e170d323630363031303030303030",
+        "5a170d3237303630313030303030305a303131143012060355040a0c0b7264706b697420746573743119301706035504030c",
+        "107264702e6578616d706c652e7465737430819f300d06092a864886f70d010101050003818d0030818902818100c9637b6e",
+        "42dbdc933d85b49ab79d96b740835459115b1559867983da2bd3ee012d36a4e6dcfb7e98c4c3e3d2ac80d52d1c8b799d9b15",
+        "dbebc8d3716dde506ab4a85cc3312848b8769a79f0c854171ff7c3f32e00ba4a2e2c4af4205d5c739c21be0b0701fa410448",
+        "c4b7efeaed577a54343a6cb94a301f61f0421564c85d18310203010001a3583056300c0603551d130101ff04023000300e06",
+        "03551d0f0101ff0404030205a030130603551d25040c300a06082b0601050507030130210603551d11041a30188210726470",
+        "2e6578616d706c652e746573748704c0000207300d06092a864886f70d01010b05000381810096410fdcf600ad0eacafffc5",
+        "59dbc2b01144f005e82cd5c08772a981274f4c6cf749c1d58aad25ed97be3a75ac2050435a7dd94259468826067e67705a69",
+        "8e1a0e87d04cd971b2344595420b2c67946997b8686e0cd43667e8e06afcc46d451b7690f28c5c41c5e2f35c224ab276b726",
+        "e41d044f7946eb2c55e93c2b10574c2d"
+    );
+
+    const X509_LEAF_SHA1: &str = concat!(
+        "3082027f308201e8a00302010202021092300d06092a864886f70d0101050500303231143012060355040a0c0b7264706b69",
+        "742074657374311a301806035504030c115465737420496e7465726d656469617465301e170d323631323033303533393239",
+        "5a170d3335303231393035333932395a303231143012060355040a0c0b7264706b69742074657374311a301806035504030c",
+        "11736861312e6578616d706c652e7465737430819f300d06092a864886f70d010101050003818d0030818902818100c19f5e",
+        "82ff9b877c1dd378bde661b4346209272a54aa4a3fe83e113f7dc59a26c8838de675460e6556150d330d1680d51fcee2d51d",
+        "648d7eb013ac7914fad70dd8c398c2453c235de6fc9c848cfbf1db0085aff6a6360395d6cd21f44f1b60c9b285c4d4e5774c",
+        "d830fe68d0cd5502dff16131fb239fa4c557a00361276203650203010001a381a33081a0300e0603551d0f0101ff04040302",
+        "05a030130603551d25040c300a06082b06010505070301301b0603551d110414301282107264702e6578616d706c652e7465",
+        "7374301d0603551d0e04160414d6987311a23d0eb32c031e73ce120064857dc1c2303d0603551d2304363034a12ea42c302a",
+        "31143012060355040a0c0b7264706b697420746573743112301006035504030c095465737420526f6f74820203ea300d0609",
+        "2a864886f70d0101050500038181008509c64598a6b25e7924da314ee8e1290e981414b695df840c1aa6e8e0c45f3d7a7fe4",
+        "550f7fc8d2379b94ae6e5b752e5177de654fb082720947190b87c6a3fc20dfcc354e6185ec0fbb837096ea2583277f38d47c",
+        "3f99f27be636ea1a2a8e9f71be705d9412fa980fc758a8674156ed1b25bc65c90b47324b08e9e9eaa57755"
+    );
+
+    const X509_LEAF_CRIT: &str = concat!(
+        "308201f030820159a00302010202014d300d06092a864886f70d01010b0500303231143012060355040a0c0b7264706b6974",
+        "2074657374311a301806035504030c115465737420496e7465726d656469617465301e170d3236303630313030303030305a",
+        "170d3237303630313030303030305a303231143012060355040a0c0b7264706b69742074657374311a301806035504030c11",
+        "637269742e6578616d706c652e7465737430819f300d06092a864886f70d010101050003818d0030818902818100c94ea70b",
+        "3141b5822bc5547a74bd007f3c47fd4470c630a9ed0c61054eccd34b911f688102715fa74da345c1a73fb0ed0268abb03992",
+        "c8bca92dfe99a14b6a629564b4f9d3d7344625a6f37b60ef1ef8a6c3e29303f2152c92b28b1deea17b3a7f2fe4f43d4890f6",
+        "23cd7cc13aaa4a534a81b55396273f71060158d5add1a2db0203010001a3163014301206092b06010401868d1f010101ff04",
+        "020500300d06092a864886f70d01010b050003818100707d8a26c49ccbbba59880fab83f9614489e1238782750b8809c6c0e",
+        "0d143609f52d3e294af80aa335f366ac4ec72da00f2244d4e162488cb014239792e47c7cd372c1c35b450aab74b301a7a815",
+        "4a596f6a809d703ec265f2998dddc245bc0b612d3f7c802c709f41c9b363e657b01219dcab2e1e8a4450248bf6e0c546b59c"
+    );
+
+    const X509_NO_BC: &str = concat!(
+        "308201c53082012ea003020102020203f1300d06092a864886f70d01010b0500302a31143012060355040a0c0b7264706b69",
+        "7420746573743112301006035504030c095465737420526f6f74301e170d3236303130313030303030305a170d3336303130",
+        "313030303030305a302631143012060355040a0c0b7264706b69742074657374310e300c06035504030c054e6f2042433081",
+        "9f300d06092a864886f70d010101050003818d0030818902818100bf19379cd4aafa9c4fb4362da51f6da16cdbde441e9e7a",
+        "cfb15fc19bde1b51b4a2c08c863a912941edafcb020af91119e793d7293fc8a401f0aa4ac2c0a24c2fdd7205bb08df88dd7a",
+        "f790fe145a44560fe7cb59668d16ca55425f7baec62dd9203ebc2acbf2ca9f12bf8b593a9d5abb61eff13984445d6976049e",
+        "94f26b5c190203010001300d06092a864886f70d01010b0500038181004d3d3530df6a9b0776c54bf98e787dbf4545b553e7",
+        "db5346147cad422a16b4e2c7262aaa97ce488116f0c1ccba5665385f0aebd5968a50a697c6856866656497a25dfeffd3e3bf",
+        "8f90ab6132e0ab31047588250379cb17357bb7bb80ae12fdf6ab07fbfd1ad19fd8800c5cbfc8cc923f906142bb072e04fc5d",
+        "746f80c6f645d1"
+    );
+
+    fn x509_hex(s: &str) -> Vec<u8> {
+        let digits: Vec<u8> = s
+            .bytes()
+            .filter(u8::is_ascii_hexdigit)
+            .map(|c| u8::try_from((c as char).to_digit(16).expect("hex")).expect("digit"))
+            .collect();
+        digits.chunks(2).map(|p| (p[0] << 4) | p[1]).collect()
+    }
+
+    fn x509_ders() -> Vec<Vec<u8>> {
+        [
+            X509_ROOT,
+            X509_INTER,
+            X509_LEAF,
+            X509_LEAF_SHA1,
+            X509_LEAF_CRIT,
+            X509_NO_BC,
+        ]
+        .iter()
+        .map(|h| x509_hex(h))
+        .collect()
+    }
+
+    const T_2026_12_02: i64 = 1_796_169_600;
+
+    /// A `SERVER_CERTIFICATE` as tests/x509.rs builds it (MS-RDPBCGR 2.2.1.4.3.1, MS-RDPELE
+    /// 2.2.1.4.2).
+    fn container(dw_version: u32, certs: &[Vec<u8>], padding: usize) -> Vec<u8> {
+        let mut v = dw_version.to_le_bytes().to_vec();
+        v.extend_from_slice(&u32::try_from(certs.len()).expect("small").to_le_bytes());
+        for c in certs {
+            v.extend_from_slice(&u32::try_from(c.len()).expect("small").to_le_bytes());
+            v.extend_from_slice(c);
+        }
+        v.resize(v.len() + padding, 0);
+        v
+    }
+
+    fn days_in(month: u8, year: u16) -> u8 {
+        match month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            _ if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+            _ => 28,
+        }
+    }
+
+    /// Everything a caller can do with a parsed certificate; whatever parses must be internally
+    /// sane.
+    fn exercise_cert(der: &[u8]) -> bool {
+        exercise_cert_with(der, true)
+    }
+
+    /// `verify` adds the signature check under the certificate's own key (an RSA operation).
+    fn exercise_cert_with(der: &[u8], verify: bool) -> bool {
+        let Ok(c) = Certificate::parse(der) else {
+            return false;
+        };
+        let _ = c.issuer.summary();
+        let _ = c.subject.summary();
+        let _ = format!("{:?} {:?}", c.issuer, c.subject);
+        let _ = c.issuer.der();
+        let _ = c.subject.is_empty();
+        for t in [&c.not_before, &c.not_after] {
+            let _ = t.to_unix();
+            let _ = t.to_string();
+            assert!(
+                (1..=12).contains(&t.month)
+                    && t.day >= 1
+                    && t.day <= days_in(t.month, t.year)
+                    && t.hour < 24
+                    && t.minute < 60
+                    && t.second < 60,
+                "a parsed time is not a calendar time: {t}"
+            );
+        }
+        let _ = c.is_self_issued();
+        let _ = c.signature_algorithm();
+        if let Ok(p) = c.rsa_key_parts() {
+            let _ = p.to_public_key();
+        }
+        if verify {
+            if let Ok(k) = c.public_key() {
+                let _ = c.verify_signature(&k);
+            }
+        }
+        assert!(
+            (1..=3).contains(&c.version),
+            "certificate version {}",
+            c.version
+        );
+        true
+    }
+
+    fn chain_of(parts: &[&[u8]], anchors: &[&[u8]], now: i64, known: &[Vec<u8>]) -> bool {
+        match validate_chain(parts, anchors, now) {
+            Ok(r) => {
+                assert!(r.anchor < anchors.len(), "anchor index {}", r.anchor);
+                // The path counts the anchor.
+                assert!(r.path_len <= parts.len() + 1, "path length {}", r.path_len);
+                // Every certificate of a validated chain is a known-good one: a certificate that
+                // is not one of the six real ones (a mutant) never validates.
+                for p in parts {
+                    // The anchor itself is trusted by being the anchor: its octets are not checked.
+                    if *p != anchors[r.anchor] && !known.iter().any(|k| k.as_slice() == *p) {
+                        let near = known
+                            .iter()
+                            .find(|k| {
+                                k.len().abs_diff(p.len()) < 12 && k[..8] == p[..8.min(p.len())]
+                            })
+                            .map_or(0, |k| {
+                                k.iter()
+                                    .zip(p.iter())
+                                    .position(|(a, b)| a != b)
+                                    .unwrap_or(k.len().min(p.len()))
+                            });
+                        panic!(
+                            "a mutated certificate validated: {} octets, first difference from a real one at {near}: {}",
+                            p.len(),
+                            hex(&p[near.saturating_sub(6)..(near + 12).min(p.len())])
+                        );
+                    }
+                }
+                true
+            }
+            Err(e) => {
+                let _ = e.to_string();
+                false
+            }
+        }
+    }
+
+    fn targets_x509() -> Vec<Target> {
+        let known = x509_ders();
+        let (root, inter, leaf) = (known[0].clone(), known[1].clone(), known[2].clone());
+        let (known_a, known_b, known_c) = (known.clone(), known.clone(), known.clone());
+        let (root_b, inter_b, leaf_b) = (root.clone(), inter.clone(), leaf.clone());
+        let root_c = root.clone();
+        vec![
+            tg("Certificate::parse + accessors", |b| {
+                exercise_cert_with(b, false)
+            }),
+            tg("ServerCertificateChain parse/encode/validate", move |b| {
+                let Ok(c) = ServerCertificateChain::parse(b) else {
+                    return false;
+                };
+                let wire = c.encode().expect("a parsed chain encodes");
+                assert_eq!(
+                    ServerCertificateChain::parse(&wire).expect("re-parse"),
+                    c,
+                    "parse(encode(c)) differs"
+                );
+                let _ = c.server_certificate();
+                let _ = c.server_public_key();
+                for now in [T_2026_12_02, i64::MIN] {
+                    let _ = c.validate(&[&root_c], now);
+                    let _ = c.validate(&[], now);
+                }
+                let _ = c.certificates().len();
+                true
+            }),
+            tg("validate_chain with the input as one member", move |b| {
+                let mut any = false;
+                for now in [T_2026_12_02, i64::MAX] {
+                    any |= chain_of(&[b], &[b], now, &known_a);
+                    any |= chain_of(&[b], &[&root], now, &known_a);
+                    any |= chain_of(&[&root, &inter, b], &[&root], now, &known_a);
+                    any |= chain_of(&[b, &inter, &leaf], &[&root], now, &known_a);
+                    any |= chain_of(&[&root, b, &leaf], &[&root], now, &known_a);
+                    any |= chain_of(&[&root, &inter, &leaf], &[b], now, &known_a);
+                }
+                any
+            }),
+            tg(
+                "validate_chain of the input as a SERVER_CERTIFICATE",
+                move |b| {
+                    // A whole mutated container: the members the container yields go to
+                    // `validate_chain` against the real root.
+                    let Ok(c) = ServerCertificateChain::parse(b) else {
+                        return false;
+                    };
+                    let members: Vec<&[u8]> = c.certificates().iter().map(Vec::as_slice).collect();
+                    chain_of(&members, &[&root_b], T_2026_12_02, &known_b)
+                        | chain_of(&members, &[&inter_b, &leaf_b], T_2026_12_02, &known_c)
+                },
+            ),
+        ]
+    }
+
+    #[test]
+    fn sweep_x509() {
+        let ders = x509_ders();
+        let mut targets = targets_x509();
+        let validate = targets.split_off(2);
+        let container_target = targets.pop().expect("container target");
+        let cert_target = targets.pop().expect("certificate target");
+        // One certificate and one container: every mutation of each (about 30,000 cases a seed in
+        // a debug build, a third of a millisecond each).
+        sweep_seeds(
+            "x509 certificate",
+            vec![ders[0].clone()],
+            60,
+            vec![cert_target],
+        );
+        sweep_seeds(
+            "x509 container",
+            vec![container(2, &[ders[0].clone(), ders[1].clone()], 16)],
+            60,
+            vec![container_target],
+        );
+        // Chain validation does RSA operations per case (milliseconds each in a debug build): the
+        // targets that validate see random buffers that start like the seeds, not every mutation.
+        // The single-octet mutations of a chain are covered by their own test.
+        let seeds = vec![
+            ders[0].clone(),
+            ders[2].clone(),
+            container(2, &[ders[0].clone(), ders[1].clone(), ders[2].clone()], 20),
+        ];
+        for t in validate {
+            let name = t.name;
+            let label: &'static str = if name.contains("SERVER_CERTIFICATE") {
+                "x509 validate (container, random)"
+            } else {
+                "x509 validate (certificate, random)"
+            };
+            run_inputs(label, t, &mut |f| {
+                random_cases(&seeds, 0x0509, 1500, &mut |b, _| f(b));
+                for s in &seeds {
+                    f(s);
+                    f(&s[..s.len() / 2]);
+                }
+            });
+        }
+    }
+
+    // ----- a small DER tree, to forge lengths, tags, times and OIDs -----
+
+    #[derive(Clone)]
+    struct Der {
+        tag: u8,
+        /// Content of a primitive; empty for a constructed node.
+        body: Vec<u8>,
+        kids: Vec<Der>,
+        constructed: bool,
+    }
+
+    fn der_len(buf: &[u8]) -> Option<(usize, usize)> {
+        let l0 = *buf.get(1)?;
+        if l0 < 0x80 {
+            return Some((2, usize::from(l0)));
+        }
+        let n = usize::from(l0 & 0x7f);
+        if n == 0 || n > 3 {
+            return None;
+        }
+        let mut v = 0usize;
+        for i in 0..n {
+            v = (v << 8) | usize::from(*buf.get(2 + i)?);
+        }
+        Some((2 + n, v))
+    }
+
+    /// Parse `buf` as a whole sequence of TLVs; `None` unless every octet is used.
+    fn der_tree(buf: &[u8], depth: usize) -> Option<Vec<Der>> {
+        let mut out = Vec::new();
+        let mut p = 0;
+        while p < buf.len() {
+            let tag = buf[p];
+            let (hdr, len) = der_len(&buf[p..])?;
+            let end = p.checked_add(hdr)?.checked_add(len)?;
+            let content = buf.get(p + hdr..end)?;
+            // Only a node that is taken apart is `constructed`: below the depth limit the content
+            // stays as it is.
+            let constructed = tag & 0x20 != 0 && depth < 16;
+            let mut node = Der {
+                tag,
+                body: Vec::new(),
+                kids: Vec::new(),
+                constructed,
+            };
+            if constructed {
+                node.kids = der_tree(content, depth + 1)?;
+            } else if tag == 0x03 && content.first() == Some(&0) && depth < 16 && len > 1 {
+                // A BIT STRING that holds a whole DER structure (a SubjectPublicKeyInfo key).
+                match der_tree(&content[1..], depth + 1) {
+                    Some(k) if !k.is_empty() => {
+                        node.kids = k;
+                        node.constructed = true;
+                    }
+                    _ => node.body = content.to_vec(),
+                }
+            } else if tag == 0x04 && depth < 16 && !content.is_empty() {
+                match der_tree(content, depth + 1) {
+                    Some(k) if !k.is_empty() => {
+                        node.kids = k;
+                        node.constructed = true;
+                    }
+                    _ => node.body = content.to_vec(),
+                }
+            } else {
+                node.body = content.to_vec();
+            }
+            out.push(node);
+            p = end;
+        }
+        Some(out)
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum LenForm {
+        Minimal,
+        /// One redundant long-form octet (`81 05`, `83 00 01 00`).
+        Padded,
+        /// `0x80` and an end-of-contents marker.
+        Indefinite,
+        Plus(i64),
+        Fixed(u32),
+    }
+
+    fn put_len(out: &mut Vec<u8>, len: usize, form: LenForm) {
+        let n = u32::try_from(len).expect("small");
+        match form {
+            LenForm::Minimal => put_min(out, u64::from(n)),
+            LenForm::Padded => {
+                if n < 0x80 {
+                    out.extend_from_slice(&[0x81, n as u8]);
+                } else if n < 0x100 {
+                    out.extend_from_slice(&[0x82, 0, n as u8]);
+                } else {
+                    out.extend_from_slice(&[0x83, 0, (n >> 8) as u8, n as u8]);
+                }
+            }
+            LenForm::Indefinite => out.push(0x80),
+            LenForm::Plus(d) => put_min(out, u64::try_from((i64::from(n) + d).max(0)).expect("n")),
+            LenForm::Fixed(v) => put_min(out, u64::from(v)),
+        }
+    }
+
+    fn put_min(out: &mut Vec<u8>, n: u64) {
+        if n < 0x80 {
+            out.push(n as u8);
+        } else {
+            let bytes = n.to_be_bytes();
+            let skip = bytes.iter().take_while(|b| **b == 0).count();
+            out.push(0x80 | (8 - skip) as u8);
+            out.extend_from_slice(&bytes[skip..]);
+        }
+    }
+
+    /// Serialise with every length minimal, except for the node numbered `target` (pre-order)
+    /// which gets `form`, and with the tag of node `tag_at` replaced by `tag`.
+    fn ser(
+        nodes: &[Der],
+        counter: &mut usize,
+        target: usize,
+        form: LenForm,
+        tag_at: usize,
+        tag: &[u8],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        for n in nodes {
+            let me = *counter;
+            *counter += 1;
+            let content = if n.constructed {
+                let mut inner = ser(&n.kids, counter, target, form, tag_at, tag);
+                // BIT STRING / OCTET STRING wrappers keep their leading octet.
+                if n.tag == 0x03 {
+                    inner.insert(0, 0);
+                }
+                inner
+            } else {
+                n.body.clone()
+            };
+            if me == tag_at {
+                out.extend_from_slice(tag);
+            } else {
+                out.push(n.tag);
+            }
+            let f = if me == target { form } else { LenForm::Minimal };
+            put_len(&mut out, content.len(), f);
+            out.extend_from_slice(&content);
+            if me == target && form == LenForm::Indefinite {
+                out.extend_from_slice(&[0, 0]);
+            }
+        }
+        out
+    }
+
+    fn count_nodes(nodes: &[Der]) -> usize {
+        nodes.iter().map(|n| 1 + count_nodes(&n.kids)).sum()
+    }
+
+    /// Visit every primitive node with `f(tag, &mut body)` on a copy of the tree.
+    fn leaves(nodes: &mut [Der], counter: &mut usize, f: &mut dyn FnMut(usize, &mut Der)) {
+        for n in nodes {
+            let me = *counter;
+            *counter += 1;
+            if n.constructed {
+                leaves(&mut n.kids, counter, f);
+            } else {
+                f(me, n);
+            }
+        }
+    }
+
+    fn reser(nodes: &[Der]) -> Vec<u8> {
+        let mut c = 0;
+        ser(nodes, &mut c, usize::MAX, LenForm::Minimal, usize::MAX, &[])
+    }
+
+    #[test]
+    fn x509_der_tree_reserialises_the_real_certificates_byte_for_byte() {
+        for der in x509_ders() {
+            let tree = der_tree(&der, 0).expect("tree");
+            assert_eq!(reser(&tree), der, "the forging helper is not faithful");
+            assert!(count_nodes(&tree) > 30);
+        }
+    }
+
+    #[test]
+    fn x509_forged_lengths_tags_times_and_oids() {
+        let ders = x509_ders();
+        let known = ders.clone();
+        let (root, inter, leaf) = (ders[0].clone(), ders[1].clone(), ders[2].clone());
+        let run = Target {
+            name: "Certificate::parse + validate_chain on forged DER",
+            run: Box::new(move |b| {
+                let ok = exercise_cert(b);
+                let _ = chain_of(&[&root, &inter, b], &[&root], T_2026_12_02, &known);
+                let _ = chain_of(&[b], &[b], T_2026_12_02, &known);
+                let _ = chain_of(&[&leaf], &[b], T_2026_12_02, &known);
+                ok
+            }),
+        };
+        let tags: [&[u8]; 24] = [
+            &[0x00],
+            &[0x01],
+            &[0x02],
+            &[0x03],
+            &[0x04],
+            &[0x05],
+            &[0x06],
+            &[0x0c],
+            &[0x13],
+            &[0x16],
+            &[0x17],
+            &[0x18],
+            &[0x30],
+            &[0x31],
+            &[0x80],
+            &[0x81],
+            &[0xa0],
+            &[0xa1],
+            &[0xa2],
+            &[0xa3],
+            &[0xff],
+            &[0x1f, 0x05],
+            &[0x1f, 0x81, 0x05],
+            &[0x3f, 0x00],
+        ];
+        let forms = [
+            LenForm::Padded,
+            LenForm::Indefinite,
+            LenForm::Plus(1),
+            LenForm::Plus(-1),
+            LenForm::Plus(127),
+            LenForm::Plus(0x7fff),
+            LenForm::Fixed(0),
+            LenForm::Fixed(0x7f),
+            LenForm::Fixed(0x80),
+            LenForm::Fixed(0xffff),
+            LenForm::Fixed(0x00ff_ffff),
+            LenForm::Fixed(u32::MAX),
+        ];
+        let known_len = ders.len();
+        let cases = run_inputs("x509 forged DER", run, &mut |f| {
+            for der in &ders {
+                let tree = der_tree(der, 0).expect("tree");
+                let n = count_nodes(&tree);
+                for target in 0..n {
+                    for form in forms {
+                        let mut c = 0;
+                        f(&ser(&tree, &mut c, target, form, usize::MAX, &[]));
+                    }
+                    for tag in tags {
+                        let mut c = 0;
+                        f(&ser(
+                            &tree,
+                            &mut c,
+                            usize::MAX,
+                            LenForm::Minimal,
+                            target,
+                            tag,
+                        ));
+                    }
+                }
+            }
+        });
+        assert!(cases > known_len * 500, "{cases}");
+    }
+
+    /// Time strings: every position takes the characters that break a digit string, the length
+    /// takes the neighbouring legal and illegal forms, and the fields take their boundary values.
+    #[test]
+    fn x509_time_field_mutations() {
+        let ders = x509_ders();
+        let known = ders.clone();
+        let run = tg("Certificate::parse on forged times", move |b| {
+            let ok = exercise_cert(b);
+            let _ = chain_of(
+                &[&known[0], &known[1], b],
+                &[&known[0]],
+                T_2026_12_02,
+                &known,
+            );
+            ok
+        });
+        let fields: [&str; 16] = [
+            "000101000000Z",
+            "991231235959Z",
+            "490101000000Z",
+            "500101000000Z",
+            "261301000000Z",
+            "260001000000Z",
+            "260132000000Z",
+            "260230000000Z",
+            "240229000000Z",
+            "230229000000Z",
+            "260101240000Z",
+            "260101006000Z",
+            "260101000060Z",
+            "260101000061Z",
+            "260101000000+0100",
+            "2601010000Z",
+        ];
+        let gen_fields: [&str; 8] = [
+            "20260101000000Z",
+            "99991231235959Z",
+            "00000101000000Z",
+            "20261301000000Z",
+            "20260229000000Z",
+            "21000229000000Z",
+            "20000229000000Z",
+            "20260101000000.5Z",
+        ];
+        run_inputs("x509 times", run, &mut |f| {
+            for der in &ders {
+                let mut tree = der_tree(der, 0).expect("tree");
+                let mut times = Vec::new();
+                leaves(&mut tree, &mut 0, &mut |i, n| {
+                    if n.tag == 0x17 || n.tag == 0x18 {
+                        times.push(i);
+                    }
+                });
+                assert!(times.len() >= 2, "a validity period has two times");
+                for &at in &times {
+                    let mut variants: Vec<(u8, Vec<u8>)> = Vec::new();
+                    for s in fields {
+                        variants.push((0x17, s.as_bytes().to_vec()));
+                        variants.push((0x18, s.as_bytes().to_vec()));
+                    }
+                    for s in gen_fields {
+                        variants.push((0x18, s.as_bytes().to_vec()));
+                        variants.push((0x17, s.as_bytes().to_vec()));
+                    }
+                    // Per position: characters that are not digits, or are the wrong digits.
+                    let mut cur = Vec::new();
+                    leaves(&mut tree.clone(), &mut 0, &mut |i, n| {
+                        if i == at {
+                            cur = n.body.clone();
+                        }
+                    });
+                    for pos in 0..cur.len() {
+                        for ch in [b'0', b'9', b':', b'/', b'A', b' ', 0x00, 0xff, b'Z', b'-'] {
+                            let mut v = cur.clone();
+                            v[pos] = ch;
+                            variants.push((if cur.len() == 13 { 0x17 } else { 0x18 }, v));
+                        }
+                    }
+                    // Lengths: cut and extended.
+                    for l in 0..=cur.len() + 3 {
+                        let mut v = cur.clone();
+                        v.resize(l, b'0');
+                        variants.push((if cur.len() == 13 { 0x17 } else { 0x18 }, v));
+                    }
+                    for (tag, body) in variants {
+                        let mut t = tree.clone();
+                        leaves(&mut t, &mut 0, &mut |i, n| {
+                            if i == at {
+                                n.tag = tag;
+                                n.body = body.clone();
+                            }
+                        });
+                        f(&reser(&t));
+                    }
+                }
+            }
+        });
+    }
+
+    /// Object identifiers: every content octet takes every value (the signature algorithm and
+    /// extension identifiers decide what the parser believes), and the lengths shrink and grow.
+    #[test]
+    fn x509_oid_mutations() {
+        let ders = x509_ders();
+        let known = ders.clone();
+        let run = tg("Certificate::parse on forged OIDs", move |b| {
+            let ok = exercise_cert(b);
+            let _ = chain_of(
+                &[&known[0], &known[1], b],
+                &[&known[0]],
+                T_2026_12_02,
+                &known,
+            );
+            ok
+        });
+        run_inputs("x509 oids", run, &mut |f| {
+            for (n, der) in ders.iter().enumerate() {
+                let tree = der_tree(der, 0).expect("tree");
+                let mut oids = Vec::new();
+                leaves(&mut tree.clone(), &mut 0, &mut |i, node| {
+                    if node.tag == 0x06 {
+                        oids.push((i, node.body.clone()));
+                    }
+                });
+                assert!(oids.len() > 5, "{}", oids.len());
+                let oids_first = oids[0].0;
+                for (at, body) in oids {
+                    for pos in 0..body.len() {
+                        // Every value for the first identifier of the real root (its signature algorithm), a
+                        // spread for the rest.
+                        let values: Vec<u8> = if n == 0 && at == oids_first {
+                            (0..=255).collect()
+                        } else {
+                            vec![0x00, 0x01, 0x2a, 0x55, 0x7f, 0x80, 0x81, 0xff]
+                        };
+                        for v in values {
+                            let mut t = tree.clone();
+                            leaves(&mut t, &mut 0, &mut |i, node| {
+                                if i == at {
+                                    node.body[pos] = v;
+                                }
+                            });
+                            f(&reser(&t));
+                        }
+                    }
+                    for l in [0usize, 1, 2, body.len() + 1, body.len() + 8] {
+                        let mut t = tree.clone();
+                        leaves(&mut t, &mut 0, &mut |i, node| {
+                            if i == at {
+                                node.body.resize(l, 0x55);
+                            }
+                        });
+                        f(&reser(&t));
+                    }
+                }
+            }
+        });
+    }
+
+    /// Every octet value at every position of the two smallest real certificates, and every
+    /// position of the others for a spread of values.
+    #[test]
+    fn x509_every_octet_value_of_the_real_certificates() {
+        let ders = x509_ders();
+        let run = tg("Certificate::parse, every octet value", move |b| {
+            exercise_cert_with(b, false)
+        });
+        run_inputs("x509 octets", run, &mut |f| {
+            for (n, der) in ders.iter().enumerate().take(3) {
+                let mut buf = der.clone();
+                for i in 0..der.len() {
+                    // Mutating a content octet of the first (smallest) certificate takes every
+                    // value; the others, every 5th position.
+                    if n > 0 && i % 5 != 0 {
+                        continue;
+                    }
+                    for v in 0..=255u8 {
+                        if v != der[i] {
+                            buf[i] = v;
+                            f(&buf);
+                        }
+                    }
+                    buf[i] = der[i];
+                }
+            }
+        });
+    }
+
+    /// A `SERVER_CERTIFICATE` with a huge `NumCertBlobs` or `cbCert`, every combination.
+    #[test]
+    fn x509_container_forged_counts_and_sizes() {
+        let ders = x509_ders();
+        let nums = [
+            0u32,
+            1,
+            2,
+            3,
+            199,
+            200,
+            201,
+            255,
+            256,
+            65_535,
+            1 << 20,
+            0x7fff_ffff,
+            0x8000_0000,
+            u32::MAX,
+        ];
+        let cbs = [0u32, 1, 2, 0x7fff_ffff, 0x8000_0000, u32::MAX - 1, u32::MAX];
+        let run = tg("ServerCertificateChain::parse forged counts", |b| {
+            ServerCertificateChain::parse(b).is_ok()
+        });
+        run_inputs("x509 container", run, &mut |f| {
+            let base = container(2, &[ders[0].clone(), ders[1].clone()], 16);
+            for dw in [0u32, 1, 2, 3, 0x8000_0002, 0x8000_0001, u32::MAX] {
+                for n in nums {
+                    for cb in cbs {
+                        let mut b = base.clone();
+                        b[..4].copy_from_slice(&dw.to_le_bytes());
+                        b[4..8].copy_from_slice(&n.to_le_bytes());
+                        b[8..12].copy_from_slice(&cb.to_le_bytes());
+                        f(&b);
+                        // The second blob's size.
+                        let at = 12 + ders[0].len();
+                        b[at..at + 4].copy_from_slice(&cb.to_le_bytes());
+                        f(&b);
+                    }
+                }
+            }
+            // Many tiny blobs: a count of 200 and 201 with the bytes really present.
+            for n in [2usize, 199, 200, 201, 250] {
+                for pad in [0usize, 8 + 4 * n, 8 + 4 * n + 1, 7] {
+                    let certs = vec![vec![0x30, 0x00]; n];
+                    f(&container(2, &certs, pad));
+                }
+            }
+        });
+        // The 200-certificate chain is accepted and 201 is not, and the limits do not move.
+        let certs = vec![vec![0x30, 0x00]; 200];
+        assert!(ServerCertificateChain::parse(&container(2, &certs, 8 + 800)).is_ok());
+        let certs = vec![vec![0x30, 0x00]; 201];
+        assert!(ServerCertificateChain::parse(&container(2, &certs, 8 + 804)).is_err());
+        assert!(ServerCertificateChain::new(false, vec![vec![1]; 1]).is_err());
+        assert!(ServerCertificateChain::new(false, vec![vec![1]; 201]).is_err());
+        assert!(ServerCertificateChain::new(false, vec![vec![1], vec![]]).is_err());
+    }
+
+    // ----- chains: a mutated member never validates; the real chain does -----
+
+    #[test]
+    fn x509_every_single_octet_mutation_of_a_chain_member_is_refused() {
+        let ders = x509_ders();
+        let (root, inter, leaf) = (&ders[0], &ders[1], &ders[2]);
+        // Control: the real chain validates, so a refusal below means something.
+        let ok = validate_chain(&[root, inter, leaf], &[root], T_2026_12_02).expect("real chain");
+        assert_eq!(ok.path_len, 3, "{ok:?}");
+        let mut accepted = Vec::new();
+        let mut cases = 0usize;
+        for (member, original) in [(1usize, inter), (2, leaf)] {
+            let mut buf = original.clone();
+            for i in 0..original.len() {
+                for v in [
+                    0x00u8,
+                    0x01,
+                    0x7f,
+                    0x80,
+                    0xfe,
+                    0xff,
+                    original[i] ^ 0x01,
+                    original[i] ^ 0x80,
+                ] {
+                    if v == original[i] {
+                        continue;
+                    }
+                    buf[i] = v;
+                    cases += 1;
+                    let chain: Vec<&[u8]> = if member == 1 {
+                        vec![root, &buf, leaf]
+                    } else {
+                        vec![root, inter, &buf]
+                    };
+                    if validate_chain(&chain, &[root], T_2026_12_02).is_ok() {
+                        accepted.push((member, i, v));
+                    }
+                }
+                buf[i] = original[i];
+            }
+        }
+        println!(
+            "[x509 mutated chains] {cases} cases, {} accepted",
+            accepted.len()
+        );
+        assert!(
+            accepted.is_empty(),
+            "a certificate with one octet changed validated: (member, offset, value) {accepted:?}"
+        );
+        // Every prefix of every member, and every position dropped.
+        for member in [0usize, 1, 2] {
+            for n in 0..ders[member].len() {
+                let mut chain = [ders[0].clone(), ders[1].clone(), ders[2].clone()];
+                chain[member].truncate(n);
+                let c: Vec<&[u8]> = chain.iter().map(Vec::as_slice).collect();
+                assert!(validate_chain(&c, &[root], T_2026_12_02).is_err());
+                let mut chain = [ders[0].clone(), ders[1].clone(), ders[2].clone()];
+                chain[member].remove(n);
+                let c: Vec<&[u8]> = chain.iter().map(Vec::as_slice).collect();
+                assert!(validate_chain(&c, &[root], T_2026_12_02).is_err());
+            }
+        }
+        // Reordered, repeated, missing members, extreme `now`.
+        let orders: [&[usize]; 10] = [
+            &[2, 1, 0],
+            &[0, 2],
+            &[1, 2],
+            &[2],
+            &[0, 1],
+            &[0, 0, 0],
+            &[2, 2],
+            &[0, 1, 1, 2],
+            &[0, 1, 2, 2],
+            &[],
+        ];
+        for o in orders {
+            let c: Vec<&[u8]> = o.iter().map(|i| ders[*i].as_slice()).collect();
+            for now in [T_2026_12_02, i64::MIN, i64::MAX, 0, -1, 1 << 40] {
+                let _ = validate_chain(&c, &[root], now);
+                let _ = validate_chain(&c, &[], now);
+            }
+        }
+        assert!(matches!(
+            validate_chain(&[], &[root], 0),
+            Err(ChainError::EmptyChain)
+        ));
+        let long: Vec<&[u8]> = vec![leaf.as_slice(); 201];
+        assert!(matches!(
+            validate_chain(&long, &[root], 0),
+            Err(ChainError::ChainTooLong)
+        ));
+        let many: Vec<&[u8]> = vec![root.as_slice(); 200];
+        let _ = validate_chain(&many, &[root], T_2026_12_02);
+    }
+
+    // ----- signatures: malleable paddings, Bleichenbacher, out of range representatives -----
+
+    /// The big-endian octets of `n` as little-endian 32-bit limbs.
+    fn limbs(be: &[u8]) -> Vec<u32> {
+        let mut v: Vec<u32> = be
+            .rchunks(4)
+            .map(|c| c.iter().fold(0u32, |a, b| (a << 8) | u32::from(*b)))
+            .collect();
+        while v.len() > 1 && v.last() == Some(&0) {
+            v.pop();
+        }
+        v
+    }
+
+    fn big_mul(a: &[u32], b: &[u32]) -> Vec<u32> {
+        let mut out = vec![0u32; a.len() + b.len()];
+        for (i, x) in a.iter().enumerate() {
+            let mut carry = 0u64;
+            for (j, y) in b.iter().enumerate() {
+                let t = u64::from(out[i + j]) + u64::from(*x) * u64::from(*y) + carry;
+                out[i + j] = t as u32;
+                carry = t >> 32;
+            }
+            out[i + b.len()] = carry as u32;
+        }
+        while out.len() > 1 && out.last() == Some(&0) {
+            out.pop();
+        }
+        out
+    }
+
+    fn big_cmp(a: &[u32], b: &[u32]) -> std::cmp::Ordering {
+        let (mut a, mut b) = (a.to_vec(), b.to_vec());
+        while a.len() > 1 && a.last() == Some(&0) {
+            a.pop();
+        }
+        while b.len() > 1 && b.last() == Some(&0) {
+            b.pop();
+        }
+        a.len()
+            .cmp(&b.len())
+            .then_with(|| a.iter().rev().cmp(b.iter().rev()))
+    }
+
+    fn be_from_limbs(l: &[u32], len: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for x in l.iter().rev() {
+            out.extend_from_slice(&x.to_be_bytes());
+        }
+        while out.len() > len && out[0] == 0 {
+            out.remove(0);
+        }
+        while out.len() < len {
+            out.insert(0, 0);
+        }
+        out
+    }
+
+    /// The smallest `s` with `s^3 >= x` (`x` big-endian).
+    fn cube_root_ceil(x: &[u8]) -> Vec<u32> {
+        let target = limbs(x);
+        let mut s = vec![0u32; target.len() / 2 + 2];
+        for bit in (0..(s.len() * 32)).rev() {
+            s[bit / 32] |= 1 << (bit % 32);
+            let c = big_mul(&big_mul(&s, &s), &s);
+            if big_cmp(&c, &target) == std::cmp::Ordering::Greater {
+                s[bit / 32] &= !(1 << (bit % 32));
+            }
+        }
+        // `s` is the floor; round up.
+        let c = big_mul(&big_mul(&s, &s), &s);
+        if big_cmp(&c, &target) == std::cmp::Ordering::Less {
+            let mut i = 0;
+            loop {
+                if i == s.len() {
+                    s.push(1);
+                    break;
+                }
+                let (v, o) = s[i].overflowing_add(1);
+                s[i] = v;
+                if !o {
+                    break;
+                }
+                i += 1;
+            }
+        }
+        s
+    }
+
+    const DI_SHA1: [u8; 15] = [
+        0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00, 0x04, 0x14,
+    ];
+    const DI_SHA256: [u8; 19] = [
+        0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01,
+        0x05, 0x00, 0x04, 0x20,
+    ];
+
+    /// Rebuild `der` with its signature replaced by `sig` (a certificate whose outer length and
+    /// BIT STRING are re-encoded): the TBS and the algorithm identifier are the original's.
+    fn resign(der: &[u8], sig: &[u8]) -> Vec<u8> {
+        let c = Certificate::parse(der).expect("certificate");
+        let off = |part: &[u8]| part.as_ptr() as usize - der.as_ptr() as usize;
+        let tbs_end = off(c.tbs) + c.tbs.len();
+        let sig_at = off(c.signature_value);
+        // The BIT STRING header sits before the signature: tag, length, unused-bits octet.
+        let hdr = if c.signature_value.len() >= 0x80 {
+            4
+        } else {
+            3
+        };
+        let alg = &der[tbs_end..sig_at - hdr];
+        let mut inner = c.tbs.to_vec();
+        inner.extend_from_slice(alg);
+        inner.push(0x03);
+        put_min(&mut inner, (sig.len() + 1) as u64);
+        inner.push(0);
+        inner.extend_from_slice(sig);
+        let mut out = vec![0x30];
+        put_min(&mut out, inner.len() as u64);
+        out.extend_from_slice(&inner);
+        out
+    }
+
+    fn emsa(di: &[u8], hash: &[u8], k: usize, pad_ff: usize) -> Vec<u8> {
+        let mut em = vec![0x00, 0x01];
+        em.extend(std::iter::repeat_n(0xff, pad_ff));
+        em.push(0x00);
+        em.extend_from_slice(di);
+        em.extend_from_slice(hash);
+        assert!(em.len() <= k, "{} > {k}", em.len());
+        em
+    }
+
+    #[test]
+    fn x509_signature_padding_forgeries_are_refused() {
+        // A 512-bit key whose private half this file holds (the MS-RDPBCGR 4.8 example).
+        let private = sec_private();
+        let public = RsaPublicKey::new(&unhex(SEC_MODULUS), 0x0001_0001).expect("key");
+        let k = public.modulus().len();
+        assert_eq!(k, 64);
+        let ders = x509_ders();
+        let sign = |em_be: &[u8]| -> Vec<u8> {
+            let mut le = em_be.to_vec();
+            le.reverse();
+            // A block not below the modulus cannot be signed: it stands as its own signature.
+            match private.private_op(&le) {
+                Ok(mut s) => {
+                    s.resize(k, 0);
+                    s.reverse();
+                    s
+                }
+                Err(_) => em_be.to_vec(),
+            }
+        };
+        for (which, der, di, hash_of) in [
+            (
+                "sha1",
+                &ders[3],
+                &DI_SHA1[..],
+                (|t: &[u8]| security::sha1(t).to_vec()) as fn(&[u8]) -> Vec<u8>,
+            ),
+            (
+                "sha256",
+                &ders[2],
+                &DI_SHA256[..],
+                (|t: &[u8]| credssp::crypto::sha256(t).to_vec()) as fn(&[u8]) -> Vec<u8>,
+            ),
+        ] {
+            let tbs = Certificate::parse(der).expect("parse").tbs.to_vec();
+            let hash = hash_of(&tbs);
+            let proper_pad = k - 3 - di.len() - hash.len();
+            let wrong = hash_of(b"another message");
+            let other_di: &[u8] = if which == "sha1" {
+                &DI_SHA256
+            } else {
+                &DI_SHA1
+            };
+            let other_hash = if which == "sha1" {
+                credssp::crypto::sha256(&tbs).to_vec()
+            } else {
+                security::sha1(&tbs).to_vec()
+            };
+            let mut flipped = hash.clone();
+            flipped[0] ^= 1;
+            // The control: a good signature verifies under this key.
+            let good = resign(der, &sign(&emsa(di, &hash, k, proper_pad)));
+            let parsed = Certificate::parse(&good).expect("re-signed certificate parses");
+            assert_eq!(
+                parsed.verify_signature(&public),
+                Ok(()),
+                "{which}: the control signature does not verify (helper is wrong)"
+            );
+            // No digest algorithm parameters (`NULL` omitted): a known leniency of other verifiers.
+            let mut di_no_null = di.to_vec();
+            di_no_null.drain(di.len() - 4..di.len() - 2);
+            di_no_null[1] -= 2;
+            di_no_null[3] -= 2;
+            let mut di_len_plus = di.to_vec();
+            di_len_plus[1] += 1;
+            let mut ff_fe = emsa(di, &hash, k, proper_pad);
+            ff_fe[5] = 0xfe;
+            let mut zero_in_pad = emsa(di, &hash, k, proper_pad);
+            zero_in_pad[7] = 0x00;
+            let mut type2 = emsa(di, &hash, k, proper_pad);
+            type2[1] = 0x02;
+            let mut no_lead = emsa(di, &hash, k, proper_pad);
+            no_lead[0] = 0x01;
+            let mut trailing = emsa(di, &hash, k, proper_pad - 3);
+            trailing.extend_from_slice(&[0xff, 0xff, 0xff]);
+            let mut trailing_zero = emsa(di, &hash, k, proper_pad - 1);
+            trailing_zero.push(0);
+            let short_pad = {
+                // Seven 0xff octets instead of the eight the minimum calls for, the rest zero.
+                let mut v = emsa(di, &hash, k, 7);
+                v.resize(k, 0);
+                v
+            };
+            let mut hash_then_junk = emsa(di, &hash, k, proper_pad - 4);
+            hash_then_junk.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+            let forged: Vec<(&str, Vec<u8>)> = vec![
+                ("wrong hash", emsa(di, &wrong, k, proper_pad)),
+                ("flipped hash bit", emsa(di, &flipped, k, proper_pad)),
+                ("other digest algorithm", {
+                    let pad = k - 3 - other_di.len() - other_hash.len();
+                    emsa(other_di, &other_hash, k, pad)
+                }),
+                ("no NULL in the algorithm identifier", {
+                    let pad = k - 3 - di_no_null.len() - hash.len();
+                    emsa(&di_no_null, &hash, k, pad)
+                }),
+                (
+                    "DigestInfo length plus one",
+                    emsa(&di_len_plus, &hash, k, proper_pad),
+                ),
+                ("0xfe in the padding", ff_fe),
+                ("0x00 inside the padding", zero_in_pad),
+                ("block type 2", type2),
+                ("no leading 0x00", no_lead),
+                ("ff-padding then trailing 0xff", trailing),
+                ("trailing zero octet", trailing_zero),
+                ("padding shorter than 8", short_pad),
+                ("garbage after the hash", hash_then_junk),
+                ("all zero", vec![0; k]),
+                ("all ones", vec![0xff; k]),
+                ("one", {
+                    let mut v = vec![0; k];
+                    v[k - 1] = 1;
+                    v
+                }),
+            ];
+            for (what, em) in &forged {
+                let cert = resign(der, &sign(em));
+                let parsed = Certificate::parse(&cert).expect("re-signed certificate parses");
+                assert!(
+                    parsed.verify_signature(&public).is_err(),
+                    "{which}: a signature over `{what}` verified"
+                );
+            }
+            // Representatives at and beyond the modulus, and zero, one, n - 1.
+            let mut n_be = public.modulus().to_vec();
+            n_be.reverse();
+            let mut n_minus_1 = n_be.clone();
+            *n_minus_1.last_mut().expect("n") -= 1;
+            let mut n_plus_1 = n_be.clone();
+            *n_plus_1.last_mut().expect("n") += 1;
+            let mut one = vec![0u8; k];
+            one[k - 1] = 1;
+            for (what, s) in [
+                ("s = 0", vec![0u8; k]),
+                ("s = 1", one),
+                ("s = n", n_be.clone()),
+                ("s = n - 1", n_minus_1),
+                ("s = n + 1", n_plus_1),
+                ("s = all ones", vec![0xff; k]),
+            ] {
+                let cert = resign(der, &s);
+                let parsed = Certificate::parse(&cert).expect("parses");
+                assert!(
+                    parsed.verify_signature(&public).is_err(),
+                    "{which}: {what} verified"
+                );
+            }
+            // A signature one octet longer or shorter than the modulus, and the good one with
+            // leading zeros added.
+            let good_sig = sign(&emsa(di, &hash, k, proper_pad));
+            for sig in [
+                [&[0u8][..], &good_sig].concat(),
+                good_sig[1..].to_vec(),
+                good_sig[..k - 1].to_vec(),
+                [&good_sig[..], &[0u8]].concat(),
+                Vec::new(),
+            ] {
+                let cert = resign(der, &sig);
+                if let Ok(parsed) = Certificate::parse(&cert) {
+                    assert!(
+                        parsed.verify_signature(&public).is_err(),
+                        "{which}: a signature of {} octets verified",
+                        sig.len()
+                    );
+                }
+            }
+        }
+    }
+
+    /// The Bleichenbacher e = 3 forgery: a signature that is the cube root of a block with the
+    /// right prefix and garbage after the hash. The issuer key here is the real root's modulus
+    /// with exponent 3; no private key is involved.
+    #[test]
+    fn x509_bleichenbacher_cube_root_forgery_is_refused() {
+        let ders = x509_ders();
+        let root = Certificate::parse(&ders[0]).expect("root");
+        let parts = root.rsa_key_parts().expect("parts");
+        let mut modulus_le = parts.modulus_be.to_vec();
+        modulus_le.reverse();
+        let key3 = RsaPublicKey::new(&modulus_le, 3).expect("a key with exponent 3");
+        let k = key3.modulus().len();
+        assert_eq!(k, 128);
+        let mut forged_count = 0usize;
+        for (der, di) in [(&ders[3], &DI_SHA1[..]), (&ders[2], &DI_SHA256[..])] {
+            let tbs = Certificate::parse(der).expect("parse").tbs.to_vec();
+            let hash = if di.len() == 15 {
+                security::sha1(&tbs).to_vec()
+            } else {
+                credssp::crypto::sha256(&tbs).to_vec()
+            };
+            for garbage_fill in [0x00u8, 0xff] {
+                for pad_ff in [1usize, 2, 3, 8] {
+                    // 00 01 ff.. 00 DigestInfo hash garbage...: the forgery needs the garbage
+                    // to be wide enough, and it is (128 - 3 - pad - 35 octets).
+                    let mut block = emsa(di, &hash, 3 + pad_ff + di.len() + hash.len(), pad_ff);
+                    let used = block.len();
+                    block.resize(k, garbage_fill);
+                    // The cube root of the lowest block with that prefix.
+                    let mut low = block.clone();
+                    low[used..].fill(0);
+                    let mut high = block.clone();
+                    high[used..].fill(0xff);
+                    let s = cube_root_ceil(&low);
+                    let cube = big_mul(&big_mul(&s, &s), &s);
+                    // With more padding the garbage is too narrow for a cube to land in it.
+                    if big_cmp(&cube, &limbs(&high)) == std::cmp::Ordering::Greater {
+                        continue;
+                    }
+                    forged_count += 1;
+                    let sig_be = be_from_limbs(&s, k);
+                    let mut sig_le = sig_be.clone();
+                    sig_le.reverse();
+                    // Prove the forgery is a real one: the public operation yields the prefix.
+                    let mut em = key3.public_op(&sig_le).expect("public op");
+                    em.resize(k, 0);
+                    em.reverse();
+                    assert_eq!(&em[..used], &low[..used], "the forged block has the prefix");
+                    let cert = resign(der, &sig_be);
+                    let parsed = Certificate::parse(&cert).expect("parses");
+                    assert!(
+                        parsed.verify_signature(&key3).is_err(),
+                        "a Bleichenbacher forgery (pad {pad_ff}, fill {garbage_fill:#x}, digest {}) verified",
+                        di.len()
+                    );
+                }
+            }
+        }
+        assert!(
+            forged_count >= 4,
+            "only {forged_count} forgeries could be built"
+        );
+        // Moduli and exponents of the degenerate kinds never panic the verifier.
+        for e in [0u32, 1, 2, 3, 4, 0x10001, u32::MAX] {
+            for fill in [0u8, 1, 0xff, 0x80] {
+                for last in [0u8, 1, 0x80, 0xff] {
+                    let mut m = vec![fill; 128];
+                    m[127] = last;
+                    if let Ok(key) = RsaPublicKey::new(&m, e) {
+                        for der in &ders {
+                            if let Ok(c) = Certificate::parse(der) {
+                                let _ = c.verify_signature(&key);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // preconnect (MS-RDPEPS)
+    // -----------------------------------------------------------------------------------------
+
+    /// MS-RDPEPS 4, first example.
+    const PC_V1: [u8; 16] = [
+        0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xeb, 0x99, 0xc6,
+        0xee,
+    ];
+    /// MS-RDPEPS 4, second example (the name `TestVM` with its NUL).
+    const PC_TESTVM: [u8; 32] = [
+        0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x07, 0x00, 0x54, 0x00, 0x65, 0x00, 0x73, 0x00, 0x74, 0x00, 0x56, 0x00, 0x4d, 0x00,
+        0x00, 0x00,
+    ];
+    const PC_GUID: &str = "BA1B6DBD-89AC-4630-A737-C4BCC3BB99FB";
+
+    fn pc_hyperv() -> Vec<u8> {
+        PreconnectionPdu::hyperv(PC_GUID, true)
+            .expect("blob")
+            .encode()
+            .expect("encode")
+    }
+
+    fn targets_preconnect() -> Vec<Target> {
+        vec![
+            tg(
+                "PreconnectionPdu::decode (+ re-encode, decode equal)",
+                |b| {
+                    let Ok(p) = PreconnectionPdu::decode(b) else {
+                        return false;
+                    };
+                    // A decoded PDU encodes (unless its blob holds a NUL, which decode refuses) and
+                    // decodes to itself.
+                    let wire = p.encode().expect("a decoded PDU encodes");
+                    assert_eq!(PreconnectionPdu::decode(&wire).expect("again"), p);
+                    true
+                },
+            ),
+            tg("decode_prefix / v1_only / v2_only", |b| {
+                let mut any = false;
+                if let Ok((_, used)) = PreconnectionPdu::decode_prefix(b) {
+                    assert!(used <= b.len() && used >= preconnect::V1_LEN);
+                    any = true;
+                }
+                let v1 = PreconnectionPdu::decode_v1_only(b);
+                let v2 = PreconnectionPdu::decode_v2_only(b);
+                // Never both, and together they cover exactly what decode_prefix accepts.
+                assert!(!(v1.is_ok() && v2.is_ok()));
+                assert_eq!(any, v1.is_ok() || v2.is_ok());
+                any
+            }),
+            tg("decode_size", |b| match preconnect::decode_size(b) {
+                Ok(n) => {
+                    assert!((preconnect::V1_LEN..=preconnect::MAX_LEN).contains(&n));
+                    assert_ne!(n, preconnect::V1_LEN + 1);
+                    true
+                }
+                Err(_) => false,
+            }),
+        ]
+    }
+
+    #[test]
+    fn sweep_preconnect() {
+        let seeds = vec![PC_V1.to_vec(), PC_TESTVM.to_vec(), pc_hyperv()];
+        sweep_seeds("preconnect", seeds, 600, targets_preconnect());
+    }
+
+    #[test]
+    fn preconnect_forged_cch_pcb_and_sizes() {
+        let run = tg("PreconnectionPdu::decode forged cchPCB", |b| {
+            PreconnectionPdu::decode(b).is_ok()
+        });
+        run_inputs("preconnect cch", run, &mut |f| {
+            // A V2 PDU of `k` units, with every cchPCB.
+            for k in [0usize, 1, 2, 5, 100] {
+                let mut base = vec![0u8; 18 + 2 * k];
+                let total = u32::try_from(base.len()).expect("small");
+                base[..4].copy_from_slice(&total.to_le_bytes());
+                base[8] = 2;
+                for (i, c) in base[18..].chunks_exact_mut(2).enumerate() {
+                    c[0] = b'a' + (i % 26) as u8;
+                }
+                for cch in 0..=65_535u16 {
+                    base[16..18].copy_from_slice(&cch.to_le_bytes());
+                    f(&base);
+                }
+            }
+            // The largest PDU, with the extreme values of cchPCB.
+            let mut big = vec![b'x'; 18 + 2 * 65_535];
+            let n = big.len();
+            big[..4].copy_from_slice(&u32::try_from(n).expect("small").to_le_bytes());
+            big[4..8].fill(0);
+            big[8..12].copy_from_slice(&2u32.to_le_bytes());
+            big[12..16].fill(0);
+            for i in (18..n).step_by(2) {
+                big[i + 1] = 0;
+            }
+            for cch in [0u16, 1, 2, 65_533, 65_534, 65_535] {
+                big[16..18].copy_from_slice(&cch.to_le_bytes());
+                f(&big);
+            }
+            // cbSize of every kind: below, at and above each limit, powers of two, the extremes.
+            let mut sizes: Vec<u32> = (0..=40).collect();
+            for p in 0..32 {
+                sizes.extend([1u32 << p, (1u32 << p) - 1, (1u32 << p) + 1]);
+            }
+            let max = u32::try_from(preconnect::MAX_LEN).expect("small");
+            sizes.extend([max - 1, max, max + 1, max + 2, u32::MAX - 1, u32::MAX]);
+            for s in sizes {
+                let mut b = vec![0u8; 32];
+                b[..4].copy_from_slice(&s.to_le_bytes());
+                b[8] = 2;
+                f(&b);
+                b[8] = 1;
+                f(&b);
+                let mut c = vec![0u8; usize::try_from(s.min(300)).expect("small")];
+                if c.len() >= 4 {
+                    c[..4].copy_from_slice(&s.to_le_bytes());
+                }
+                f(&c);
+            }
+            // Unpaired surrogates, NULs inside the blob and several trailing NULs.
+            for units in [
+                &[0xd800u16][..],
+                &[0xdc00],
+                &[0xdc00, 0xd800],
+                &[0xd800, 0xd800],
+                &[0x61, 0x00, 0x62],
+                &[0x61, 0x00, 0x00],
+                &[0x00],
+                &[0x00, 0x00],
+                &[0xd83d, 0xde00],
+                &[0xd83d, 0xde00, 0],
+                &[0xfffe, 0xffff],
+            ] {
+                let total = 18 + 2 * units.len();
+                let mut b = vec![0u8; total];
+                b[..4].copy_from_slice(&u32::try_from(total).expect("small").to_le_bytes());
+                b[8] = 2;
+                b[16..18].copy_from_slice(&(units.len() as u16).to_le_bytes());
+                for (i, u) in units.iter().enumerate() {
+                    b[18 + 2 * i..20 + 2 * i].copy_from_slice(&u.to_le_bytes());
+                }
+                f(&b);
+            }
+        });
+        // Whatever the builder accepts decodes to itself; the 65535-unit limit is exact.
+        let mut rng = Rng::new(0x5eed_0001);
+        for _ in 0..300 {
+            let n = rng.below(80);
+            let pcb: String = (0..n)
+                .map(|_| match rng.below(4) {
+                    0 => char::from(b'a' + rng.byte() % 26),
+                    1 => '\u{20ac}',
+                    2 => '\u{1f600}',
+                    _ => char::from_u32(0x100 + u32::from(rng.byte())).expect("char"),
+                })
+                .collect();
+            let p = PreconnectionPdu::V2 {
+                id: rng.next() as u32,
+                pcb,
+            };
+            let wire = p.encode().expect("encode");
+            assert_eq!(PreconnectionPdu::decode(&wire).expect("decode"), p);
+            assert_eq!(preconnect::decode_size(&wire).expect("size"), wire.len());
+        }
+        let fits = PreconnectionPdu::V2 {
+            id: 1,
+            pcb: "a".repeat(65_534),
+        };
+        let wire = fits.encode().expect("65534 units and the NUL fit cchPCB");
+        assert_eq!(wire.len(), preconnect::MAX_LEN);
+        assert_eq!(PreconnectionPdu::decode(&wire).expect("max"), fits);
+        let too_long = PreconnectionPdu::V2 {
+            id: 1,
+            pcb: "a".repeat(65_535),
+        };
+        let err = too_long
+            .encode()
+            .expect_err("65535 units plus the NUL do not fit");
+        assert!(
+            !format!("{err} {err:?}").contains("aaaa"),
+            "error text repeats the blob"
+        );
+        let surrogate_pairs = PreconnectionPdu::V2 {
+            id: 1,
+            pcb: "\u{1f600}".repeat(32_767),
+        };
+        assert!(surrogate_pairs.encode().is_ok());
+        let two_many = PreconnectionPdu::V2 {
+            id: 1,
+            pcb: "\u{1f600}".repeat(32_768),
+        };
+        assert!(two_many.encode().is_err());
+        // The blob never reaches Debug output or an error.
+        let p = PreconnectionPdu::hyperv(PC_GUID, true).expect("hyperv");
+        assert!(!format!("{p:?}").contains("BA1B"));
+        for guid in [
+            "",
+            "x",
+            "{BA1B6DBD-89AC-4630-A737-C4BCC3BB99FB}",
+            "BA1B6DBD-89AC-4630-A737-C4BCC3BB99FG",
+        ] {
+            if let Err(e) = preconnect::hyperv_pcb(guid, true) {
+                let text = format!("{e} {e:?}");
+                assert!(guid.len() < 8 || !text.contains(&guid[..8]), "{text}");
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Capability profiles
+    // -----------------------------------------------------------------------------------------
+
+    #[test]
+    fn capability_profiles_every_combination_build_encode_and_decode_equal() {
+        use rdpkit::caps::{NsCodecProperties, Order};
+        let orders = [
+            None,
+            Some(Order::supporting(&[])),
+            Some(Order::supporting(&[
+                0, 1, 2, 3, 4, 8, 9, 15, 16, 17, 18, 20, 21, 22, 25, 26, 27,
+            ])),
+            Some(Order::supporting(&(0..=255).collect::<Vec<u8>>())),
+        ];
+        let ns_levels = [1u8, 4, 7, 0, 8, 255];
+        let codecs: Vec<Option<CodecSelection>> = {
+            let mut v = vec![None];
+            v.push(Some(CodecSelection::nscodec_and_remotefx()));
+            v.push(Some(CodecSelection {
+                nscodec: Some(NsCodecProperties::LOSSLESS),
+                remotefx: None,
+            }));
+            v.push(Some(CodecSelection {
+                nscodec: None,
+                remotefx: Some(rdpkit::caps::RfxCapsContainer::rlgr1_and_rlgr3()),
+            }));
+            v.push(Some(CodecSelection {
+                nscodec: None,
+                remotefx: None,
+            }));
+            for l in ns_levels {
+                v.push(Some(CodecSelection {
+                    nscodec: Some(NsCodecProperties {
+                        allow_dynamic_fidelity: l % 2 == 0,
+                        allow_subsampling: l % 3 == 0,
+                        color_loss_level: l,
+                    }),
+                    remotefx: None,
+                }));
+            }
+            v.push(Some(CodecSelection {
+                nscodec: None,
+                remotefx: Some(rdpkit::caps::RfxCapsContainer {
+                    capture_flags: u32::MAX,
+                    icaps: Vec::new(),
+                }),
+            }));
+            v
+        };
+        let chunks = [
+            None,
+            Some(0u32),
+            Some(1599),
+            Some(1600),
+            Some(16_256),
+            Some(16_257),
+            Some(u32::MAX),
+        ];
+        let larges = [
+            None,
+            Some(LargePointerSize::Up96),
+            Some(LargePointerSize::Up384),
+        ];
+        let mut built = 0usize;
+        let mut refused = 0usize;
+        let mut rng = Rng::new(0xca95);
+        for fast_out in [true, false] {
+            for fast_in in [true, false] {
+                for surface in 0..3 {
+                    for codec in &codecs {
+                        for chunk in chunks {
+                            for large in larges {
+                                for order in &orders {
+                                    for (w, h) in [(1024u16, 768u16), (0, 0), (u16::MAX, 1)] {
+                                        // The calls in a random order: the builder is order-free.
+                                        let mut steps: Vec<u8> = (0..7).collect();
+                                        for i in (1..steps.len()).rev() {
+                                            steps.swap(i, rng.below(i + 1));
+                                        }
+                                        let mut p = CapabilityProfile::bitmap_only();
+                                        let codec_given = codec.is_some();
+                                        for s in &steps {
+                                            p = match s {
+                                                0 => p.with_fast_path_output(fast_out),
+                                                1 => p.with_fast_path_input(fast_in),
+                                                2 if surface == 1 => p.with_surface_commands(),
+                                                2 if surface == 2 => p.with_stream_surface_bits(),
+                                                3 => match codec {
+                                                    Some(c) => p.with_bitmap_codecs(c.clone()),
+                                                    None => p,
+                                                },
+                                                4 => match chunk {
+                                                    Some(c) => p.with_virtual_channel_chunk(c),
+                                                    None => p,
+                                                },
+                                                5 => match large {
+                                                    Some(l) => p.with_large_pointer(l),
+                                                    None => p,
+                                                },
+                                                6 => match order {
+                                                    Some(o) => p.with_orders(*o),
+                                                    None => p,
+                                                },
+                                                _ => p,
+                                            };
+                                        }
+                                        let surfaces = surface > 0 || codec_given;
+                                        let bad_chunk =
+                                            chunk.is_some_and(|c| !(1600..=16_256).contains(&c));
+                                        let bad_level = codec.as_ref().is_some_and(|c| {
+                                            c.nscodec.is_some_and(|n| {
+                                                !(1..=7).contains(&n.color_loss_level)
+                                            })
+                                        });
+                                        let must_fail = (surfaces && !fast_out) || bad_chunk;
+                                        match p.build(w, h) {
+                                            Ok(sets) => {
+                                                assert!(
+                                                    !must_fail && !bad_level,
+                                                    "build accepted an impossible profile: out {fast_out} \
+                                                     surface {surface} codec {codec:?} chunk {chunk:?}"
+                                                );
+                                                let wire = caps::encode_list(&sets)
+                                                    .expect("a built list encodes");
+                                                let back = caps::decode_list(&wire)
+                                                    .expect("an encoded list decodes");
+                                                assert_eq!(
+                                                    back, sets,
+                                                    "decode(encode(list)) differs"
+                                                );
+                                                assert_eq!(
+                                                    caps::encode_list(&back).expect("again"),
+                                                    wire,
+                                                    "re-encoding changes the octets"
+                                                );
+                                                built += 1;
+                                            }
+                                            Err(_) => {
+                                                assert!(
+                                                    must_fail || bad_level || codec_given,
+                                                    "build refused a legal profile: out {fast_out} \
+                                                     in {fast_in} surface {surface} chunk {chunk:?}"
+                                                );
+                                                refused += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        println!("[capability profiles] {built} built and round-tripped, {refused} refused");
+        assert!(built > 5000 && refused > 1000, "{built} {refused}");
+        // The no-option profile is the default list, and a refused build leaves the profile usable.
+        assert_eq!(
+            CapabilityProfile::bitmap_only()
+                .build(1024, 768)
+                .expect("default"),
+            session::default_capabilities(1024, 768)
+        );
+        let bad = CapabilityProfile::bitmap_only().with_virtual_channel_chunk(1);
+        assert!(bad.build(1, 1).is_err());
+        assert!(bad.build(1, 1).is_err());
+        assert!(bad.with_virtual_channel_chunk(1600).build(1, 1).is_ok());
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Framebuffer caps and the plane decoders
+    // -----------------------------------------------------------------------------------------
+
+    #[test]
+    fn framebuffer_limits_at_every_edge_allocate_nothing_beyond_the_cap() {
+        install();
+        let depths: [u16; 11] = [0, 1, 7, 8, 15, 16, 24, 32, 33, 64, u16::MAX];
+        let dims: [u16; 9] = [0, 1, 2, 3, 63, 64, 255, 1024, u16::MAX];
+        let mut ok = 0usize;
+        let mut refused = 0usize;
+        for depth in depths {
+            let bpp = match depth {
+                8 => 1usize,
+                15 | 16 => 2,
+                24 => 3,
+                32 => 4,
+                _ => 0,
+            };
+            for w in dims {
+                for h in dims {
+                    let bytes = usize::from(w) * usize::from(h) * bpp;
+                    for limit in [
+                        0usize,
+                        1,
+                        bytes.saturating_sub(1),
+                        bytes,
+                        bytes + 1,
+                        1 << 20,
+                        usize::MAX / 2,
+                        usize::MAX,
+                        display::MAX_FRAMEBUFFER_BYTES,
+                    ] {
+                        // A limit that lets a 17 GB request through is the caller's decision: do
+                        // not make one.
+                        if bytes > (64 << 20) && limit >= bytes {
+                            continue;
+                        }
+                        alloc_counter::reset();
+                        let r = Framebuffer::with_limit(w, h, depth, limit);
+                        let peak = alloc_counter::peak();
+                        let want = bpp != 0 && w != 0 && h != 0 && bytes <= limit;
+                        assert_eq!(
+                            r.is_ok(),
+                            want,
+                            "with_limit({w}, {h}, {depth}, {limit}): {:?}",
+                            r.as_ref().err()
+                        );
+                        match r {
+                            Ok(fb) => {
+                                assert_eq!(fb.as_bytes().len(), bytes);
+                                assert!(peak <= bytes + (64 << 10), "peak {peak} for {bytes}");
+                                ok += 1;
+                            }
+                            Err(_) => {
+                                assert!(peak < 4096, "a refusal allocated {peak} octets");
+                                refused += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        println!("[framebuffer limits] {ok} built, {refused} refused");
+        // `new` at the documented cap: exactly 256 MiB is accepted, one pixel more is not.
+        let cap = display::MAX_FRAMEBUFFER_BYTES;
+        alloc_counter::reset();
+        let fb = Framebuffer::new(8192, 8192, 32).expect("exactly the cap");
+        assert_eq!(fb.as_bytes().len(), cap);
+        assert!(alloc_counter::peak() <= cap + (64 << 10));
+        drop(fb);
+        for (w, h, d) in [
+            (8192u16, 8193u16, 32u16),
+            (8193, 8192, 32),
+            (16_384, 16_384, 32),
+            (u16::MAX, u16::MAX, 32),
+            (u16::MAX, u16::MAX, 8),
+            (u16::MAX, 4097, 8 * 2),
+            (u16::MAX, 4096, 24),
+        ] {
+            alloc_counter::reset();
+            let r = Framebuffer::new(w, h, d);
+            assert!(r.is_err(), "{w}x{h} at {d} bpp was accepted");
+            assert!(alloc_counter::peak() < 4096);
+        }
+    }
+
+    #[test]
+    fn planar_and_rle_planes_at_the_pixel_cap() {
+        install();
+        let max = display::MAX_FRAMEBUFFER_PIXELS;
+        let need = max.div_ceil(47) + 1;
+        let src = vec![0u8; need];
+        // Exactly the cap: the plane is allocated and the zero control octet ends the decode; the
+        // plane is one octet a pixel, so the allocation is the cap in pixels and nothing more.
+        for (w, h) in [(8192usize, 8192usize), (max, 1), (1, max), (65_536, 1024)] {
+            alloc_counter::reset();
+            let r = display::decode_rle_plane(&src, w, h);
+            let peak = alloc_counter::peak();
+            assert!(r.is_err(), "{w}x{h}: {:?}", r.map(|x| x.1));
+            assert!(peak <= max + (1 << 20), "{w}x{h}: peak {peak}");
+        }
+        // One more than the cap, and sizes that overflow `usize`: refused with no allocation.
+        for (w, h) in [
+            (max + 1, 1usize),
+            (1, max + 1),
+            (8192, 8193),
+            (usize::MAX, 2),
+            (usize::MAX / 2 + 1, 2),
+            (usize::MAX, usize::MAX),
+            (0, usize::MAX),
+            (usize::MAX, 0),
+            (0, 0),
+        ] {
+            alloc_counter::reset();
+            let r = display::decode_rle_plane(&src, w, h);
+            let peak = alloc_counter::peak();
+            if w == 0 || h == 0 {
+                assert!(r.is_ok(), "{w}x{h}");
+            } else {
+                assert!(r.is_err(), "{w}x{h}");
+            }
+            assert!(peak < 4096, "{w}x{h}: peak {peak}");
+        }
+        // Too little input for the claimed size: refused before the allocation.
+        alloc_counter::reset();
+        assert!(display::decode_rle_plane(&src[..need / 2], 8192, 8192).is_err());
+        assert!(alloc_counter::peak() < 4096);
+        // A planar rectangle at the framebuffer's own size: every format octet, RLE or not, with
+        // the largest input the framebuffer allows, never holds more than a few planes' worth.
+        let mut fb = Framebuffer::new(8192, 8192, 32).expect("fb");
+        let mut data = vec![0u8; need * 4];
+        let mut worst = 0usize;
+        for format in [
+            0x00u8,
+            0x10,
+            0x20,
+            0x30,
+            0x11,
+            0x18 | 1,
+            0x38 | 7,
+            0x37,
+            0xff,
+        ] {
+            data[0] = format;
+            for (flags, w, h) in [
+                (
+                    display::BITMAP_COMPRESSION | display::NO_BITMAP_COMPRESSION_HDR,
+                    8192u16,
+                    8192u16,
+                ),
+                (
+                    display::BITMAP_COMPRESSION | display::NO_BITMAP_COMPRESSION_HDR,
+                    8192,
+                    1,
+                ),
+                (
+                    display::BITMAP_COMPRESSION | display::NO_BITMAP_COMPRESSION_HDR,
+                    1,
+                    8192,
+                ),
+                (
+                    display::BITMAP_COMPRESSION | display::NO_BITMAP_COMPRESSION_HDR,
+                    u16::MAX,
+                    u16::MAX,
+                ),
+                (display::BITMAP_COMPRESSION, 8192, 8192),
+            ] {
+                alloc_counter::reset();
+                let r = fb.apply_rect(&display::BitmapRect {
+                    dest_left: 0,
+                    dest_top: 0,
+                    dest_right: w.min(8191),
+                    dest_bottom: h.min(8191),
+                    width: w,
+                    height: h,
+                    bits_per_pixel: 32,
+                    flags,
+                    data: &data,
+                });
+                worst = worst.max(alloc_counter::peak());
+                let _ = r;
+            }
+        }
+        println!("[planar at the cap] worst peak {} MiB", worst >> 20);
+        // Documented ceiling: four planes of `MAX_FRAMEBUFFER_PIXELS` and the converted bitmap.
+        assert!(worst <= 5 * display::MAX_FRAMEBUFFER_BYTES, "{worst}");
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // PBKDF2 and n-fold limits
+    // -----------------------------------------------------------------------------------------
+
+    #[test]
+    fn pbkdf2_limited_with_extreme_parameters() {
+        install();
+        let iterations = [
+            0u32,
+            1,
+            2,
+            3,
+            5,
+            1000,
+            1 << 24,
+            (1 << 24) + 1,
+            u32::MAX - 1,
+            u32::MAX,
+        ];
+        let lens = [
+            0usize,
+            1,
+            19,
+            20,
+            21,
+            39,
+            40,
+            41,
+            1023,
+            1024,
+            1025,
+            1 << 20,
+            usize::MAX / 2,
+            usize::MAX - 20,
+            usize::MAX - 19,
+            usize::MAX - 1,
+            usize::MAX,
+        ];
+        let maxes = [0u32, 1, 2, 5, 1000, 1 << 24, u32::MAX];
+        let mut ran = 0usize;
+        let mut refused = 0usize;
+        for it in iterations {
+            for len in lens {
+                for max in maxes {
+                    // Work is `blocks * iterations` HMACs: only small jobs run to the end.
+                    let blocks = len.div_ceil(20).max(1) as u128;
+                    let runs = it != 0
+                        && it <= max
+                        && len <= kcrypto::MAX_PBKDF2_LEN
+                        && blocks * u128::from(it) <= 3000;
+                    let refuses = it == 0 || it > max || len > kcrypto::MAX_PBKDF2_LEN;
+                    if !runs && !refuses {
+                        continue;
+                    }
+                    alloc_counter::reset();
+                    let r = kcrypto::pbkdf2_hmac_sha1_limited(b"password", b"salt", it, len, max);
+                    let peak = alloc_counter::peak();
+                    match r {
+                        Ok(k) => {
+                            assert!(!refuses, "({it}, {len}, {max}) was accepted");
+                            assert_eq!(k.len(), len);
+                            assert!(peak < len + 4096, "peak {peak} for {len}");
+                            ran += 1;
+                        }
+                        Err(e) => {
+                            assert!(refuses, "({it}, {len}, {max}) refused: {e:?}");
+                            assert!(peak < 4096, "a refusal allocated {peak} octets");
+                            // Zero iterations are `Invalid` first, the ceiling next, the length last.
+                            match (it == 0, it > max) {
+                                (true, _) => {
+                                    assert!(matches!(e, rdpkit::Error::Invalid(_)), "{e:?}")
+                                }
+                                (false, true) => {
+                                    assert!(matches!(e, rdpkit::Error::TooLong(_)), "{e:?}")
+                                }
+                                _ => assert!(matches!(e, rdpkit::Error::TooLong(_)), "{e:?}"),
+                            }
+                            refused += 1;
+                        }
+                    }
+                }
+            }
+        }
+        println!("[pbkdf2] {ran} computed, {refused} refused");
+        assert!(ran > 50 && refused > 500, "{ran} {refused}");
+        // The unlimited wrapper returns an empty vector for what the limited one refuses.
+        assert_eq!(kcrypto::pbkdf2_hmac_sha1(b"p", b"s", 0, 20).len(), 0);
+        assert_eq!(kcrypto::pbkdf2_hmac_sha1(b"p", b"s", u32::MAX, 20).len(), 0);
+        assert_eq!(kcrypto::pbkdf2_hmac_sha1(b"p", b"s", 1, 1025).len(), 0);
+        assert_eq!(
+            kcrypto::pbkdf2_hmac_sha1(b"p", b"s", 1, usize::MAX).len(),
+            0
+        );
+        // Truncation is a prefix: the output of a length is the start of a longer one.
+        let long = kcrypto::pbkdf2_hmac_sha1(b"password", b"salt", 2, 1024);
+        assert_eq!(long.len(), 1024);
+        for n in [0usize, 1, 19, 20, 21, 40, 41, 100, 1023] {
+            assert_eq!(
+                kcrypto::pbkdf2_hmac_sha1(b"password", b"salt", 2, n),
+                long[..n]
+            );
+        }
+        // Empty password and salt, and long ones, do not panic.
+        for (p, s) in [(&b""[..], &b""[..]), (&[0xff; 4096][..], &[0u8; 4096][..])] {
+            assert_eq!(kcrypto::pbkdf2_hmac_sha1(p, s, 1, 32).len(), 32);
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Screen: random sequences of typed events
+    // -----------------------------------------------------------------------------------------
+
+    struct Gen {
+        rng: Rng,
+        nscodec: Vec<Vec<u8>>,
+        rfx: Vec<Vec<u8>>,
+        clear: Vec<Vec<u8>>,
+        orders: Vec<rdpkit::orders::Order>,
+        egfx_channel: u32,
+    }
+
+    fn pick<T: Copy>(rng: &mut Rng, xs: &[T]) -> T {
+        xs[rng.below(xs.len())]
+    }
+
+    impl Gen {
+        fn new(seed: u64) -> Self {
+            let mut body = vec![1, 0];
+            body.extend(unhex("490e3f8e01003c011f0140000c00b8ffff003b1eff7f"));
+            let orders = rdpkit::orders::OrderDecoder::new()
+                .decode_fast_path_update(&body)
+                .expect("the MS-RDPEGDI 4.1.10 Mem3Blt order");
+            Self {
+                rng: Rng::new(seed),
+                nscodec: self::seeds_of("nscodec"),
+                rfx: self::seeds_of("rfx"),
+                clear: self::seeds_of("clearcodec"),
+                orders,
+                egfx_channel: 7,
+            }
+        }
+
+        fn small(&mut self) -> u16 {
+            let r = &mut self.rng;
+            match r.below(12) {
+                0 => 0,
+                1 => 1,
+                2 => 2,
+                3 => pick(r, &[3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65]),
+                4 => u16::MAX,
+                5 => 0x8000,
+                6 => 1 + r.below(300) as u16,
+                _ => 1 + r.below(70) as u16,
+            }
+        }
+
+        fn bytes(&mut self, max: usize) -> Vec<u8> {
+            let n = self.rng.below(max + 1);
+            (0..n).map(|_| self.rng.byte()).collect()
+        }
+
+        fn coord(&mut self, extent: usize) -> u16 {
+            match self.rng.below(8) {
+                0 => 0,
+                1 => u16::MAX,
+                2 => (extent as u16).wrapping_sub(1),
+                3 => extent as u16,
+                4 => (extent as u16).wrapping_add(1),
+                5 => 0x7fff,
+                _ => self.rng.below(extent + 8) as u16,
+            }
+        }
+
+        fn depth(&mut self) -> u16 {
+            pick(
+                &mut self.rng,
+                &[8, 15, 16, 24, 32, 8, 16, 32, 0, 1, 4, 7, 33, 0xffff],
+            )
+        }
+
+        fn bitmap_body(&mut self, cw: usize, ch: usize) -> Vec<u8> {
+            let n = self.rng.below(4);
+            let mut v = vec![1, 0];
+            v.extend((n as u16).to_le_bytes());
+            for _ in 0..n {
+                let w = self.small().min(80);
+                let h = self.small().min(80);
+                let bpp = self.depth();
+                let left = self.coord(cw);
+                let top = self.coord(ch);
+                let (right, bottom) = if self.rng.below(3) == 0 {
+                    (self.coord(cw), self.coord(ch))
+                } else {
+                    (
+                        left.wrapping_add(w).wrapping_sub(1),
+                        top.wrapping_add(h).wrapping_sub(1),
+                    )
+                };
+                let flags = pick(&mut self.rng, &[0u16, 0, 0, 1, 0x401, 0x400, 0x2, 0xffff]);
+                let data = if flags & 1 == 0 && self.rng.below(3) != 0 {
+                    let bytes_pp = match bpp {
+                        8 => 1,
+                        15 | 16 => 2,
+                        24 => 3,
+                        _ => 4,
+                    };
+                    let stride = (usize::from(w) * bytes_pp).next_multiple_of(4);
+                    (0..stride * usize::from(h))
+                        .map(|_| self.rng.byte())
+                        .collect()
+                } else {
+                    self.bytes(120)
+                };
+                for x in [
+                    left,
+                    top,
+                    right,
+                    bottom,
+                    w,
+                    h,
+                    bpp,
+                    flags,
+                    data.len() as u16,
+                ] {
+                    v.extend(x.to_le_bytes());
+                }
+                v.extend(data);
+            }
+            v
+        }
+
+        fn palette_body(&mut self) -> Vec<u8> {
+            if self.rng.below(3) == 0 {
+                return self.bytes(60);
+            }
+            let mut v = vec![2, 0, 0, 0, 0, 1, 0, 0];
+            v.extend((0..768).map(|_| self.rng.byte()));
+            if self.rng.below(5) == 0 {
+                v.truncate(self.rng.below(v.len()));
+            }
+            v
+        }
+
+        fn pointer_parts(&mut self) -> (u16, u16, u16, u16, Vec<u8>, Vec<u8>) {
+            let cache = pick(&mut self.rng, &[0u16, 1, 2, 5, 255, 256, 257, 0xffff]);
+            let w = pick(
+                &mut self.rng,
+                &[0u16, 1, 2, 3, 8, 9, 17, 32, 96, 97, 384, 385, 0xffff],
+            );
+            let h = pick(
+                &mut self.rng,
+                &[0u16, 1, 2, 3, 8, 9, 17, 32, 96, 384, 0xffff],
+            );
+            (cache, w, h, 0, Vec::new(), Vec::new())
+        }
+
+        fn pointer(&mut self) -> PointerUpdate {
+            match self.rng.below(8) {
+                0 => PointerUpdate::Position(Point {
+                    x: self.small(),
+                    y: self.small(),
+                }),
+                1 => PointerUpdate::Hidden,
+                2 => PointerUpdate::Default,
+                3 => PointerUpdate::Cached(pick(&mut self.rng, &[0u16, 1, 2, 5, 255, 256, 0xffff])),
+                kind => {
+                    let (cache, w, h, _, _, _) = self.pointer_parts();
+                    let bpp = pick(&mut self.rng, &[1u16, 8, 15, 16, 24, 32, 32, 24, 0, 0xffff]);
+                    let (xor, and) = if usize::from(w) * usize::from(h) < 40_000
+                        && self.rng.below(5) != 0
+                    {
+                        let xs =
+                            rdpkit::update::xor_mask_stride(w, if kind == 4 { 24 } else { bpp });
+                        let ans = rdpkit::update::and_mask_stride(w);
+                        let alpha = self.rng.below(2) == 0;
+                        let xor: Vec<u8> = (0..xs * usize::from(h))
+                            .map(|i| {
+                                if alpha && i % 4 == 3 {
+                                    0
+                                } else {
+                                    self.rng.byte()
+                                }
+                            })
+                            .collect();
+                        let and: Vec<u8> =
+                            (0..ans * usize::from(h)).map(|_| self.rng.byte()).collect();
+                        (xor, and)
+                    } else {
+                        (self.bytes(40), self.bytes(40))
+                    };
+                    let hot = Point {
+                        x: self.small(),
+                        y: self.small(),
+                    };
+                    match kind {
+                        4 => PointerUpdate::Color(ColorPointer {
+                            cache_index: cache,
+                            hot_spot: hot,
+                            width: w,
+                            height: h,
+                            xor_mask: xor,
+                            and_mask: and,
+                        }),
+                        5 | 6 => PointerUpdate::New(NewPointer {
+                            xor_bpp: bpp,
+                            pointer: ColorPointer {
+                                cache_index: cache,
+                                hot_spot: hot,
+                                width: w,
+                                height: h,
+                                xor_mask: xor,
+                                and_mask: and,
+                            },
+                        }),
+                        _ => PointerUpdate::Large(LargePointer {
+                            xor_bpp: bpp,
+                            cache_index: cache,
+                            hot_spot: hot,
+                            width: w,
+                            height: h,
+                            xor_mask: xor,
+                            and_mask: and,
+                        }),
+                    }
+                }
+            }
+        }
+
+        fn codec_payload(&mut self) -> Vec<u8> {
+            match self.rng.below(5) {
+                0 => self.bytes(200),
+                1 => pick_vec(&mut self.rng, &self.nscodec),
+                2 => pick_vec(&mut self.rng, &self.rfx),
+                3 => pick_vec(&mut self.rng, &self.clear),
+                _ => {
+                    // A seed with a few octets changed.
+                    let mut v = pick_vec(&mut self.rng, &self.rfx);
+                    for _ in 0..3 {
+                        if !v.is_empty() {
+                            let i = self.rng.below(v.len());
+                            v[i] = self.rng.byte();
+                        }
+                    }
+                    v
+                }
+            }
+        }
+
+        fn surface_cmds(&mut self) -> Vec<SurfaceCommand> {
+            let n = self.rng.below(4);
+            (0..n)
+                .map(|_| {
+                    if self.rng.below(6) == 0 {
+                        return SurfaceCommand::FrameMarker {
+                            action: if self.rng.below(2) == 0 {
+                                FrameAction::Begin
+                            } else {
+                                FrameAction::End
+                            },
+                            frame_id: self.rng.next() as u32,
+                        };
+                    }
+                    let (w, h) = (self.small(), self.small());
+                    let codec_id = pick(&mut self.rng, &[0u8, 1, 1, 3, 3, 2, 0xff, 4]);
+                    let bits = SurfaceBits {
+                        dest_left: self.coord(100),
+                        dest_top: self.coord(100),
+                        dest_right: self.small(),
+                        dest_bottom: self.small(),
+                        bitmap: ExBitmapData {
+                            bpp: pick(&mut self.rng, &[32u8, 24, 0, 0xff]),
+                            codec_id,
+                            width: w,
+                            height: h,
+                            header: None,
+                            data: self.codec_payload(),
+                        },
+                    };
+                    if self.rng.below(2) == 0 {
+                        SurfaceCommand::SetBits(bits)
+                    } else {
+                        SurfaceCommand::StreamBits(bits)
+                    }
+                })
+                .collect()
+        }
+
+        fn rect16(&mut self) -> Rect16 {
+            let (l, t) = (self.coord(128), self.coord(128));
+            if self.rng.below(4) == 0 {
+                return Rect16 {
+                    left: l,
+                    top: t,
+                    right: self.coord(128),
+                    bottom: self.coord(128),
+                };
+            }
+            Rect16 {
+                left: l,
+                top: t,
+                right: l.saturating_add(self.small().min(100)),
+                bottom: t.saturating_add(self.small().min(100)),
+            }
+        }
+
+        fn surface_id(&mut self) -> u16 {
+            if self.rng.below(10) == 0 {
+                self.rng.next() as u16
+            } else {
+                self.rng.below(5) as u16
+            }
+        }
+
+        fn points(&mut self) -> Vec<Point16> {
+            let n = self.rng.below(4);
+            (0..n)
+                .map(|_| Point16 {
+                    x: (self.coord(128) as i16).wrapping_mul(if self.rng.below(3) == 0 {
+                        -1
+                    } else {
+                        1
+                    }),
+                    y: self.coord(128) as i16,
+                })
+                .collect()
+        }
+
+        fn egfx_pdu(&mut self) -> egfx::Pdu {
+            let r = self.rng.below(24);
+            match r {
+                0..=2 => {
+                    let (w, h) = if self.rng.below(12) == 0 {
+                        (self.small(), self.small())
+                    } else {
+                        (
+                            pick(&mut self.rng, &[1u16, 2, 8, 16, 64, 100, 128, 200]),
+                            pick(&mut self.rng, &[1u16, 2, 8, 16, 64, 100, 128, 200]),
+                        )
+                    };
+                    egfx::Pdu::CreateSurface {
+                        surface_id: self.surface_id(),
+                        width: w,
+                        height: h,
+                        pixel_format: PixelFormat::Xrgb8888,
+                    }
+                }
+                3 => egfx::Pdu::DeleteSurface {
+                    surface_id: self.surface_id(),
+                },
+                4 | 5 => egfx::Pdu::MapSurfaceToOutput {
+                    surface_id: self.surface_id(),
+                    output_origin_x: pick(
+                        &mut self.rng,
+                        &[0, 1, 50, 0x7fff_ffff, 0x8000_0000, u32::MAX],
+                    ),
+                    output_origin_y: pick(
+                        &mut self.rng,
+                        &[0, 1, 50, 0x7fff_ffff, 0x8000_0000, u32::MAX],
+                    ),
+                },
+                6 | 7 => egfx::Pdu::SolidFill {
+                    surface_id: self.surface_id(),
+                    fill_pixel: Color32 {
+                        b: self.rng.byte(),
+                        g: self.rng.byte(),
+                        r: self.rng.byte(),
+                        xa: self.rng.byte(),
+                    },
+                    rects: {
+                        let n = self.rng.below(4);
+                        (0..n).map(|_| self.rect16()).collect()
+                    },
+                },
+                8 | 9 => egfx::Pdu::SurfaceToSurface {
+                    surface_id_src: self.surface_id(),
+                    surface_id_dest: self.surface_id(),
+                    rect_src: self.rect16(),
+                    dest_pts: self.points(),
+                },
+                10 | 11 => egfx::Pdu::SurfaceToCache {
+                    surface_id: self.surface_id(),
+                    cache_key: self.rng.next(),
+                    cache_slot: pick(&mut self.rng, &[0u16, 1, 2, 3, 0xffff]),
+                    rect_src: self.rect16(),
+                },
+                12 | 13 => egfx::Pdu::CacheToSurface {
+                    cache_slot: pick(&mut self.rng, &[0u16, 1, 2, 3, 0xffff]),
+                    surface_id: self.surface_id(),
+                    dest_pts: self.points(),
+                },
+                14 => egfx::Pdu::EvictCacheEntry {
+                    cache_slot: pick(&mut self.rng, &[0u16, 1, 2, 3, 0xffff]),
+                },
+                15 => egfx::Pdu::ResetGraphics {
+                    width: pick(
+                        &mut self.rng,
+                        &[
+                            0u32,
+                            1,
+                            64,
+                            100,
+                            200,
+                            0xffff,
+                            0x1_0000,
+                            32_766,
+                            32_767,
+                            u32::MAX,
+                        ],
+                    ),
+                    height: pick(
+                        &mut self.rng,
+                        &[
+                            0u32,
+                            1,
+                            64,
+                            100,
+                            200,
+                            0xffff,
+                            0x1_0000,
+                            32_766,
+                            32_767,
+                            u32::MAX,
+                        ],
+                    ),
+                    monitors: Vec::new(),
+                },
+                16..=19 => {
+                    let rect = self.rect16();
+                    let codec = pick(
+                        &mut self.rng,
+                        &[
+                            CodecId::Uncompressed,
+                            CodecId::Uncompressed,
+                            CodecId::ClearCodec,
+                            CodecId::CaVideo,
+                            CodecId::Planar,
+                            CodecId::Avc420,
+                            CodecId::Alpha,
+                            CodecId::Avc444,
+                            CodecId::Avc444V2,
+                        ],
+                    );
+                    let n = usize::from(rect.right.saturating_sub(rect.left))
+                        * usize::from(rect.bottom.saturating_sub(rect.top))
+                        * 4;
+                    // Exactly the right size, for rectangles of a size the test can build.
+                    let data =
+                        if codec == CodecId::Uncompressed && n <= 1 << 20 && self.rng.below(3) != 0
+                        {
+                            (0..n).map(|_| self.rng.byte()).collect()
+                        } else {
+                            self.codec_payload()
+                        };
+                    egfx::Pdu::WireToSurface1(WireToSurface1 {
+                        surface_id: self.surface_id(),
+                        codec,
+                        pixel_format: PixelFormat::Argb8888,
+                        dest_rect: rect,
+                        bitmap_data: data,
+                    })
+                }
+                20 => egfx::Pdu::WireToSurface2 {
+                    surface_id: self.surface_id(),
+                    codec_context_id: self.rng.next() as u32,
+                    pixel_format: PixelFormat::Xrgb8888,
+                    bitmap_data: self.bytes(40),
+                },
+                21 => egfx::Pdu::MapSurfaceToWindow {
+                    surface_id: self.surface_id(),
+                    window_id: self.rng.next(),
+                    mapped_width: self.rng.next() as u32,
+                    mapped_height: self.rng.next() as u32,
+                },
+                22 => egfx::Pdu::MapSurfaceToScaledOutput {
+                    surface_id: self.surface_id(),
+                    output_origin_x: self.rng.next() as u32,
+                    output_origin_y: self.rng.next() as u32,
+                    target_width: self.rng.next() as u32,
+                    target_height: self.rng.next() as u32,
+                },
+                _ => egfx::Pdu::StartFrame {
+                    timestamp: self.rng.next() as u32,
+                    frame_id: self.rng.next() as u32,
+                },
+            }
+        }
+
+        fn event(&mut self, cw: usize, ch: usize) -> Event {
+            match self.rng.below(24) {
+                0 => {
+                    let (w, h) = if self.rng.below(5) == 0 {
+                        (self.small(), self.small())
+                    } else {
+                        (
+                            pick(&mut self.rng, &[64u16, 100, 128, 200, 1, 3]),
+                            pick(&mut self.rng, &[64u16, 100, 128, 200, 1, 3]),
+                        )
+                    };
+                    let depth = self.depth();
+                    Event::ServerCapabilities {
+                        capabilities: vec![CapabilitySet::Bitmap(caps::Bitmap {
+                            preferred_bits_per_pixel: depth,
+                            receive_1_bit_per_pixel: 1,
+                            receive_4_bits_per_pixel: 1,
+                            receive_8_bits_per_pixel: 1,
+                            desktop_width: w,
+                            desktop_height: h,
+                            desktop_resize_flag: 1,
+                            bitmap_compression_flag: 1,
+                            high_color_flags: 0,
+                            drawing_flags: 0,
+                            multiple_rectangle_support: 1,
+                        })],
+                        session_id: 0,
+                    }
+                }
+                1 => Event::DeactivateAll,
+                2..=4 => Event::Bitmap(self.bitmap_body(cw, ch)),
+                5 => Event::Palette(self.palette_body()),
+                6 => {
+                    let n = self.rng.below(4);
+                    Event::Orders(
+                        (0..n)
+                            .map(|_| match self.rng.below(6) {
+                                0 => rdpkit::orders::Order::FrameMarker {
+                                    action: self.rng.below(2) as u32,
+                                },
+                                1 => rdpkit::orders::Order::SwitchSurface {
+                                    bitmap_id: self.rng.next() as u16,
+                                },
+                                2 => rdpkit::orders::Order::SecondaryUnknown {
+                                    order_type: self.rng.byte(),
+                                    extra_flags: self.rng.next() as u16,
+                                    body: self.bytes(8),
+                                },
+                                _ => self.orders[0].clone(),
+                            })
+                            .collect(),
+                    )
+                }
+                7..=9 => Event::Pointer(self.pointer()),
+                10 | 11 => Event::SurfaceCommands(self.surface_cmds()),
+                12 => Event::Dvc(DvcPdu::CreateRequest {
+                    channel_id: self.egfx_channel,
+                    priority: 0,
+                    name: if self.rng.below(5) == 0 {
+                        b"other".to_vec()
+                    } else {
+                        egfx::CHANNEL_NAME.to_vec()
+                    },
+                }),
+                13 => Event::Dvc(DvcPdu::Close {
+                    channel_id: if self.rng.below(2) == 0 {
+                        self.egfx_channel
+                    } else {
+                        self.rng.next() as u32
+                    },
+                }),
+                14..=21 => {
+                    let n = 1 + self.rng.below(3);
+                    let mut data = Vec::new();
+                    for _ in 0..n {
+                        let p = self.egfx_pdu();
+                        if let Ok(b) = p.encode() {
+                            data.extend(b);
+                        }
+                    }
+                    let wire = if self.rng.below(8) == 0 {
+                        self.bytes(40)
+                    } else {
+                        SegmentedData::Single(Segment {
+                            compressed: false,
+                            data,
+                        })
+                        .encode()
+                        .unwrap_or_default()
+                    };
+                    Event::DvcMessage {
+                        channel_id: if self.rng.below(10) == 0 {
+                            99
+                        } else {
+                            self.egfx_channel
+                        },
+                        data: wire,
+                    }
+                }
+                22 => Event::GlobalChannelData(self.bytes(20)),
+                _ => Event::Active,
+            }
+        }
+    }
+
+    fn pick_vec(rng: &mut Rng, v: &[Vec<u8>]) -> Vec<u8> {
+        let mut s = v[rng.below(v.len())].clone();
+        if rng.below(4) == 0 && !s.is_empty() {
+            s.truncate(rng.below(s.len()));
+        }
+        s
+    }
+
+    fn seeds_of(m: &str) -> Vec<Vec<u8>> {
+        let mut v = super::seeds(m);
+        v.extend(super::extra_seeds(m));
+        v.retain(|s| s.len() <= 4096);
+        assert!(!v.is_empty(), "no seeds for {m}");
+        v
+    }
+
+    fn counts(s: &Screen) -> std::collections::BTreeMap<String, u64> {
+        s.unsupported()
+            .into_iter()
+            .map(|(k, v)| (format!("{k:?}"), v))
+            .collect()
+    }
+
+    fn check_invariants(s: &Screen, what: &str) {
+        if let Some((w, h)) = s.size() {
+            assert!(w > 0 && h > 0, "{what}: canvas {w}x{h}");
+            assert!(
+                w <= usize::from(screen::MAX_DIMENSION) && h <= usize::from(screen::MAX_DIMENSION),
+                "{what}: canvas {w}x{h} above MAX_DIMENSION"
+            );
+            assert!(
+                w * h * 4 <= screen::MAX_CANVAS_BYTES,
+                "{what}: canvas above the byte cap"
+            );
+            assert_eq!(s.bgra().expect("canvas").len(), w * h * 4, "{what}");
+            if let Some(d) = s.dirty() {
+                assert!(
+                    d.left < d.right
+                        && d.top < d.bottom
+                        && d.right as usize <= w
+                        && d.bottom as usize <= h,
+                    "{what}: dirty {d:?} outside {w}x{h}"
+                );
+            }
+        } else {
+            assert!(
+                s.bgra().is_none() && s.dirty().is_none(),
+                "{what}: no size, but a canvas"
+            );
+        }
+        match s.pointer() {
+            PointerState::Shape(i) => {
+                let shape = s.pointer_shape().unwrap_or_else(|| {
+                    panic!("{what}: the current shape {i} is not stored");
+                });
+                assert!(i < screen::MAX_POINTER_CACHE, "{what}: cache index {i}");
+                assert_eq!(
+                    shape.rgba.len(),
+                    usize::from(shape.width) * usize::from(shape.height) * 4,
+                    "{what}: pointer pixel count"
+                );
+            }
+            _ => assert!(s.pointer_shape().is_none(), "{what}"),
+        }
+        // The unrendered-order total is the sum of the three order kinds.
+        let sum: u64 = s
+            .unsupported()
+            .iter()
+            .filter(|(k, _)| k.is_unrendered_order())
+            .map(|(_, v)| *v)
+            .sum();
+        assert_eq!(s.unrendered_orders(), sum, "{what}");
+    }
+
+    /// One event with the counters, the canvas on failure, the pointer cache and the allocation
+    /// checked around it.
+    /// Per event kind (bitmap, surface commands, graphics pipeline message, pointer, palette,
+    /// other): refused and accepted counts; the last slot counts accepted events that left a dirty
+    /// rectangle.
+    static COVER: [std::sync::atomic::AtomicUsize; 13] =
+        [const { std::sync::atomic::AtomicUsize::new(0) }; 13];
+
+    fn apply_checked(s: &mut Screen, e: &Event, what: &str) {
+        let before = counts(s);
+        let canvas_before = s.bgra().map(<[u8]>::to_vec);
+        let size_before = s.size();
+        let cached_before: Vec<bool> = [0u16, 1, 2, 5, 255, 256, 0xffff]
+            .iter()
+            .map(|i| s.cached_pointer(*i).is_some())
+            .collect();
+        alloc_counter::reset();
+        let r = s.on_event(e);
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            let k = match e {
+                Event::Bitmap(_) => 0,
+                Event::SurfaceCommands(_) => 1,
+                Event::DvcMessage { .. } => 2,
+                Event::Pointer(_) => 3,
+                Event::Palette(_) => 4,
+                _ => 5,
+            };
+            COVER[k * 2 + usize::from(r.is_ok())].fetch_add(1, Relaxed);
+            if r.is_ok() && s.dirty().is_some() {
+                COVER[12].fetch_add(1, Relaxed);
+            }
+        }
+        let peak = alloc_counter::peak();
+        assert!(peak <= 640 << 20, "{what}: {} MiB held at once", peak >> 20);
+        let after = counts(s);
+        for (k, v) in &before {
+            assert!(
+                after.get(k).copied().unwrap_or(0) >= *v,
+                "{what}: counter {k} went down"
+            );
+        }
+        check_invariants(s, what);
+        match e {
+            Event::Orders(o) => {
+                // Exactly the orders that draw something are counted, once each.
+                let want: u64 = o
+                    .iter()
+                    .filter(|x| !matches!(x, rdpkit::orders::Order::FrameMarker { .. }))
+                    .count() as u64;
+                let got: u64 = after.values().sum::<u64>() - before.values().sum::<u64>();
+                assert_eq!(got, want, "{what}: orders counted");
+                assert!(r.is_ok(), "{what}");
+            }
+            Event::Bitmap(_) | Event::Palette(_) => {
+                if r.is_err() && matches!(e, Event::Bitmap(_)) {
+                    assert_eq!(
+                        s.bgra().map(<[u8]>::to_vec),
+                        canvas_before,
+                        "{what}: a failed Bitmap Update drew"
+                    );
+                }
+            }
+            Event::Pointer(PointerUpdate::Cached(i)) => {
+                let hit = s.cached_pointer(*i).is_some();
+                let counted = after.get("PointerNotStored").copied().unwrap_or(0)
+                    - before.get("PointerNotStored").copied().unwrap_or(0);
+                assert_eq!(counted, u64::from(!hit), "{what}: cached pointer {i}");
+                if hit {
+                    assert_eq!(s.pointer(), PointerState::Shape(*i), "{what}");
+                }
+            }
+            Event::Pointer(PointerUpdate::Hidden) => assert_eq!(s.pointer(), PointerState::Hidden),
+            Event::Pointer(PointerUpdate::Default) => {
+                assert_eq!(s.pointer(), PointerState::Default)
+            }
+            Event::DeactivateAll => assert!(s.awaiting_reactivation()),
+            Event::Active | Event::GlobalChannelData(_) => {
+                assert!(r.is_ok());
+                assert_eq!(
+                    after, before,
+                    "{what}: an event that is not the screen's changed it"
+                );
+                assert_eq!(s.size(), size_before);
+            }
+            _ => {}
+        }
+        // Pointer cache entries are never dropped by an event (only replaced).
+        for (k, i) in [0u16, 1, 2, 5, 255, 256, 0xffff].iter().enumerate() {
+            if cached_before[k] {
+                assert!(
+                    s.cached_pointer(*i).is_some(),
+                    "{what}: cache entry {i} vanished"
+                );
+            }
+        }
+        // A failed bitmap, palette or pointer update never resizes the canvas (a graphics
+        // pipeline message applies its commands in order, so an earlier reset stays applied).
+        if r.is_err() && matches!(e, Event::Bitmap(_) | Event::Palette(_) | Event::Pointer(_)) {
+            assert_eq!(
+                s.size(),
+                size_before,
+                "{what}: a failed event changed the size"
+            );
+        }
+    }
+
+    fn screen_sequence(seed: u64) {
+        let mut g = Gen::new(seed);
+        let mut s = Screen::new();
+        if g.rng.below(2) == 0 {
+            s.set_surface_codec_ids(Some(1), Some(3));
+        } else {
+            let a = pick(&mut g.rng, &[None, Some(0u8), Some(1), Some(3), Some(255)]);
+            let b = pick(&mut g.rng, &[None, Some(0u8), Some(1), Some(3), Some(255)]);
+            s.set_surface_codec_ids(a, b);
+        }
+        // The canvas first, most of the time.
+        if g.rng.below(8) != 0 {
+            s.set_desktop_size(
+                pick(&mut g.rng, &[64u16, 100, 128, 200]),
+                pick(&mut g.rng, &[64u16, 100, 128, 200]),
+            )
+            .expect("size");
+        }
+        // The graphics pipeline channel is announced first, most of the time.
+        let create = Event::Dvc(DvcPdu::CreateRequest {
+            channel_id: g.egfx_channel,
+            priority: 0,
+            name: egfx::CHANNEL_NAME.to_vec(),
+        });
+        if g.rng.below(6) != 0 {
+            s.on_event(&create).expect("create");
+        }
+        for step in 0..45 {
+            let (cw, ch) = s.size().unwrap_or((64, 64));
+            let e = g.event(cw, ch);
+            let what = format!("seed {seed:#x} step {step}");
+            apply_checked(&mut s, &e, &what);
+            // Direct calls too, now and then.
+            match g.rng.below(14) {
+                0 => {
+                    let _ = s.take_dirty();
+                }
+                1 => {
+                    let cap = s.snapshot(rdpkit::provenance::Provenance::new("s", 1));
+                    if let Ok(c) = cap {
+                        assert_eq!(c.unsupported, s.unsupported(), "{what}: capture counters");
+                        assert_eq!(c.unrendered_orders, s.unrendered_orders());
+                        assert_eq!(c.is_complete(), s.unsupported().is_empty());
+                        let (w, h) = s.size().expect("size");
+                        assert_eq!(c.screenshot.payload().data().len(), w * h * 4);
+                    } else {
+                        assert!(s.size().is_none(), "{what}: snapshot failed with a canvas");
+                    }
+                    if let Some(r) = s.rgba8888() {
+                        assert_eq!(r.len(), s.bgra().expect("canvas").len());
+                    }
+                }
+                2 => {
+                    let p = g.egfx_pdu();
+                    let before = counts(&s);
+                    let _ = s.apply_egfx(&p);
+                    check_invariants(&s, &what);
+                    for (k, v) in before {
+                        assert!(counts(&s).get(&k).copied().unwrap_or(0) >= v);
+                    }
+                }
+                3 => {
+                    let _ = s.apply_egfx_message(&g.bytes(60));
+                    check_invariants(&s, &what);
+                }
+                4 => {
+                    let _ = s.set_desktop_size(g.small(), g.small());
+                    check_invariants(&s, &what);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn sweep_screen_random_event_sequences() {
+        install();
+        let sequences = 700u64;
+        let start = Instant::now();
+        let mut slowest = Duration::ZERO;
+        let slot = Arc::new(Mutex::new(Slot {
+            label: "screen sequences".to_string(),
+            input: Vec::new(),
+            start: Instant::now(),
+            active: false,
+        }));
+        WATCH.lock().expect("watch").push(Arc::clone(&slot));
+        let mut failures = Vec::new();
+        for seed in 1..=sequences {
+            let seed = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            {
+                let mut sl = slot.lock().expect("slot");
+                sl.input = seed.to_le_bytes().to_vec();
+                sl.start = Instant::now();
+                sl.active = true;
+            }
+            let t = Instant::now();
+            IN_CASE.with(|c| c.set(true));
+            let r = catch_unwind(AssertUnwindSafe(|| screen_sequence(seed)));
+            IN_CASE.with(|c| c.set(false));
+            slot.lock().expect("slot").active = false;
+            slowest = slowest.max(t.elapsed());
+            if r.is_err() {
+                let loc = LOCATION.with(|l| std::mem::take(&mut *l.borrow_mut()));
+                failures.push(format!("seed {seed:#x}: {loc}"));
+                if failures.len() >= 5 {
+                    break;
+                }
+            }
+        }
+        let cover: Vec<usize> = COVER
+            .iter()
+            .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+            .collect();
+        println!(
+            "[screen sequences] {sequences} sequences of 45 events in {:?}, slowest {slowest:?}; (refused, accepted) bitmap {:?}, surface commands {:?}, graphics pipeline {:?}, pointer {:?}, palette {:?}; {} accepted events left a dirty rectangle",
+            start.elapsed(),
+            (cover[0], cover[1]),
+            (cover[2], cover[3]),
+            (cover[4], cover[5]),
+            (cover[6], cover[7]),
+            (cover[8], cover[9]),
+            cover[12]
+        );
+        // The sweep reaches the drawing paths: a generator that only produced refusals would pass.
+        assert!(
+            cover[1] > 100
+                && cover[3] > 100
+                && cover[5] > 1000
+                && cover[7] > 500
+                && cover[9] > 50
+                && cover[12] > 500,
+            "the generator no longer reaches the drawing paths: {cover:?}"
+        );
+        assert!(
+            failures.is_empty(),
+            "screen findings:\n  {}",
+            failures.join("\n  ")
+        );
+    }
+
+    /// The documented byte caps, each at its edge: the canvas, the surfaces together, the cache.
+    #[test]
+    fn screen_byte_caps_hold_at_their_edges() {
+        install();
+        // Dimensions.
+        let mut s = Screen::new();
+        for (w, h) in [
+            (0u16, 5u16),
+            (5, 0),
+            (screen::MAX_DIMENSION + 1, 1),
+            (u16::MAX, u16::MAX),
+            (16_384, 16_384),
+            (16_384, 4097),
+        ] {
+            alloc_counter::reset();
+            assert!(s.set_desktop_size(w, h).is_err(), "{w}x{h}");
+            assert!(
+                alloc_counter::peak() < 4096,
+                "{w}x{h} allocated before refusing"
+            );
+            assert!(s.size().is_none());
+        }
+        // Surfaces: 128 MiB twice reach the cap, a third byte does not fit; the count is capped.
+        let mut s = Screen::new();
+        s.set_desktop_size(8, 8).expect("size");
+        let create = |id, w, h| egfx::Pdu::CreateSurface {
+            surface_id: id,
+            width: w,
+            height: h,
+            pixel_format: PixelFormat::Xrgb8888,
+        };
+        for (w, h) in [
+            (0u16, 1u16),
+            (1, 0),
+            (screen::MAX_DIMENSION + 1, 1),
+            (u16::MAX, u16::MAX),
+            (8193, 8192),
+        ] {
+            alloc_counter::reset();
+            assert!(s.apply_egfx(&create(1, w, h)).is_err(), "{w}x{h}");
+            assert!(alloc_counter::peak() < (1 << 16), "{w}x{h}");
+        }
+        s.apply_egfx(&create(1, 8192, 4096)).expect("128 MiB");
+        s.apply_egfx(&create(2, 8192, 4096)).expect("the cap");
+        alloc_counter::reset();
+        assert!(
+            s.apply_egfx(&create(3, 1, 1)).is_err(),
+            "above the surface cap"
+        );
+        assert!(alloc_counter::peak() < (1 << 16));
+        // Deleting one frees the budget; a surface count of 1024 is the other limit.
+        s.apply_egfx(&egfx::Pdu::DeleteSurface { surface_id: 1 })
+            .expect("delete");
+        s.apply_egfx(&egfx::Pdu::DeleteSurface { surface_id: 2 })
+            .expect("delete");
+        for id in 0..screen::MAX_SURFACES as u16 {
+            s.apply_egfx(&create(id, 2, 2))
+                .unwrap_or_else(|e| panic!("surface {id}: {e:?}"));
+        }
+        assert!(
+            s.apply_egfx(&create(screen::MAX_SURFACES as u16, 2, 2))
+                .is_err()
+        );
+        // Replacing one that exists is fine.
+        s.apply_egfx(&create(5, 3, 3)).expect("replace");
+        // The cache: 64 MiB in total.
+        let mut s = Screen::new();
+        s.set_desktop_size(8, 8).expect("size");
+        s.apply_egfx(&create(0, 4096, 4096))
+            .expect("64 MiB surface");
+        let to_cache = |slot, w: u16, h: u16| egfx::Pdu::SurfaceToCache {
+            surface_id: 0,
+            cache_key: 1,
+            cache_slot: slot,
+            rect_src: Rect16 {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            },
+        };
+        s.apply_egfx(&to_cache(1, 4096, 4096))
+            .expect("exactly the cache cap");
+        alloc_counter::reset();
+        assert!(
+            s.apply_egfx(&to_cache(2, 1, 1)).is_err(),
+            "one pixel over the cache cap"
+        );
+        assert!(
+            alloc_counter::peak() < (1 << 20),
+            "refusal allocated {}",
+            alloc_counter::peak()
+        );
+        // Replacing the same slot does not double count, and evicting frees it.
+        s.apply_egfx(&to_cache(1, 4096, 4096))
+            .expect("replace the slot");
+        s.apply_egfx(&egfx::Pdu::EvictCacheEntry { cache_slot: 1 })
+            .expect("evict");
+        s.apply_egfx(&to_cache(2, 4096, 4096))
+            .expect("after the eviction");
+        // The desktop: a reset to the largest legal size is refused above the byte cap or taken.
+        let mut s = Screen::new();
+        for (w, h) in [
+            (32_766u32, 32_766u32),
+            (16_384, 16_384),
+            (65_536, 1),
+            (1, 65_536),
+            (u32::MAX, u32::MAX),
+            (0, 0),
+        ] {
+            let r = s.apply_egfx(&egfx::Pdu::ResetGraphics {
+                width: w,
+                height: h,
+                monitors: Vec::new(),
+            });
+            assert!(r.is_err(), "{w}x{h}");
+        }
+        // The pointer cache: indices at and above 256 are counted, not stored.
+        let mut s = Screen::new();
+        let shape = |i| {
+            PointerUpdate::Color(ColorPointer {
+                cache_index: i,
+                hot_spot: Point { x: 0, y: 0 },
+                width: 1,
+                height: 1,
+                xor_mask: vec![0, 0, 0, 0],
+                and_mask: vec![0, 0],
+            })
+        };
+        s.apply_pointer(&shape(255)).expect("255");
+        assert!(s.cached_pointer(255).is_some());
+        s.apply_pointer(&shape(256)).expect("counted");
+        assert!(s.cached_pointer(256).is_none());
+        assert_eq!(s.unsupported(), vec![(Unsupported::PointerNotStored, 1)]);
+        // The canvas at the cap is the one place a sequence holds 256 MiB: once.
+        let mut s = Screen::new();
+        alloc_counter::reset();
+        s.set_desktop_size(8192, 8192)
+            .expect("exactly the canvas cap");
+        assert!(
+            alloc_counter::peak() <= screen::MAX_CANVAS_BYTES + (1 << 20),
+            "{}",
+            alloc_counter::peak()
+        );
+        assert_eq!(s.bgra().expect("canvas").len(), screen::MAX_CANVAS_BYTES);
+        // Extreme coordinates on the full-size canvas: nothing wraps.
+        for (l, t, r, b) in [
+            (0u16, 0u16, u16::MAX, u16::MAX),
+            (u16::MAX, u16::MAX, u16::MAX, u16::MAX),
+            (8191, 8191, 8192, 8192),
+        ] {
+            let _ = s.apply_egfx(&egfx::Pdu::SolidFill {
+                surface_id: 0,
+                fill_pixel: Color32 {
+                    b: 1,
+                    g: 2,
+                    r: 3,
+                    xa: 4,
+                },
+                rects: vec![Rect16 {
+                    left: l,
+                    top: t,
+                    right: r,
+                    bottom: b,
+                }],
+            });
+        }
+    }
+
+    /// The counters follow the events one for one: a table of what each unsupported kind needs.
+    #[test]
+    fn screen_unsupported_counters_follow_the_events() {
+        let mut s = Screen::new();
+        s.set_desktop_size(32, 32).expect("size");
+        s.set_surface_codec_ids(Some(1), Some(3));
+        let bits = |codec: u8| {
+            SurfaceCommand::SetBits(SurfaceBits {
+                dest_left: 0,
+                dest_top: 0,
+                dest_right: 4,
+                dest_bottom: 4,
+                bitmap: ExBitmapData {
+                    bpp: 32,
+                    codec_id: codec,
+                    width: 4,
+                    height: 4,
+                    header: None,
+                    data: vec![0; 16],
+                },
+            })
+        };
+        s.apply_surface_commands(&[bits(0), bits(0), bits(9)])
+            .expect("counted");
+        assert_eq!(
+            s.unsupported(),
+            vec![
+                (Unsupported::SurfaceBitsUnknownCodec, 1),
+                (Unsupported::SurfaceBitsUnencoded, 2),
+            ]
+        );
+        assert_eq!(
+            s.unrendered_orders(),
+            0,
+            "surface bits are not drawing orders"
+        );
+        let create = Event::Dvc(DvcPdu::CreateRequest {
+            channel_id: 3,
+            priority: 0,
+            name: egfx::CHANNEL_NAME.to_vec(),
+        });
+        s.on_event(&create).expect("channel");
+        let msg = |pdus: &[egfx::Pdu]| {
+            let data: Vec<u8> = pdus
+                .iter()
+                .flat_map(|p| p.encode().expect("encode"))
+                .collect();
+            SegmentedData::Single(Segment {
+                compressed: false,
+                data,
+            })
+            .encode()
+            .expect("segment")
+        };
+        let wire = |codec| {
+            egfx::Pdu::WireToSurface1(WireToSurface1 {
+                surface_id: 1,
+                codec,
+                pixel_format: PixelFormat::Xrgb8888,
+                dest_rect: Rect16 {
+                    left: 0,
+                    top: 0,
+                    right: 2,
+                    bottom: 2,
+                },
+                bitmap_data: vec![0; 16],
+            })
+        };
+        let pdus = [
+            egfx::Pdu::CreateSurface {
+                surface_id: 1,
+                width: 8,
+                height: 8,
+                pixel_format: PixelFormat::Xrgb8888,
+            },
+            wire(CodecId::Avc420),
+            wire(CodecId::Avc444),
+            wire(CodecId::Planar),
+            wire(CodecId::Alpha),
+            egfx::Pdu::WireToSurface2 {
+                surface_id: 1,
+                codec_context_id: 0,
+                pixel_format: PixelFormat::Xrgb8888,
+                bitmap_data: Vec::new(),
+            },
+            egfx::Pdu::MapSurfaceToWindow {
+                surface_id: 1,
+                window_id: 0,
+                mapped_width: 1,
+                mapped_height: 1,
+            },
+            egfx::Pdu::SolidFill {
+                surface_id: 77,
+                fill_pixel: Color32 {
+                    b: 0,
+                    g: 0,
+                    r: 0,
+                    xa: 0,
+                },
+                rects: Vec::new(),
+            },
+        ];
+        s.on_event(&Event::DvcMessage {
+            channel_id: 3,
+            data: msg(&pdus),
+        })
+        .expect("message");
+        let got: std::collections::BTreeMap<_, _> = s.unsupported().into_iter().collect();
+        assert_eq!(got.get(&Unsupported::EgfxAvc), Some(&2));
+        assert_eq!(got.get(&Unsupported::EgfxPlanarOrAlpha), Some(&2));
+        assert_eq!(got.get(&Unsupported::EgfxProgressive), Some(&1));
+        assert_eq!(got.get(&Unsupported::EgfxMapWindowOrScaled), Some(&1));
+        assert_eq!(got.get(&Unsupported::EgfxUnknownTarget), Some(&1));
+        let cap = s
+            .snapshot(rdpkit::provenance::Provenance::new("x", 0))
+            .expect("snapshot");
+        assert!(!cap.is_complete());
+        assert_eq!(cap.unsupported, s.unsupported());
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The FIPS path of the security layer (MS-RDPBCGR 5.3.6.2)
+    // -----------------------------------------------------------------------------------------
+
+    fn fips_pair() -> (SecurityContext, SecurityContext) {
+        (
+            sec_context(security::Role::Client, EncryptionMethod::Fips),
+            sec_context(security::Role::Server, EncryptionMethod::Fips),
+        )
+    }
+
+    fn payload_of(len: usize, salt: u8) -> Vec<u8> {
+        (0..len)
+            .map(|i| (i as u8).wrapping_mul(31).wrapping_add(salt))
+            .collect()
+    }
+
+    #[test]
+    fn fips_round_trip_every_length_both_directions_and_the_header() {
+        let (mut client, mut server) = fips_pair();
+        for len in 0..=300usize {
+            let data = payload_of(len, 3);
+            let wire = server.protect(0x0040, &data).expect("protect");
+            let pad = (8 - len % 8) % 8;
+            assert_eq!(
+                wire.len(),
+                16 + len + pad,
+                "FIPS header 16, data and padding"
+            );
+            let (h, rest) = SecurityHeader::decode(&wire, HeaderForm::Fips).expect("header");
+            assert_eq!(rest.len(), len + pad);
+            assert_eq!(h.flags & 0x0008, 0x0008, "SEC_ENCRYPT is set");
+            assert_eq!(h.flags & 0x0040, 0x0040, "the caller's flags are kept");
+            match h.mac {
+                info::Mac::Fips { pad_len, .. } => assert_eq!(usize::from(pad_len), pad),
+                other => panic!("{other:?}"),
+            }
+            let (back, plain) = client.unprotect(&wire).expect("unprotect");
+            assert_eq!(plain, data, "length {len}");
+            assert_eq!(back.flags, h.flags);
+            // And the other direction on the same contexts.
+            let up = client.protect(0, &data).expect("protect up");
+            assert_eq!(server.unprotect(&up).expect("unprotect up").1, data);
+        }
+        // A policy that requires encryption takes the encrypted packet and refuses a clear one.
+        let wire = server.protect(0, b"x").expect("protect");
+        assert!(
+            client
+                .unprotect_expecting(&wire, EncryptionPolicy::Required)
+                .is_ok()
+        );
+        let mut clear = wire.clone();
+        clear[0] &= !0x08;
+        assert!(
+            client
+                .unprotect_expecting(&clear, EncryptionPolicy::Required)
+                .is_err()
+        );
+        // Many packets in a row stay in step (no key update under FIPS).
+        for n in 0..5000usize {
+            let data = payload_of(n % 41, n as u8);
+            let w = server.protect(0, &data).expect("protect");
+            assert_eq!(
+                client.unprotect(&w).expect("unprotect").1,
+                data,
+                "packet {n}"
+            );
+        }
+        // Salted-MAC and strict-form settings do not matter to the FIPS form.
+        client.set_salted_mac(true);
+        server.set_salted_mac(true);
+        client.set_strict_mac_form(true);
+        let w = server.protect(0, b"abc").expect("protect");
+        assert_eq!(client.unprotect(&w).expect("unprotect").1, b"abc");
+    }
+
+    #[test]
+    fn fips_every_prefix_and_every_octet_value_of_a_packet_and_the_context_survives() {
+        let mut accepted_positions = std::collections::BTreeSet::new();
+        let mut unexpected = Vec::new();
+        let mut cases = 0usize;
+        for len in [0usize, 1, 7, 8, 9, 31, 64] {
+            let data = payload_of(len, 9);
+            let mut server = sec_context(security::Role::Server, EncryptionMethod::Fips);
+            let good = server.protect(0, &data).expect("protect");
+            let fresh = || sec_context(security::Role::Client, EncryptionMethod::Fips);
+            // Every prefix.
+            for n in 0..good.len() {
+                let mut c = fresh();
+                assert!(c.unprotect(&good[..n]).is_err(), "prefix {n} of {len}");
+                // A refused packet changes nothing: the real one still decrypts.
+                assert_eq!(c.unprotect(&good).expect("after a refusal").1, data);
+                cases += 1;
+            }
+            // Every octet takes every value.
+            for i in 0..good.len() {
+                let mut bad = good.clone();
+                for v in 0..=255u8 {
+                    if v == good[i] {
+                        continue;
+                    }
+                    bad[i] = v;
+                    let mut c = fresh();
+                    cases += 1;
+                    match c.unprotect(&bad) {
+                        Err(_) => {
+                            assert_eq!(
+                                c.unprotect(&good).expect("after a refusal").1,
+                                data,
+                                "a refused mutant (octet {i} = {v:#x}) moved the packet counter"
+                            );
+                        }
+                        Ok((_, plain)) => {
+                            // Only the flags, the (ignored) version, `flagsHi` and the length
+                            // field can change without the MAC noticing.
+                            // The padding is not authenticated and a garbled block keeps a
+                            // one- or two-octet payload by chance (1 in 256 per octet): the
+                            // plaintext below is still the original. Octets 7 to 15 (`padlen`,
+                            // the signature) and ciphertext blocks that hold more data are
+                            // never accepted.
+                            let b = i.saturating_sub(16) / 8;
+                            let chance = i >= 16 && len.saturating_sub(8 * b).min(8) <= 2;
+                            if i < 7 || chance {
+                                accepted_positions.insert(i);
+                            } else {
+                                unexpected.push((len, i, v));
+                            }
+                            if i >= 2 {
+                                assert_eq!(
+                                    plain, data,
+                                    "octet {i} = {v:#x} changed the data unnoticed"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            // `padlen` takes every value, with the ciphertext of every length.
+            for pad in 0..=255u8 {
+                let mut bad = good.clone();
+                bad[7] = pad;
+                let mut c = fresh();
+                let r = c.unprotect(&bad);
+                let real = (8 - len % 8) % 8;
+                assert_eq!(
+                    r.is_ok(),
+                    usize::from(pad) == real,
+                    "padlen {pad} on {len} octets"
+                );
+                cases += 1;
+            }
+        }
+        println!("[fips mutations] {cases} cases; accepted octet positions {accepted_positions:?}");
+        // The ciphertext, the padlen and the signature are all covered by the check.
+        assert!(
+            unexpected.is_empty(),
+            "a mutation of the padlen, the signature or the ciphertext was accepted: (payload length, octet, value) {unexpected:?}"
+        );
+    }
+
+    #[test]
+    fn fips_replay_reordering_truncated_headers_and_padlen_without_data() {
+        let (mut client, mut server) = fips_pair();
+        let p0 = server.protect(0, b"zero").expect("protect");
+        let p1 = server.protect(0, b"one").expect("protect");
+        let p2 = server.protect(0, b"two").expect("protect");
+        // Out of order: nothing moves.
+        assert!(client.unprotect(&p1).is_err());
+        assert!(client.unprotect(&p2).is_err());
+        assert_eq!(client.unprotect(&p0).expect("first").1, b"zero");
+        // Replay of the accepted one, and of the one before it.
+        assert!(client.unprotect(&p0).is_err());
+        assert!(client.unprotect(&p0).is_err());
+        assert_eq!(client.unprotect(&p1).expect("second").1, b"one");
+        assert!(client.unprotect(&p1).is_err());
+        assert!(client.unprotect(&p0).is_err());
+        assert_eq!(client.unprotect(&p2).expect("third").1, b"two");
+        // A packet from the wrong direction is not the receiver's.
+        let up = client.protect(0, b"up").expect("protect");
+        assert!(client.unprotect(&up).is_err());
+        assert_eq!(server.unprotect(&up).expect("server takes it").1, b"up");
+        // Truncated headers of every length, with and without SEC_ENCRYPT.
+        for flags in [0x0008u16, 0x0000, 0x0048, 0x8008, 0xffff] {
+            for n in 0..40usize {
+                let mut b = vec![0u8; n];
+                if n >= 2 {
+                    b[..2].copy_from_slice(&flags.to_le_bytes());
+                }
+                if n >= 6 {
+                    b[4] = 0x10;
+                }
+                let mut c = sec_context(security::Role::Client, EncryptionMethod::Fips);
+                let r = c.unprotect(&b);
+                if flags & 0x0008 != 0 || flags & 0x0400 != 0 {
+                    assert!(r.is_err(), "flags {flags:#x}, {n} octets");
+                }
+            }
+        }
+        // A header with a ciphertext of zero octets and every padlen.
+        let (mut c, mut s) = fips_pair();
+        let empty = s.protect(0, b"").expect("protect");
+        assert_eq!(empty.len(), 16);
+        for pad in 1..=255u8 {
+            let mut bad = empty.clone();
+            bad[7] = pad;
+            assert!(c.unprotect(&bad).is_err(), "padlen {pad} with no data");
+        }
+        assert!(c.unprotect(&empty).is_ok());
+        // A ciphertext that is not a multiple of 8.
+        let w = s.protect(0, &[1; 8]).expect("protect");
+        for cut in 1..8 {
+            let mut c = sec_context(security::Role::Client, EncryptionMethod::Fips);
+            assert!(c.unprotect(&w[..w.len() - cut]).is_err());
+        }
+        let mut longer = w.clone();
+        longer.push(0);
+        let mut c = sec_context(security::Role::Client, EncryptionMethod::Fips);
+        assert!(c.unprotect(&longer).is_err());
+    }
+
+    #[test]
+    fn des_and_triple_des_with_extreme_keys_and_every_cbc_length() {
+        let blocks = [
+            [0u8; 8],
+            [0xff; 8],
+            [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef],
+            [0x80, 0, 0, 0, 0, 0, 0, 1],
+        ];
+        // The weak keys: encrypting twice is the identity.
+        for key in [
+            [0x01u8; 8],
+            [0xfe; 8],
+            [0xe0, 0xe0, 0xe0, 0xe0, 0xf1, 0xf1, 0xf1, 0xf1],
+            [0x1f, 0x1f, 0x1f, 0x1f, 0x0e, 0x0e, 0x0e, 0x0e],
+        ] {
+            let d = Des::new(&key);
+            for b in blocks {
+                assert_eq!(
+                    d.encrypt_block(d.encrypt_block(b)),
+                    b,
+                    "weak key {key:02x?}"
+                );
+                assert_eq!(d.decrypt_block(d.encrypt_block(b)), b);
+            }
+        }
+        // A semi-weak pair: each undoes the other.
+        let (a, b) = (
+            Des::new(&[0x01, 0xfe, 0x01, 0xfe, 0x01, 0xfe, 0x01, 0xfe]),
+            Des::new(&[0xfe, 0x01, 0xfe, 0x01, 0xfe, 0x01, 0xfe, 0x01]),
+        );
+        for blk in blocks {
+            assert_eq!(a.encrypt_block(b.encrypt_block(blk)), blk);
+        }
+        // Parity bits are not part of the key: flipping them leaves the cipher alone.
+        let k = [0x13, 0x34, 0x57, 0x79, 0x9b, 0xbc, 0xdf, 0xf1];
+        let mut kp = k;
+        for x in &mut kp {
+            *x ^= 1;
+        }
+        for blk in blocks {
+            assert_eq!(
+                Des::new(&k).encrypt_block(blk),
+                Des::new(&kp).encrypt_block(blk)
+            );
+        }
+        // Random keys: both directions invert each other; k1 = k2 = k3 is single DES.
+        let mut rng = Rng::new(0xde5);
+        for _ in 0..200 {
+            let mut key = [0u8; 24];
+            for x in &mut key {
+                *x = rng.byte();
+            }
+            let t = TripleDes::new(&key);
+            let mut one = [0u8; 8];
+            one.copy_from_slice(&key[..8]);
+            let mut same = [0u8; 24];
+            for chunk in same.chunks_exact_mut(8) {
+                chunk.copy_from_slice(&one);
+            }
+            let s3 = TripleDes::new(&same);
+            let d = Des::new(&one);
+            for blk in blocks {
+                assert_eq!(t.decrypt_block(t.encrypt_block(blk)), blk);
+                assert_eq!(s3.encrypt_block(blk), d.encrypt_block(blk));
+                assert_eq!(s3.decrypt_block(blk), d.decrypt_block(blk));
+            }
+        }
+        for key in [[0u8; 24], [0xff; 24], [0x55; 24], [0x01; 24]] {
+            let t = TripleDes::new(&key);
+            for blk in blocks {
+                assert_eq!(t.decrypt_block(t.encrypt_block(blk)), blk);
+            }
+        }
+        // CBC: every multiple of 8 round trips, everything else is refused, both ways.
+        let t = TripleDes::new(&[0x37; 24]);
+        for len in 0..=130usize {
+            let data = payload_of(len, 5);
+            let enc = t.cbc_encrypt(security::FIPS_IV, &data);
+            let dec = t.cbc_decrypt(security::FIPS_IV, &data);
+            assert_eq!(enc.is_ok(), len % 8 == 0, "{len}");
+            assert_eq!(dec.is_ok(), len % 8 == 0, "{len}");
+            if let Ok(e) = enc {
+                assert_eq!(e.len(), len);
+                assert_eq!(t.cbc_decrypt(security::FIPS_IV, &e).expect("decrypt"), data);
+            }
+        }
+        let big = payload_of(64 << 10, 1);
+        let e = t.cbc_encrypt([0xff; 8], &big).expect("encrypt");
+        assert_eq!(t.cbc_decrypt([0xff; 8], &e).expect("decrypt"), big);
+        // The key expansion of the extreme 168-bit keys: odd parity in every octet.
+        for fill in [0u8, 0xff, 0x55, 0xaa, 0x80, 0x01] {
+            let k = security::expand_fips_key(&[fill; 21]);
+            for byte in k {
+                assert_eq!(
+                    byte.count_ones() % 2,
+                    1,
+                    "parity of {byte:#x} (fill {fill:#x})"
+                );
+            }
+        }
+        let keys = security::derive_fips_keys(&[0; 32], &[0xff; 32]);
+        for byte in keys
+            .client_to_server
+            .iter()
+            .chain(keys.server_to_client.iter())
+        {
+            assert_eq!(byte.count_ones() % 2, 1);
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Sessions with the pre-connection PDU, and with FIPS
+    // -----------------------------------------------------------------------------------------
+
+    fn new_preconnect_session() -> Session {
+        let mut s = flow::new_session();
+        s.set_preconnection(&PreconnectionPdu::hyperv(PC_GUID, true).expect("blob"))
+            .expect("fresh session");
+        s
+    }
+
+    fn new_preconnect_v1_session() -> Session {
+        let mut s = flow::new_session();
+        s.set_preconnection(&PreconnectionPdu::V1 { id: 0xEEC6_99EB })
+            .expect("fresh session");
+        s
+    }
+
+    #[test]
+    fn sweep_session_with_the_preconnection_pdu() {
+        install();
+        let packets = flow::server_packets();
+        sweep_session_stream(
+            "session (pre-connection PDU)",
+            &packets,
+            new_preconnect_session,
+            "Session::feed with a pre-connection PDU (whole stream)",
+            "Session::feed with a pre-connection PDU (one octet at a time = whole)",
+        );
+        // The PDU shifts nothing on the receive side: the same events, and the same packets
+        // sent, but for the one in front.
+        for new in [
+            new_preconnect_session as fn() -> Session,
+            new_preconnect_v1_session,
+        ] {
+            let with = drive_with(new, &packets.concat(), usize::MAX);
+            let without = drive_with(flow::new_session, &packets.concat(), usize::MAX);
+            assert_eq!(with.err, None);
+            assert_eq!(with.state, without.state);
+            assert_eq!(with.events, without.events);
+            assert_eq!(
+                with.sent[1..],
+                without.sent[..],
+                "the packets after the pre-connection PDU"
+            );
+            assert_eq!(with.sent.len(), without.sent.len() + 1);
+        }
+    }
+
+    #[test]
+    fn session_preconnection_is_first_and_guarded_in_every_state() {
+        let pdus = [
+            PreconnectionPdu::V1 { id: 7 },
+            PreconnectionPdu::V2 {
+                id: 0,
+                pcb: String::new(),
+            },
+            PreconnectionPdu::hyperv(PC_GUID, true).expect("blob"),
+            PreconnectionPdu::V2 {
+                id: u32::MAX,
+                pcb: "a".repeat(65_534),
+            },
+        ];
+        for pdu in &pdus {
+            let wire = pdu.encode().expect("encode");
+            let mut s = flow::new_session();
+            s.set_preconnection(pdu).expect("a fresh session takes it");
+            // Twice: refused, and the queue holds what it held.
+            let err = s.set_preconnection(pdu).expect_err("second time");
+            assert!(
+                !format!("{err} {err:?}").contains("BA1B"),
+                "the blob is in an error"
+            );
+            assert!(
+                !format!("{s:?}").contains("BA1B"),
+                "the blob is in Debug output"
+            );
+            assert_eq!(
+                s.poll_transmit().as_deref(),
+                Some(&wire[..]),
+                "the PDU is the first item"
+            );
+            let request = s.poll_transmit().expect("the Connection Request");
+            assert_eq!(request[0], 0x03, "a TPKT");
+            assert!(s.poll_transmit().is_none());
+            // Drained: refused.
+            assert!(s.set_preconnection(pdu).is_err());
+            let mut s = flow::new_session();
+            let _ = s.poll_transmit();
+            assert!(
+                s.set_preconnection(pdu).is_err(),
+                "after the request was taken"
+            );
+            assert_eq!(s.state(), session::State::AwaitConnectionConfirm);
+        }
+        // After every prefix of the server stream (a whole number of packets) and in every state.
+        let packets = flow::server_packets();
+        for k in 0..=packets.len() {
+            let mut s = new_preconnect_session();
+            let _ = flow::drain(&mut s);
+            for p in &packets[..k] {
+                if s.feed(p).is_err() {
+                    break;
+                }
+            }
+            let state = s.state();
+            let r = s.set_preconnection(&PreconnectionPdu::V1 { id: 1 });
+            assert!(r.is_err(), "accepted after {k} packets");
+            assert_eq!(s.state(), state, "a refused call changed the state");
+        }
+        // A pre-connection PDU the encoder refuses leaves the session usable.
+        for bad in [
+            PreconnectionPdu::V2 {
+                id: 1,
+                pcb: "a\0b".to_string(),
+            },
+            PreconnectionPdu::V2 {
+                id: 1,
+                pcb: "a".repeat(65_535),
+            },
+            PreconnectionPdu::V2 {
+                id: 1,
+                pcb: "\u{1f600}".repeat(32_768),
+            },
+        ] {
+            let mut s = flow::new_session();
+            let err = s.set_preconnection(&bad).expect_err("refused");
+            assert!(!format!("{err} {err:?}").contains("aaaa"));
+            s.set_preconnection(&PreconnectionPdu::V1 { id: 1 })
+                .expect("still usable");
+            assert_eq!(s.poll_transmit().expect("first")[..4], [16, 0, 0, 0]);
+        }
+        // Whole-stream outcome after a failure: refuses everything, including the pre-connection.
+        let mut f = new_preconnect_session();
+        let _ = f.feed(&[0xff; 64]);
+        assert_eq!(f.state(), session::State::Failed);
+        assert!(
+            f.set_preconnection(&PreconnectionPdu::V1 { id: 1 })
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn sweep_session_fips() {
+        install();
+        let (packets, reached) = flow::fips_server_packets();
+        assert!(
+            reached,
+            "the FIPS fixture no longer reaches Active encrypted"
+        );
+        let mut s = flow::new_std_session();
+        s.feed(&packets.concat())
+            .expect("the unmutated FIPS stream");
+        assert_eq!(s.state(), session::State::Active);
+        assert!(s.is_encrypted());
+        let (events, sent) = flow::drain(&mut s);
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                session::Event::EncryptionEstablished {
+                    method: EncryptionMethod::Fips,
+                    level: 4
+                }
+            )),
+            "the session did not establish FIPS"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, session::Event::Pointer(_))),
+            "the encrypted pointer update was not delivered"
+        );
+        assert_ne!(sent.len(), 0);
+        sweep_session_stream(
+            "session (FIPS)",
+            &packets,
+            flow::new_std_session,
+            "Session::feed FIPS (whole stream)",
+            "Session::feed FIPS (one octet at a time = whole)",
+        );
+    }
+
+    /// FIPS negotiation: the method and the level must agree (MS-RDPBCGR 2.2.1.4.3); every other
+    /// pairing fails the session, and the failure does not depend on how the stream is cut.
+    #[test]
+    fn session_fips_method_and_level_pairings() {
+        install();
+        let (mut connected, mut refused, mut unencodable) = (0usize, 0usize, 0usize);
+        for method in [0u32, 1, 2, 8, 0x10, 0x20, u32::MAX] {
+            for level in [0u32, 1, 2, 3, 4, 5, u32::MAX] {
+                // The test server cannot build a Connect Response the GCC encoder refuses (a
+                // method with no level, say); those pairings are not the session's to judge.
+                // (IN_CASE keeps the expected panic of the test server off the console.)
+                IN_CASE.with(|c| c.set(true));
+                let built = catch_unwind(AssertUnwindSafe(|| {
+                    let mut h = flow::fips_harness(method, level);
+                    let r = h.pump();
+                    (r.is_ok(), h.active())
+                }));
+                IN_CASE.with(|c| c.set(false));
+                let Ok((ok, active)) = built else {
+                    unencodable += 1;
+                    continue;
+                };
+                let agree = (method == 0x10) == (level == 4);
+                if method == 0x10 && level == 4 {
+                    assert!(ok && active, "FIPS with level 4 must connect");
+                } else if !agree {
+                    assert!(
+                        !ok || !active,
+                        "method {method:#x} with level {level} connected"
+                    );
+                }
+                if ok && active {
+                    connected += 1;
+                } else {
+                    refused += 1;
+                }
+            }
+        }
+        println!(
+            "[fips pairings] {connected} connected, {refused} refused, {unencodable} not buildable by the test server"
+        );
+        assert!(connected >= 2 && refused >= 5, "{connected} {refused}");
     }
 }

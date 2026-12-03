@@ -297,3 +297,75 @@ inverse DWT, Quant validation 6 to 15). After the fix they are ordinary tests (`
 `rfx_decode_tile_of_a_hostile_stream_returns_in_the_inverse_dwt`, `rfx_decode_subbands_refuses_quant_factor_zero`,
 `rfx_decode_subbands_refuses_quant_factor_above_15`) and pass in debug. The third defect (the Kerberos `Authenticator::encode`
 accepting a `cusec` that `decode` refuses) is still pinned as it is.
+
+## Third wave: x509, screen, preconnect, capability profiles, FIPS, framebuffer caps, PBKDF2, session
+
+The new tests live in `mod third` at the end of `tests/robustness.rs` and use the same harness (`sweep_seeds`,
+`run_case`, the watchdog, the counting allocator). `run_inputs` runs one target over inputs a test produces itself.
+Cases, one debug run (a machine shared with other builds), and the slowest case:
+
+| Test | What it feeds | Cases | Slowest case |
+| --- | --- | --- | --- |
+| `sweep_x509` | `Certificate::parse` and every accessor over every mutation of the real root; `ServerCertificateChain::parse`, `encode` (parse again must be equal), `validate`, `server_public_key` over every mutation of a two-certificate container; `validate_chain` with the input as one member (six positions, two clocks) and as a whole container, on 1,500 random buffers that start like the seeds | 32,359 + 65,591 + 2 x 1,506 | 21 ms |
+| `x509_forged_lengths_tags_times_and_oids` | the certificates are parsed into a DER tree and written back with one node's length padded, indefinite, plus or minus, or fixed at 0, 0x7f, 0x80, 0xffff, 0xffffff, `u32::MAX`; and with one node's tag set to 24 values (long-form tags included); each goes to `Certificate::parse`, its accessors and its own signature check, and to `validate_chain` as a chain member and as an anchor | 12,240 | 31 ms |
+| `x509_time_field_mutations` | every validity time with 24 forged strings (month 13, day 32, 29 February in leap and other years, second 60, offsets, the wrong length), every position set to ten non-digit characters, every length from 0 to len + 3, both time tags | 2,340 | 14 ms |
+| `x509_oid_mutations` | every content octet of every object identifier set to 8 values (all 256 for the first identifier of the root, its signature algorithm), every identifier cut to 0, 1, 2 and lengthened | 4,964 | 15 ms |
+| `x509_every_octet_value_of_the_real_certificates` | every position of the root, every 5th of two others, all 255 other values | 182,070 | 12 ms |
+| `x509_container_forged_counts_and_sizes` | `dwVersion` x `NumCertBlobs` (0 to `u32::MAX`) x `cbCert` (0 to `u32::MAX`) in the first two blobs; 200, 201 tiny blobs with the real padding and off by one | 1,392 | 1 ms |
+| `x509_every_single_octet_mutation_of_a_chain_member_is_refused` | each of 8 values at each position of the intermediate and the leaf, in the chain `[root, intermediate, leaf]` anchored at the root: none may validate (the real chain is the control); every prefix and every position dropped of all three; reordered, repeated and missing members; clocks `i64::MIN`, `i64::MAX`, 0, -1; 200 and 201 members | 8,529 + about 3,000 | 14 s for the test |
+| `x509_signature_padding_forgeries_are_refused` | certificates re-signed under the 512-bit key of the MS-RDPBCGR 4.8 example (the control verifies): wrong hash, flipped hash bit, the other digest algorithm, no `NULL` in the algorithm identifier, a longer `DigestInfo`, `0xfe` and `0x00` in the padding, block type 2, no leading zero, trailing `0xff` or `0x00`, padding of 7, garbage after the hash, all zero, all ones, one; the representatives 0, 1, n - 1, n, n + 1, all ones; signatures one octet long or short | 2 x 30 | under 1 s |
+| `x509_bleichenbacher_cube_root_forgery_is_refused` | the issuer key is the real root's modulus with exponent 3; the signature is the cube root (computed in the test with a small big-integer) of a block with the right prefix and garbage after the hash, for padding of 1, 2 and 3 `0xff` and both digests; the test checks the public operation really yields the prefix. Exponents 0, 1, 2, 3, 4, 65537, `u32::MAX` on degenerate moduli never panic | 6 forgeries | under 1 s |
+| `sweep_preconnect` | the three MS-RDPEPS dumps: `decode` (decode of the re-encoding must be equal), `decode_prefix` / `decode_v1_only` / `decode_v2_only` (never both, together equal to `decode_prefix`), `decode_size` | 34,802 | 3.6 ms |
+| `preconnect_forged_cch_pcb_and_sizes` | every `cchPCB` 0 to 65,535 on PDUs of 0, 1, 2, 5, 100 units; the largest PDU with the extreme `cchPCB`; `cbSize` at every power of two and the limits; lone surrogates, NULs inside and at the end; 300 random blobs round trip; the 65,534-unit blob fits and 65,535 does not; no blob in an error or `Debug` | 328,126 | 6 ms |
+| `capability_profiles_every_combination_build_encode_and_decode_equal` | fast-path output and input, surface commands (none, set, stream), 10 codec selections (NSCodec levels 0, 1, 4, 7, 8, 255; an empty RemoteFX container), `VCChunkSize` 0, 1599, 1600, 16256, 16257, `u32::MAX`, large pointer (none, 96, 384), orders (none, empty, a typical set, all 256), three desktop sizes, the calls in a random order; `build` must fail where the documented rules say so and every built list must satisfy `decode_list(encode_list(l)) == l` and re-encode to the same octets | 5,400 built, 30,888 refused | 150 ms for the test |
+| `sweep_screen_random_event_sequences` | 700 sequences of 45 typed `Event`s (and direct `apply_*` calls): `ServerCapabilities` with random sizes and depths, bitmap updates with random rectangles, depths, flags and well-formed and random data, palettes, drawing orders, every pointer variant (cache indices 0 to 65,535, shapes up to 65,535 pixels a side, correct and wrong mask lengths), surface commands with NSCodec, RemoteFX and unknown codec ids and real codec payloads, graphics pipeline messages with random surface ids, caches and rectangles (extreme coordinates, origins up to `u32::MAX`, sizes up to 65,535), snapshots. After each event: counters never decrease, the unrendered-order total is the sum of its kinds, an `Orders` event adds exactly one per drawing order, a cached pointer miss adds exactly one `PointerNotStored`, a refused bitmap update leaves the canvas unchanged, the dirty rectangle is inside the canvas, the canvas never exceeds `MAX_DIMENSION` and `MAX_CANVAS_BYTES`, the current pointer shape is stored, a capture carries the counters, and no event holds more than 640 MiB. The run also asserts that it reaches the drawing paths (3,598 pointers, 8,698 pipeline messages and 971 bitmaps accepted; 14,871 accepted events left a dirty rectangle) | 31,500 events | 4.6 s a sequence |
+| `screen_byte_caps_hold_at_their_edges` | the canvas, the surfaces together (two of 128 MiB, a byte more refused, deleting frees the budget, 1,024 surfaces, replacing one), the cache (exactly 64 MiB, one pixel more refused, eviction), reset sizes, pointer cache 255 and 256: a refusal allocates less than 64 KiB; the canvas of exactly 256 MiB peaks at 256 MiB | fixed | 2 s |
+| `screen_unsupported_counters_follow_the_events` | each counter kind is produced by its event, and the capture carries them | fixed | |
+| `fips_round_trip_every_length_both_directions_and_the_header` | payload 0 to 300, 5,000 packets in a row, both directions, the header form, `padlen`, `SEC_ENCRYPT` | 5,600 | |
+| `fips_every_prefix_and_every_octet_value_of_a_packet_and_the_context_survives` | seven payload lengths: every prefix, every octet at every value, every `padlen` 0 to 255; a refused packet must leave the context so that the genuine packet still decrypts | 65,280 | 10 s for the test |
+| `fips_replay_reordering_truncated_headers_and_padlen_without_data` | out of order, replay, wrong direction, headers cut at every length with five flag values, a zero-length body with `padlen` 1 to 255, a ciphertext that is not a multiple of 8 | fixed | |
+| `des_and_triple_des_with_extreme_keys_and_every_cbc_length` | the four weak keys (encrypting twice is the identity), a semi-weak pair, parity bits ignored, 200 random keys, k1 = k2 = k3 equals single DES, CBC at every length 0 to 130 (multiples of 8 only) and 64 KiB, `expand_fips_key` parity | fixed | |
+| `framebuffer_limits_at_every_edge_allocate_nothing_beyond_the_cap` | `with_limit` at 11 depths x 9 dimensions x 9 limits (0, 1, bytes - 1, bytes, bytes + 1, `usize::MAX`...): the result matches the rule, a built buffer peaks at its size, a refusal under 4 KiB; `new` at exactly 256 MiB and one row more, `u16::MAX` squared | 7,959 | |
+| `planar_and_rle_planes_at_the_pixel_cap` | `decode_rle_plane` at exactly `MAX_FRAMEBUFFER_PIXELS` in four shapes (peak 64 MiB), one pixel more, `usize` overflow, too little input; planar rectangles in a 256 MiB framebuffer at nine format octets and five sizes | about 100 | |
+| `pbkdf2_limited_with_extreme_parameters` | iterations 0 to `u32::MAX`, lengths 0 to `usize::MAX`, ceilings 0 to `u32::MAX`: the refusal kind and order (zero iterations, ceiling, length), no allocation on refusal, the length of the result, truncation is a prefix | 1,134 | |
+| `sweep_session_with_the_preconnection_pdu` | the assembled stream of `tests/session_flow.rs` through `sweep_session_stream` with a Hyper-V pre-connection PDU queued; the events and queued packets equal those without it, but for the first item (also with a V1 PDU) | 17,307 | 9 ms |
+| `session_preconnection_is_first_and_guarded_in_every_state` | the PDU is the first transmit item and the Connection Request the second; refused a second time, after the request was taken, after every prefix of the server stream, on a failed session; a PDU the encoder refuses leaves the session usable; no blob in `Debug` or an error | fixed | |
+| `sweep_session_fips` | a FIPS stream (new in `mod flow`: `fips_server_packets`, the test server of the existing Standard Security stream with method 0x10 and level 4, ending in an encrypted slow-path and an encrypted fast-path pointer update) through `sweep_session_stream`: the Security Exchange, the encrypted Client Info and finalization, the FIPS header, mutated and cut at every packet | 6,830 | 30 ms |
+| `session_fips_method_and_level_pairings` | seven methods x seven levels: only 0x10 with level 4 may connect with FIPS, and a mismatch must not become `Active` | 49 | |
+
+The skip-channel-join negotiation was already swept in the second wave (`sweep_session_skip_channel_join`,
+`session_skip_channel_join_negotiation_matrix`); this wave added nothing there.
+
+Budgets: nothing of the earlier sweeps was cut. The whole file passed in 92 s of wall time (118 tests, one
+debug run on a machine that was also compiling for another agent; a run before this wave took 152 s under
+similar load). The slowest additions are `sweep_x509` (about 25 s: the container target does RSA operations
+per case, so each target takes one seed), `sweep_screen_random_event_sequences` (16 to 23 s), the chain-mutation
+test (14 s), `sweep_session_fips` (12 s) and the FIPS mutation test (10 s). The first draft of the x509 sweeps
+took over ten minutes: `validate_chain` costs milliseconds a case in a debug build (three RSA verifications with
+a 1024-bit modulus), so the sweeps that validate see random buffers only and the exhaustive single-octet mutation
+of a chain has its own test.
+
+### Findings
+
+No defect was found in this wave; no `should_panic` test was needed. What was checked and what it showed:
+
+- A mutated certificate never validated: no single-octet change of the intermediate or the leaf (8,529 cases),
+  no forged length or tag, and no re-signed block with a malleable padding (including a Bleichenbacher
+  cube-root forgery under an exponent-3 key). The helper has its own control: a correctly signed certificate
+  verifies, and the forged prefix is shown to be present in the public operation's result. A trust anchor's
+  own octets are not checked (it is trusted by being the anchor), so a mutated anchor "validates" itself.
+- FIPS: a refused packet never moves the packet counter, and the padding is not authenticated. A ciphertext
+  octet changed in the last block of a payload of one or two octets is accepted about 1 time in 256 per
+  octet (the garbled block happens to keep the payload), always with the original plaintext; with more data in
+  the block it is never accepted. This follows from MS-RDPBCGR 5.3.6.2 signing the unpadded data, not from the
+  code, and is recorded here rather than treated as a defect. `padlen` and the signature are always checked.
+  The version octet, `flagsHi` and the length field are not checked (documented: the version "SHOULD" be 1).
+- `Screen`: no panic, no allocation above 640 MiB per event, the caps hold at their edges. The first version
+  of the screen sweep aborted in the test's own generator (a 17 GB buffer built for a rectangle of 65,408 by
+  65,408), not in the crate.
+- Observations that are not defects: `kerberos::crypto::n_fold` documents a panic for an empty input, a zero
+  length or an overflow of the least common multiple, but it also allocates the least common multiple before
+  checking anything else, so `n_fold(&[1], 1 << 40)` would ask for a terabyte. It is not reachable from a
+  peer (the callers pass fixed lengths) and was not run. A planar bitmap at the framebuffer cap can hold up to
+  four planes and the converted bitmap, so a few megabytes of RLE input can bring a decode to several
+  hundred MiB; the test bounds one plane (64 MiB) and the rectangle decode (under 5 x 256 MiB).
