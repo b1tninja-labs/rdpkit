@@ -292,7 +292,8 @@ pub mod crypto {
     /// (appendix A.3, the `FF`, `GG`, `HH` and `II` calls) by a script and compared with this
     /// table; the RFC prints entry 22 as `0x2441453`, a dropped leading zero, which is
     /// `0x02441453`. The unit test `md5_k_is_floor_of_sine` recomputes the table from the
-    /// definition with integer arithmetic.
+    /// definition with integer arithmetic. Second-read 2026-12-03: all 64 entries equal the `FF`,
+    /// `GG`, `HH`, `II` constants of RFC 1321 A.3 (`tests/second_reader_2.rs`, `docs/notes/second-reader.md`).
     pub(crate) const MD5_K: [u32; 64] = [
         0xd76a_a478,
         0xe8c7_b756,
@@ -506,7 +507,8 @@ pub mod crypto {
     /// the cube roots of the first 64 primes (RFC 6234 section 5.1, read through `rfc_read` on 2026-12-03; the FIPS 180-4 section number 4.2.2 is unverified, `nist_search` failed that day). The
     /// values were compared by a script with the table in the RFC 6234 reference code (`K[64]` of
     /// `SHA224_256ProcessMessageBlock`), and the unit test `sha256_k_is_cube_root_fractions`
-    /// recomputes them from the definition with integer arithmetic.
+    /// recomputes them from the definition with integer arithmetic. Second-read 2026-12-03: all 64
+    /// entries equal the `K[64]` table of RFC 6234 8.2.2 (`docs/notes/second-reader.md`).
     #[allow(clippy::unreadable_literal)]
     pub(crate) const SHA256_K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,

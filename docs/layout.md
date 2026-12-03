@@ -78,6 +78,7 @@ notes file is added):
 - `roadmap-rows.md`: the matrix check `tests/roadmap_rows.rs` and the rules it enforces.
 - `robustness.md`: the robustness sweep (`tests/robustness.rs`) over every public decoder and its allocation bounds.
 - `screen.md`: screen assembly from session events: canvas, pointer store, dirty rectangle and the unsupported count (`screen`).
+- `second-reader.md`: the second independent reading of derived vectors and constants (`tests/second_reader*.rs`).
 - `security.md`: Standard RDP Security: certificates, RSA, RC4, MACs, DES and Triple DES, the FIPS packet path (`security`).
 - `session.md`: the sans-I/O client `Session` and its stream handling (`session`).
 - `share.md`: share headers, Demand and Confirm Active and finalization (`share`).
