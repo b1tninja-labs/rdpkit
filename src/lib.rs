@@ -33,7 +33,7 @@
 //!   and the redirections carried on them: [`clip`], [`disp`] (display control), [`touch`],
 //!   [`webauthn`] and [`usb`].
 //! * **Authentication:** [`credssp`] (the `TSRequest` and the NTLM messages), [`spnego`] (the
-//!   optional wrapper) and [`kerberos`] (a sans-I/O Kerberos 5 client, usable as the CredSSP
+//!   optional wrapper) and [`kerberos`] (a sans-I/O Kerberos 5 client, usable as the `CredSSP`
 //!   mechanism through [`credssp`]).
 //! * **Support:** [`provenance`] marks captured screen data as untrusted.
 //!
