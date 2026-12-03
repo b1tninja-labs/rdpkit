@@ -6297,7 +6297,7 @@ mod flow {
 /// the Connection Confirm" when fed whole and with "octets before the security upgrade is done"
 /// when fed one octet at a time. State, events and queued packets agree; only the error differs.
 #[test]
-#[ignore = "defect: Session::feed reports different errors for the same stream fed whole and byte by byte"]
+#[ignore = "not implemented: defect, Session::feed reports different errors for the same stream fed whole and byte by byte"]
 fn session_error_does_not_depend_on_how_the_stream_is_split() {
     let packets = flow::server_packets();
     let mut confirm = packets[0].clone();
