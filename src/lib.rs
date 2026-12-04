@@ -34,32 +34,24 @@
 //!   [`dvc_manager`] (the client manager over them, with soft-sync, compressed data and priority
 //!   classes) and [`tunnel`] (the MS-RDPEMT tunnel PDUs and the auto-detect answers inside them, no
 //!   transport), [`egfx_client`] (the graphics pipeline client driver over [`dvc_manager`]), and the redirections carried on dynamic channels: [`clip`] (with [`clip_session`], its state machine), [`disp`] (display control), [`touch`],
-//!   [`webauthn`], [`usb`], [`rdpsnd`] (audio output, MS-RDPEA, with its client state machine),
-//!   [`rdpdr`] (device redirection on the `RDPDR` static channel, MS-RDPEFS, with a drive client that
-//!   serves files through a caller-supplied trait), [`rail`] (Remote Programs: the channel PDUs, the
-//!   windowing orders and a client state machine for the handshake and execute exchange), [`camera`]
-//!   (video capture device redirection, with its client driver), [`rdpeai`] (audio input redirection, MS-RDPEAI, with
-//!   its client driver), [`rdpegt`] (geometry tracking, MS-RDPEGT, with a client mapping store) and [`rdpedc`]
-//!   (desktop composition remoting, MS-RDPEDC: the alternate secondary orders and a client model of them).
-//!   (video capture device redirection, with its client driver), [`rdpev`] (video redirection on the `TSMF` channel, with a
-//!   client driver serving a caller-supplied playback backend) and [`rdpevor`] (video optimized remoting: its control and
-//!   data channel PDUs and a client driver that reassembles samples for a caller-supplied sink).
-//!   serves files through a caller-supplied trait), [`scard`] (smart card redirection, MS-RDPESC: the NDR call and return
-//!   structures carried in device control requests and a client that dispatches them to a caller-supplied PC/SC trait), [`rail`] (Remote Programs: the channel PDUs, the
-//!   windowing orders and a client state machine for the handshake and execute exchange) and [`camera`]
-//!   (video capture device redirection, with its client driver). The device redirection extensions are
-//!   [`rdpepc`] (printers: the device data, the printer cache and print jobs over `RDPDR`), [`rdpesp`]
-//!   (serial and parallel ports over `RDPDR`), [`rdpepnp`] (Plug and Play devices on dynamic channels) and
-//!   [`rdpexps`] (the XPS print channels), each with a client driver that calls a caller-supplied backend.
-//!   (video capture device redirection, with its client driver). [`channel_host`] attaches those drivers to the static
-//!   channels a [`session::Session`] requests and routes the traffic both ways.
+//!   [`webauthn`], [`usb`], [`rdpsnd`] (audio output, MS-RDPEA), [`rdpeai`] (audio input, MS-RDPEAI),
+//!   [`rdpdr`] (device redirection on the `RDPDR` static channel, MS-RDPEFS, with a drive client that serves
+//!   files through a caller-supplied trait) and its extensions [`scard`] (smart cards, MS-RDPESC: the NDR call and
+//!   return structures carried in device control requests), [`rdpepc`] (printers), [`rdpesp`] (serial and parallel
+//!   ports), [`rdpepnp`] (Plug and Play devices) and [`rdpexps`] (the XPS print channels), [`rail`] (Remote
+//!   Programs: the channel PDUs, the windowing orders and a client state machine), [`camera`] (video capture),
+//!   [`rdpegt`] (geometry tracking), [`rdpedc`] (desktop composition orders), [`rdpev`] (video redirection on the
+//!   `TSMF` channel) and [`rdpevor`] (video optimized remoting). Each has a client driver that calls a
+//!   caller-supplied backend and owns no I/O; [`channel_host`] attaches those drivers to the static channels a
+//!   [`session::Session`] requests and routes the traffic both ways.
 //! * **Datagram transport:** [`udp`] (MS-RDPEUDP: datagram layouts, FEC, the handshake and the version 1 and 2 data
 //!   transfer) and [`udp2`] (MS-RDPEUDP2, the version 3 data transfer), sans-I/O state machines whose octets are the
 //!   (D)TLS stream of a [`tunnel`]; the secure channel itself is not in the crate.
 //! * **Authentication:** [`credssp`] (the `TSRequest` and the NTLM messages), [`credssp_server`]
 //!   (the server side: NTLM, SPNEGO with mechanism fallback and Kerberos AP-REQ acceptance),
 //!   [`spnego`] (the optional wrapper) and [`kerberos`] (a sans-I/O Kerberos 5 client, usable as
-//!   the `CredSSP` mechanism through [`credssp`]).
+//!   the `CredSSP` mechanism through [`credssp`]), [`rdstls`] (RDSTLS redirection credentials) and [`rdsaad`] (RDS Azure AD
+//!   authentication). [`tsgu`] carries the Remote Desktop Gateway packets of MS-TSGU's HTTP transport.
 //! * **Support:** [`provenance`] marks captured screen data as untrusted, and [`screen`] assembles
 //!   `Session` events into a canvas, a pointer store and a dirty rectangle, and [`trace`] records a redacted
 //!   structural capture of a session.
@@ -80,7 +72,6 @@
 //! | Updates | [`fastpath`], [`update`], [`orders`], [`display`], [`input`], [`touch`] |
 //! | Codecs | [`nscodec`], [`planar`], [`rfx`], [`progressive`], [`clearcodec`], [`bulk`], [`egfx`] |
 //! | Channels | [`channel`], [`dvc`], [`dvc_manager`], [`tunnel`], [`egfx_client`], [`clip`], [`clip_session`], [`disp`], [`webauthn`], [`usb`], [`rdpsnd`], [`rdpdr`], [`rail`], [`camera`], [`rdpeai`], [`rdpegt`], [`rdpedc`], [`rdpev`], [`rdpevor`], [`scard`], [`rdpepc`], [`rdpesp`], [`rdpepnp`], [`rdpexps`], [`channel_host`] |
-//! | Channels | [`channel`], [`dvc`], [`dvc_manager`], [`tunnel`], [`egfx_client`], [`clip`], [`clip_session`], [`disp`], [`webauthn`], [`usb`] |
 //! | Datagram transport | [`udp`], [`udp2`] |
 //! | Authentication | [`credssp`], [`credssp_server`], [`spnego`], [`kerberos`], [`rdstls`], [`rdsaad`] |
 //! | Gateway | [`tsgu`] |

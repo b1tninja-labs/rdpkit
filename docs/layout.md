@@ -23,7 +23,6 @@ The list grows with the matrix; the crate documentation in `src/lib.rs` is the m
 | Updates | `fastpath`, `update`, `orders`, `display`, `input`, `touch` |
 | Codecs | `nscodec`, `planar`, `rfx`, `progressive`, `clearcodec`, `bulk`, `egfx` |
 | Channels | `channel`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `clip`, `clip_session`, `disp`, `webauthn`, `usb`, `rdpsnd`, `rdpdr`, `rail`, `camera`, `rdpeai`, `rdpegt`, `rdpedc`, `rdpev`, `rdpevor`, `scard`, `rdpepc`, `rdpesp`, `rdpepnp`, `rdpexps`, `channel_host` |
-| Channels | `channel`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `clip`, `clip_session`, `disp`, `webauthn`, `usb` |
 | Datagram transport | `udp`, `udp2` |
 | Authentication | `credssp`, `credssp_server`, `spnego`, `kerberos`, `rdstls`, `rdsaad` |
 | Gateway | `tsgu` |
