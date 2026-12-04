@@ -60,5 +60,10 @@ of Windows Server 2025 to Appendix A; the store carries no version number.
 
 - A live Windows server: every behaviour marked above.
 - The server role of MS-RDPEPC 3.3, and persistence of the cache (the caller's: `PrinterClient::cache`).
-- The `ROADMAP.md` row `rdpdr::printer_device_data_and_io` (written before this module) is now delivered by the rows
-  named `rdpepc::*`; it was not edited here.
+- The `ROADMAP.md` row `rdpdr::printer_device_data_and_io` (written before this module) is closed by the attach
+  wiring of 2026-12-04: `PrinterClient` implements `rdpdr::DeviceHandler`, so `rdpdr::Session::attach_device` announces the
+  printers, serves their requests and routes the XPS and cache PDUs to it (`docs/notes/rdpdr.md`, "Attached devices"). The
+  announce entries come from the printers registered before the client is attached; a printer added afterwards is not
+  announced. The cache changes applied through the session are queued in the client (`take_cache_changes`, bounded at four
+  times `PrinterLimits::max_cache_entries`, the oldest dropped) because `rdpdr::Event` is `Copy`; `end_all_jobs` ends open jobs
+  when the sequence restarts.

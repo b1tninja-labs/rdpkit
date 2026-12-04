@@ -54,7 +54,11 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::Error;
-use crate::rdpdr::NtStatus;
+use crate::rdpdr::{
+    self, CompletionBody, DeferredResult, DeviceAnnounce, DeviceHandler, DeviceOutput, HeldRequest,
+    IoCompletion, NtStatus, RequestBody,
+};
+use core::any::Any;
 
 // ---------------------------------------------------------------------------------------------
 // Constants.
@@ -2666,6 +2670,92 @@ pub struct TransmitResponse {
     pub data: Bytes,
 }
 
+/// The answer of a backend call the resource manager may block (`GetStatusChange`, `BeginTransaction`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Blocking<T> {
+    /// The call finished.
+    Ready(Result<T, ScardCode>),
+    /// The call has not finished: the client answers nothing yet and the caller completes it later with
+    /// [`ScardClient::complete`], or a `Cancel` on its context ends it with `SCARD_E_CANCELLED`.
+    Pending,
+}
+
+/// Names a call a [`ScardClient`] left pending (a ticket for [`ScardClient::complete`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PendingToken(u32);
+
+impl PendingToken {
+    /// The number, for logging.
+    #[must_use]
+    pub fn value(self) -> u32 {
+        self.0
+    }
+}
+
+/// What dispatching a call produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Dispatched {
+    /// The return structure.
+    Done(Return),
+    /// The call stays pending under this token.
+    Pending(PendingToken),
+}
+
+/// A pending call that a `Cancel` (or a release of its context) ended: answer its request with `STATUS_SUCCESS` and
+/// `out`, the failure form of its return structure carrying `SCARD_E_CANCELLED`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Cancelled {
+    /// The call that was pending.
+    pub token: PendingToken,
+    /// The `OutputBuffer` of its response.
+    pub out: Vec<u8>,
+}
+
+impl fmt::Debug for Cancelled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Cancelled")
+            .field("token", &self.token)
+            .field("out_len", &self.out.len())
+            .finish()
+    }
+}
+
+/// What [`ScardClient::handle_device_control_deferred`] decided for the request itself.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ControlOutcome {
+    /// Answer with this `IoStatus` and `OutputBuffer` (as [`ScardClient::handle_device_control`]).
+    Done {
+        /// `IoStatus`.
+        status: NtStatus,
+        /// `OutputBuffer`.
+        out: Vec<u8>,
+    },
+    /// The call blocks: send nothing yet.
+    Pending(PendingToken),
+}
+
+impl fmt::Debug for ControlOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Done { status, out } => f
+                .debug_struct("Done")
+                .field("status", status)
+                .field("out_len", &out.len())
+                .finish(),
+            Self::Pending(t) => f.debug_tuple("Pending").field(t).finish(),
+        }
+    }
+}
+
+/// The result of one device control request on the deferred path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlResult {
+    /// What to do with the request.
+    pub outcome: ControlOutcome,
+    /// Earlier pending calls this request ended (a `Cancel` or a release of their context).
+    pub cancelled: Vec<Cancelled>,
+}
+
 /// The PC/SC behaviour the caller supplies. The client calls it once per decoded call, with the strings decoded and the
 /// buffer-size flags already applied to the answer. An `Err` is the `ReturnCode` of the answer and is passed to the
 /// server unchanged (3.1.4: "MUST NOT be modified by the TS client").
@@ -2792,6 +2882,22 @@ pub trait SmartCardBackend {
     fn disconnect(&mut self, handle: &ScardHandle, disposition: u32) -> Result<(), ScardCode>;
     /// `SCardBeginTransaction` (3.1.4.31); the disposition is ignored by the protocol.
     fn begin_transaction(&mut self, handle: &ScardHandle) -> Result<(), ScardCode>;
+    /// The deferred form of [`Self::get_status_change`], used by [`ScardClient::dispatch_deferred`] and
+    /// [`ScardClient::handle_device_control_deferred`]. Return [`Blocking::Pending`] to leave the call unanswered (the
+    /// caller finishes it with [`ScardClient::complete`]); the default answers at once from `get_status_change`.
+    fn get_status_change_deferred(
+        &mut self,
+        context: &ScardContext,
+        timeout: u32,
+        readers: &[ReaderStateCall],
+    ) -> Blocking<Vec<ReaderStateReturn>> {
+        Blocking::Ready(self.get_status_change(context, timeout, readers))
+    }
+    /// The deferred form of [`Self::begin_transaction`] (3.1.4.31: "this call MUST block until the request can be
+    /// met"); the default answers at once.
+    fn begin_transaction_deferred(&mut self, handle: &ScardHandle) -> Blocking<()> {
+        Blocking::Ready(self.begin_transaction(handle))
+    }
     /// `SCardEndTransaction` (3.1.4.32).
     fn end_transaction(&mut self, handle: &ScardHandle, disposition: u32) -> Result<(), ScardCode>;
     /// `SCardState` (3.1.4.40).
@@ -2891,14 +2997,42 @@ pub struct ScardClient<B> {
     backend: B,
     contexts: Vec<ScardContext>,
     policy: Policy,
+    pending: Vec<PendingCall>,
+    next_token: u32,
+    max_pending: usize,
 }
+
+/// A call the backend left pending.
+struct PendingCall {
+    token: PendingToken,
+    ioctl: u32,
+    context: ScardContext,
+    /// The number of reader states the call asked for, for a status change.
+    asked: usize,
+}
+
+/// The most calls held pending at once (this crate's bound; see [`ScardClient::set_max_pending`]).
+pub const DEFAULT_MAX_PENDING: usize = 64;
 
 impl<B> fmt::Debug for ScardClient<B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ScardClient")
             .field("contexts", &self.contexts.len())
+            .field("pending", &self.pending.len())
             .field("policy", &self.policy)
             .finish_non_exhaustive()
+    }
+}
+
+/// The `IoStatus` and `OutputBuffer` of the response for a return structure. A structure outside an IDL range (a
+/// backend that broke its contract) becomes the client's own failure, `SCARD_F_INTERNAL_ERROR`.
+fn encode_return(ioctl: u32, ret: &Return) -> (NtStatus, Vec<u8>) {
+    match ret.encode() {
+        Ok(out) => (NtStatus::SUCCESS, out),
+        Err(_) => match Return::failure(ioctl, ScardCode::F_INTERNAL_ERROR).encode() {
+            Ok(out) => (NtStatus::SUCCESS, out),
+            Err(_) => (NtStatus::UNSUCCESSFUL, Vec::new()),
+        },
     }
 }
 
@@ -2943,7 +3077,22 @@ impl<B: SmartCardBackend> ScardClient<B> {
             backend,
             contexts: Vec::new(),
             policy,
+            pending: Vec::new(),
+            next_token: 1,
+            max_pending: DEFAULT_MAX_PENDING,
         }
+    }
+
+    /// Bound the calls held pending at once (default [`DEFAULT_MAX_PENDING`]). One more blocking call is answered
+    /// `SCARD_E_NO_MEMORY` without calling the backend.
+    pub fn set_max_pending(&mut self, max: usize) {
+        self.max_pending = max;
+    }
+
+    /// The number of calls pending.
+    #[must_use]
+    pub fn pending_calls(&self) -> usize {
+        self.pending.len()
     }
 
     /// The backend.
@@ -2971,7 +3120,9 @@ impl<B: SmartCardBackend> ScardClient<B> {
 
     /// Release every held context through the backend (for example when the device is removed or the channel closes) and
     /// empty the list. Errors from the backend are not reported: the list is emptied either way.
+    /// Calls left pending are forgotten without an answer.
     pub fn release_all(&mut self) {
+        self.pending.clear();
         for c in core::mem::take(&mut self.contexts) {
             let _ = self.backend.release_context(&c);
         }
@@ -3003,14 +3154,196 @@ impl<B: SmartCardBackend> ScardClient<B> {
             return Ok((NtStatus::UNSUCCESSFUL, Vec::new()));
         };
         let ret = self.dispatch(call);
-        match ret.encode() {
-            Ok(out) => Ok((NtStatus::SUCCESS, out)),
-            // The backend produced something outside an IDL range: report it as the client's own failure.
-            Err(_) => match Return::failure(ioctl, ScardCode::F_INTERNAL_ERROR).encode() {
-                Ok(out) => Ok((NtStatus::SUCCESS, out)),
-                Err(_) => Ok((NtStatus::UNSUCCESSFUL, Vec::new())),
-            },
+        Ok(encode_return(ioctl, &ret))
+    }
+
+    /// As [`Self::handle_device_control`], but `GetStatusChange` and `BeginTransaction` may stay pending
+    /// ([`SmartCardBackend::get_status_change_deferred`], [`SmartCardBackend::begin_transaction_deferred`]), and a
+    /// `Cancel` (or a `ReleaseContext`) on a context ends the calls pending on it with `SCARD_E_CANCELLED`
+    /// ([`ControlResult::cancelled`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::handle_device_control`].
+    pub fn handle_device_control_deferred(
+        &mut self,
+        ioctl: u32,
+        input: &[u8],
+    ) -> Result<ControlResult, Error> {
+        if !ioctl::is_known(ioctl) {
+            return Err(Error::Unsupported("smart card IOCTL"));
         }
+        let done = |status, out| ControlResult {
+            outcome: ControlOutcome::Done { status, out },
+            cancelled: Vec::new(),
+        };
+        if input.len() > self.policy.max_input {
+            return Ok(done(STATUS_NO_MEMORY, Vec::new()));
+        }
+        let Ok(call) = Call::decode(ioctl, input) else {
+            return Ok(done(NtStatus::UNSUCCESSFUL, Vec::new()));
+        };
+        let (d, cancelled) = self.dispatch_deferred(call);
+        let outcome = match d {
+            Dispatched::Done(ret) => {
+                let (status, out) = encode_return(ioctl, &ret);
+                ControlOutcome::Done { status, out }
+            }
+            Dispatched::Pending(t) => ControlOutcome::Pending(t),
+        };
+        Ok(ControlResult { outcome, cancelled })
+    }
+
+    /// As [`Self::dispatch`], with the blocking calls deferred. Returns the calls a `Cancel` or `ReleaseContext` ended.
+    ///
+    /// `Cancel` (3.1.4.27: "MUST instruct Smart Cards for Windows to cancel any outstanding calls by using the
+    /// context") calls the backend's `cancel` and, when it succeeds, ends every pending call on that context with
+    /// `SCARD_E_CANCELLED` (2.2.8: "canceled by a Cancel request"). A successful `ReleaseContext` ends them the same way
+    /// (this crate's choice: the context is gone, and a call must not outlive it).
+    pub fn dispatch_deferred(&mut self, call: Call) -> (Dispatched, Vec<Cancelled>) {
+        let io = call.ioctl();
+        let ended = match &call {
+            Call::Cancel { context } | Call::ReleaseContext { context } => Some(context.clone()),
+            _ => None,
+        };
+        let refuse = |c: ScardCode| (Dispatched::Done(Return::failure(io, c)), Vec::new());
+        match call {
+            Call::GetStatusChange {
+                context,
+                timeout,
+                readers,
+                ..
+            } => {
+                if !self.known(&context) {
+                    return refuse(ScardCode::E_INVALID_HANDLE);
+                }
+                if self.pending.len() >= self.max_pending {
+                    return refuse(ScardCode::E_NO_MEMORY);
+                }
+                let asked = readers.len();
+                match self
+                    .backend
+                    .get_status_change_deferred(&context, timeout, &readers)
+                {
+                    Blocking::Ready(r) => (
+                        Dispatched::Done(self.state_return(io, |_| r, asked)),
+                        Vec::new(),
+                    ),
+                    Blocking::Pending => (
+                        Dispatched::Pending(self.hold(io, context, asked)),
+                        Vec::new(),
+                    ),
+                }
+            }
+            Call::BeginTransaction { handle, .. } => {
+                if !self.known(handle.context()) {
+                    return refuse(ScardCode::E_INVALID_HANDLE);
+                }
+                if self.pending.len() >= self.max_pending {
+                    return refuse(ScardCode::E_NO_MEMORY);
+                }
+                match self.backend.begin_transaction_deferred(&handle) {
+                    Blocking::Ready(r) => (
+                        Dispatched::Done(Return::Long {
+                            code: r.err().unwrap_or(ScardCode::S_SUCCESS),
+                        }),
+                        Vec::new(),
+                    ),
+                    Blocking::Pending => (
+                        Dispatched::Pending(self.hold(io, handle.context().clone(), 0)),
+                        Vec::new(),
+                    ),
+                }
+            }
+            other => {
+                let ret = self.dispatch(other);
+                let cancelled = match ended {
+                    Some(c) if ret.code().is_success() => self.drain_context(&c),
+                    _ => Vec::new(),
+                };
+                (Dispatched::Done(ret), cancelled)
+            }
+        }
+    }
+
+    fn hold(&mut self, ioctl: u32, context: ScardContext, asked: usize) -> PendingToken {
+        let token = PendingToken(self.next_token);
+        self.next_token = self.next_token.wrapping_add(1).max(1);
+        self.pending.push(PendingCall {
+            token,
+            ioctl,
+            context,
+            asked,
+        });
+        token
+    }
+
+    fn cancelled(p: &PendingCall) -> Cancelled {
+        Cancelled {
+            token: p.token,
+            out: Return::failure(p.ioctl, ScardCode::E_CANCELLED)
+                .encode()
+                .unwrap_or_default(),
+        }
+    }
+
+    fn drain_context(&mut self, context: &ScardContext) -> Vec<Cancelled> {
+        let (gone, kept): (Vec<_>, Vec<_>) = core::mem::take(&mut self.pending)
+            .into_iter()
+            .partition(|p| p.context == *context);
+        self.pending = kept;
+        gone.iter().map(Self::cancelled).collect()
+    }
+
+    /// Finish a pending call with its return structure: the `OutputBuffer` of the response, sent with `STATUS_SUCCESS`
+    /// (the `SCARD_*` result is inside it; a non-success code is encoded in the failure form, 2.2.3). A status change
+    /// that answers a different number of readers than the call asked for is the client's own failure
+    /// (`SCARD_F_INTERNAL_ERROR`), as for a synchronous backend.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when no call is pending under `token`, or when `result` is the structure of another call (the
+    /// call stays pending).
+    pub fn complete(&mut self, token: PendingToken, result: Return) -> Result<Vec<u8>, Error> {
+        let at = self
+            .pending
+            .iter()
+            .position(|p| p.token == token)
+            .ok_or(Error::Invalid("no such pending smart card call"))?;
+        let want = Return::failure(self.pending[at].ioctl, ScardCode::F_INTERNAL_ERROR);
+        if core::mem::discriminant(&want) != core::mem::discriminant(&result) {
+            return Err(Error::Invalid("return structure of another call"));
+        }
+        let p = self.pending.remove(at);
+        let result = match &result {
+            Return::StatusChange { code, readers }
+                if code.is_success() && readers.len() != p.asked =>
+            {
+                want
+            }
+            _ => result,
+        };
+        let (_, out) = encode_return(p.ioctl, &result);
+        Ok(out)
+    }
+
+    /// Forget a pending call without an answer (its request is gone, for example because the file closed). The backend is
+    /// not told; the caller stops whatever it is waiting on. Returns whether the call was pending.
+    pub fn abandon(&mut self, token: PendingToken) -> bool {
+        let before = self.pending.len();
+        self.pending.retain(|p| p.token != token);
+        self.pending.len() != before
+    }
+
+    /// Protocol termination (3.1.6): `Cancel` is called on every context so the outstanding calls are answered, then each
+    /// context is released and removed. Returns the calls that were pending, ended with `SCARD_E_CANCELLED`.
+    pub fn terminate(&mut self) -> Vec<Cancelled> {
+        for c in self.contexts.clone() {
+            let _ = self.backend.cancel(&c);
+        }
+        let ended: Vec<Cancelled> = self.pending.iter().map(Self::cancelled).collect();
+        self.release_all();
+        ended
     }
 
     fn known(&self, c: &ScardContext) -> bool {
@@ -3498,5 +3831,317 @@ impl<B: SmartCardBackend> ScardClient<B> {
             Ok(_) => Return::failure(io, ScardCode::F_INTERNAL_ERROR),
             Err(c) => Return::failure(io, c),
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The smart card device of an `rdpdr::Session`.
+// ---------------------------------------------------------------------------------------------
+
+/// A call that stays pending on the smart card device.
+struct HeldCall {
+    token: PendingToken,
+    file_id: u32,
+    completion_id: u32,
+    output_buffer_length: u32,
+}
+
+/// The `DeviceId` of a smart card redirection device with its [`ScardClient`], for [`rdpdr::Session::attach_device`].
+///
+/// The device serves the requests of MS-RDPEFS on a smart card device: create and close of the device file, and the
+/// device control requests that carry the calls. Anything else (read, write, query, set, directory, notify, lock) is
+/// completed with `STATUS_UNSUCCESSFUL` (MS-RDPEFS 3.1.5.2). A device control on a file that is not open is
+/// `STATUS_UNSUCCESSFUL` too; an `IoControlCode` outside [`ioctl::ALL`] is dropped without a completion (3.1.4).
+///
+/// The response follows the rule of 3.2.5.2 (`docs/notes/scard.md`): a return structure longer than the request's
+/// `OutputBufferLength` is completed with `STATUS_BUFFER_TOO_SMALL` and an empty buffer, and the server retries with a
+/// doubled length.
+pub struct ScardDevice<B> {
+    device_id: u32,
+    client: ScardClient<B>,
+    files: Vec<u32>,
+    next_file_id: u32,
+    held: Vec<HeldCall>,
+    max_open: usize,
+}
+
+impl<B> fmt::Debug for ScardDevice<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScardDevice")
+            .field("device_id", &self.device_id)
+            .field("files", &self.files.len())
+            .field("held", &self.held.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: SmartCardBackend> ScardDevice<B> {
+    /// The most device files open at once (this crate's bound).
+    pub const MAX_OPEN: usize = 16;
+
+    /// A smart card device announced as `device_id`.
+    #[must_use]
+    pub fn new(device_id: u32, client: ScardClient<B>) -> Self {
+        Self {
+            device_id,
+            client,
+            files: Vec::new(),
+            next_file_id: 1,
+            held: Vec::new(),
+            max_open: Self::MAX_OPEN,
+        }
+    }
+
+    /// The `DeviceId`.
+    #[must_use]
+    pub fn device_id(&self) -> u32 {
+        self.device_id
+    }
+
+    /// The client.
+    #[must_use]
+    pub fn client(&self) -> &ScardClient<B> {
+        &self.client
+    }
+
+    /// The client, mutably: reach the backend, or release contexts.
+    pub fn client_mut(&mut self) -> &mut ScardClient<B> {
+        &mut self.client
+    }
+
+    /// The number of device files open.
+    #[must_use]
+    pub fn open_files(&self) -> usize {
+        self.files.len()
+    }
+
+    fn alloc_file_id(&mut self) -> u32 {
+        loop {
+            let id = self.next_file_id;
+            self.next_file_id = id.wrapping_add(1).max(1);
+            if !self.files.contains(&id) {
+                return id;
+            }
+        }
+    }
+
+    fn io_completion(
+        req: &rdpdr::IoRequest,
+        status: NtStatus,
+        body: CompletionBody,
+    ) -> IoCompletion {
+        IoCompletion {
+            device_id: req.device_id,
+            completion_id: req.completion_id,
+            io_status: status,
+            body,
+        }
+    }
+
+    /// The completion of a finished call, with the buffer-too-small rule.
+    fn finished(
+        device_id: u32,
+        completion_id: u32,
+        output_buffer_length: u32,
+        status: NtStatus,
+        out: Vec<u8>,
+    ) -> IoCompletion {
+        let (io_status, out) = if out.len() > output_buffer_length as usize {
+            (NtStatus::BUFFER_TOO_SMALL, Vec::new())
+        } else {
+            (status, out)
+        };
+        IoCompletion {
+            device_id,
+            completion_id,
+            io_status,
+            body: CompletionBody::DeviceControl(out),
+        }
+    }
+
+    /// The completion of a held call a `Cancel` ended.
+    fn end_held(&mut self, c: &Cancelled, out: &mut DeviceOutput) {
+        if let Some(at) = self.held.iter().position(|h| h.token == c.token) {
+            let h = self.held.remove(at);
+            out.completions.push(Self::finished(
+                self.device_id,
+                h.completion_id,
+                h.output_buffer_length,
+                NtStatus::SUCCESS,
+                c.out.clone(),
+            ));
+        }
+    }
+
+    /// Finish the held call of `completion_id` with its return structure.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when no call with that `CompletionId` is held or `result` answers another call.
+    pub fn complete(&mut self, completion_id: u32, result: Return) -> Result<IoCompletion, Error> {
+        let at = self
+            .held
+            .iter()
+            .position(|h| h.completion_id == completion_id)
+            .ok_or(Error::Invalid("no such pending smart card request"))?;
+        let out = self.client.complete(self.held[at].token, result)?;
+        let h = self.held.remove(at);
+        Ok(Self::finished(
+            self.device_id,
+            h.completion_id,
+            h.output_buffer_length,
+            NtStatus::SUCCESS,
+            out,
+        ))
+    }
+}
+
+impl<B: SmartCardBackend + 'static> DeviceHandler for ScardDevice<B> {
+    fn announces(&self) -> Result<Vec<DeviceAnnounce>, Error> {
+        Ok(alloc::vec![DeviceAnnounce::smart_card(self.device_id)])
+    }
+
+    fn serves(&self, device_id: u32) -> bool {
+        device_id == self.device_id
+    }
+
+    fn handle_io(&mut self, req: &rdpdr::IoRequest) -> Result<DeviceOutput, Error> {
+        let mut out = DeviceOutput::default();
+        let fail = || Self::io_completion(req, NtStatus::UNSUCCESSFUL, rdpdr::failure(&req.body));
+        match &req.body {
+            RequestBody::Create(_) => {
+                let c = if self.files.len() >= self.max_open {
+                    Self::io_completion(
+                        req,
+                        NtStatus::INSUFFICIENT_RESOURCES,
+                        rdpdr::failure(&req.body),
+                    )
+                } else {
+                    let file_id = self.alloc_file_id();
+                    self.files.push(file_id);
+                    Self::io_completion(
+                        req,
+                        NtStatus::SUCCESS,
+                        CompletionBody::Create {
+                            file_id,
+                            information: 0,
+                        },
+                    )
+                };
+                out.completions.push(c);
+            }
+            RequestBody::Close => {
+                if !self.files.contains(&req.file_id) {
+                    out.completions.push(fail());
+                    return Ok(out);
+                }
+                // The calls pending on the file are cancelled before the close is answered (the rule drives and ports
+                // follow, MS-RDPEFS 3.2.5.2.5).
+                let (gone, kept): (Vec<_>, Vec<_>) = core::mem::take(&mut self.held)
+                    .into_iter()
+                    .partition(|h| h.file_id == req.file_id);
+                self.held = kept;
+                for h in gone {
+                    self.client.abandon(h.token);
+                    out.completions.push(IoCompletion {
+                        device_id: self.device_id,
+                        completion_id: h.completion_id,
+                        io_status: NtStatus::CANCELLED,
+                        body: CompletionBody::DeviceControl(Vec::new()),
+                    });
+                }
+                self.files.retain(|&f| f != req.file_id);
+                out.completions.push(Self::io_completion(
+                    req,
+                    NtStatus::SUCCESS,
+                    CompletionBody::Close,
+                ));
+            }
+            RequestBody::DeviceControl {
+                output_buffer_length,
+                io_control_code,
+                input,
+            } => {
+                if !self.files.contains(&req.file_id) {
+                    out.completions.push(fail());
+                    return Ok(out);
+                }
+                // An unknown IoControlCode is an `Err`: dropped without a completion (3.1.4).
+                let Ok(r) = self
+                    .client
+                    .handle_device_control_deferred(*io_control_code, input)
+                else {
+                    return Ok(out);
+                };
+                for c in &r.cancelled {
+                    self.end_held(c, &mut out);
+                }
+                match r.outcome {
+                    ControlOutcome::Done { status, out: buf } => {
+                        out.completions.push(Self::finished(
+                            req.device_id,
+                            req.completion_id,
+                            *output_buffer_length,
+                            status,
+                            buf,
+                        ));
+                    }
+                    ControlOutcome::Pending(token) => {
+                        self.held.push(HeldCall {
+                            token,
+                            file_id: req.file_id,
+                            completion_id: req.completion_id,
+                            output_buffer_length: *output_buffer_length,
+                        });
+                        out.held.push(HeldRequest {
+                            device_id: req.device_id,
+                            file_id: req.file_id,
+                            completion_id: req.completion_id,
+                        });
+                    }
+                }
+            }
+            _ => out.completions.push(fail()),
+        }
+        Ok(out)
+    }
+
+    fn complete(
+        &mut self,
+        device_id: u32,
+        completion_id: u32,
+        result: DeferredResult,
+    ) -> Result<DeviceOutput, Error> {
+        if device_id != self.device_id {
+            return Err(Error::Invalid("not this smart card device"));
+        }
+        let DeferredResult::Scard(ret) = result else {
+            return Err(Error::Invalid(
+                "a smart card call is finished with a return structure",
+            ));
+        };
+        let c = ScardDevice::complete(self, completion_id, ret)?;
+        Ok(DeviceOutput {
+            completions: alloc::vec![c],
+            ..DeviceOutput::default()
+        })
+    }
+
+    fn remove(&mut self, _device_id: u32) {
+        self.release();
+    }
+
+    fn release(&mut self) {
+        self.client.release_all();
+        self.held.clear();
+        self.files.clear();
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
     }
 }

@@ -60,5 +60,11 @@ Windows Server 2025 to Appendix A; the store carries no version number.
 
 - Typed `SERIAL_*`, `PAR_*` and IEEE 1284 buffers, and any handling of what the buffers mean (baud rate state and so on).
 - A live Windows server; the server role of MS-RDPESP 3.3.
-- The `ROADMAP.md` row `rdpdr::port_device_data_and_io` (written before this module) is now delivered by the rows named
-  `rdpesp::*`; it was not edited here.
+- The `ROADMAP.md` row `rdpdr::port_device_data_and_io` (written before this module) is closed by the attach wiring of
+  2026-12-04: `PortDevice` (a `PortClient` with the name it is announced under) implements `rdpdr::DeviceHandler`, so
+  `rdpdr::Session::attach_device` announces the port, serves its requests and finishes a read or control left `Pending` with
+  `Session::complete_request` and `DeferredResult::Data` (`docs/notes/rdpdr.md`, "Attached devices"). A request the client
+  answered with no completion is the held one; a close returns the cancelled completions first, as before. `close_all` ends
+  every open file (cancelling what is pending) without answers when the device is removed or the sequence restarts. The
+  remove PDU is queued for a port as for any device although MS-RDPESP 2.2.2.1 says it is not supported for ports
+  (unresolved, see the rdpdr note).

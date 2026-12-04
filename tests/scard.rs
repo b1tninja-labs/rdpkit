@@ -15,16 +15,18 @@
     clippy::type_complexity,
     clippy::doc_markdown,
     clippy::many_single_char_names,
-    clippy::manual_assert
+    clippy::manual_assert,
+    clippy::assert_is_empty
 )]
 
 use rdpkit::Error;
 use rdpkit::rdpdr::NtStatus;
 use rdpkit::scard::{
-    AtrMask, Bytes, Call, CardState, CardStatus, Charset, IoRequest, Output, Policy,
-    ReaderStateCall, ReaderStateReturn, Return, SCARD_AUTOALLOCATE, ScardClient, ScardCode,
-    ScardContext, ScardHandle, SmartCardBackend, StringOp, TransmitResponse, TwoStringOp,
-    decode_multistring, encode_multistring, ioctl, reader_state, scope, value,
+    AtrMask, Blocking, Bytes, Call, CardState, CardStatus, Charset, ControlOutcome, IoRequest,
+    Output, PendingToken, Policy, ReaderStateCall, ReaderStateReturn, Return, SCARD_AUTOALLOCATE,
+    ScardClient, ScardCode, ScardContext, ScardHandle, SmartCardBackend, StringOp,
+    TransmitResponse, TwoStringOp, decode_multistring, encode_multistring, ioctl, reader_state,
+    scope, value,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -963,6 +965,8 @@ struct Mock {
     response: Vec<u8>,
     states: Vec<ReaderStateReturn>,
     release_fails: bool,
+    defer: bool,
+    cancel_fails: bool,
 }
 
 impl SmartCardBackend for Mock {
@@ -982,7 +986,11 @@ impl SmartCardBackend for Mock {
     }
     fn cancel(&mut self, _c: &ScardContext) -> Result<(), ScardCode> {
         self.log.push("cancel");
-        Ok(())
+        if self.cancel_fails {
+            Err(ScardCode::E_SERVICE_STOPPED)
+        } else {
+            Ok(())
+        }
     }
     fn list_readers(
         &mut self,
@@ -1035,6 +1043,27 @@ impl SmartCardBackend for Mock {
     fn begin_transaction(&mut self, _h: &ScardHandle) -> Result<(), ScardCode> {
         self.log.push("begin");
         Ok(())
+    }
+    fn get_status_change_deferred(
+        &mut self,
+        c: &ScardContext,
+        t: u32,
+        readers: &[ReaderStateCall],
+    ) -> Blocking<Vec<ReaderStateReturn>> {
+        self.log.push("status_change_deferred");
+        if self.defer {
+            Blocking::Pending
+        } else {
+            Blocking::Ready(self.get_status_change(c, t, readers))
+        }
+    }
+    fn begin_transaction_deferred(&mut self, h: &ScardHandle) -> Blocking<()> {
+        self.log.push("begin_deferred");
+        if self.defer {
+            Blocking::Pending
+        } else {
+            Blocking::Ready(self.begin_transaction(h))
+        }
     }
     fn end_transaction(&mut self, _h: &ScardHandle, _d: u32) -> Result<(), ScardCode> {
         self.log.push("end");
@@ -1781,10 +1810,212 @@ fn debug_output_redacts_card_data() {
 // Open rows.
 // ---------------------------------------------------------------------------------------------
 
+/// One deferred device control: the call is encoded and handed to the client.
+fn deferred(c: &mut ScardClient<Mock>, call: &Call) -> rdpkit::scard::ControlResult {
+    c.handle_device_control_deferred(call.ioctl(), &call.encode().unwrap())
+        .unwrap()
+}
+
+fn pending_token(r: &rdpkit::scard::ControlResult) -> PendingToken {
+    match &r.outcome {
+        ControlOutcome::Pending(t) => *t,
+        other @ ControlOutcome::Done { .. } => panic!("not pending: {other:?}"),
+    }
+}
+
+fn status_change_call(context: &ScardContext) -> Call {
+    Call::GetStatusChange {
+        charset: Charset::Unicode,
+        context: context.clone(),
+        timeout: 0xFFFF_FFFF,
+        readers: vec![ReaderStateCall {
+            reader: READER.into(),
+            current_state: 0,
+            event_state: 0,
+            atr: Bytes::default(),
+        }],
+    }
+}
+
+fn status_return(n: usize) -> Return {
+    Return::StatusChange {
+        code: ScardCode::S_SUCCESS,
+        readers: (0..n)
+            .map(|_| ReaderStateReturn {
+                current_state: reader_state::SCARD_STATE_UNAWARE,
+                event_state: reader_state::SCARD_STATE_CHANGED | reader_state::SCARD_STATE_PRESENT,
+                atr: ATR.to_vec().into(),
+            })
+            .collect(),
+    }
+}
+
 #[test]
-#[ignore = "not implemented: GetStatusChange and BeginTransaction complete asynchronously and Cancel completes the pending call with SCARD_E_CANCELLED"]
 fn blocking_calls_complete_asynchronously() {
-    unreachable!("ScardClient answers every call synchronously from the backend");
+    let mut c = mock();
+    c.backend_mut().defer = true;
+    let context = establish(&mut c);
+    let handle = ScardHandle::new(context.clone(), &HND).unwrap();
+    let gsc = status_change_call(&context);
+    let gsc_io = gsc.ioctl();
+    let begin = Call::BeginTransaction {
+        handle: handle.clone(),
+        disposition: 0,
+    };
+    let ok = Return::Long {
+        code: ScardCode::S_SUCCESS,
+    };
+
+    // The synchronous path never asks the backend to defer: it answers from `get_status_change`.
+    let r = run(&mut c, &gsc);
+    assert!(matches!(r, Return::StatusChange { .. }));
+    assert!(!c.backend().log.contains(&"status_change_deferred"));
+    assert_eq!(c.pending_calls(), 0);
+
+    // GetStatusChange with an infinite timeout and BeginTransaction stay pending: no answer yet.
+    let r1 = deferred(&mut c, &gsc);
+    let t1 = pending_token(&r1);
+    assert!(r1.cancelled.is_empty());
+    let r2 = deferred(&mut c, &begin);
+    let t2 = pending_token(&r2);
+    assert_ne!(t1, t2);
+    assert_eq!(c.pending_calls(), 2);
+    assert!(
+        c.backend()
+            .log
+            .ends_with(&["status_change_deferred", "begin_deferred"])
+    );
+
+    // The caller finishes the status change: the output decodes as GetStatusChange_Return and the call is gone.
+    let out = c.complete(t1, status_return(1)).unwrap();
+    assert_eq!(Return::decode(gsc_io, &out).unwrap(), status_return(1));
+    assert_eq!(c.pending_calls(), 1);
+    assert!(c.complete(t1, status_return(1)).is_err(), "finished once");
+    // A structure of another call is refused and the call stays pending.
+    assert!(c.complete(t2, status_return(1)).is_err());
+    assert_eq!(c.pending_calls(), 1);
+    let out = c.complete(t2, ok.clone()).unwrap();
+    assert_eq!(Return::decode(begin.ioctl(), &out).unwrap(), ok);
+    // A timeout is the caller's to report.
+    let t3 = pending_token(&deferred(&mut c, &gsc));
+    let out = c
+        .complete(t3, Return::failure(gsc_io, ScardCode::E_TIMEOUT))
+        .unwrap();
+    assert_eq!(
+        Return::decode(gsc_io, &out).unwrap(),
+        Return::failure(gsc_io, ScardCode::E_TIMEOUT)
+    );
+    // A status change that answers another number of readers is the client's own failure.
+    let t4 = pending_token(&deferred(&mut c, &gsc));
+    let out = c.complete(t4, status_return(2)).unwrap();
+    assert_eq!(
+        Return::decode(gsc_io, &out).unwrap().code(),
+        ScardCode::F_INTERNAL_ERROR
+    );
+    assert_eq!(c.pending_calls(), 0);
+
+    // Cancel on the context ends every call pending on it with SCARD_E_CANCELLED and succeeds itself.
+    let other = establish(&mut c);
+    let other_gsc = status_change_call(&other);
+    let keep = pending_token(&deferred(&mut c, &other_gsc));
+    let a = pending_token(&deferred(&mut c, &gsc));
+    let b = pending_token(&deferred(&mut c, &begin));
+    let cancel = Call::Cancel {
+        context: context.clone(),
+    };
+    let r = deferred(&mut c, &cancel);
+    let ControlOutcome::Done { status, out } = &r.outcome else {
+        panic!("{r:?}")
+    };
+    assert_eq!(*status, NtStatus::SUCCESS);
+    assert_eq!(Return::decode(cancel.ioctl(), out).unwrap(), ok);
+    let ended: Vec<PendingToken> = r.cancelled.iter().map(|x| x.token).collect();
+    assert_eq!(
+        ended,
+        [a, b],
+        "only the calls of that context, oldest first"
+    );
+    assert_eq!(
+        Return::decode(gsc_io, &r.cancelled[0].out).unwrap(),
+        Return::failure(gsc_io, ScardCode::E_CANCELLED)
+    );
+    assert_eq!(
+        Return::decode(begin.ioctl(), &r.cancelled[1].out).unwrap(),
+        Return::failure(begin.ioctl(), ScardCode::E_CANCELLED)
+    );
+    assert_eq!(c.backend().log.last(), Some(&"cancel"));
+    assert_eq!(
+        c.pending_calls(),
+        1,
+        "the other context's call is untouched"
+    );
+    assert!(
+        c.complete(a, status_return(1)).is_err(),
+        "a cancelled call cannot be finished"
+    );
+    assert!(c.complete(keep, status_return(1)).is_ok());
+
+    // A Cancel the backend fails leaves the calls pending.
+    let t = pending_token(&deferred(&mut c, &gsc));
+    c.backend_mut().cancel_fails = true;
+    let r = deferred(&mut c, &cancel);
+    assert!(r.cancelled.is_empty());
+    assert_eq!(c.pending_calls(), 1);
+    c.backend_mut().cancel_fails = false;
+
+    // Releasing a context ends its pending calls too.
+    let release = Call::ReleaseContext {
+        context: context.clone(),
+    };
+    let r = deferred(&mut c, &release);
+    assert_eq!(r.cancelled.len(), 1);
+    assert_eq!(r.cancelled[0].token, t);
+    assert_eq!(c.pending_calls(), 0);
+    // A call on a context that is gone never reaches the backend.
+    let before = c.backend().log.len();
+    let r = deferred(&mut c, &gsc);
+    assert!(matches!(r.outcome, ControlOutcome::Done { .. }));
+    assert_eq!(c.backend().log.len(), before);
+
+    // The bound on pending calls: one more is SCARD_E_NO_MEMORY and does not reach the backend.
+    c.set_max_pending(1);
+    let begin_other = Call::BeginTransaction {
+        handle: ScardHandle::new(other.clone(), &HND).unwrap(),
+        disposition: 0,
+    };
+    let _ = pending_token(&deferred(&mut c, &other_gsc));
+    let before = c.backend().log.len();
+    let r = deferred(&mut c, &other_gsc);
+    let ControlOutcome::Done { out, .. } = &r.outcome else {
+        panic!()
+    };
+    assert_eq!(
+        Return::decode(other_gsc.ioctl(), out).unwrap(),
+        Return::failure(other_gsc.ioctl(), ScardCode::E_NO_MEMORY)
+    );
+    assert_eq!(c.backend().log.len(), before);
+    let r = deferred(&mut c, &begin_other);
+    let ControlOutcome::Done { out, .. } = &r.outcome else {
+        panic!()
+    };
+    assert_eq!(
+        Return::decode(begin.ioctl(), out).unwrap(),
+        Return::failure(begin.ioctl(), ScardCode::E_NO_MEMORY)
+    );
+    assert_eq!(c.backend().log.len(), before);
+
+    // Protocol termination (3.1.6): cancel every context, answer what was pending, release the contexts.
+    let log_before = c.backend().log.len();
+    let ended = c.terminate();
+    assert_eq!(c.backend().log[log_before..], ["cancel", "release"]);
+    assert_eq!(ended.len(), 1);
+    assert_eq!(
+        Return::decode(gsc_io, &ended[0].out).unwrap(),
+        Return::failure(gsc_io, ScardCode::E_CANCELLED)
+    );
+    assert!(c.contexts().is_empty());
+    assert_eq!(c.pending_calls(), 0);
+    assert!(!c.abandon(t1));
 }
 
 #[test]

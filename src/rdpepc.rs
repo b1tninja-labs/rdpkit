@@ -42,12 +42,13 @@
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::any::Any;
 use core::fmt;
 
 use crate::Error;
 use crate::rdpdr::{
-    CompletionBody, DOS_NAME_LEN, DeviceAnnounce, IoCompletion, IoRequest, NtStatus, Pdu,
-    PrnCacheData, PrnUsingXps, RequestBody, code, path_string,
+    CompletionBody, DOS_NAME_LEN, DeviceAnnounce, DeviceHandler, DeviceOutput, Event, IoCompletion,
+    IoRequest, NtStatus, Pdu, PrnCacheData, PrnUsingXps, RequestBody, code, path_string,
 };
 
 /// `Flags` of the printer device data (2.2.2.1).
@@ -489,6 +490,7 @@ pub struct PrinterClient<B: PrinterBackend> {
     jobs: BTreeMap<u32, u32>,
     next_file_id: u32,
     cache: PrinterCache,
+    changes: Vec<CacheChange>,
 }
 
 impl<B: PrinterBackend> fmt::Debug for PrinterClient<B> {
@@ -555,6 +557,22 @@ impl<B: PrinterBackend> PrinterClient<B> {
             jobs: BTreeMap::new(),
             next_file_id: 1,
             cache: PrinterCache::new(),
+            changes: Vec::new(),
+        }
+    }
+
+    /// The cache changes applied through [`crate::rdpdr::Session`] since the last call, oldest first, for the caller to
+    /// persist and (for a rename) to apply to its local queue. The log holds at most four times
+    /// [`PrinterLimits::max_cache_entries`] changes; beyond that the oldest are dropped, so drain it after each
+    /// [`crate::rdpdr::Event::PrinterCacheChanged`]. [`Self::handle_pdu`] returns its change directly and does not log.
+    pub fn take_cache_changes(&mut self) -> Vec<CacheChange> {
+        core::mem::take(&mut self.changes)
+    }
+
+    /// End every open job through the backend, answering nothing: the sequence restarted (a repeated Server Announce).
+    pub fn end_all_jobs(&mut self) {
+        for (f, d) in core::mem::take(&mut self.jobs) {
+            let _ = self.backend.close(d, f);
         }
     }
 
@@ -838,5 +856,72 @@ impl<B: PrinterBackend> PrinterClient<B> {
             }
             _ => unsuccessful(),
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The printers of an `rdpdr::Session`.
+// ---------------------------------------------------------------------------------------------
+
+impl<B: PrinterBackend + 'static> DeviceHandler for PrinterClient<B> {
+    fn announces(&self) -> Result<Vec<DeviceAnnounce>, Error> {
+        self.printers
+            .values()
+            .map(|p| p.announce.to_device_announce())
+            .collect()
+    }
+
+    fn serves(&self, device_id: u32) -> bool {
+        PrinterClient::serves(self, device_id)
+    }
+
+    fn handle_io(&mut self, req: &IoRequest) -> Result<DeviceOutput, Error> {
+        match PrinterClient::handle_io(self, req) {
+            Handled::Completion(c) => Ok(DeviceOutput {
+                completions: alloc::vec![c],
+                ..DeviceOutput::default()
+            }),
+            _ => Err(Error::Invalid("request for another device")),
+        }
+    }
+
+    fn keeps_printer_cache(&self) -> bool {
+        true
+    }
+
+    fn handle_pdu(&mut self, pdu: &Pdu) -> Result<DeviceOutput, Error> {
+        let mut out = DeviceOutput::default();
+        match PrinterClient::handle_pdu(self, pdu)? {
+            Handled::Completion(c) => out.completions.push(c),
+            Handled::XpsMode { printer_id } => {
+                out.events.push(Event::PrinterXpsMode { printer_id });
+            }
+            Handled::Cache(change) => {
+                let cap = self.limits.max_cache_entries.saturating_mul(4).max(1);
+                if self.changes.len() >= cap {
+                    self.changes.remove(0);
+                }
+                self.changes.push(change);
+                out.events.push(Event::PrinterCacheChanged);
+            }
+            Handled::NotMine => {}
+        }
+        Ok(out)
+    }
+
+    fn remove(&mut self, device_id: u32) {
+        self.remove_printer(device_id);
+    }
+
+    fn release(&mut self) {
+        self.end_all_jobs();
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
     }
 }

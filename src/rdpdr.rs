@@ -43,10 +43,12 @@
 //! See `docs/notes/rdpdr.md` for what was read, which transitions the text states and which are
 //! this crate's choice.
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::any::Any;
 use core::fmt;
 
 use crate::Error;
@@ -515,6 +517,18 @@ pub enum CapabilitySet {
 }
 
 impl CapabilitySet {
+    /// The `CapabilityType` of this set.
+    #[must_use]
+    pub fn capability_type(&self) -> u16 {
+        match self {
+            Self::General(_) => CAP_GENERAL_TYPE,
+            Self::Printer(_) => CAP_PRINTER_TYPE,
+            Self::Port(_) => CAP_PORT_TYPE,
+            Self::Drive(_) => CAP_DRIVE_TYPE,
+            Self::SmartCard(_) => CAP_SMARTCARD_TYPE,
+        }
+    }
+
     fn encode_into(&self, v: &mut Vec<u8>) -> Result<(), Error> {
         let simple = |v: &mut Vec<u8>, ty: u16, ver: u32| {
             p16(v, ty);
@@ -2951,6 +2965,146 @@ pub struct DriveSpec {
     pub read_only: bool,
 }
 
+/// The `CapabilityType` of the set that goes with a device type, `None` for a file system device
+/// (a drive's set is tracked apart) and for unknown types.
+fn cap_type_of(device_type: u32) -> Option<u16> {
+    match device_type {
+        code::RDPDR_DTYP_PRINT => Some(code::CAP_PRINTER_TYPE),
+        code::RDPDR_DTYP_SERIAL | code::RDPDR_DTYP_PARALLEL => Some(code::CAP_PORT_TYPE),
+        code::RDPDR_DTYP_SMARTCARD => Some(code::CAP_SMARTCARD_TYPE),
+        _ => None,
+    }
+}
+
+/// A request a [`DeviceHandler`] left pending: it has no completion yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeldRequest {
+    /// `DeviceId` of the request.
+    pub device_id: u32,
+    /// `FileId` of the request.
+    pub file_id: u32,
+    /// `CompletionId` of the request.
+    pub completion_id: u32,
+}
+
+/// What an attached device produced for one input.
+#[derive(Debug, Default)]
+pub struct DeviceOutput {
+    /// Completions to send, in order. One may answer a request held earlier (a close cancelling
+    /// it, a smart card `Cancel` ending it); the session then forgets it.
+    pub completions: Vec<IoCompletion>,
+    /// Requests that stay pending.
+    pub held: Vec<HeldRequest>,
+    /// Events for the caller.
+    pub events: Vec<Event>,
+}
+
+/// The result of finishing a pending request, for [`Session::complete_request`].
+#[derive(Debug)]
+pub enum DeferredResult {
+    /// The octets read or returned by a device control, or the status to fail with (a port).
+    Data(Result<Vec<u8>, NtStatus>),
+    /// The return structure of a smart card call that blocked.
+    Scard(crate::scard::Return),
+}
+
+/// A device other than a drive, served by a sibling module and attached to a [`Session`] with
+/// [`Session::attach_device`]. Implemented by [`crate::scard::ScardDevice`],
+/// [`crate::rdpepc::PrinterClient`] and [`crate::rdpesp::PortDevice`]; the trait is public so the
+/// caller can serve another extension the same way.
+///
+/// The session has already checked that the device is announced, accepted and has no request with
+/// the same `CompletionId` pending.
+pub trait DeviceHandler {
+    /// The `DEVICE_ANNOUNCE` entries, one per device this handler serves.
+    ///
+    /// # Errors
+    /// What the module refuses to encode.
+    fn announces(&self) -> Result<Vec<DeviceAnnounce>, Error>;
+
+    /// Whether this handler serves `device_id`.
+    fn serves(&self, device_id: u32) -> bool;
+
+    /// Serve one request for a device of this handler.
+    ///
+    /// # Errors
+    /// A request the handler cannot answer at all.
+    fn handle_io(&mut self, req: &IoRequest) -> Result<DeviceOutput, Error>;
+
+    /// Whether Set XPS Mode and the printer cache PDUs are for this handler. Default `false`.
+    fn keeps_printer_cache(&self) -> bool {
+        false
+    }
+
+    /// A Set XPS Mode or printer cache PDU ([`Self::keeps_printer_cache`]).
+    ///
+    /// # Errors
+    /// What the module refuses.
+    fn handle_pdu(&mut self, pdu: &Pdu) -> Result<DeviceOutput, Error> {
+        let _ = pdu;
+        Ok(DeviceOutput::default())
+    }
+
+    /// Finish a request that was held.
+    ///
+    /// # Errors
+    /// [`Error::Unsupported`] by default, and what the module refuses.
+    fn complete(
+        &mut self,
+        device_id: u32,
+        completion_id: u32,
+        result: DeferredResult,
+    ) -> Result<DeviceOutput, Error> {
+        let _ = (device_id, completion_id, result);
+        Err(Error::Unsupported("deferred completion"))
+    }
+
+    /// The device was removed by [`Session::remove_device`]. Default: nothing.
+    fn remove(&mut self, device_id: u32) {
+        let _ = device_id;
+    }
+
+    /// The sequence restarted (a repeated Server Announce): end open files, jobs and contexts
+    /// through the backend. Default: nothing.
+    fn release(&mut self) {}
+
+    /// For [`Session::device_ref`].
+    fn as_any(&self) -> &dyn Any;
+
+    /// For [`Session::device_mut`].
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+}
+
+/// A [`DriveBackend`] for a [`Session`] that has no drive, only attached devices. Every call is
+/// refused; none is made, because no drive is announced.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoDrives;
+
+impl DriveBackend for NoDrives {
+    type Handle = ();
+
+    fn open(&mut self, _request: &OpenRequest) -> Result<(), NtStatus> {
+        Err(NtStatus::NOT_SUPPORTED)
+    }
+
+    fn close(&mut self, _handle: (), _delete: bool) -> Result<(), NtStatus> {
+        Ok(())
+    }
+
+    fn read(&mut self, _handle: &mut (), _offset: u64, _length: u32) -> Result<Vec<u8>, NtStatus> {
+        Err(NtStatus::NOT_SUPPORTED)
+    }
+
+    fn write(
+        &mut self,
+        _handle: &mut (),
+        _offset: WriteOffset,
+        _data: &[u8],
+    ) -> Result<u32, NtStatus> {
+        Err(NtStatus::NOT_SUPPORTED)
+    }
+}
+
 /// The caller's choices and limits. Every limit is enforced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Policy {
@@ -3074,6 +3228,29 @@ pub enum Event {
         /// `CompletionId` of the request.
         completion_id: u32,
     },
+    /// A request on an attached device (smart card, printer, port) is pending; finish it with
+    /// [`Session::complete_request`]. A port or printer request is also answered `STATUS_CANCELLED`
+    /// when its file closes, and a smart card call when a `Cancel` ends it.
+    DevicePending {
+        /// `DeviceId` of the request.
+        device_id: u32,
+        /// `CompletionId` of the request.
+        completion_id: u32,
+    },
+    /// An attached device was not announced because the server's capabilities carry no set for its
+    /// type (a chosen reading, see `docs/notes/rdpdr.md`).
+    DeviceNotSupported {
+        /// The device.
+        device_id: u32,
+    },
+    /// A Server Printer Set XPS Mode was applied to an attached printer (MS-RDPEPC 3.2.5.1.2).
+    PrinterXpsMode {
+        /// `PrinterId`.
+        printer_id: u32,
+    },
+    /// A printer cache PDU was applied; read the changes with the printer client's
+    /// `take_cache_changes` (reach it with [`Session::device_mut`]) and persist them.
+    PrinterCacheChanged,
 }
 
 /// What a call produced.
@@ -3097,6 +3274,10 @@ struct Device {
     spec: DriveSpec,
     announced: bool,
     state: DevState,
+    /// The index of the attached handler serving the device; `None` for a drive.
+    handler: Option<usize>,
+    /// The announce entry of an attached device; a drive's is built from `spec`.
+    announce: Option<DeviceAnnounce>,
 }
 
 struct OpenFile<H> {
@@ -3141,9 +3322,12 @@ pub struct Session<B: DriveBackend> {
     files: BTreeMap<u32, OpenFile<B::Handle>>,
     pending: Vec<Pending>,
     next_file_id: u32,
+    handlers: Vec<Box<dyn DeviceHandler>>,
+    /// `1 << CapabilityType` for each set in the server's Core Capability Request.
+    server_sets: u32,
 }
 
-fn failure(body: &RequestBody) -> CompletionBody {
+pub(crate) fn failure(body: &RequestBody) -> CompletionBody {
     match body {
         RequestBody::Create(_) => CompletionBody::Create {
             file_id: 0,
@@ -3218,6 +3402,8 @@ impl<B: DriveBackend> Session<B> {
             files: BTreeMap::new(),
             pending: Vec::new(),
             next_file_id: 1,
+            handlers: Vec::new(),
+            server_sets: 0,
         };
         for d in drives {
             s.register(d)?;
@@ -3239,6 +3425,8 @@ impl<B: DriveBackend> Session<B> {
                 spec,
                 announced: false,
                 state: DevState::Waiting,
+                handler: None,
+                announce: None,
             },
         );
         Ok(())
@@ -3296,11 +3484,30 @@ impl<B: DriveBackend> Session<B> {
         let mut list = Vec::new();
         for id in ids {
             if let Some(d) = self.devices.get(id) {
-                let full = (self.drive_version >= 2).then_some(d.spec.name.as_str());
-                list.push(DeviceAnnounce::drive(d.spec.device_id, &d.spec.name, full)?);
+                if let Some(a) = &d.announce {
+                    list.push(a.clone());
+                } else {
+                    let full = (self.drive_version >= 2).then_some(d.spec.name.as_str());
+                    list.push(DeviceAnnounce::drive(d.spec.device_id, &d.spec.name, full)?);
+                }
             }
         }
         Ok(Pdu::DeviceListAnnounce(list))
+    }
+
+    /// Whether the server's capabilities allow announcing `d` (always true before the exchange
+    /// would happen, that is for a client minor version below 5).
+    fn supported(&self, d: &Device) -> bool {
+        if self.policy.protocol_minor < code::VERSION_MINOR_5 {
+            return true;
+        }
+        match &d.announce {
+            None => self.drive_version > 0,
+            Some(a) => match cap_type_of(a.device_type) {
+                Some(t) => self.server_sets & (1 << t) != 0,
+                None => false,
+            },
+        }
     }
 
     /// Announce every registered drive not yet announced, once the preconditions hold.
@@ -3313,16 +3520,21 @@ impl<B: DriveBackend> Session<B> {
             return Ok(());
         }
         if expect_caps && self.drive_version == 0 {
-            self.announced = true;
             out.events.push(Event::DrivesNotSupported);
-            return Ok(());
         }
         let ids: Vec<u32> = self
             .devices
             .values()
-            .filter(|d| !d.announced)
+            .filter(|d| !d.announced && self.supported(d))
             .map(|d| d.spec.device_id)
             .collect();
+        for d in self.devices.values() {
+            if d.handler.is_some() && !d.announced && !self.supported(d) {
+                out.events.push(Event::DeviceNotSupported {
+                    device_id: d.spec.device_id,
+                });
+            }
+        }
         self.announced = true;
         if ids.is_empty() {
             return Ok(());
@@ -3349,6 +3561,10 @@ impl<B: DriveBackend> Session<B> {
 
     fn reset(&mut self) {
         self.release_all();
+        for h in &mut self.handlers {
+            h.release();
+        }
+        self.server_sets = 0;
         self.caps_received = false;
         self.drive_version = 0;
         self.remove_pdus_ok = false;
@@ -3382,13 +3598,24 @@ impl<B: DriveBackend> Session<B> {
     }
 
     /// Remove a drive: queue a Client Drive Device List Remove, release the drive's open files and
-    /// drop its pending requests (3.2.5.2.2: requests to it are then invalid).
+    /// drop its pending requests (3.2.5.2.2: requests to it are then invalid). It also removes an
+    /// attached device (see [`remove_device`](Self::remove_device)).
     ///
     /// # Errors
     /// [`SessionError::NotAvailable`] for an unknown drive; [`SessionError::NotAllowed`] when the
     /// drive was announced and the server's General Capability Set did not carry
     /// `RDPDR_DEVICE_REMOVE_PDUS`.
     pub fn remove_drive(&mut self, device_id: u32) -> Result<Output, SessionError> {
+        self.remove_device(device_id)
+    }
+
+    /// Remove any device, a drive or an attached smart card, printer or port. The attached
+    /// handler is told ([`DeviceHandler::remove`]); its pending requests are dropped without
+    /// answers, as a drive's are.
+    ///
+    /// # Errors
+    /// As [`remove_drive`](Self::remove_drive).
+    pub fn remove_device(&mut self, device_id: u32) -> Result<Output, SessionError> {
         let announced = self
             .devices
             .get(&device_id)
@@ -3415,7 +3642,9 @@ impl<B: DriveBackend> Session<B> {
             }
         }
         self.pending.retain(|p| p.device_id != device_id);
-        self.devices.remove(&device_id);
+        if let Some(h) = self.devices.remove(&device_id).and_then(|d| d.handler) {
+            self.handlers[h].remove(device_id);
+        }
         Ok(out)
     }
 
@@ -3525,9 +3754,9 @@ impl<B: DriveBackend> Session<B> {
                 });
             }
             Pdu::IoRequest(req) => self.on_io(&req, &mut out)?,
-            // Printer messages are the printer channel's: this client announces no printer, so
-            // there is nothing to apply them to, and they are not an error.
-            Pdu::PrnUsingXps(_) | Pdu::PrnCacheData(_) => {}
+            // Printer messages go to the attached printer handlers; with none attached there is
+            // nothing to apply them to, and they are not an error.
+            Pdu::PrnUsingXps(_) | Pdu::PrnCacheData(_) => self.on_printer_pdu(&pdu, &mut out)?,
             Pdu::ClientName(_)
             | Pdu::ClientCapability(_)
             | Pdu::DeviceListAnnounce(_)
@@ -3536,6 +3765,175 @@ impl<B: DriveBackend> Session<B> {
                 return Err(SessionError::Unexpected("a client-to-server PDU"));
             }
         }
+        Ok(out)
+    }
+
+    /// Route a printer PDU: Set XPS Mode to the handler serving that printer, the cache PDUs to the
+    /// first handler that keeps a printer cache.
+    fn on_printer_pdu(&mut self, pdu: &Pdu, out: &mut Output) -> Result<(), SessionError> {
+        let target = match pdu {
+            Pdu::PrnUsingXps(x) => self.handlers.iter().position(|h| h.serves(x.printer_id)),
+            _ => self.handlers.iter().position(|h| h.keeps_printer_cache()),
+        };
+        let any_printer = self.handlers.iter().any(|h| h.keeps_printer_cache());
+        match target {
+            Some(i) => {
+                let r = self.handlers[i].handle_pdu(pdu)?;
+                self.absorb(r, out)
+            }
+            None if any_printer => Err(SessionError::Invalid("XPS mode for an unknown printer")),
+            None => Ok(()),
+        }
+    }
+
+    /// Take what an attached handler produced: completions go out (and end the pending requests
+    /// they answer), newly held requests are recorded.
+    fn absorb(&mut self, r: DeviceOutput, out: &mut Output) -> Result<(), SessionError> {
+        for c in r.completions {
+            self.pending
+                .retain(|p| !(p.device_id == c.device_id && p.completion_id == c.completion_id));
+            out.send.push(c.encode()?);
+        }
+        for h in r.held {
+            self.pending.push(Pending {
+                device_id: h.device_id,
+                file_id: h.file_id,
+                completion_id: h.completion_id,
+            });
+            out.events.push(Event::DevicePending {
+                device_id: h.device_id,
+                completion_id: h.completion_id,
+            });
+        }
+        out.events.extend(r.events);
+        Ok(())
+    }
+
+    /// Attach a smart card ([`crate::scard::ScardDevice`]), printer ([`crate::rdpepc::PrinterClient`])
+    /// or port ([`crate::rdpesp::PortDevice`]) handler. Its devices are registered and announced
+    /// with the drives, or at once (3.2.5.1.9) when the initial announcement has been queued. A
+    /// device whose type the server's capabilities do not list is held back and reported as
+    /// [`Event::DeviceNotSupported`].
+    ///
+    /// # Errors
+    /// [`SessionError::Codec`] when the handler cannot build its announce entries;
+    /// [`SessionError::Invalid`] for none, for a file system device or a repeated id;
+    /// [`SessionError::Duplicate`] for a `DeviceId` already in use;
+    /// [`SessionError::LimitExceeded`] beyond [`Policy::max_drives`] devices. The session is
+    /// unchanged on error.
+    pub fn attach_device<H: DeviceHandler + 'static>(
+        &mut self,
+        handler: H,
+    ) -> Result<Output, SessionError> {
+        let announces = handler.announces()?;
+        if announces.is_empty() {
+            return Err(SessionError::Invalid("handler announces no device"));
+        }
+        for (i, a) in announces.iter().enumerate() {
+            if cap_type_of(a.device_type).is_none() {
+                return Err(SessionError::Invalid("attached device type"));
+            }
+            if announces[..i].iter().any(|b| b.device_id == a.device_id) {
+                return Err(SessionError::Invalid("repeated device id"));
+            }
+            if self.devices.contains_key(&a.device_id) {
+                return Err(SessionError::Duplicate("device id"));
+            }
+        }
+        if self.devices.len() + announces.len() > self.policy.max_drives {
+            return Err(SessionError::LimitExceeded("drives"));
+        }
+        let index = self.handlers.len();
+        self.handlers.push(Box::new(handler));
+        let mut ids = Vec::new();
+        for a in announces {
+            ids.push(a.device_id);
+            self.devices.insert(
+                a.device_id,
+                Device {
+                    spec: DriveSpec {
+                        device_id: a.device_id,
+                        name: a.dos_name(),
+                        read_only: false,
+                    },
+                    announced: false,
+                    state: DevState::Waiting,
+                    handler: Some(index),
+                    announce: Some(a),
+                },
+            );
+        }
+        let mut out = Output::default();
+        if self.announced {
+            let ok: Vec<u32> = ids
+                .iter()
+                .copied()
+                .filter(|id| self.devices.get(id).is_some_and(|d| self.supported(d)))
+                .collect();
+            for id in &ids {
+                if !ok.contains(id) {
+                    out.events
+                        .push(Event::DeviceNotSupported { device_id: *id });
+                }
+            }
+            if !ok.is_empty() {
+                let pdu = self.announce_pdu(&ok)?;
+                Self::encode_send(&mut out, &pdu)?;
+                for id in &ok {
+                    if let Some(d) = self.devices.get_mut(id) {
+                        d.announced = true;
+                    }
+                }
+                out.events.push(Event::DevicesAnnounced { count: ok.len() });
+            }
+        }
+        Ok(out)
+    }
+
+    /// The attached handler serving `device_id`, as its concrete type (for example
+    /// `PrinterClient<MyBackend>`): to read its cache or reach its backend.
+    #[must_use]
+    pub fn device_ref<T: 'static>(&self, device_id: u32) -> Option<&T> {
+        let h = self.devices.get(&device_id)?.handler?;
+        self.handlers[h].as_any().downcast_ref::<T>()
+    }
+
+    /// As [`device_ref`](Self::device_ref), mutably.
+    pub fn device_mut<T: 'static>(&mut self, device_id: u32) -> Option<&mut T> {
+        let h = self.devices.get(&device_id)?.handler?;
+        self.handlers[h].as_any_mut().downcast_mut::<T>()
+    }
+
+    /// Finish a request an attached device left pending (see [`Event::DevicePending`]): a port
+    /// read or control with [`DeferredResult::Data`], a smart card call with
+    /// [`DeferredResult::Scard`].
+    ///
+    /// # Errors
+    /// [`SessionError::NotAvailable`] for an unknown attached device or a request that is not
+    /// pending; [`SessionError::Codec`] when the handler refuses the result (for example a
+    /// return structure of another call, or more data than the request allowed); the request then
+    /// stays pending.
+    pub fn complete_request(
+        &mut self,
+        device_id: u32,
+        completion_id: u32,
+        result: DeferredResult,
+    ) -> Result<Output, SessionError> {
+        let h = self
+            .devices
+            .get(&device_id)
+            .and_then(|d| d.handler)
+            .ok_or(SessionError::NotAvailable("attached device"))?;
+        if !self
+            .pending
+            .iter()
+            .any(|p| p.device_id == device_id && p.completion_id == completion_id)
+        {
+            return Err(SessionError::NotAvailable("pending request"));
+        }
+        let r = self.handlers[h].complete(device_id, completion_id, result)?;
+        let mut out = Output::default();
+        self.absorb(r, &mut out)?;
         Ok(out)
     }
 
@@ -3578,6 +3976,10 @@ impl<B: DriveBackend> Session<B> {
             return Err(SessionError::Unexpected("a second capability request"));
         }
         self.caps_received = true;
+        self.server_sets = 0;
+        for set in &c.sets {
+            self.server_sets |= 1 << set.capability_type();
+        }
         self.remove_pdus_ok = c
             .general()
             .is_some_and(|g| g.extended_pdu & code::RDPDR_DEVICE_REMOVE_PDUS != 0);
@@ -3601,15 +4003,35 @@ impl<B: DriveBackend> Session<B> {
             extra_flags2: 0,
             special_type_device_cap: 0,
         };
-        Self::encode_send(
-            out,
-            &Pdu::ClientCapability(Capabilities {
-                sets: vec![
-                    CapabilitySet::General(general),
-                    CapabilitySet::Drive(code::DRIVE_CAPABILITY_VERSION_02),
-                ],
-            }),
-        )?;
+        let mut sets = vec![
+            CapabilitySet::General(general),
+            CapabilitySet::Drive(code::DRIVE_CAPABILITY_VERSION_02),
+        ];
+        // A set for each attached device type the server also advertised.
+        for (t, set) in [
+            (
+                code::CAP_PRINTER_TYPE,
+                CapabilitySet::Printer(code::PRINT_CAPABILITY_VERSION_01),
+            ),
+            (
+                code::CAP_PORT_TYPE,
+                CapabilitySet::Port(code::PORT_CAPABILITY_VERSION_01),
+            ),
+            (
+                code::CAP_SMARTCARD_TYPE,
+                CapabilitySet::SmartCard(code::SMARTCARD_CAPABILITY_VERSION_01),
+            ),
+        ] {
+            let attached = self.devices.values().any(|d| {
+                d.announce
+                    .as_ref()
+                    .is_some_and(|a| cap_type_of(a.device_type) == Some(t))
+            });
+            if attached && self.server_sets & (1 << t) != 0 {
+                sets.push(set);
+            }
+        }
+        Self::encode_send(out, &Pdu::ClientCapability(Capabilities { sets }))?;
         self.maybe_announce(out)
     }
 
@@ -3631,6 +4053,10 @@ impl<B: DriveBackend> Session<B> {
             .any(|p| p.device_id == req.device_id && p.completion_id == req.completion_id)
         {
             return Err(SessionError::Duplicate("completion id still pending"));
+        }
+        if let Some(h) = self.devices.get(&req.device_id).and_then(|d| d.handler) {
+            let r = self.handlers[h].handle_io(req)?;
+            return self.absorb(r, out);
         }
         match self.serve(req, out)? {
             Some((status, body)) => {

@@ -30,6 +30,7 @@
 use std::collections::BTreeMap;
 
 use rdpkit::Error;
+use rdpkit::channel_host::{ChannelEndpoint, DriveChannel};
 use rdpkit::rdpdr::{
     Capabilities, CapabilitySet, ClientName, CompletionBody, CompletionKind, CreateRequest,
     DeviceAnnounce, DeviceReply, DirectoryEntry, DriveBackend, DrivePath, DriveSpec, Event,
@@ -39,6 +40,15 @@ use rdpkit::rdpdr::{
     LockOperation, NotifyResult, NtStatus, OpenRequest, Output, Pdu, Policy, PrnCacheData,
     PrnUsingXps, RdpFileRenameInformation, RequestBody, Session, SessionError, VersionInfo,
     WriteOffset, code, encode_for_channel, path_string,
+};
+use rdpkit::rdpdr::{DeferredResult, DeviceHandler, DeviceOutput, NoDrives};
+use rdpkit::rdpepc::{self, CacheChange, PrinterAnnounce, PrinterBackend, PrinterClient};
+use rdpkit::rdpesp::{self, PortBackend, PortClient, PortDevice, PortKind, port_announce};
+use rdpkit::scard::{
+    Blocking, Bytes as ScardBytes, Call, CardState, CardStatus, Charset as ScardCharset,
+    IoRequest as ScardIoRequest, Output as ScardOutput, ReaderStateCall, ReaderStateReturn, Return,
+    SCARD_AUTOALLOCATE, ScardClient, ScardCode, ScardContext, ScardDevice, ScardHandle,
+    SmartCardBackend, TransmitResponse, decode_multistring,
 };
 
 fn hex(s: &str) -> Vec<u8> {
@@ -2543,26 +2553,6 @@ fn hostile_input_never_panics() {
 // ----------------------------------------------------------------------------------------------
 
 #[test]
-#[ignore = "not implemented: smart card (MS-RDPESC) calls carried in device control requests"]
-fn smart_card_calls_over_device_control() {
-    unimplemented!(
-        "MS-RDPESC is outside this module; DeviceAnnounce::smart_card only announces the device"
-    );
-}
-
-#[test]
-#[ignore = "not implemented: printer device data (MS-RDPEPC 2.2.2.1) and the printer create, close and write PDUs"]
-fn printer_device_data_and_io() {
-    unimplemented!("only the XPS and cache PDUs of MS-RDPEPC are typed");
-}
-
-#[test]
-#[ignore = "not implemented: serial and parallel port device data (MS-RDPESP 2.2.2.1) and port I/O"]
-fn port_device_data_and_io() {
-    unimplemented!("MS-RDPESP was not read");
-}
-
-#[test]
 #[ignore = "not implemented: typed FSCTL request and reply bodies (MS-FSCC 2.3) for the drive device control"]
 fn typed_fsctl_bodies() {
     unimplemented!("device control buffers stay opaque; the FSCTL numbers are not in MS-RDPEFS");
@@ -2617,4 +2607,1291 @@ fn spec_dumps_have_the_stated_lengths() {
     ] {
         assert_eq!(hex(dump).len(), n, "{dump}");
     }
+}
+
+// ----------------------------------------------------------------------------------------------
+// Attached devices: smart card, printer and port clients served through `Session`.
+//
+// The server requests are built by hand from `IoRequest`; the device modules have their own suites.
+// ----------------------------------------------------------------------------------------------
+
+const SCARD: u32 = 20;
+const PRINTER: u32 = 21;
+const PORT: u32 = 22;
+const SCARD_CTX: [u8; 4] = [0, 0, 1, 0xCD];
+
+#[derive(Default)]
+struct SmartMock {
+    defer: bool,
+    log: Vec<&'static str>,
+    /// Shared with the test, which cannot reach the backend of a device it removed.
+    released: std::rc::Rc<std::cell::Cell<u32>>,
+}
+
+impl SmartCardBackend for SmartMock {
+    fn establish_context(&mut self, _scope: u32) -> Result<ScardContext, ScardCode> {
+        self.log.push("establish");
+        ScardContext::new(&SCARD_CTX).map_err(|_| ScardCode::E_NO_MEMORY)
+    }
+    fn release_context(&mut self, _c: &ScardContext) -> Result<(), ScardCode> {
+        self.log.push("release");
+        self.released.set(self.released.get() + 1);
+        Ok(())
+    }
+    fn cancel(&mut self, _c: &ScardContext) -> Result<(), ScardCode> {
+        self.log.push("cancel");
+        Ok(())
+    }
+    fn list_readers(
+        &mut self,
+        _c: &ScardContext,
+        _groups: &[String],
+    ) -> Result<Vec<String>, ScardCode> {
+        Ok(vec!["Reader 0".into()])
+    }
+    fn get_status_change(
+        &mut self,
+        _c: &ScardContext,
+        _t: u32,
+        readers: &[ReaderStateCall],
+    ) -> Result<Vec<ReaderStateReturn>, ScardCode> {
+        self.log.push("status_change");
+        Ok(readers
+            .iter()
+            .map(|_| ReaderStateReturn::default())
+            .collect())
+    }
+    fn get_status_change_deferred(
+        &mut self,
+        c: &ScardContext,
+        t: u32,
+        readers: &[ReaderStateCall],
+    ) -> Blocking<Vec<ReaderStateReturn>> {
+        if self.defer {
+            self.log.push("status_change_deferred");
+            Blocking::Pending
+        } else {
+            Blocking::Ready(self.get_status_change(c, t, readers))
+        }
+    }
+    fn connect(
+        &mut self,
+        _c: &ScardContext,
+        _reader: &str,
+        _share: u32,
+        _protocols: u32,
+    ) -> Result<(ScardHandle, u32), ScardCode> {
+        Err(ScardCode::E_UNSUPPORTED_FEATURE)
+    }
+    fn reconnect(&mut self, _h: &ScardHandle, _s: u32, _p: u32, _i: u32) -> Result<u32, ScardCode> {
+        Err(ScardCode::E_UNSUPPORTED_FEATURE)
+    }
+    fn disconnect(&mut self, _h: &ScardHandle, _d: u32) -> Result<(), ScardCode> {
+        Err(ScardCode::E_UNSUPPORTED_FEATURE)
+    }
+    fn begin_transaction(&mut self, _h: &ScardHandle) -> Result<(), ScardCode> {
+        self.log.push("begin");
+        Ok(())
+    }
+    fn begin_transaction_deferred(&mut self, h: &ScardHandle) -> Blocking<()> {
+        if self.defer {
+            self.log.push("begin_deferred");
+            Blocking::Pending
+        } else {
+            Blocking::Ready(self.begin_transaction(h))
+        }
+    }
+    fn end_transaction(&mut self, _h: &ScardHandle, _d: u32) -> Result<(), ScardCode> {
+        Err(ScardCode::E_UNSUPPORTED_FEATURE)
+    }
+    fn state(&mut self, _h: &ScardHandle) -> Result<CardState, ScardCode> {
+        Err(ScardCode::E_UNSUPPORTED_FEATURE)
+    }
+    fn status(&mut self, _h: &ScardHandle) -> Result<CardStatus, ScardCode> {
+        Err(ScardCode::E_UNSUPPORTED_FEATURE)
+    }
+    fn transmit(
+        &mut self,
+        _h: &ScardHandle,
+        _pci: &ScardIoRequest,
+        _send: &[u8],
+        _recv_pci: Option<&ScardIoRequest>,
+    ) -> Result<TransmitResponse, ScardCode> {
+        Err(ScardCode::E_UNSUPPORTED_FEATURE)
+    }
+    fn control(&mut self, _h: &ScardHandle, _c: u32, _i: &[u8]) -> Result<Vec<u8>, ScardCode> {
+        Err(ScardCode::E_UNSUPPORTED_FEATURE)
+    }
+    fn get_attrib(&mut self, _h: &ScardHandle, _id: u32) -> Result<Vec<u8>, ScardCode> {
+        Err(ScardCode::E_UNSUPPORTED_FEATURE)
+    }
+}
+
+#[derive(Default)]
+struct PrnMock {
+    log: Vec<String>,
+    written: Vec<u8>,
+    /// Shared with the test, which cannot reach the backend of a device it removed.
+    closed: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+}
+
+impl PrinterBackend for PrnMock {
+    fn open(&mut self, printer_id: u32, file_id: u32, xps: bool) -> Result<(), NtStatus> {
+        self.log
+            .push(format!("open {printer_id} {file_id} xps={xps}"));
+        Ok(())
+    }
+    fn write(
+        &mut self,
+        printer_id: u32,
+        file_id: u32,
+        xps: bool,
+        data: &[u8],
+    ) -> Result<usize, NtStatus> {
+        self.log
+            .push(format!("write {printer_id} {file_id} xps={xps}"));
+        self.written.extend_from_slice(data);
+        Ok(data.len())
+    }
+    fn close(&mut self, printer_id: u32, file_id: u32) -> Result<(), NtStatus> {
+        self.log.push(format!("close {printer_id} {file_id}"));
+        self.closed
+            .borrow_mut()
+            .push(format!("close {printer_id} {file_id}"));
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct PortMock {
+    pend_read: bool,
+    log: Vec<String>,
+    wrote: Vec<u8>,
+}
+
+impl PortBackend for PortMock {
+    fn open(&mut self, file_id: u32) -> Result<(), NtStatus> {
+        self.log.push(format!("open {file_id}"));
+        Ok(())
+    }
+    fn close(&mut self, file_id: u32) {
+        self.log.push(format!("close {file_id}"));
+    }
+    fn read(&mut self, _file_id: u32, max: usize) -> rdpesp::Reply<Vec<u8>> {
+        if self.pend_read {
+            rdpesp::Reply::Pending
+        } else {
+            rdpesp::Reply::Ready(Ok(vec![7; max.min(4)]))
+        }
+    }
+    fn write(&mut self, _file_id: u32, data: &[u8]) -> Result<usize, NtStatus> {
+        self.wrote.extend_from_slice(data);
+        Ok(data.len())
+    }
+    fn control(
+        &mut self,
+        _file_id: u32,
+        ioctl: u32,
+        _input: &[u8],
+        _max_output: usize,
+    ) -> rdpesp::Reply<Vec<u8>> {
+        match ioctl {
+            rdpesp::ioctl::IOCTL_SERIAL_GET_BAUD_RATE => {
+                rdpesp::Reply::Ready(Ok(vec![0x80, 0x25, 0, 0]))
+            }
+            rdpesp::ioctl::IOCTL_SERIAL_WAIT_ON_MASK => rdpesp::Reply::Pending,
+            _ => rdpesp::Reply::Ready(Ok(Vec::new())),
+        }
+    }
+    fn cancel(&mut self, file_id: u32, completion_id: u32) {
+        self.log.push(format!("cancel {file_id} {completion_id}"));
+    }
+}
+
+fn smart_device(defer: bool) -> ScardDevice<SmartMock> {
+    ScardDevice::new(
+        SCARD,
+        ScardClient::new(SmartMock {
+            defer,
+            ..SmartMock::default()
+        }),
+    )
+}
+
+fn printer_spec() -> PrinterAnnounce {
+    let mut p = PrinterAnnounce::new(PRINTER, 1, "Generic / Text Only", "Office").unwrap();
+    p.flags = rdpepc::flags::XPSFORMAT | rdpepc::flags::DEFAULTPRINTER;
+    p
+}
+
+fn printer_client() -> PrinterClient<PrnMock> {
+    let mut c = PrinterClient::new(PrnMock::default());
+    c.add_printer(printer_spec()).unwrap();
+    c
+}
+
+fn port_device() -> PortDevice<PortMock> {
+    PortDevice::new(
+        PortClient::new(PortKind::Serial, PORT, PortMock::default()),
+        "COM2",
+    )
+    .unwrap()
+}
+
+/// A session with no drive and the three kinds of device attached, before the handshake.
+fn attached_session(defer: bool) -> Session<NoDrives> {
+    let mut s = Session::new(NoDrives, policy(), vec![]).unwrap();
+    assert!(
+        s.attach_device(smart_device(defer))
+            .unwrap()
+            .send
+            .is_empty()
+    );
+    assert!(s.attach_device(printer_client()).unwrap().send.is_empty());
+    assert!(s.attach_device(port_device()).unwrap().send.is_empty());
+    s
+}
+
+/// What the client said during the handshake.
+struct Started {
+    client_caps: Capabilities,
+    announced: Vec<DeviceAnnounce>,
+    events: Vec<Event>,
+}
+
+/// The server's example capabilities (MS-RDPEFS 4.8) with only the sets of `keep` left.
+fn server_caps(keep: &[u16]) -> Vec<u8> {
+    let Pdu::ServerCapability(mut c) = Pdu::decode(&hex(SERVER_CAPS)).unwrap() else {
+        panic!()
+    };
+    c.sets.retain(|s| keep.contains(&s.capability_type()));
+    Pdu::ServerCapability(c).encode().unwrap()
+}
+
+/// The initialization sequence of 3.1.3, accepting every announced device.
+fn start<B: DriveBackend>(s: &mut Session<B>, caps: &[u8]) -> Started {
+    s.receive(&hex(SERVER_ANNOUNCE)).unwrap();
+    let o = s.receive(caps).unwrap();
+    let Pdu::ClientCapability(client_caps) = Pdu::decode(&o.send[0]).unwrap() else {
+        panic!()
+    };
+    s.receive(&hex(SERVER_CLIENTID_CONFIRM)).unwrap();
+    let o = s.receive(&hex("72444c55")).unwrap();
+    let mut announced = Vec::new();
+    for b in &o.send {
+        let Pdu::DeviceListAnnounce(list) = Pdu::decode(b).unwrap() else {
+            panic!()
+        };
+        announced.extend(list);
+    }
+    for a in &announced {
+        let reply = Pdu::DeviceReply(DeviceReply {
+            device_id: a.device_id,
+            result_code: NtStatus::SUCCESS,
+        })
+        .encode()
+        .unwrap();
+        s.receive(&reply).unwrap();
+    }
+    Started {
+        client_caps,
+        announced,
+        events: o.events,
+    }
+}
+
+fn start_all<B: DriveBackend>(s: &mut Session<B>) -> Started {
+    start(s, &hex(SERVER_CAPS))
+}
+
+fn send_req<B: DriveBackend>(
+    s: &mut Session<B>,
+    device_id: u32,
+    file_id: u32,
+    completion_id: u32,
+    body: RequestBody,
+) -> Result<Output, SessionError> {
+    s.receive(
+        &IoRequest {
+            device_id,
+            file_id,
+            completion_id,
+            body,
+        }
+        .encode()
+        .unwrap(),
+    )
+}
+
+/// The completions of an output, each decoded with the kind of the request it answers.
+fn completions(o: &Output, kinds: &[CompletionKind]) -> Vec<IoCompletion> {
+    assert_eq!(o.send.len(), kinds.len(), "{o:?}");
+    o.send
+        .iter()
+        .zip(kinds)
+        .map(|(b, k)| IoCompletion::decode(b, *k).unwrap())
+        .collect()
+}
+
+fn one_completion<B: DriveBackend>(
+    s: &mut Session<B>,
+    device_id: u32,
+    file_id: u32,
+    completion_id: u32,
+    body: RequestBody,
+    kind: CompletionKind,
+) -> IoCompletion {
+    let o = send_req(s, device_id, file_id, completion_id, body).unwrap();
+    let mut c = completions(&o, &[kind]);
+    let c = c.remove(0);
+    assert_eq!((c.device_id, c.completion_id), (device_id, completion_id));
+    c
+}
+
+fn plain_create() -> RequestBody {
+    RequestBody::Create(CreateRequest {
+        desired_access: 0,
+        allocation_size: 0,
+        file_attributes: 0,
+        shared_access: 0,
+        create_disposition: 0,
+        create_options: 0,
+        path: vec![],
+    })
+}
+
+fn open_device<B: DriveBackend>(s: &mut Session<B>, device_id: u32, completion_id: u32) -> u32 {
+    let c = one_completion(
+        s,
+        device_id,
+        0,
+        completion_id,
+        plain_create(),
+        CompletionKind::Create,
+    );
+    assert_eq!(c.io_status, NtStatus::SUCCESS);
+    match c.body {
+        CompletionBody::Create {
+            file_id,
+            information,
+        } => {
+            assert_eq!(information, 0);
+            file_id
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn control_body(call: &Call, output_buffer_length: u32) -> RequestBody {
+    RequestBody::DeviceControl {
+        output_buffer_length,
+        io_control_code: call.ioctl(),
+        input: call.encode().unwrap(),
+    }
+}
+
+fn control_out(c: &IoCompletion) -> &[u8] {
+    match &c.body {
+        CompletionBody::DeviceControl(o) => o,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn establish_over_rdpdr<B: DriveBackend>(
+    s: &mut Session<B>,
+    file: u32,
+    completion_id: u32,
+) -> ScardContext {
+    let call = Call::EstablishContext { scope: 2 };
+    let c = one_completion(
+        s,
+        SCARD,
+        file,
+        completion_id,
+        control_body(&call, 2048),
+        CompletionKind::DeviceControl,
+    );
+    assert_eq!(c.io_status, NtStatus::SUCCESS);
+    match Return::decode(call.ioctl(), control_out(&c)).unwrap() {
+        Return::EstablishContext { code, context } => {
+            assert!(code.is_success());
+            context
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+fn status_change(context: &ScardContext) -> Call {
+    Call::GetStatusChange {
+        charset: ScardCharset::Unicode,
+        context: context.clone(),
+        timeout: 0xFFFF_FFFF,
+        readers: vec![ReaderStateCall {
+            reader: "Reader 0".into(),
+            current_state: 0,
+            event_state: 0,
+            atr: ScardBytes::default(),
+        }],
+    }
+}
+
+fn status_return() -> Return {
+    Return::StatusChange {
+        code: ScardCode::S_SUCCESS,
+        readers: vec![ReaderStateReturn {
+            current_state: 0,
+            event_state: 0x22,
+            atr: ScardBytes::default(),
+        }],
+    }
+}
+
+#[test]
+fn smart_card_calls_over_device_control() {
+    let mut s = attached_session(false);
+    let st = start_all(&mut s);
+
+    // MS-RDPEFS 2.2.1.3: DeviceType RDPDR_DTYP_SMARTCARD, PreferredDosName "SCARD", no DeviceData.
+    let a = st.announced.iter().find(|a| a.device_id == SCARD).unwrap();
+    assert_eq!(a.device_type, 0x20);
+    assert_eq!(a.preferred_dos_name, *b"SCARD\0\0\0");
+    assert!(a.device_data.is_empty());
+    assert_eq!(*a, DeviceAnnounce::smart_card(SCARD));
+    assert_eq!(
+        st.events.last(),
+        Some(&Event::DevicesAnnounced { count: 3 })
+    );
+    // The capability response claims a smart card set, version 1 (2.2.2.7.5), beside the drive set.
+    assert!(st.client_caps.sets.contains(&CapabilitySet::SmartCard(
+        code::SMARTCARD_CAPABILITY_VERSION_01
+    )));
+    assert!(st.client_caps.sets.contains(&CapabilitySet::Drive(2)));
+
+    // The server opens the device, then sends the calls as device control requests.
+    let file = open_device(&mut s, SCARD, 1);
+    let context = establish_over_rdpdr(&mut s, file, 2);
+    assert_eq!(context.as_bytes(), SCARD_CTX);
+    assert_eq!(
+        s.device_ref::<ScardDevice<SmartMock>>(SCARD)
+            .unwrap()
+            .client()
+            .contexts(),
+        std::slice::from_ref(&context)
+    );
+
+    // The buffer rule: a return structure longer than OutputBufferLength is STATUS_BUFFER_TOO_SMALL with an empty
+    // buffer, the server retries with a doubled length; the same call with room succeeds.
+    let list = Call::ListReaders {
+        charset: ScardCharset::Unicode,
+        context: context.clone(),
+        groups: vec![],
+        readers_is_null: false,
+        cch_readers: SCARD_AUTOALLOCATE,
+    };
+    let c = one_completion(
+        &mut s,
+        SCARD,
+        file,
+        3,
+        control_body(&list, 8),
+        CompletionKind::DeviceControl,
+    );
+    assert_eq!(c.io_status, NtStatus::BUFFER_TOO_SMALL);
+    assert!(control_out(&c).is_empty());
+    let c = one_completion(
+        &mut s,
+        SCARD,
+        file,
+        4,
+        control_body(&list, 2048),
+        CompletionKind::DeviceControl,
+    );
+    assert_eq!(c.io_status, NtStatus::SUCCESS);
+    let Return::List { code, msz } = Return::decode(list.ioctl(), control_out(&c)).unwrap() else {
+        panic!()
+    };
+    assert!(code.is_success());
+    let ScardOutput::Data(d) = msz else { panic!() };
+    assert_eq!(
+        decode_multistring(d.as_slice(), ScardCharset::Unicode).unwrap(),
+        vec!["Reader 0".to_owned()]
+    );
+
+    // A call that does not decode is STATUS_UNSUCCESSFUL with an empty buffer; an IOCTL outside MS-RDPESC 3.1.4 is
+    // dropped without any completion.
+    let c = one_completion(
+        &mut s,
+        SCARD,
+        file,
+        5,
+        RequestBody::DeviceControl {
+            output_buffer_length: 2048,
+            io_control_code: list.ioctl(),
+            input: vec![1, 2, 3],
+        },
+        CompletionKind::DeviceControl,
+    );
+    assert_eq!(c.io_status, NtStatus::UNSUCCESSFUL);
+    assert!(control_out(&c).is_empty());
+    let o = send_req(
+        &mut s,
+        SCARD,
+        file,
+        6,
+        RequestBody::DeviceControl {
+            output_buffer_length: 2048,
+            io_control_code: 0x0009_00FF,
+            input: vec![],
+        },
+    )
+    .unwrap();
+    assert!(o.send.is_empty() && o.events.is_empty());
+    assert_eq!(s.pending_requests(), 0);
+
+    // MS-RDPEFS 3.1.5.2: a function the device does not serve, and a FileId that is not open, are STATUS_UNSUCCESSFUL.
+    let c = one_completion(
+        &mut s,
+        SCARD,
+        file,
+        7,
+        RequestBody::Read {
+            length: 16,
+            offset: 0,
+        },
+        CompletionKind::Read,
+    );
+    assert_eq!(c.io_status, NtStatus::UNSUCCESSFUL);
+    let c = one_completion(
+        &mut s,
+        SCARD,
+        file + 40,
+        8,
+        control_body(&list, 2048),
+        CompletionKind::DeviceControl,
+    );
+    assert_eq!(c.io_status, NtStatus::UNSUCCESSFUL);
+
+    // Close ends the file; later calls on it fail, and the context belongs to the client, not the file.
+    let c = one_completion(
+        &mut s,
+        SCARD,
+        file,
+        9,
+        RequestBody::Close,
+        CompletionKind::Close,
+    );
+    assert_eq!(c.io_status, NtStatus::SUCCESS);
+    let c = one_completion(
+        &mut s,
+        SCARD,
+        file,
+        10,
+        control_body(&list, 2048),
+        CompletionKind::DeviceControl,
+    );
+    assert_eq!(c.io_status, NtStatus::UNSUCCESSFUL);
+    assert_eq!(
+        s.device_ref::<ScardDevice<SmartMock>>(SCARD)
+            .unwrap()
+            .client()
+            .contexts()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn smart_card_blocking_calls_through_the_session() {
+    let mut s = attached_session(true);
+    start_all(&mut s);
+    let file = open_device(&mut s, SCARD, 1);
+    let context = establish_over_rdpdr(&mut s, file, 2);
+    let gsc = status_change(&context);
+    let handle = ScardHandle::new(context.clone(), &[1, 2]).unwrap();
+    let begin = Call::BeginTransaction {
+        handle,
+        disposition: 0,
+    };
+    let kinds = [CompletionKind::DeviceControl];
+
+    // GetStatusChange with an infinite timeout and BeginTransaction stay pending: no completion, an event, and the
+    // session counts them.
+    let o = send_req(&mut s, SCARD, file, 10, control_body(&gsc, 2048)).unwrap();
+    assert!(o.send.is_empty());
+    assert_eq!(
+        o.events,
+        [Event::DevicePending {
+            device_id: SCARD,
+            completion_id: 10
+        }]
+    );
+    let o = send_req(&mut s, SCARD, file, 11, control_body(&begin, 2048)).unwrap();
+    assert!(o.send.is_empty());
+    assert_eq!(s.pending_requests(), 2);
+    // The server may not reuse a CompletionId that is still pending.
+    assert_eq!(
+        send_req(&mut s, SCARD, file, 10, control_body(&gsc, 2048)).unwrap_err(),
+        SessionError::Duplicate("completion id still pending")
+    );
+
+    // Cancel on the context completes both pending calls with SCARD_E_CANCELLED, then the Cancel itself.
+    let cancel = Call::Cancel {
+        context: context.clone(),
+    };
+    let o = send_req(&mut s, SCARD, file, 12, control_body(&cancel, 2048)).unwrap();
+    let cs = completions(&o, &[kinds[0], kinds[0], kinds[0]]);
+    assert_eq!(
+        cs.iter().map(|c| c.completion_id).collect::<Vec<_>>(),
+        [10, 11, 12]
+    );
+    assert!(cs.iter().all(|c| c.io_status == NtStatus::SUCCESS));
+    assert_eq!(
+        Return::decode(gsc.ioctl(), control_out(&cs[0])).unwrap(),
+        Return::failure(gsc.ioctl(), ScardCode::E_CANCELLED)
+    );
+    assert_eq!(
+        Return::decode(begin.ioctl(), control_out(&cs[1])).unwrap(),
+        Return::failure(begin.ioctl(), ScardCode::E_CANCELLED)
+    );
+    assert_eq!(
+        Return::decode(cancel.ioctl(), control_out(&cs[2])).unwrap(),
+        Return::Long {
+            code: ScardCode::S_SUCCESS
+        }
+    );
+    assert_eq!(s.pending_requests(), 0);
+
+    // The caller finishes a pending call: the completion carries the return structure.
+    send_req(&mut s, SCARD, file, 13, control_body(&gsc, 2048)).unwrap();
+    assert_eq!(s.pending_requests(), 1);
+    let o = s
+        .complete_request(SCARD, 13, DeferredResult::Scard(status_return()))
+        .unwrap();
+    let c = completions(&o, &kinds).remove(0);
+    assert_eq!((c.completion_id, c.io_status), (13, NtStatus::SUCCESS));
+    assert_eq!(
+        Return::decode(gsc.ioctl(), control_out(&c)).unwrap(),
+        status_return()
+    );
+    assert_eq!(s.pending_requests(), 0);
+    // It is finished once; a request that is not pending, or a device that is not attached, is not available.
+    assert_eq!(
+        s.complete_request(SCARD, 13, DeferredResult::Scard(status_return()))
+            .unwrap_err(),
+        SessionError::NotAvailable("pending request")
+    );
+    assert_eq!(
+        s.complete_request(99, 13, DeferredResult::Scard(status_return()))
+            .unwrap_err(),
+        SessionError::NotAvailable("attached device")
+    );
+
+    // A structure of another call, or data where a structure belongs, is refused and the request stays pending.
+    send_req(&mut s, SCARD, file, 14, control_body(&gsc, 2048)).unwrap();
+    assert!(matches!(
+        s.complete_request(
+            SCARD,
+            14,
+            DeferredResult::Scard(Return::Long {
+                code: ScardCode::S_SUCCESS
+            })
+        ),
+        Err(SessionError::Codec(_))
+    ));
+    assert!(matches!(
+        s.complete_request(SCARD, 14, DeferredResult::Data(Ok(vec![1]))),
+        Err(SessionError::Codec(_))
+    ));
+    assert_eq!(s.pending_requests(), 1);
+    // A late answer longer than the request's OutputBufferLength is STATUS_BUFFER_TOO_SMALL (the rule of the
+    // synchronous path).
+    send_req(&mut s, SCARD, file, 15, control_body(&gsc, 16)).unwrap();
+    let o = s
+        .complete_request(SCARD, 15, DeferredResult::Scard(status_return()))
+        .unwrap();
+    let c = completions(&o, &kinds).remove(0);
+    assert_eq!(c.io_status, NtStatus::BUFFER_TOO_SMALL);
+    assert!(control_out(&c).is_empty());
+
+    // Closing the file cancels what is pending on it with STATUS_CANCELLED, before the close is answered.
+    assert_eq!(s.pending_requests(), 1);
+    let o = send_req(&mut s, SCARD, file, 16, RequestBody::Close).unwrap();
+    let cs = completions(&o, &[kinds[0], CompletionKind::Close]);
+    assert_eq!(
+        (cs[0].completion_id, cs[0].io_status),
+        (14, NtStatus::CANCELLED)
+    );
+    assert_eq!(
+        (cs[1].completion_id, cs[1].io_status),
+        (16, NtStatus::SUCCESS)
+    );
+    assert_eq!(s.pending_requests(), 0);
+    let dev = s.device_ref::<ScardDevice<SmartMock>>(SCARD).unwrap();
+    assert_eq!(dev.client().pending_calls(), 0);
+    assert_eq!(dev.open_files(), 0);
+}
+
+#[test]
+fn printer_device_data_and_io() {
+    let mut s = attached_session(false);
+    let st = start_all(&mut s);
+
+    // MS-RDPEPC 2.2.2.1: the printer's DEVICE_ANNOUNCE is the one the module builds and reads back.
+    let a = st
+        .announced
+        .iter()
+        .find(|a| a.device_id == PRINTER)
+        .unwrap();
+    assert_eq!(*a, printer_spec().to_device_announce().unwrap());
+    assert_eq!(a.device_type, code::RDPDR_DTYP_PRINT);
+    assert_eq!(
+        PrinterAnnounce::from_device_announce(a).unwrap(),
+        printer_spec()
+    );
+    assert!(
+        st.client_caps
+            .sets
+            .contains(&CapabilitySet::Printer(code::PRINT_CAPABILITY_VERSION_01))
+    );
+
+    // Set XPS Mode (MS-RDPEPC 3.2.5.1.2) reaches the printer client; create and write then carry XPS.
+    let xps = Pdu::PrnUsingXps(PrnUsingXps {
+        printer_id: PRINTER,
+        flags: 0,
+    })
+    .encode()
+    .unwrap();
+    let o = s.receive(&xps).unwrap();
+    assert_eq!(
+        o.events,
+        [Event::PrinterXpsMode {
+            printer_id: PRINTER
+        }]
+    );
+    assert!(o.send.is_empty());
+    let file = open_device(&mut s, PRINTER, 1);
+    let c = one_completion(
+        &mut s,
+        PRINTER,
+        file,
+        2,
+        RequestBody::Write {
+            offset: 0,
+            data: b"%!XPS".to_vec(),
+        },
+        CompletionKind::Write,
+    );
+    assert_eq!(c.body, CompletionBody::Write { length: 5 });
+    let c = one_completion(
+        &mut s,
+        PRINTER,
+        file,
+        3,
+        RequestBody::Close,
+        CompletionKind::Close,
+    );
+    assert_eq!(c.io_status, NtStatus::SUCCESS);
+    let client = s.device_ref::<PrinterClient<PrnMock>>(PRINTER).unwrap();
+    assert_eq!(
+        client.backend().log,
+        [
+            format!("open {PRINTER} {file} xps=true"),
+            format!("write {PRINTER} {file} xps=true"),
+            format!("close {PRINTER} {file}"),
+        ]
+    );
+    assert_eq!(client.backend().written, b"%!XPS");
+    assert_eq!(client.open_jobs(), 0);
+
+    // MS-RDPEFS 3.1.5.2: a read on a printer, and a write to a job that is not open, are STATUS_UNSUCCESSFUL.
+    let c = one_completion(
+        &mut s,
+        PRINTER,
+        file,
+        4,
+        RequestBody::Read {
+            length: 4,
+            offset: 0,
+        },
+        CompletionKind::Read,
+    );
+    assert_eq!(c.io_status, NtStatus::UNSUCCESSFUL);
+    let c = one_completion(
+        &mut s,
+        PRINTER,
+        file,
+        5,
+        RequestBody::Write {
+            offset: 0,
+            data: vec![1],
+        },
+        CompletionKind::Write,
+    );
+    assert_eq!(c.io_status, NtStatus::UNSUCCESSFUL);
+
+    // The cache PDUs (MS-RDPEPC 3.2.5.1.3 to 3.2.5.1.6): applied, announced as an event, the change kept for the
+    // caller to persist and drained once.
+    let add = Pdu::PrnCacheData(PrnCacheData::Add {
+        port_dos_name: *b"PRN1\0\0\0\0",
+        pnp_name: vec![],
+        driver_name: utf16z("drv"),
+        printer_name: utf16z("Office"),
+        config_data: vec![1, 2, 3],
+    })
+    .encode()
+    .unwrap();
+    let o = s.receive(&add).unwrap();
+    assert_eq!(o.events, [Event::PrinterCacheChanged]);
+    let client = s.device_mut::<PrinterClient<PrnMock>>(PRINTER).unwrap();
+    assert_eq!(client.cache().len(), 1);
+    assert_eq!(
+        client.take_cache_changes(),
+        [CacheChange::Added {
+            printer_name: "Office".into(),
+            port_dos_name: *b"PRN1\0\0\0\0"
+        }]
+    );
+    assert!(client.take_cache_changes().is_empty());
+
+    // XPS mode for a printer no handler serves is an error; the session is unchanged.
+    let bad = Pdu::PrnUsingXps(PrnUsingXps {
+        printer_id: 99,
+        flags: 0,
+    })
+    .encode()
+    .unwrap();
+    assert_eq!(
+        s.receive(&bad).unwrap_err(),
+        SessionError::Invalid("XPS mode for an unknown printer")
+    );
+    // With no printer attached the printer PDUs are ignored, as before.
+    let mut plain = session(false);
+    assert!(plain.receive(&xps).unwrap().events.is_empty());
+    assert!(plain.receive(&add).unwrap().events.is_empty());
+}
+
+#[test]
+fn port_device_data_and_io() {
+    let mut s = attached_session(false);
+    let st = start_all(&mut s);
+
+    // MS-RDPESP 2.2.2.1 and 4.1: DeviceType serial, PreferredDosName COM2, DeviceDataLength 0.
+    let a = st.announced.iter().find(|a| a.device_id == PORT).unwrap();
+    assert_eq!(*a, port_announce(PortKind::Serial, PORT, "COM2").unwrap());
+    assert_eq!(a.device_type, code::RDPDR_DTYP_SERIAL);
+    assert_eq!(a.preferred_dos_name, *b"COM2\0\0\0\0");
+    assert!(a.device_data.is_empty());
+    assert!(
+        st.client_caps
+            .sets
+            .contains(&CapabilitySet::Port(code::PORT_CAPABILITY_VERSION_01))
+    );
+
+    let file = open_device(&mut s, PORT, 1);
+    // MS-RDPESP 4.4: IOCTL_SERIAL_GET_BAUD_RATE with OutputBufferLength 4 answers 9600.
+    let baud = RequestBody::DeviceControl {
+        output_buffer_length: 4,
+        io_control_code: rdpesp::ioctl::IOCTL_SERIAL_GET_BAUD_RATE,
+        input: vec![],
+    };
+    let c = one_completion(&mut s, PORT, file, 2, baud, CompletionKind::DeviceControl);
+    assert_eq!(control_out(&c), [0x80, 0x25, 0, 0]);
+    let c = one_completion(
+        &mut s,
+        PORT,
+        file,
+        3,
+        RequestBody::Write {
+            offset: 0,
+            data: b"hello".to_vec(),
+        },
+        CompletionKind::Write,
+    );
+    assert_eq!(c.body, CompletionBody::Write { length: 5 });
+    let c = one_completion(
+        &mut s,
+        PORT,
+        file,
+        4,
+        RequestBody::Read {
+            length: 16,
+            offset: 0,
+        },
+        CompletionKind::Read,
+    );
+    assert_eq!(c.body, CompletionBody::Read(vec![7; 4]));
+    // A code the table does not list for a serial port, and a parallel code on it, never reach the backend.
+    for code_ in [0x001B_0FFC, rdpesp::ioctl::IOCTL_PAR_QUERY_INFORMATION] {
+        let c = one_completion(
+            &mut s,
+            PORT,
+            file,
+            5,
+            RequestBody::DeviceControl {
+                output_buffer_length: 4,
+                io_control_code: code_,
+                input: vec![],
+            },
+            CompletionKind::DeviceControl,
+        );
+        assert_eq!(c.io_status, NtStatus::INVALID_DEVICE_REQUEST);
+    }
+
+    // A wait left pending is held by the session and finished with its CompletionId.
+    s.device_mut::<PortDevice<PortMock>>(PORT)
+        .unwrap()
+        .client_mut()
+        .backend_mut()
+        .pend_read = true;
+    let o = send_req(
+        &mut s,
+        PORT,
+        file,
+        6,
+        RequestBody::Read {
+            length: 16,
+            offset: 0,
+        },
+    )
+    .unwrap();
+    assert!(o.send.is_empty());
+    assert_eq!(
+        o.events,
+        [Event::DevicePending {
+            device_id: PORT,
+            completion_id: 6
+        }]
+    );
+    assert_eq!(s.pending_requests(), 1);
+    // More data than the request allowed is refused; the read stays pending.
+    assert!(matches!(
+        s.complete_request(PORT, 6, DeferredResult::Data(Ok(vec![0; 17]))),
+        Err(SessionError::Codec(Error::TooLong(_)))
+    ));
+    assert_eq!(s.pending_requests(), 1);
+    let o = s
+        .complete_request(PORT, 6, DeferredResult::Data(Ok(vec![1, 2, 3])))
+        .unwrap();
+    let c = completions(&o, &[CompletionKind::Read]).remove(0);
+    assert_eq!(
+        (c.completion_id, c.io_status, c.body),
+        (6, NtStatus::SUCCESS, CompletionBody::Read(vec![1, 2, 3]))
+    );
+    assert_eq!(s.pending_requests(), 0);
+    // A smart card structure is not a port result.
+    send_req(
+        &mut s,
+        PORT,
+        file,
+        7,
+        RequestBody::Read {
+            length: 4,
+            offset: 0,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        s.complete_request(PORT, 7, DeferredResult::Scard(status_return())),
+        Err(SessionError::Codec(_))
+    ));
+    // The close cancels the pending read first (MS-RDPESP 3.2.5.1.3), then answers itself.
+    let o = send_req(&mut s, PORT, file, 8, RequestBody::Close).unwrap();
+    let cs = completions(&o, &[CompletionKind::Read, CompletionKind::Close]);
+    assert_eq!(
+        (cs[0].completion_id, cs[0].io_status),
+        (7, NtStatus::CANCELLED)
+    );
+    assert_eq!(
+        (cs[1].completion_id, cs[1].io_status),
+        (8, NtStatus::SUCCESS)
+    );
+    assert_eq!(s.pending_requests(), 0);
+    let dev = s.device_ref::<PortDevice<PortMock>>(PORT).unwrap();
+    assert_eq!(dev.client().backend().wrote, b"hello");
+    assert!(
+        dev.client()
+            .backend()
+            .log
+            .contains(&format!("close {file}"))
+    );
+}
+
+#[test]
+fn attached_devices_follow_the_servers_capabilities() {
+    // The server lists a printer and a drive set only: the printer is announced, the smart card and the port are held
+    // back with an event, the client claims only the printer set, and requests for the others are ignored.
+    let mut s = attached_session(false);
+    let caps = server_caps(&[
+        code::CAP_GENERAL_TYPE,
+        code::CAP_PRINTER_TYPE,
+        code::CAP_DRIVE_TYPE,
+    ]);
+    let st = start(&mut s, &caps);
+    assert_eq!(
+        st.announced.iter().map(|a| a.device_id).collect::<Vec<_>>(),
+        [PRINTER]
+    );
+    assert!(
+        st.events
+            .contains(&Event::DeviceNotSupported { device_id: SCARD })
+    );
+    assert!(
+        st.events
+            .contains(&Event::DeviceNotSupported { device_id: PORT })
+    );
+    assert!(st.events.contains(&Event::DevicesAnnounced { count: 1 }));
+    let types: Vec<u16> = st
+        .client_caps
+        .sets
+        .iter()
+        .map(CapabilitySet::capability_type)
+        .collect();
+    assert!(types.contains(&code::CAP_PRINTER_TYPE));
+    assert!(!types.contains(&code::CAP_SMARTCARD_TYPE));
+    assert!(!types.contains(&code::CAP_PORT_TYPE));
+    let o = send_req(&mut s, SCARD, 0, 1, plain_create()).unwrap();
+    assert_eq!(
+        o.events,
+        [Event::IgnoredRequest {
+            device_id: SCARD,
+            completion_id: 1
+        }]
+    );
+
+    // A device attached after the initial announcement is announced at once (MS-RDPEFS 3.2.5.1.9) when the server
+    // lists its type, and held back with an event when it does not.
+    let mut s = Session::new(NoDrives, policy(), vec![]).unwrap();
+    let st = start_all(&mut s);
+    assert!(st.announced.is_empty());
+    let o = s.attach_device(smart_device(false)).unwrap();
+    assert_eq!(o.events, [Event::DevicesAnnounced { count: 1 }]);
+    let Pdu::DeviceListAnnounce(list) = Pdu::decode(&o.send[0]).unwrap() else {
+        panic!()
+    };
+    assert_eq!(list, [DeviceAnnounce::smart_card(SCARD)]);
+    let mut s = Session::new(NoDrives, policy(), vec![]).unwrap();
+    start(
+        &mut s,
+        &server_caps(&[code::CAP_GENERAL_TYPE, code::CAP_DRIVE_TYPE]),
+    );
+    let o = s.attach_device(port_device()).unwrap();
+    assert!(o.send.is_empty());
+    assert_eq!(o.events, [Event::DeviceNotSupported { device_id: PORT }]);
+
+    // A client that does not take part in the capability exchange (minor version below 5) announces everything after
+    // the Server Client ID Confirm.
+    let mut s = Session::new(
+        NoDrives,
+        Policy {
+            protocol_minor: 2,
+            ..policy()
+        },
+        vec![],
+    )
+    .unwrap();
+    s.attach_device(smart_device(false)).unwrap();
+    s.attach_device(port_device()).unwrap();
+    s.receive(&hex(SERVER_ANNOUNCE)).unwrap();
+    let o = s.receive(&hex(SERVER_CLIENTID_CONFIRM)).unwrap();
+    assert_eq!(o.events, [Event::DevicesAnnounced { count: 2 }]);
+}
+
+/// A handler that announces a file system device, which the attach API must refuse.
+struct FsHandler;
+
+impl DeviceHandler for FsHandler {
+    fn announces(&self) -> Result<Vec<DeviceAnnounce>, Error> {
+        Ok(vec![DeviceAnnounce::drive(40, "X", None)?])
+    }
+    fn serves(&self, device_id: u32) -> bool {
+        device_id == 40
+    }
+    fn handle_io(&mut self, _req: &IoRequest) -> Result<DeviceOutput, Error> {
+        Ok(DeviceOutput::default())
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+#[test]
+fn attaching_devices_is_checked_and_leaves_the_session_unchanged_on_error() {
+    let mut s = Session::new(
+        MemFs::new(),
+        Policy {
+            max_drives: 3,
+            ..policy()
+        },
+        vec![spec(false)],
+    )
+    .unwrap();
+    s.attach_device(smart_device(false)).unwrap();
+    // The same DeviceId twice, against a drive and against an attached device.
+    let same_as_drive = ScardDevice::new(DRIVE, ScardClient::new(SmartMock::default()));
+    assert_eq!(
+        s.attach_device(same_as_drive).unwrap_err(),
+        SessionError::Duplicate("device id")
+    );
+    assert_eq!(
+        s.attach_device(smart_device(false)).unwrap_err(),
+        SessionError::Duplicate("device id")
+    );
+    // A handler with nothing to announce, a file system device and a repeated id inside one handler.
+    assert_eq!(
+        s.attach_device(PrinterClient::new(PrnMock::default()))
+            .unwrap_err(),
+        SessionError::Invalid("handler announces no device")
+    );
+    assert_eq!(
+        s.attach_device(FsHandler).unwrap_err(),
+        SessionError::Invalid("attached device type")
+    );
+    // The device bound counts drives and attached devices together.
+    s.attach_device(port_device()).unwrap();
+    let mut fourth = PrinterClient::new(PrnMock::default());
+    fourth.add_printer(printer_spec()).unwrap();
+    assert_eq!(
+        s.attach_device(fourth).unwrap_err(),
+        SessionError::LimitExceeded("drives")
+    );
+    // Nothing of the refused handlers was registered.
+    assert!(s.device_ref::<PrinterClient<PrnMock>>(PRINTER).is_none());
+    assert!(s.device_ref::<ScardDevice<SmartMock>>(SCARD).is_some());
+    // The wrong type or a drive id gives no handler.
+    assert!(s.device_ref::<PortDevice<PortMock>>(SCARD).is_none());
+    assert!(s.device_ref::<ScardDevice<SmartMock>>(DRIVE).is_none());
+    // The drive and the attached devices are announced together, the drive with its name.
+    let st = start_all(&mut s);
+    let ids: Vec<u32> = st.announced.iter().map(|a| a.device_id).collect();
+    assert_eq!(ids, [DRIVE, SCARD, PORT]);
+    assert_eq!(st.announced[0].device_type, code::RDPDR_DTYP_FILESYSTEM);
+}
+
+#[test]
+fn attached_devices_are_released_on_removal_and_on_a_new_sequence() {
+    let closed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let released = std::rc::Rc::new(std::cell::Cell::new(0));
+    let mut s = Session::new(NoDrives, policy(), vec![]).unwrap();
+    s.attach_device(ScardDevice::new(
+        SCARD,
+        ScardClient::new(SmartMock {
+            defer: true,
+            released: released.clone(),
+            ..SmartMock::default()
+        }),
+    ))
+    .unwrap();
+    let mut printers = PrinterClient::new(PrnMock {
+        closed: closed.clone(),
+        ..PrnMock::default()
+    });
+    printers.add_printer(printer_spec()).unwrap();
+    s.attach_device(printers).unwrap();
+    s.attach_device(port_device()).unwrap();
+    start_all(&mut s);
+    let scard_file = open_device(&mut s, SCARD, 1);
+    establish_over_rdpdr(&mut s, scard_file, 2);
+    let gsc = status_change(&ScardContext::new(&SCARD_CTX).unwrap());
+    send_req(&mut s, SCARD, scard_file, 3, control_body(&gsc, 2048)).unwrap();
+    let job = open_device(&mut s, PRINTER, 4);
+    let port_file = open_device(&mut s, PORT, 5);
+    assert_eq!(s.pending_requests(), 1);
+
+    // Removing the printer queues the remove PDU (MS-RDPEFS 3.2.5.2.2), ends its job and ignores later requests.
+    let o = s.remove_device(PRINTER).unwrap();
+    assert_eq!(
+        Pdu::decode(&o.send[0]).unwrap(),
+        Pdu::DeviceListRemove(vec![PRINTER])
+    );
+    let o = send_req(&mut s, PRINTER, job, 6, RequestBody::Close).unwrap();
+    assert_eq!(
+        o.events,
+        [Event::IgnoredRequest {
+            device_id: PRINTER,
+            completion_id: 6
+        }]
+    );
+    assert!(s.device_ref::<PrinterClient<PrnMock>>(PRINTER).is_none());
+    assert_eq!(*closed.borrow(), [format!("close {PRINTER} {job}")]);
+    // Removing the smart card drops its pending call without an answer.
+    let o = s.remove_device(SCARD).unwrap();
+    assert_eq!(o.send.len(), 1);
+    assert_eq!(s.pending_requests(), 0);
+    assert_eq!(
+        released.get(),
+        1,
+        "its context was released through the backend"
+    );
+    assert_eq!(
+        s.remove_device(SCARD).unwrap_err(),
+        SessionError::NotAvailable("drive")
+    );
+
+    // A repeated Server Announce Request restarts the sequence: the port's open file is closed through its backend,
+    // and the devices must be announced again.
+    let o = s.receive(&hex(SERVER_ANNOUNCE)).unwrap();
+    assert_eq!(o.events, [Event::Reset]);
+    let dev = s.device_ref::<PortDevice<PortMock>>(PORT).unwrap();
+    assert_eq!(dev.client().open_files(), 0);
+    assert!(
+        dev.client()
+            .backend()
+            .log
+            .contains(&format!("close {port_file}"))
+    );
+    assert!(!s.drives_announced());
+
+    // The same restart ends a printer's open jobs through its backend.
+    let closed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut s = Session::new(NoDrives, policy(), vec![]).unwrap();
+    let mut printers = PrinterClient::new(PrnMock {
+        closed: closed.clone(),
+        ..PrnMock::default()
+    });
+    printers.add_printer(printer_spec()).unwrap();
+    s.attach_device(printers).unwrap();
+    start_all(&mut s);
+    let job = open_device(&mut s, PRINTER, 1);
+    s.receive(&hex(SERVER_ANNOUNCE)).unwrap();
+    assert_eq!(*closed.borrow(), [format!("close {PRINTER} {job}")]);
+}
+
+#[test]
+fn a_session_with_attached_devices_runs_on_the_drive_channel() {
+    // `DriveChannel` needs no change: it drives the session, and the attached devices answer through it.
+    let mut ch = DriveChannel::new(attached_session(false));
+    let out = ch
+        .receive(0, &hex(SERVER_ANNOUNCE))
+        .expect("server announce");
+    assert_eq!(out.len(), 2);
+    ch.receive(0, &hex(SERVER_CAPS)).unwrap();
+    ch.receive(0, &hex(SERVER_CLIENTID_CONFIRM)).unwrap();
+    let out = ch.receive(0, &hex("72444c55")).unwrap();
+    assert_eq!(out.len(), 1);
+    assert!(
+        ch.take_events()
+            .contains(&Event::DevicesAnnounced { count: 3 })
+    );
+    let create = IoRequest {
+        device_id: SCARD,
+        file_id: 0,
+        completion_id: 1,
+        body: plain_create(),
+    }
+    .encode()
+    .unwrap();
+    let out = ch.receive(0, &create).unwrap();
+    let c = IoCompletion::decode(&out[0], CompletionKind::Create).unwrap();
+    assert_eq!(c.io_status, NtStatus::SUCCESS);
+    // A call made on the session directly goes through `session_mut`.
+    let o = ch
+        .session_mut()
+        .complete_request(SCARD, 77, DeferredResult::Scard(status_return()));
+    assert_eq!(
+        o.unwrap_err(),
+        SessionError::NotAvailable("pending request")
+    );
 }

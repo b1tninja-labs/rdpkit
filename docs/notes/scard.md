@@ -18,6 +18,7 @@ smart card I/O and links no PC/SC library.
 | MS-RDPESC 3.1.1, 3.1.3, 3.1.4 | read | The IOCTL table (function numbers 5 to 66, function 57 not used), the processing steps, drop of an invalid packet without reply, `IOStatus` on decode problems, `rgSCardContextList` |
 | MS-RDPESC 3.1.4.1 to 3.1.4.5, 3.1.4.7, 3.1.4.9, 3.1.4.13, 3.1.4.21, 3.1.4.23, 3.1.4.27, 3.1.4.28, 3.1.4.30, 3.1.4.31, 3.1.4.33, 3.1.4.35, 3.1.4.37, 3.1.4.40 to 3.1.4.42, 3.1.4.46 to 3.1.4.48 | read | Each page is "perform the PC/SC call, put its result in the return"; they add no wire detail beyond 2.2. 3.1.4.4 (access started event waits for the resource manager), 3.1.4.31 (begin transaction blocks), 3.1.4.46 (release started event "not used") |
 | MS-RDPESC 3.1.4.6, 3.1.4.8, 3.1.4.10 to 3.1.4.12, 3.1.4.14 to 3.1.4.20, 3.1.4.22, 3.1.4.24 to 3.1.4.26, 3.1.4.29, 3.1.4.32, 3.1.4.34, 3.1.4.36, 3.1.4.38, 3.1.4.39, 3.1.4.43 to 3.1.4.45 | not read | The `W` and sibling pages; the table in 3.1.4 gives their structures |
+| MS-RDPESC 3.1.4.2, 3.1.4.23, 3.1.4.27, 3.1.4.31, 3.1.6, 2.2.2.11, 2.2.8 (SCARD_E_CANCELLED) | read again for the blocking calls | `GetStatusChange` waits "until an action occurs" for `INFINITE` (2.2.2.11) and 3.1.4.23 does not use the word "block"; `BeginTransaction` "MUST block until the request can be met" (3.1.4.31); `Cancel` "MUST instruct Smart Cards for Windows to cancel any outstanding calls by using the context" (3.1.4.27); `SCARD_E_CANCELLED` is "canceled by a Cancel request" (2.2.8); on termination `Cancel` is called on every context so the outstanding messages are processed, then each context is released (3.1.6) |
 | MS-RDPESC 3.2.3, 3.2.5, 3.2.5.1, 3.2.5.2, 3.2.5.3.61 | read | Client (TS server) side: output buffer length SHOULD be 2048, `STATUS_BUFFER_TOO_SMALL` is retried with a doubled length, begin transaction ignores the disposition |
 | MS-RDPESC 3.2.5.3.1 to 3.2.5.3.92 (other than .61) | not read | The sending and processing pages of the TS server side |
 | MS-RDPESC 4.1 to 4.9, 4.11, 4.12, 4.15 | read | The examples. They are symbolic (field = value), not hex dumps |
@@ -95,9 +96,28 @@ agree with the encoder, which shows the code does what this list says, not that 
 - **Backend contract.** A backend that answers a different number of reader states than asked, an ATR over its range, a
   multistring over 65536 octets, a name with a NUL or an A name above U+00FF is answered `SCARD_F_INTERNAL_ERROR`.
 - **Status ATR.** `Status_Return` holds 32 octets of ATR, `State_Return` 36.
-- **No asynchrony.** The trait is synchronous. `GetStatusChange` with a timeout and `BeginTransaction`, which the real
-  resource manager blocks, are answered when the backend returns; a deferred completion and the `Cancel` that ends it
-  with `SCARD_E_CANCELLED` are an open row.
+- **Blocking calls (2026-12-04).** `handle_device_control` and `dispatch` stay synchronous and never ask the backend to defer.
+  `handle_device_control_deferred` and `dispatch_deferred` call two new defaulted backend methods,
+  `get_status_change_deferred` and `begin_transaction_deferred`, which answer `Blocking::Ready(result)` (the default, from
+  the synchronous method) or `Blocking::Pending`. A pending call gets a `PendingToken`; `complete(token, Return)` encodes the
+  caller's return structure (a structure of another call is `Error::Invalid` and the call stays pending; a status change
+  with a number of readers other than asked is the client's own `SCARD_F_INTERNAL_ERROR`, as for a synchronous backend).
+  The caller reports a timeout by completing with `SCARD_E_TIMEOUT`: the crate has no clock.
+- **Cancel (reading, unverified).** The text states that `Cancel` instructs the resource manager to cancel outstanding calls
+  and that `SCARD_E_CANCELLED` is the code for "canceled by a Cancel request". It does not state that the cancelled call is
+  answered with that code in its own return structure; that is the reading here, and the cancelled call's response is the
+  failure form of its structure (2.2.3) with `SCARD_E_CANCELLED`, sent with `STATUS_SUCCESS`. A `Cancel` whose backend call
+  fails leaves the calls pending. A successful `ReleaseContext` ends the calls pending on its context the same way (this
+  crate's choice: a call must not outlive its context). `terminate` is 3.1.6: `Cancel` on every context, the pending calls
+  ended, every context released. `release_all` drops pending calls without an answer.
+- **Bound.** `ScardClient::set_max_pending` (default 64, `DEFAULT_MAX_PENDING`): one more blocking call is
+  `SCARD_E_NO_MEMORY` without reaching the backend. It is a setter, not a `Policy` field, so the existing struct literal of
+  `Policy` still compiles.
+- **Create, close and the device file (this crate's reading).** `ScardDevice` answers a create with a fresh `FileId` and
+  `Information` 0 (the text gives the smart card no create rule; ports and printers use 0), caps open files at 16, and
+  answers a device control on a `FileId` that is not open with `STATUS_UNSUCCESSFUL` (MS-RDPEFS 3.1.5.2). A close completes
+  the calls pending on the file with `STATUS_CANCELLED` first. **Unverified:** whether a server sends control requests on a
+  file it did not create.
 - **Failure form.** A non-success `ReturnCode` is encoded with every other field zero whatever the `Return` holds
   (2.2.3), and decoded without reading past the code.
 - **No clock, no random source, no I/O.** `AccessStartedEvent` sends four zero octets where the text says SHOULD be
@@ -107,20 +127,25 @@ agree with the encoder, which shows the code does what this list says, not that 
 
 ## Wiring to `rdpdr` (for the owner of `src/rdpdr.rs`)
 
-`rdpdr::DeviceAnnounce::smart_card` announces the device. For each `RequestBody::DeviceControl` on that device id,
-call `ScardClient::handle_device_control(io_control_code, &input)`:
+Done 2026-12-04: `scard::ScardDevice` implements `rdpdr::DeviceHandler`, and `rdpdr::Session::attach_device` serves it (see
+`docs/notes/rdpdr.md`, "Attached devices"). A caller no longer writes the routing below; it is kept because it is the rule the
+device applies. `rdpdr::DeviceAnnounce::smart_card` announces the device. For each `RequestBody::DeviceControl` on that device
+id, the device calls `ScardClient::handle_device_control_deferred(io_control_code, &input)` (or `handle_device_control`):
 
 - `Err(_)`: send nothing.
 - `Ok((status, out))`: if `out.len() > output_buffer_length`, complete with `STATUS_BUFFER_TOO_SMALL` and an empty buffer
   (the server retries with a doubled length, 3.2.5.2); otherwise complete with `status` and `CompletionBody::DeviceControl(out)`.
 
-The smart card capability set (`CAP_SMARTCARD_TYPE`) is already part of `rdpdr`'s capability exchange.
+The smart card capability set (`CAP_SMARTCARD_TYPE`) is claimed in the capability response when a smart card device is
+attached and the server listed the set. The buffer rule applies to a deferred completion as well.
 
 ## Not modelled (rows in `ROADMAP.md`, `#[ignore]` stubs)
 
-- Asynchronous completion of blocking calls and `Cancel` (`scard::blocking_calls_complete_asynchronously`).
+- A server's retry after `STATUS_BUFFER_TOO_SMALL` for a blocking call: the call was consumed when it was completed, and the
+  retry is a new request.
 - A comparison with octets captured from a Windows peer (`scard::windows_capture_vectors`). Until then every NDR detail
   above is a reading, not an observation.
 - The protocol client role (a server that sends the calls): `Call::encode` and `Return::decode` exist and are tested,
   there is no state machine around them.
-- The routing in `rdpdr` (the existing row `rdpdr::smart_card_calls_over_device_control`).
+- The routing in `rdpdr` is done (rows `rdpdr::smart_card_calls_over_device_control` and
+  `rdpdr::smart_card_blocking_calls_through_the_session`).

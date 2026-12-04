@@ -44,12 +44,13 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::any::Any;
 use core::fmt;
 
 use crate::Error;
 use crate::rdpdr::{
-    CompletionBody, DOS_NAME_LEN, DeviceAnnounce, IoCompletion, IoRequest, NtStatus, Pdu,
-    RequestBody, code, dos_name_is_valid,
+    CompletionBody, DOS_NAME_LEN, DeferredResult, DeviceAnnounce, DeviceHandler, DeviceOutput,
+    HeldRequest, IoCompletion, IoRequest, NtStatus, Pdu, RequestBody, code, dos_name_is_valid,
 };
 
 /// Which kind of port a device is (`DeviceType` of 2.2.2.1).
@@ -661,6 +662,17 @@ impl<B: PortBackend> PortClient<B> {
         self.pending.len()
     }
 
+    /// End every open file through the backend (cancelling what is pending on it) without answering anything: the
+    /// device was removed or the sequence restarted, so the requests are gone (MS-RDPEFS 3.2.5.2.2).
+    pub fn close_all(&mut self) {
+        for p in core::mem::take(&mut self.pending) {
+            self.backend.cancel(p.file_id, p.completion_id);
+        }
+        for f in core::mem::take(&mut self.open) {
+            self.backend.close(f);
+        }
+    }
+
     /// The `DEVICE_ANNOUNCE` entry for this port under `name`.
     ///
     /// # Errors
@@ -954,4 +966,117 @@ enum Refusal {
     Status(NtStatus),
     /// The backend broke its contract.
     Backend,
+}
+
+// ---------------------------------------------------------------------------------------------
+// The port device of an `rdpdr::Session`.
+// ---------------------------------------------------------------------------------------------
+
+/// A [`PortClient`] with the name it is announced under, for [`crate::rdpdr::Session::attach_device`].
+///
+/// Requests for the port's `DeviceId` go to the client; a read or device control the backend leaves
+/// [`Reply::Pending`] is held by the session and finished with
+/// [`crate::rdpdr::Session::complete_request`] and [`crate::rdpdr::DeferredResult::Data`].
+pub struct PortDevice<B: PortBackend> {
+    client: PortClient<B>,
+    name: String,
+}
+
+impl<B: PortBackend> fmt::Debug for PortDevice<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PortDevice")
+            .field("name", &self.name)
+            .field("client", &self.client)
+            .finish()
+    }
+}
+
+impl<B: PortBackend> PortDevice<B> {
+    /// Announce `client` as `name` (`COM1`, `LPT1`: see [`port_announce`] for what is valid).
+    ///
+    /// # Errors
+    /// As [`port_announce`]: a name the `PreferredDosName` cannot carry.
+    pub fn new(client: PortClient<B>, name: &str) -> Result<Self, Error> {
+        client.announce(name)?;
+        Ok(Self {
+            client,
+            name: name.into(),
+        })
+    }
+
+    /// The client.
+    #[must_use]
+    pub fn client(&self) -> &PortClient<B> {
+        &self.client
+    }
+
+    /// The client, mutably.
+    pub fn client_mut(&mut self) -> &mut PortClient<B> {
+        &mut self.client
+    }
+}
+
+impl<B: PortBackend + 'static> DeviceHandler for PortDevice<B> {
+    fn announces(&self) -> Result<Vec<DeviceAnnounce>, Error> {
+        Ok(alloc::vec![self.client.announce(&self.name)?])
+    }
+
+    fn serves(&self, device_id: u32) -> bool {
+        device_id == self.client.device_id
+    }
+
+    fn handle_io(&mut self, req: &IoRequest) -> Result<DeviceOutput, Error> {
+        match self.client.handle_io(req) {
+            Handled::Completions(c) if c.is_empty() => Ok(DeviceOutput {
+                held: alloc::vec![HeldRequest {
+                    device_id: req.device_id,
+                    file_id: req.file_id,
+                    completion_id: req.completion_id,
+                }],
+                ..DeviceOutput::default()
+            }),
+            Handled::Completions(c) => Ok(DeviceOutput {
+                completions: c,
+                ..DeviceOutput::default()
+            }),
+            Handled::NotMine => Err(Error::Invalid("request for another device")),
+        }
+    }
+
+    fn complete(
+        &mut self,
+        device_id: u32,
+        completion_id: u32,
+        result: DeferredResult,
+    ) -> Result<DeviceOutput, Error> {
+        if device_id != self.client.device_id {
+            return Err(Error::Invalid("not this port"));
+        }
+        let DeferredResult::Data(r) = result else {
+            return Err(Error::Invalid(
+                "a port request is finished with data or a status",
+            ));
+        };
+        let c = self.client.complete(completion_id, r)?;
+        Ok(DeviceOutput {
+            completions: alloc::vec![c],
+            ..DeviceOutput::default()
+        })
+    }
+
+    fn remove(&mut self, _device_id: u32) {
+        self.client.close_all();
+    }
+
+    fn release(&mut self) {
+        self.client.close_all();
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
 }
