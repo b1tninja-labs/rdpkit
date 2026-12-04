@@ -72,6 +72,7 @@ notes file is added):
 - `kerberos-interop.md`: research note on Kerberos interoperability of the CredSSP client with a Windows KDC and acceptor; includes the MS-KILE 4.5 RC4 reproduction.
 - `kerberos.md`: the Kerberos client (`kerberos`): RFC 4120 messages, encryption types, GSS tokens.
 - `mcs.md`: MCS Connect-Initial and Connect-Response and the domain PDUs (`mcs`).
+- `native-stack-plan.md`: plan only: what exists in the portfolio for TLS, DTLS, primitives and H.264, the gap to a real server, options and open owner questions.
 - `nscodec.md`: the NSCodec decoder (`nscodec`).
 - `orders.md`: drawing orders, decoder and primary-order encoder (`orders`).
 - `preconnect.md`: the MS-RDPEPS pre-connection PDU (`preconnect`).
