@@ -80,7 +80,8 @@
 //! | Channels | [`channel`], [`dvc`], [`dvc_manager`], [`tunnel`], [`egfx_client`], [`clip`], [`clip_session`], [`disp`], [`webauthn`], [`usb`], [`rdpsnd`], [`rdpdr`], [`rail`], [`camera`], [`rdpeai`], [`rdpegt`], [`rdpedc`], [`rdpev`], [`rdpevor`], [`scard`], [`rdpepc`], [`rdpesp`], [`rdpepnp`], [`rdpexps`] |
 //! | Channels | [`channel`], [`dvc`], [`dvc_manager`], [`tunnel`], [`egfx_client`], [`clip`], [`clip_session`], [`disp`], [`webauthn`], [`usb`] |
 //! | Datagram transport | [`udp`], [`udp2`] |
-//! | Authentication | [`credssp`], [`credssp_server`], [`spnego`], [`kerberos`] |
+//! | Authentication | [`credssp`], [`credssp_server`], [`spnego`], [`kerberos`], [`rdstls`], [`rdsaad`] |
+//! | Gateway | [`tsgu`] |
 //! | Support | [`provenance`], [`screen`], [`trace`] |
 //!
 //! # Errors
@@ -227,6 +228,8 @@ pub mod rdpev;
 pub mod rdpevor;
 pub mod rdpexps;
 pub mod rdpsnd;
+pub mod rdsaad;
+pub mod rdstls;
 pub mod redirect;
 pub mod rfx;
 pub mod scard;
@@ -237,6 +240,7 @@ pub mod share;
 pub mod spnego;
 pub mod touch;
 pub mod trace;
+pub mod tsgu;
 pub mod tunnel;
 pub mod udp;
 pub mod udp2;

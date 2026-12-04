@@ -25,7 +25,8 @@ The list grows with the matrix; the crate documentation in `src/lib.rs` is the m
 | Channels | `channel`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `clip`, `clip_session`, `disp`, `webauthn`, `usb`, `rdpsnd`, `rdpdr`, `rail`, `camera`, `rdpeai`, `rdpegt`, `rdpedc`, `rdpev`, `rdpevor`, `scard`, `rdpepc`, `rdpesp`, `rdpepnp`, `rdpexps` |
 | Channels | `channel`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `clip`, `clip_session`, `disp`, `webauthn`, `usb` |
 | Datagram transport | `udp`, `udp2` |
-| Authentication | `credssp`, `credssp_server`, `spnego`, `kerberos` |
+| Authentication | `credssp`, `credssp_server`, `spnego`, `kerberos`, `rdstls`, `rdsaad` |
+| Gateway | `tsgu` |
 | Support | `error` (private; `Error` is re-exported), `provenance`, `screen`, `trace` |
 
 ## Tests
@@ -93,6 +94,8 @@ notes file is added):
 - `rdpeai.md`: audio input redirection, the MS-RDPEAI PDUs and the client driver (`rdpeai`).
 - `rdpedc.md`: desktop composition remoting, the MS-RDPEDC alternate secondary orders and the client surface model (`rdpedc`).
 - `rdpegt.md`: geometry tracking, the MS-RDPEGT PDU and the client mapping store (`rdpegt`).
+- `rdsaad.md`: RDS AAD Auth (`PROTOCOL_RDSAAD`) JSON messages, the RDP Assertion and the client (`rdsaad`).
+- `rdstls.md`: RDSTLS PDUs and the client (`rdstls`).
 - `redirect.md`: redirection, auto-detect, multitransport and heartbeat PDUs (`redirect`).
 - `review-2026-12-02.md`: the independent review rounds, with each finding and what was done about it.
 - `rfx.md`: RemoteFX framing, RLGR, the inverse DWT and the colour step (`rfx`).
@@ -115,6 +118,7 @@ notes file is added):
 - `x224.md`: TPKT, X.224 Connection Request and Confirm and the Data TPDU header (`x224`).
 - `lab-runner.md`: the standalone lab runner `tools/labrun` (plain TCP, Standard RDP Security), how the owner runs it against a lab VM and what becomes a test vector.
 - `trace.md`: the redacted trace recorder for lab captures, its redaction rules and the lab procedure (`trace`).
+- `tsgu.md`: the Remote Desktop Gateway HTTP transport packets and client (MS-TSGU, `tsgu`); the RPC transport and RDGUDP are not built.
 - `tunnel.md`: the MS-RDPEMT tunnel PDUs and the auto-detect answers inside them, and the tunnel parts of the DVC manager (`tunnel`, `dvc_manager`).
 - `x509.md`: X.509 server certificate chains for Standard RDP Security (`x509`).
 
