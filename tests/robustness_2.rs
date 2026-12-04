@@ -43,7 +43,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
-use rdpkit::bulk::{Rdp6BitOrder, Rdp6Compressor, Rdp6Decompressor, Rdp8Decompressor};
+use rdpkit::bulk::{
+    LITE_MAX_SEGMENT_OUTPUT, Rdp6BitOrder, Rdp6Compressor, Rdp6Decompressor, Rdp8Decompressor,
+    Rdp8LiteCompressor,
+};
 use rdpkit::clip::{
     CB_CAN_LOCK_CLIPDATA, CB_STREAM_FILECLIP_ENABLED, CB_USE_LONG_FORMAT_NAMES, ClipPdu,
     FILE_ATTRIBUTE_NORMAL, FileContentsOp, FileContentsRequest, FileDescriptor, FileList,
@@ -2024,6 +2027,509 @@ fn sweep_dvc_manager_routed_and_compressed() {
             let _ = m.handle_routed(route, &b);
             let _ = m.handle_routed(Route::Static, &b);
             None
+        });
+    }
+    sweep.finish();
+}
+
+// ---------------------------------------------------------------------------------------------
+// DVC manager: the compressed send path
+// ---------------------------------------------------------------------------------------------
+
+/// `DVC_LIMITS` with the send side of RDP 8.0 Lite compression on.
+const COMP_LIMITS: DvcLimits = DvcLimits {
+    compress: true,
+    ..DVC_LIMITS
+};
+
+type EchoLog = Arc<Mutex<Vec<(u32, Vec<u8>)>>>;
+
+/// Echoes every message and records what it was given, so the reply can be compared with it.
+struct LoggedEcho(EchoLog);
+
+impl DvcHandler for LoggedEcho {
+    fn open(&mut self, _channel_id: u32, _priority: u8) -> bool {
+        true
+    }
+    fn message(&mut self, channel_id: u32, data: &[u8]) -> Vec<Vec<u8>> {
+        self.0
+            .lock()
+            .expect("log")
+            .push((channel_id, data.to_vec()));
+        vec![data.to_vec()]
+    }
+    fn closed(&mut self, _channel_id: u32) {}
+}
+
+/// What a peer sees: one RDP 8.0 Lite decompression context per channel, fed every PDU the manager
+/// emitted, in order, and a reassembler on top.
+#[derive(Default)]
+struct Mirror {
+    dec: BTreeMap<u32, Rdp8Decompressor>,
+    partial: BTreeMap<u32, (usize, Vec<u8>)>,
+    done: Vec<(u32, Vec<u8>)>,
+    compressed_static: usize,
+    compressed_reliable: usize,
+    plain_lossy: usize,
+}
+
+impl Mirror {
+    fn feed(&mut self, o: &rdpkit::dvc_manager::Outbound) -> Result<(), String> {
+        if o.pdu.len() > COMP_LIMITS.max_pdu {
+            return Err(format!("a {} octet PDU over max_pdu", o.pdu.len()));
+        }
+        let pdu = DvcPdu::decode(&o.pdu, rdpkit::dvc::Sender::Client)
+            .map_err(|e| format!("an emitted PDU does not decode: {e:?}"))?;
+        let lossy = o.route == Route::Tunnel(TUNNELTYPE_UDPFECL);
+        let (id, total, block) = match pdu {
+            DvcPdu::Close { channel_id } => {
+                self.dec.remove(&channel_id);
+                self.partial.remove(&channel_id);
+                return Ok(());
+            }
+            DvcPdu::DataFirst {
+                channel_id,
+                total_length,
+                data,
+            } => {
+                self.plain_lossy += usize::from(lossy);
+                (channel_id, Some(total_length as usize), data)
+            }
+            DvcPdu::Data { channel_id, data } => {
+                self.plain_lossy += usize::from(lossy);
+                (channel_id, None, data)
+            }
+            DvcPdu::DataFirstCompressed {
+                channel_id,
+                total_length,
+                data,
+            } => (
+                channel_id,
+                Some(total_length as usize),
+                self.inflate(channel_id, &data, o.route)?,
+            ),
+            DvcPdu::DataCompressed { channel_id, data } => {
+                (channel_id, None, self.inflate(channel_id, &data, o.route)?)
+            }
+            _ => return Ok(()),
+        };
+        if let Some(t) = total {
+            if block.len() > t {
+                return Err("a first block longer than the message".to_string());
+            }
+            if block.len() == t {
+                self.done.push((id, block));
+            } else {
+                self.partial.insert(id, (t, block));
+            }
+        } else if let Some((t, buf)) = self.partial.get_mut(&id) {
+            buf.extend_from_slice(&block);
+            if buf.len() > *t {
+                return Err("blocks longer than the announced message".to_string());
+            }
+            if buf.len() == *t {
+                let (_, buf) = self.partial.remove(&id).expect("partial");
+                self.done.push((id, buf));
+            }
+        } else {
+            self.done.push((id, block));
+        }
+        Ok(())
+    }
+
+    fn inflate(&mut self, id: u32, data: &[u8], route: Route) -> Result<Vec<u8>, String> {
+        match route {
+            Route::Tunnel(TUNNELTYPE_UDPFECL) => {
+                return Err("a compressed PDU on the lossy tunnel".to_string());
+            }
+            Route::Static => self.compressed_static += 1,
+            Route::Tunnel(_) => self.compressed_reliable += 1,
+        }
+        self.dec
+            .entry(id)
+            .or_insert_with(Rdp8Decompressor::new_lite)
+            .decompress(data, LITE_MAX_SEGMENT_OUTPUT)
+            .map_err(|e| format!("a compressed PDU the Lite decoder refuses: {e:?}"))
+    }
+
+    /// Forget the contexts of channels that are no longer open.
+    fn prune(&mut self, m: &DvcManager) {
+        self.dec.retain(|id, _| m.is_open(*id));
+        self.partial.retain(|id, _| m.is_open(*id));
+    }
+}
+
+/// A message of `len` octets: a run, a repeated phrase, noise, or noise followed by a copy of itself.
+fn comp_payload(kind: usize, len: usize, seed: u64) -> Vec<u8> {
+    let mut rng = Rng::new(seed);
+    match kind % 4 {
+        0 => vec![0u8; len],
+        1 => b"the quick brown fox "
+            .iter()
+            .copied()
+            .cycle()
+            .take(len)
+            .collect(),
+        2 => (0..len).map(|_| rng.byte()).collect(),
+        _ => {
+            let half: Vec<u8> = (0..=len / 2).map(|_| rng.byte()).collect();
+            half.iter().chain(half.iter()).copied().take(len).collect()
+        }
+    }
+}
+
+/// The sizes the send path is probed with: empty, 1, the single-PDU limit and one over it, and the
+/// message limit.
+const PROBE_FULL: [usize; 5] = [0, 1, 1590, 1591, 64 << 10];
+/// The same without the message limit, for the corrupted runs: a 64 KiB message costs a debug build too much to repeat for every case.
+const PROBE_MID: [usize; 4] = [0, 1, 1590, 1591];
+const PROBE_LIGHT: [usize; 2] = [1, 1591];
+
+/// Send messages of each size on the open channels by every send path, feed what comes out to the
+/// mirror, and require the peer to read every message back.
+fn comp_probe(
+    m: &mut DvcManager,
+    mirror: &mut Mirror,
+    sizes: &[usize],
+    salt: u64,
+) -> Result<(), String> {
+    for id in [3u32, 4] {
+        if !m.is_open(id) {
+            continue;
+        }
+        for (si, &len) in sizes.iter().enumerate() {
+            let p = comp_payload(
+                si + id as usize,
+                len,
+                salt ^ (si as u64) << 8 ^ u64::from(id),
+            );
+            mirror.done.clear();
+            let sent = m.send_routed(id, &p);
+            if let Ok(out) = &sent {
+                for o in out {
+                    mirror.feed(o)?;
+                }
+                if !p.is_empty() && mirror.done != [(id, p.clone())] {
+                    return Err(format!(
+                        "send_routed of {len} octets on channel {id} did not read back"
+                    ));
+                }
+            }
+            mirror.done.clear();
+            if m.route_of(id) == Some(Route::Static) {
+                if let Ok(v) = m.send(id, &p) {
+                    for pdu in v {
+                        mirror.feed(&rdpkit::dvc_manager::Outbound {
+                            route: Route::Static,
+                            pdu,
+                        })?;
+                    }
+                    if !p.is_empty() && mirror.done != [(id, p.clone())] {
+                        return Err(format!(
+                            "send of {len} octets on channel {id} did not read back"
+                        ));
+                    }
+                }
+            }
+            mirror.done.clear();
+            let queued = m.queue_message(id, &p).is_ok();
+            let mut guard = 0;
+            while let Some(o) = m.next_outbound() {
+                mirror.feed(&o)?;
+                guard += 1;
+                if guard > 10_000 {
+                    return Err("the outbound queue did not drain".to_string());
+                }
+            }
+            if queued && !p.is_empty() && mirror.done != [(id, p.clone())] {
+                return Err(format!(
+                    "queue_message of {len} octets on channel {id} did not read back"
+                ));
+            }
+            if m.queued() != 0 {
+                return Err("the outbound queue was not empty after draining".to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn comp_steps() -> Vec<Step> {
+    let enc = |p: DvcPdu| p.encode().unwrap();
+    let r = Route::Tunnel(TUNNELTYPE_UDPFECR);
+    let l = Route::Tunnel(TUNNELTYPE_UDPFECL);
+    let msg = |route: Route, id: u32, p: &[u8], out: &mut Vec<Step>| {
+        for pdu in rdpkit::dvc::fragment(id, p, COMP_LIMITS.max_pdu).unwrap() {
+            out.push(Step::Msg(route, enc(pdu)));
+        }
+    };
+    let mut v = vec![
+        Step::TunnelReady(TUNNELTYPE_UDPFECR),
+        Step::TunnelReady(TUNNELTYPE_UDPFECL),
+        Step::Msg(
+            Route::Static,
+            enc(DvcPdu::CapsRequest(CapsRequest::V3([
+                936, 3276, 9362, 21845,
+            ]))),
+        ),
+        Step::Msg(
+            Route::Static,
+            enc(DvcPdu::CreateRequest {
+                channel_id: 3,
+                priority: 0,
+                name: b"testdvc".to_vec(),
+            }),
+        ),
+        Step::Msg(
+            Route::Static,
+            enc(DvcPdu::CreateRequest {
+                channel_id: 4,
+                priority: 1,
+                name: b"other".to_vec(),
+            }),
+        ),
+    ];
+    msg(Route::Static, 3, b"hello", &mut v);
+    msg(Route::Static, 3, &comp_payload(1, 3200, 1), &mut v);
+    msg(Route::Static, 4, &comp_payload(2, 2000, 2), &mut v);
+    v.push(Step::Msg(
+        Route::Static,
+        enc(DvcPdu::SoftSyncRequest {
+            flags: rdpkit::dvc::SOFT_SYNC_TCP_FLUSHED | rdpkit::dvc::SOFT_SYNC_CHANNEL_LIST_PRESENT,
+            channel_lists: vec![
+                SoftSyncChannelList {
+                    tunnel_type: TUNNELTYPE_UDPFECR,
+                    dvc_ids: vec![3],
+                },
+                SoftSyncChannelList {
+                    tunnel_type: TUNNELTYPE_UDPFECL,
+                    dvc_ids: vec![4],
+                },
+            ],
+        }),
+    ));
+    msg(r, 3, &comp_payload(3, 4000, 3), &mut v);
+    msg(l, 4, &comp_payload(2, 1591, 4), &mut v);
+    msg(l, 4, &comp_payload(0, 1590, 5), &mut v);
+    v.push(Step::Msg(
+        Route::Static,
+        enc(DvcPdu::Close { channel_id: 4 }),
+    ));
+    v.push(Step::Msg(r, enc(DvcPdu::Close { channel_id: 3 })));
+    v
+}
+
+#[derive(Default)]
+struct CompCover {
+    compressed_static: usize,
+    compressed_reliable: usize,
+    plain_lossy: usize,
+}
+
+/// Replay `steps` against a manager that compresses what it sends, with step `at` replaced by
+/// `bytes`; after each step probe the send paths and read back everything the manager emitted.
+fn comp_run(steps: &[Step], at: usize, bytes: &[u8], cover: &mut CompCover) -> Option<String> {
+    let log: EchoLog = Arc::new(Mutex::new(Vec::new()));
+    let mut m = DvcManager::new(COMP_LIMITS);
+    m.register(b"testdvc", Box::new(LoggedEcho(Arc::clone(&log))))
+        .ok()?;
+    m.register(b"other", Box::new(LoggedEcho(Arc::clone(&log))))
+        .ok()?;
+    let mut mirror = Mirror::default();
+    // Full-size probes where both a context and a route are established.
+    let full_at = [steps.len() - 9, steps.len() - 3];
+    let mut result = None;
+    'steps: for (i, s) in steps.iter().enumerate() {
+        match s {
+            Step::TunnelReady(t) => {
+                let _ = m.tunnel_ready(*t);
+            }
+            Step::Msg(route, b) => {
+                let input = if i == at { bytes } else { b };
+                log.lock().expect("log").clear();
+                mirror.done.clear();
+                if let Ok(out) = m.handle_routed(*route, input) {
+                    for o in &out {
+                        if let Err(e) = mirror.feed(o) {
+                            result = Some(format!("step {i}: {e}"));
+                            break 'steps;
+                        }
+                    }
+                    let want: Vec<_> = log
+                        .lock()
+                        .expect("log")
+                        .iter()
+                        .filter(|(_, d)| !d.is_empty())
+                        .cloned()
+                        .collect();
+                    let got: Vec<_> = mirror
+                        .done
+                        .iter()
+                        .filter(|(_, d)| !d.is_empty())
+                        .cloned()
+                        .collect();
+                    if want != got {
+                        result = Some(format!("step {i}: the echo did not read back"));
+                        break 'steps;
+                    }
+                }
+            }
+        }
+        mirror.prune(&m);
+        let sizes: &[usize] = if full_at.contains(&i) {
+            // The message limit only in the clean run (`at` is out of range there).
+            if at == usize::MAX {
+                &PROBE_FULL
+            } else {
+                &PROBE_MID
+            }
+        } else {
+            &PROBE_LIGHT
+        };
+        if let Err(e) = comp_probe(&mut m, &mut mirror, sizes, i as u64) {
+            result = Some(format!("step {i}: {e}"));
+            break;
+        }
+    }
+    cover.compressed_static += mirror.compressed_static;
+    cover.compressed_reliable += mirror.compressed_reliable;
+    cover.plain_lossy += mirror.plain_lossy;
+    result
+}
+
+#[test]
+fn sweep_dvc_manager_compressed_send() {
+    let k = Knobs::from_env();
+    let mut sweep = Sweep::new("dvc_compress", 16 << 20);
+    let steps = comp_steps();
+    let mut cover = CompCover::default();
+    // The clean transcript runs as a case, so its allocation (a 64 KiB message through every send
+    // path) is held to the bound too.
+    let mut clean = Some(String::new());
+    sweep.case("clean", &[], || {
+        clean = comp_run(&steps, usize::MAX, &[], &mut cover);
+        None
+    });
+    assert_eq!(clean, None);
+    assert!(
+        cover.compressed_static > 0 && cover.compressed_reliable > 0 && cover.plain_lossy > 0,
+        "the seed must compress on the static channel and the reliable tunnel and send plain on the \
+         lossy one: {} {} {}",
+        cover.compressed_static,
+        cover.compressed_reliable,
+        cover.plain_lossy
+    );
+    let msgs: Vec<Vec<u8>> = steps
+        .iter()
+        .map(|s| match s {
+            Step::Msg(_, b) => b.clone(),
+            Step::TunnelReady(_) => Vec::new(),
+        })
+        .collect();
+    let only: Vec<usize> = steps
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| matches!(s, Step::Msg(..)))
+        .map(|(i, _)| i)
+        .collect();
+    per_message(
+        &mut sweep,
+        "flow",
+        &msgs,
+        Some(&only),
+        k.part(5),
+        |at, b| comp_run(&steps, at, b, &mut CompCover::default()),
+    );
+    sweep.finish();
+}
+
+// ---------------------------------------------------------------------------------------------
+// bulk::Rdp8LiteCompressor
+// ---------------------------------------------------------------------------------------------
+
+/// Compress `data` with `comp`, read it back with `dec`, and check the documented bound.
+fn lite_roundtrip(
+    comp: &mut Rdp8LiteCompressor,
+    dec: &mut Rdp8Decompressor,
+    data: &[u8],
+) -> Option<String> {
+    let seg = match comp.compress(data) {
+        Ok(s) => s,
+        Err(e) => return Some(format!("{} octets refused: {e:?}", data.len())),
+    };
+    if seg.len() > data.len() + 2 {
+        return Some(format!("{} octets became {}", data.len(), seg.len()));
+    }
+    match dec.decompress(&seg, LITE_MAX_SEGMENT_OUTPUT) {
+        Ok(back) if back == data => None,
+        Ok(_) => Some(format!("{} octets read back different", data.len())),
+        Err(e) => Some(format!(
+            "{} octets: the Lite decoder refuses: {e:?}",
+            data.len()
+        )),
+    }
+}
+
+#[test]
+fn sweep_lite_compressor() {
+    let mut sweep = Sweep::new("lite_compressor", 4 << 20);
+    let mut sizes: Vec<usize> = (1..=300).collect();
+    sizes.extend([
+        511, 512, 513, 1023, 1024, 1025, 1589, 1590, 1591, 1592, 2047, 2048, 4095, 4096, 4097,
+        5791, 5792, 5793, 8189, 8190, 8191, 8192,
+    ]);
+    // A fresh context per block, and one context chained over every block (its 8,192 octet history
+    // wraps many times over).
+    let mut chained = (Rdp8LiteCompressor::new(), Rdp8Decompressor::new_lite());
+    for (n, &len) in sizes.iter().enumerate() {
+        for kind in 0..4 {
+            let data = comp_payload(kind, len, (len * 4 + kind) as u64);
+            sweep.case(&format!("fresh {len} kind {kind}"), &data, || {
+                lite_roundtrip(
+                    &mut Rdp8LiteCompressor::new(),
+                    &mut Rdp8Decompressor::new_lite(),
+                    &data,
+                )
+            });
+            sweep.case(&format!("chained {len} kind {kind}"), &data, || {
+                lite_roundtrip(&mut chained.0, &mut chained.1, &data)
+            });
+        }
+        // Refusals do not disturb the chained context.
+        if n % 50 == 0 {
+            sweep.case("refused", &[], || {
+                let c = &mut chained.0;
+                let before = c.history_len();
+                let bad = [Vec::new(), vec![0u8; LITE_MAX_SEGMENT_OUTPUT + 1]];
+                for b in &bad {
+                    if c.compress(b).is_ok() {
+                        return Some(format!("{} octets accepted", b.len()));
+                    }
+                }
+                (c.history_len() != before).then(|| "a refusal changed the history".to_string())
+            });
+        }
+    }
+    // A second block that repeats the first one at a distance of exactly 8,192 octets (the largest a
+    // Lite match may reach) and at 1, 2, 3 and 100 octets more (which it may not).
+    for extra in [0usize, 1, 2, 3, 100] {
+        let first = comp_payload(2, LITE_MAX_SEGMENT_OUTPUT, 0xFEED + extra as u64);
+        let mut second = comp_payload(2, extra, 0xBEEF);
+        second.extend_from_slice(&first[..LITE_MAX_SEGMENT_OUTPUT - extra]);
+        sweep.case(&format!("far repeat +{extra}"), &second, || {
+            let mut c = (Rdp8LiteCompressor::new(), Rdp8Decompressor::new_lite());
+            lite_roundtrip(&mut c.0, &mut c.1, &first)
+                .or_else(|| lite_roundtrip(&mut c.0, &mut c.1, &second))
+        });
+    }
+    // Chained over blocks of random sizes, the history wrapping.
+    let mut rng = Rng::new(0x117E);
+    let mut c = (Rdp8LiteCompressor::new(), Rdp8Decompressor::new_lite());
+    for i in 0..400 {
+        let len = 1 + rng.below(LITE_MAX_SEGMENT_OUTPUT);
+        let data = comp_payload(i, len, rng.next());
+        sweep.case("random chain", &data, || {
+            lite_roundtrip(&mut c.0, &mut c.1, &data)
         });
     }
     sweep.finish();
