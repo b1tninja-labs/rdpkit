@@ -22,7 +22,7 @@ The list grows with the matrix; the crate documentation in `src/lib.rs` is the m
 | Session driver | `session` |
 | Updates | `fastpath`, `update`, `orders`, `display`, `input`, `touch` |
 | Codecs | `nscodec`, `planar`, `rfx`, `progressive`, `clearcodec`, `bulk`, `egfx` |
-| Channels | `channel`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `clip`, `clip_session`, `disp`, `webauthn`, `usb`, `rdpsnd`, `rdpdr`, `rail`, `camera`, `rdpeai`, `rdpegt`, `rdpedc`, `rdpev`, `rdpevor` |
+| Channels | `channel`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `clip`, `clip_session`, `disp`, `webauthn`, `usb`, `rdpsnd`, `rdpdr`, `rail`, `camera`, `rdpeai`, `rdpegt`, `rdpedc`, `rdpev`, `rdpevor`, `scard` |
 | Channels | `channel`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `clip`, `clip_session`, `disp`, `webauthn`, `usb` |
 | Datagram transport | `udp`, `udp2` |
 | Authentication | `credssp`, `credssp_server`, `spnego`, `kerberos` |
@@ -84,6 +84,7 @@ notes file is added):
 - `rdpevor.md`: video optimized remoting (MS-RDPEVOR): the control and data channel PDUs, the client driver and its packet-loss rule, the unverified readings (`rdpevor`).
 - `rdpsnd.md`: the audio output channel (MS-RDPEA) PDUs and client state machine, what was read and the unverified readings (`rdpsnd`).
 - `rdpdr.md`: the device redirection channel (MS-RDPEFS, `RDPDR`): PDUs, the MS-FSCC information classes it names, and the drive client (`rdpdr`).
+- `scard.md`: smart card redirection (MS-RDPESC): the NDR 2.0 subset, the call and return structures, the client over a PC/SC backend trait, what was read and the unverified readings (`scard`).
 - `rail.md`: Remote Programs (MS-RDPERP): the channel PDUs, the windowing orders, the two capability sets and the client handshake and execute machine (`rail`).
 - `rdpeai.md`: audio input redirection, the MS-RDPEAI PDUs and the client driver (`rdpeai`).
 - `rdpedc.md`: desktop composition remoting, the MS-RDPEDC alternate secondary orders and the client surface model (`rdpedc`).

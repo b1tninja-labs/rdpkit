@@ -44,6 +44,10 @@
 //!   (video capture device redirection, with its client driver), [`rdpev`] (video redirection on the `TSMF` channel, with a
 //!   client driver serving a caller-supplied playback backend) and [`rdpevor`] (video optimized remoting: its control and
 //!   data channel PDUs and a client driver that reassembles samples for a caller-supplied sink).
+//!   serves files through a caller-supplied trait), [`scard`] (smart card redirection, MS-RDPESC: the NDR call and return
+//!   structures carried in device control requests and a client that dispatches them to a caller-supplied PC/SC trait), [`rail`] (Remote Programs: the channel PDUs, the
+//!   windowing orders and a client state machine for the handshake and execute exchange) and [`camera`]
+//!   (video capture device redirection, with its client driver).
 //! * **Datagram transport:** [`udp`] (MS-RDPEUDP: datagram layouts, FEC, the handshake and the version 1 and 2 data
 //!   transfer) and [`udp2`] (MS-RDPEUDP2, the version 3 data transfer), sans-I/O state machines whose octets are the
 //!   (D)TLS stream of a [`tunnel`]; the secure channel itself is not in the crate.
@@ -70,7 +74,7 @@
 //! | Session driver | [`session`] |
 //! | Updates | [`fastpath`], [`update`], [`orders`], [`display`], [`input`], [`touch`] |
 //! | Codecs | [`nscodec`], [`planar`], [`rfx`], [`progressive`], [`clearcodec`], [`bulk`], [`egfx`] |
-//! | Channels | [`channel`], [`dvc`], [`dvc_manager`], [`tunnel`], [`egfx_client`], [`clip`], [`clip_session`], [`disp`], [`webauthn`], [`usb`], [`rdpsnd`], [`rdpdr`], [`rail`], [`camera`], [`rdpeai`], [`rdpegt`], [`rdpedc`], [`rdpev`], [`rdpevor`] |
+//! | Channels | [`channel`], [`dvc`], [`dvc_manager`], [`tunnel`], [`egfx_client`], [`clip`], [`clip_session`], [`disp`], [`webauthn`], [`usb`], [`rdpsnd`], [`rdpdr`], [`rail`], [`camera`], [`rdpeai`], [`rdpegt`], [`rdpedc`], [`rdpev`], [`rdpevor`], [`scard`] |
 //! | Channels | [`channel`], [`dvc`], [`dvc_manager`], [`tunnel`], [`egfx_client`], [`clip`], [`clip_session`], [`disp`], [`webauthn`], [`usb`] |
 //! | Datagram transport | [`udp`], [`udp2`] |
 //! | Authentication | [`credssp`], [`credssp_server`], [`spnego`], [`kerberos`] |
@@ -218,6 +222,7 @@ pub mod rdpevor;
 pub mod rdpsnd;
 pub mod redirect;
 pub mod rfx;
+pub mod scard;
 pub mod screen;
 pub mod security;
 pub mod session;
