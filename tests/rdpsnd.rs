@@ -1,0 +1,908 @@
+//! Rows `rdpsnd.*`. The PDU tests use the octets of the MS-RDPEA 4.1.1 to 4.4.3 dumps (the parts
+//! the specification prints; elided data is filled in and said so); the client tests drive a
+//! constructed server.
+
+use rdpkit::Error;
+use rdpkit::rdpsnd::{
+    AudioFormat, CryptKey, Event, Formats, Output, Policy, QualityMode, SndClient, SndError,
+    SndPdu, TSSNDCAPS_ALIVE, TSSNDCAPS_PITCH, TSSNDCAPS_VOLUME, Training, Transport, UdpWave,
+    UdpWaveAssembler, UdpWaveLast, Wave, WaveConfirm, decode_pcm, encode_wave_pair, format_tag,
+};
+
+fn hex(s: &str) -> Vec<u8> {
+    s.split_whitespace()
+        .map(|b| u8::from_str_radix(b, 16).unwrap())
+        .collect()
+}
+
+/// The formats of the 4.1.1 and 4.1.2 dumps, as one string of octets.
+const FORMATS_TAIL: &str = "01 00 02 00 22 56 00 00 88 58 01 00 04 00 10 00 00 00 \
+    06 00 02 00 22 56 00 00 44 ac 00 00 02 00 08 00 00 00 \
+    07 00 02 00 22 56 00 00 44 ac 00 00 02 00 08 00 00 00 \
+    02 00 02 00 22 56 00 00 27 57 00 00 00 04 04 00 20 00 \
+    f4 03 07 00 00 01 00 00 00 02 00 ff 00 00 00 00 c0 00 40 00 f0 00 00 00 cc 01 30 ff 88 01 18 ff \
+    11 00 02 00 22 56 00 00 b9 56 00 00 00 04 04 00 02 00 f9 03";
+
+fn server_dump() -> Vec<u8> {
+    // 4.1.1. The header's bPad (0x2b) and the unused fields hold arbitrary values.
+    hex(&format!(
+        "07 2b 90 00 08 fb 8b 00 e0 f1 09 00 70 27 1f 77 00 00 05 00 ff 05 00 00 {FORMATS_TAIL}"
+    ))
+}
+
+fn client_dump() -> Vec<u8> {
+    // 4.1.2
+    hex(&format!(
+        "07 00 90 00 03 00 00 00 ff ff ff ff 00 f7 f9 00 00 00 05 00 28 05 00 7c {FORMATS_TAIL}"
+    ))
+}
+
+#[test]
+fn server_formats_dump_4_1_1_decodes_and_reencodes() {
+    let dump = server_dump();
+    let SndPdu::Formats(f) = SndPdu::decode(&dump).unwrap() else {
+        panic!("not formats");
+    };
+    assert_eq!(f.version, 5);
+    assert_eq!(f.last_block_confirmed, 255);
+    assert_eq!(f.dgram_port, 0);
+    assert_eq!(f.formats.len(), 5);
+    assert_eq!(f.formats[0], AudioFormat::pcm(2, 22050, 16).unwrap());
+    assert_eq!(f.formats[1].format_tag, format_tag::ALAW);
+    assert_eq!(f.formats[2].format_tag, format_tag::MULAW);
+    assert_eq!(f.formats[3].format_tag, format_tag::ADPCM);
+    assert_eq!(f.formats[3].extra.len(), 32);
+    assert_eq!(f.formats[3].block_align, 1024);
+    assert_eq!(f.formats[4].format_tag, format_tag::DVI_ADPCM);
+    assert_eq!(f.formats[4].extra, [0xf9, 0x03]);
+    // The unused fields are kept; only the header's bPad (0x2b) is not, and it is written as 0.
+    assert_eq!(
+        (f.flags, f.volume, f.pitch),
+        (0x008b_fb08, 0x0009_f1e0, 0x771f_2770)
+    );
+    let mut expect = dump.clone();
+    expect[1] = 0;
+    assert_eq!(SndPdu::Formats(f).encode().unwrap(), expect);
+}
+
+#[test]
+fn client_formats_dump_4_1_2_decodes_and_reencodes() {
+    let dump = client_dump();
+    let SndPdu::Formats(f) = SndPdu::decode(&dump).unwrap() else {
+        panic!("not formats");
+    };
+    assert_eq!(f.flags, TSSNDCAPS_ALIVE | TSSNDCAPS_VOLUME);
+    assert_eq!(f.volume, 0xffff_ffff);
+    assert_eq!(f.pitch, 0x00f9_f700);
+    assert_eq!(f.last_block_confirmed, 0x28);
+    assert_eq!(f.formats.len(), 5);
+    // bPad inside the body (0x7c) is not kept; compare after masking it.
+    let mut expect = dump.clone();
+    expect[23] = 0;
+    assert_eq!(SndPdu::Formats(f).encode().unwrap(), expect);
+}
+
+#[test]
+fn dgram_port_is_big_endian() {
+    let f = Formats {
+        flags: TSSNDCAPS_ALIVE,
+        volume: 0,
+        pitch: 0,
+        dgram_port: 0x1234,
+        last_block_confirmed: 0,
+        version: 8,
+        formats: vec![],
+    };
+    let b = SndPdu::Formats(f.clone()).encode().unwrap();
+    assert_eq!(&b[16..18], [0x12, 0x34]);
+    assert_eq!(SndPdu::decode(&b).unwrap(), SndPdu::Formats(f));
+}
+
+#[test]
+fn training_and_confirm_dumps_4_1_3_and_4_1_4() {
+    // 4.1.3: BodySize 0x3fc, wPackSize 0x400; the data is not printed in full, so zeros fill it.
+    let mut dump = hex("06 23 fc 03 da 89 00 04");
+    dump.extend(core::iter::repeat_n(0x5a, 0x3f8));
+    let SndPdu::Training(t) = SndPdu::decode(&dump).unwrap() else {
+        panic!("not training");
+    };
+    assert_eq!(
+        (t.timestamp, t.pack_size, t.data.len()),
+        (0x89da, 0x400, 0x3f8)
+    );
+    // Built from the data, wPackSize comes out as the dump's.
+    assert_eq!(
+        Training::new(0x89da, t.data.clone()).unwrap().pack_size,
+        0x400
+    );
+    // 4.1.4: the confirm, with its header bPad 0x55.
+    let confirm = hex("06 55 04 00 da 89 00 04");
+    let SndPdu::Training(c) = SndPdu::decode(&confirm).unwrap() else {
+        panic!("not training");
+    };
+    assert_eq!(c, t.confirm());
+    let mut expect = confirm.clone();
+    expect[1] = 0;
+    assert_eq!(SndPdu::Training(c).encode().unwrap(), expect);
+}
+
+#[test]
+fn wave_info_wave_confirm_and_wave2_dumps() {
+    // 4.2.1
+    let info = hex("02 7e 51 02 d7 ad 0f 00 08 00 00 00 20 48 17 d6");
+    let SndPdu::WaveInfo(w) = SndPdu::decode(&info).unwrap() else {
+        panic!("not wave info");
+    };
+    assert_eq!((w.timestamp, w.format_no, w.block_no), (0xadd7, 15, 8));
+    assert_eq!(w.head, [0x20, 0x48, 0x17, 0xd6]);
+    assert_eq!(w.body_size, 0x251);
+    assert_eq!(w.sample_len(), 0x251 - 8);
+    assert_eq!(w.wave_len(), 0x251 - 12);
+    let mut expect = info.clone();
+    expect[1] = 0;
+    assert_eq!(SndPdu::WaveInfo(w).encode().unwrap(), expect);
+    // 4.2.3 and 4.4.3
+    let c = SndPdu::decode(&hex("05 39 04 00 b7 5a 08 77")).unwrap();
+    assert_eq!(
+        c,
+        SndPdu::WaveConfirm(WaveConfirm {
+            timestamp: 0x5ab7,
+            block_no: 8
+        })
+    );
+    assert_eq!(c.encode().unwrap(), hex("05 00 04 00 b7 5a 08 00"));
+    let c = SndPdu::decode(&hex("05 25 04 00 b7 2a 00 22")).unwrap();
+    assert_eq!(
+        c,
+        SndPdu::WaveConfirm(WaveConfirm {
+            timestamp: 0x2ab7,
+            block_no: 0
+        })
+    );
+    // 4.2.4: BodySize 0x104; the data after the first octets is filled in.
+    let mut w2 = hex("0d 00 04 01 16 a1 03 00 02 00 00 00 c2 b8 ac 0d");
+    w2.extend(core::iter::repeat_n(0x11, 0x104 - 12));
+    let SndPdu::Wave2(w) = SndPdu::decode(&w2).unwrap() else {
+        panic!("not wave2");
+    };
+    assert_eq!((w.timestamp, w.format_no, w.block_no), (0xa116, 3, 2));
+    assert_eq!(w.audio_timestamp, 229_423_298);
+    assert_eq!(w.data.len(), 0x104 - 12);
+    assert_eq!(SndPdu::Wave2(w).encode().unwrap(), w2);
+}
+
+#[test]
+fn wave_pdu_has_no_header_and_pair_helper_matches_the_sizes() {
+    // 4.2.2: four zero octets, then data.
+    let w = Wave::decode(&hex("00 00 00 00 84 02 80 24")).unwrap();
+    assert_eq!(w.data, [0x84, 0x02, 0x80, 0x24]);
+    assert_eq!(w.encode(), hex("00 00 00 00 84 02 80 24"));
+    assert_eq!(Wave::decode(&[0, 0]), Err(Error::Truncated));
+    // 3.3.5.2.1.1: BodySize is the sample length plus 8, and the sample is over 4 octets.
+    let sample: Vec<u8> = (0..20).collect();
+    let (info, wave) = encode_wave_pair(7, 1, 9, &sample).unwrap();
+    assert_eq!(&info[2..4], 28u16.to_le_bytes());
+    assert_eq!(wave.len(), 4 + 16);
+    assert_eq!(
+        encode_wave_pair(0, 0, 0, &[1, 2, 3, 4]),
+        Err(Error::Invalid("sample length"))
+    );
+}
+
+#[test]
+fn wave_encrypt_dump_4_3_1_with_and_without_signature() {
+    // 4.3.1 (no signature, as a version below 5 would send): BodySize 0x3b8, data filled in.
+    let mut dump = hex("09 e0 b8 03 b4 d0 2d 00 24 00 00 00 fd 19 07 55");
+    dump.extend(core::iter::repeat_n(0x42, 0x3b8 - 12));
+    let SndPdu::WaveEncrypt(w) = SndPdu::decode_with(&dump, false).unwrap() else {
+        panic!("not wave encrypt");
+    };
+    assert_eq!((w.timestamp, w.format_no, w.block_no), (0xd0b4, 45, 0x24));
+    assert_eq!(w.signature, None);
+    assert_eq!(w.data.len(), 0x3b8 - 8);
+    assert_eq!(&w.data[..4], [0xfd, 0x19, 0x07, 0x55]);
+    // The same octets read as signed take the first 8 data octets as the signature.
+    let SndPdu::WaveEncrypt(s) = SndPdu::decode(&dump).unwrap() else {
+        panic!("not wave encrypt");
+    };
+    assert_eq!(s.signature.unwrap()[..4], [0xfd, 0x19, 0x07, 0x55]);
+    assert_eq!(s.data.len(), 0x3b8 - 16);
+    let mut expect = dump.clone();
+    expect[1] = 0;
+    assert_eq!(SndPdu::WaveEncrypt(s).encode().unwrap(), expect);
+}
+
+#[test]
+fn udp_dumps_4_4_1_and_4_4_2_and_both_frag_no_forms() {
+    // 4.4.1
+    let mut dump = hex("0a 00 00 87 27 b8 77 78 21 b9 e8");
+    dump.extend([0u8; 21]);
+    let SndPdu::UdpWave(w) = SndPdu::decode(&dump).unwrap() else {
+        panic!("not udp wave");
+    };
+    assert_eq!((w.block_no, w.frag_no, w.data.len()), (0, 0, 29));
+    assert_eq!(SndPdu::UdpWave(w).encode().unwrap(), dump);
+    // 4.4.2
+    let mut dump = hex("0b 08 20 b9 1a 04 00 00 00 00 00");
+    dump.extend([0u8; 21]);
+    let SndPdu::UdpWaveLast(l) = SndPdu::decode(&dump).unwrap() else {
+        panic!("not udp wave last");
+    };
+    assert_eq!(
+        (l.total_size, l.timestamp, l.format_no, l.block_no),
+        (0x2008, 0x1ab9, 4, 0)
+    );
+    assert_eq!(l.data.len(), 21);
+    assert_eq!(SndPdu::UdpWaveLast(l).encode().unwrap(), dump);
+    // cFragNo: below 0x80 one octet; from 0x80 two, 7 high-order bits first.
+    for (n, enc) in [
+        (0x7fu16, vec![0x7f]),
+        (0x80, vec![0x80, 0x80]),
+        (0x1234, vec![0x92, 0x34]),
+        (0x7234, vec![0xf2, 0x34]),
+    ] {
+        let pdu = SndPdu::UdpWave(UdpWave {
+            block_no: 3,
+            frag_no: n,
+            data: vec![9],
+        });
+        let mut expect = vec![0x0a, 3];
+        expect.extend(enc);
+        expect.push(9);
+        assert_eq!(pdu.encode().unwrap(), expect);
+        assert_eq!(SndPdu::decode(&expect).unwrap(), pdu);
+    }
+    let too_big = SndPdu::UdpWave(UdpWave {
+        block_no: 0,
+        frag_no: 0x8000,
+        data: vec![],
+    });
+    assert_eq!(too_big.encode(), Err(Error::TooLong("cFragNo")));
+    assert_eq!(SndPdu::decode(&[0x0a, 0, 0x80]), Err(Error::Truncated));
+}
+
+#[test]
+fn small_pdus_and_malformed_input() {
+    assert_eq!(SndPdu::Close.encode().unwrap(), hex("01 00 00 00"));
+    assert_eq!(SndPdu::decode(&hex("01 99 00 00")).unwrap(), SndPdu::Close);
+    assert_eq!(
+        SndPdu::Volume(0x1234_5678).encode().unwrap(),
+        hex("03 00 04 00 78 56 34 12")
+    );
+    assert_eq!(
+        SndPdu::decode(&hex("04 00 04 00 01 00 00 00")).unwrap(),
+        SndPdu::Pitch(1)
+    );
+    for (q, code) in [
+        (QualityMode::Dynamic, 0u8),
+        (QualityMode::Medium, 1),
+        (QualityMode::High, 2),
+    ] {
+        let b = SndPdu::QualityMode(q).encode().unwrap();
+        assert_eq!(b, vec![0x0c, 0, 4, 0, code, 0, 0, 0]);
+        assert_eq!(SndPdu::decode(&b).unwrap(), SndPdu::QualityMode(q));
+    }
+    assert_eq!(
+        SndPdu::decode(&hex("0c 00 04 00 03 00 00 00")),
+        Err(Error::Invalid("wQualityMode"))
+    );
+    let key = SndPdu::CryptKey(CryptKey { seed: [7; 32] });
+    let b = key.encode().unwrap();
+    assert_eq!(b.len(), 40);
+    assert_eq!(SndPdu::decode(&b).unwrap(), key);
+    // Truncation, a BodySize that disagrees, an unknown type, WaveInfo with a short BodySize.
+    assert_eq!(SndPdu::decode(&[]), Err(Error::Truncated));
+    assert_eq!(
+        SndPdu::decode(&hex("03 00 04 00 01")),
+        Err(Error::Truncated)
+    );
+    assert_eq!(
+        SndPdu::decode(&hex("03 00 04 00 01 00 00 00 00")),
+        Err(Error::Invalid("BodySize"))
+    );
+    assert_eq!(
+        SndPdu::decode(&hex("03 00 08 00 01 00 00 00")),
+        Err(Error::Truncated)
+    );
+    assert_eq!(
+        SndPdu::decode(&hex("63 00 00 00")),
+        Err(Error::Unsupported("RDPSND msgType"))
+    );
+    assert_eq!(
+        SndPdu::decode(&hex("02 00 04 00 00 00 00 00 00 00 00 00 00 00 00 00")),
+        Err(Error::Invalid("WaveInfo BodySize"))
+    );
+    // A format list that claims more formats than it holds, and a cbSize past the end.
+    let mut f = server_dump();
+    f[18] = 9;
+    assert_eq!(SndPdu::decode(&f), Err(Error::Truncated));
+    let n = f.len();
+    let mut g = server_dump();
+    g[n - 4] = 0xff;
+    assert_eq!(SndPdu::decode(&g), Err(Error::Truncated));
+    // Every prefix of every dump decodes to an error or a PDU, never a panic.
+    for d in [server_dump(), client_dump()] {
+        for i in 0..d.len() {
+            let _ = SndPdu::decode(&d[..i]);
+        }
+    }
+}
+
+#[test]
+fn debug_never_shows_audio_or_the_crypt_key() {
+    let w2 = SndPdu::Wave2(rdpkit::rdpsnd::Wave2 {
+        timestamp: 0,
+        format_no: 0,
+        block_no: 0,
+        audio_timestamp: 0,
+        data: vec![0xAB; 6],
+    });
+    assert!(!format!("{w2:?}").to_lowercase().contains("ab, ab"));
+    assert!(!format!("{w2:?}").contains("171"));
+    let key = SndPdu::CryptKey(CryptKey { seed: [0xCD; 32] });
+    assert!(!format!("{key:?}").contains("205"));
+    assert!(format!("{key:?}").contains("redacted"));
+    let wave = Wave {
+        data: vec![0xEF; 5],
+    };
+    assert!(!format!("{wave:?}").contains("239"));
+    let err = SndError::NotAvailable("wFormatNo");
+    assert_eq!(err.to_string(), "audio item not available: wFormatNo");
+}
+
+#[test]
+fn udp_assembler_orders_fragments_and_checks_the_total() {
+    let sig = [1u8, 2, 3, 4, 5, 6, 7, 8];
+    let data: Vec<u8> = (0..40).collect();
+    let mut all = sig.to_vec();
+    all.extend_from_slice(&data); // 48 octets of FragData
+    let frag = |no: u16, s: &[u8]| UdpWave {
+        block_no: 5,
+        frag_no: no,
+        data: s.to_vec(),
+    };
+    let last = |s: &[u8], total: u16| UdpWaveLast {
+        total_size: total,
+        timestamp: 9,
+        format_no: 2,
+        block_no: 5,
+        data: s.to_vec(),
+    };
+    let mut a = UdpWaveAssembler::new(8, 1000);
+    // Out of order arrival.
+    a.push_fragment(&frag(1, &all[16..32])).unwrap();
+    a.push_fragment(&frag(0, &all[..16])).unwrap();
+    let s = a.push_last(&last(&all[32..], 48)).unwrap();
+    assert_eq!((s.block_no, s.timestamp, s.format_no), (5, 9, 2));
+    assert_eq!(s.signature, sig);
+    assert_eq!(s.data, data);
+    // A wrong total, a missing fragment, a different block discarding the held one.
+    a.push_fragment(&frag(0, &all[..16])).unwrap();
+    assert_eq!(
+        a.push_last(&last(&all[16..], 40)),
+        Err(SndError::Invalid("wTotalSize"))
+    );
+    a.push_fragment(&frag(1, &all[16..32])).unwrap();
+    assert_eq!(
+        a.push_last(&last(&all[32..], 48)),
+        Err(SndError::NotAvailable("missing UDP fragment"))
+    );
+    a.push_fragment(&frag(0, &all[..16])).unwrap();
+    a.push_fragment(&UdpWave {
+        block_no: 6,
+        frag_no: 0,
+        data: vec![0; 4],
+    })
+    .unwrap();
+    let only = UdpWaveLast {
+        block_no: 6,
+        ..last(&all[..8], 13)
+    };
+    assert_eq!(a.push_last(&only), Err(SndError::Invalid("wTotalSize")));
+    // Caps.
+    let mut small = UdpWaveAssembler::new(2, 20);
+    small.push_fragment(&frag(0, &[0; 10])).unwrap();
+    small.push_fragment(&frag(1, &[0; 10])).unwrap();
+    assert!(matches!(
+        small.push_fragment(&frag(2, &[0])),
+        Err(SndError::LimitExceeded(_))
+    ));
+    let mut tiny = UdpWaveAssembler::new(8, 12);
+    assert!(matches!(
+        tiny.push_fragment(&frag(0, &[0; 13])),
+        Err(SndError::LimitExceeded(_))
+    ));
+}
+
+#[test]
+fn pcm_helper_and_decode() {
+    let f = AudioFormat::pcm(2, 22050, 16).unwrap();
+    assert_eq!((f.block_align, f.avg_bytes_per_sec), (4, 88200));
+    assert_eq!(
+        decode_pcm(&f, &[0x01, 0x00, 0xff, 0xff, 0x00, 0x80, 0xff, 0x7f]).unwrap(),
+        [1, -1, i16::MIN, i16::MAX]
+    );
+    let m8 = AudioFormat::pcm(1, 8000, 8).unwrap();
+    assert_eq!(
+        decode_pcm(&m8, &[128, 0, 255]).unwrap(),
+        [0, -32768, 127 << 8]
+    );
+    assert_eq!(
+        decode_pcm(&f, &[0; 3]),
+        Err(Error::Invalid("PCM data length"))
+    );
+    let mut alaw = f.clone();
+    alaw.format_tag = format_tag::ALAW;
+    assert_eq!(
+        decode_pcm(&alaw, &[0; 4]),
+        Err(Error::Invalid("PCM format"))
+    );
+    let mut b24 = f;
+    b24.bits_per_sample = 24;
+    assert_eq!(
+        decode_pcm(&b24, &[0; 6]),
+        Err(Error::Unsupported("PCM bit depth"))
+    );
+    assert_eq!(
+        AudioFormat::pcm(0, 8000, 8),
+        Err(Error::Invalid("PCM format"))
+    );
+    assert_eq!(
+        AudioFormat::pcm(1, 8000, 12),
+        Err(Error::Invalid("PCM format"))
+    );
+    assert_eq!(
+        AudioFormat::pcm(u16::MAX, 8000, 16),
+        Err(Error::TooLong("nBlockAlign"))
+    );
+}
+
+// ---- the client -------------------------------------------------------------------------
+
+fn server_formats() -> Vec<AudioFormat> {
+    let SndPdu::Formats(f) = SndPdu::decode(&server_dump()).unwrap() else {
+        unreachable!()
+    };
+    f.formats
+}
+
+fn server_pdu(version: u16, formats: Vec<AudioFormat>) -> Vec<u8> {
+    SndPdu::Formats(Formats {
+        flags: 0,
+        volume: 0,
+        pitch: 0,
+        dgram_port: 0,
+        last_block_confirmed: 255,
+        version,
+        formats,
+    })
+    .encode()
+    .unwrap()
+}
+
+fn policy() -> Policy {
+    let f = server_formats();
+    Policy {
+        // Our preference order differs from the server's: ADPCM first, then PCM; A-law is ours too.
+        formats: vec![f[3].clone(), f[0].clone(), f[1].clone()],
+        ..Policy::default()
+    }
+}
+
+fn started(p: Policy, server_version: u16) -> SndClient {
+    let mut c = SndClient::new(p).unwrap();
+    c.receive(&server_pdu(server_version, server_formats()), 0)
+        .unwrap();
+    c
+}
+
+fn samples(o: &Output) -> Vec<&rdpkit::rdpsnd::Sample> {
+    o.events
+        .iter()
+        .filter_map(|e| {
+            if let Event::Sample(s) = e {
+                Some(s)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn negotiation_replies_with_the_common_formats_and_quality_mode() {
+    let mut c = SndClient::new(policy()).unwrap();
+    // Nothing but formats or training is legal first.
+    assert!(matches!(
+        c.receive(&SndPdu::Close.encode().unwrap(), 0),
+        Err(SndError::Unexpected(_))
+    ));
+    let o = c.receive(&server_pdu(8, server_formats()), 0).unwrap();
+    let f = server_formats();
+    assert_eq!(
+        c.negotiated_formats(),
+        [f[3].clone(), f[0].clone(), f[1].clone()]
+    );
+    let SndPdu::Formats(reply) = &o.send[0] else {
+        panic!("no formats reply");
+    };
+    assert_eq!(reply.version, 8);
+    assert_eq!(reply.dgram_port, 0);
+    assert_eq!(reply.flags, TSSNDCAPS_ALIVE | TSSNDCAPS_VOLUME);
+    assert_eq!(reply.volume, 0xffff_ffff);
+    assert_eq!(reply.pitch, 0, "pitch not advertised, so not sent");
+    assert_eq!(reply.formats, c.negotiated_formats());
+    assert_eq!(o.send[1], SndPdu::QualityMode(QualityMode::Dynamic));
+    assert!(matches!(
+        &o.events[0],
+        Event::Negotiated {
+            server_version: 8,
+            ..
+        }
+    ));
+    // The reply is a subset of the server's list (2.2.2.2).
+    assert!(reply.formats.iter().all(|x| f.contains(x)));
+    // The reply encodes and decodes.
+    let wire = o.send[0].encode().unwrap();
+    assert_eq!(SndPdu::decode(&wire).unwrap(), o.send[0]);
+}
+
+#[test]
+fn quality_mode_only_when_both_versions_are_at_least_6() {
+    for (client, server, quality) in [
+        (8u16, 5u16, false),
+        (5, 8, false),
+        (6, 6, true),
+        (8, 8, true),
+    ] {
+        let mut c = SndClient::new(Policy {
+            version: client,
+            ..policy()
+        })
+        .unwrap();
+        let o = c.receive(&server_pdu(server, server_formats()), 0).unwrap();
+        assert_eq!(
+            o.send.len(),
+            if quality { 2 } else { 1 },
+            "{client}/{server}"
+        );
+    }
+}
+
+#[test]
+fn no_common_format_and_oversize_lists_are_refused() {
+    let mut c = SndClient::new(policy()).unwrap();
+    let only_mulaw = vec![server_formats()[2].clone()];
+    assert_eq!(
+        c.receive(&server_pdu(8, only_mulaw), 0),
+        Err(SndError::NotAvailable("no common audio format"))
+    );
+    let mut c = SndClient::new(Policy {
+        max_formats: 3,
+        ..policy()
+    })
+    .unwrap();
+    assert_eq!(
+        c.receive(&server_pdu(8, server_formats()), 0),
+        Err(SndError::LimitExceeded("server format list"))
+    );
+    assert!(
+        SndClient::new(Policy {
+            max_formats: 1,
+            ..policy()
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn training_is_confirmed_with_the_same_stamp_and_size() {
+    let mut c = SndClient::new(policy()).unwrap();
+    let t = Training::new(0x89da, vec![1; 0x3f8]).unwrap();
+    // Not before the version exchange.
+    assert!(
+        c.receive(&SndPdu::Training(t.clone()).encode().unwrap(), 0)
+            .is_err()
+    );
+    c.receive(&server_pdu(8, server_formats()), 0).unwrap();
+    let o = c
+        .receive(&SndPdu::Training(t).encode().unwrap(), 5)
+        .unwrap();
+    assert_eq!(o.send.len(), 1);
+    assert_eq!(o.send[0].encode().unwrap(), hex("06 00 04 00 da 89 00 04"));
+    assert_eq!(o.events, [Event::Trained]);
+}
+
+#[test]
+fn wave_info_and_wave_become_a_sample_and_are_confirmed_with_elapsed_time() {
+    let mut c = started(policy(), 8);
+    let sample: Vec<u8> = (0..100).collect();
+    let (info, wave) = encode_wave_pair(0xfff0, 1, 0, &sample).unwrap();
+    assert_eq!(c.receive(&info, 1000).unwrap(), Output::default());
+    let o = c.receive(&wave, 1000).unwrap();
+    let s = samples(&o);
+    assert_eq!(s.len(), 1);
+    assert_eq!(
+        (s[0].block_no, s[0].format_no, s[0].audio_timestamp),
+        (0, 1, None)
+    );
+    assert_eq!(s[0].data, sample);
+    assert_eq!(c.unconfirmed(), 1);
+    // Played 30 ms after receipt: the timestamp is the sample's plus 30, modulo 2^16.
+    let confirm = c.confirm(0, 1030).unwrap();
+    assert_eq!(
+        confirm,
+        SndPdu::WaveConfirm(WaveConfirm {
+            timestamp: 0xfff0u16.wrapping_add(30),
+            block_no: 0
+        })
+    );
+    assert_eq!(c.unconfirmed(), 0);
+    assert_eq!(
+        c.confirm(0, 1031),
+        Err(SndError::NotAvailable("block awaiting confirm"))
+    );
+    // The clock wraps.
+    let (info, wave) = encode_wave_pair(1, 0, 1, &sample).unwrap();
+    c.receive(&info, u32::MAX - 4).unwrap();
+    c.receive(&wave, u32::MAX - 4).unwrap();
+    let SndPdu::WaveConfirm(w) = c.confirm(1, 5).unwrap() else {
+        panic!()
+    };
+    assert_eq!(w.timestamp, 1 + 10);
+}
+
+#[test]
+fn wave2_is_one_message_with_an_audio_timestamp() {
+    let mut c = started(policy(), 8);
+    let w2 = SndPdu::Wave2(rdpkit::rdpsnd::Wave2 {
+        timestamp: 7,
+        format_no: 2,
+        block_no: 4,
+        audio_timestamp: 99,
+        data: vec![1, 2, 3],
+    });
+    let o = c.receive(&w2.encode().unwrap(), 10).unwrap();
+    let s = samples(&o);
+    assert_eq!(s[0].audio_timestamp, Some(99));
+    assert_eq!(s[0].data, [1, 2, 3]);
+    assert_eq!(
+        c.confirm(4, 12).unwrap().encode().unwrap(),
+        hex("05 00 04 00 09 00 04 00")
+    );
+}
+
+#[test]
+fn bad_format_numbers_lengths_and_duplicates_are_errors() {
+    let mut c = started(policy(), 8);
+    let sample = vec![0u8; 40];
+    // wFormatNo past the negotiated list (3 formats).
+    let (info, _) = encode_wave_pair(0, 3, 0, &sample).unwrap();
+    assert_eq!(
+        c.receive(&info, 0),
+        Err(SndError::NotAvailable("wFormatNo"))
+    );
+    // A Wave whose length disagrees with the WaveInfo's BodySize.
+    let (info, _) = encode_wave_pair(0, 0, 0, &sample).unwrap();
+    c.receive(&info, 0).unwrap();
+    let short = Wave { data: vec![0; 3] }.encode();
+    assert_eq!(
+        c.receive(&short, 0),
+        Err(SndError::Invalid("Wave length against BodySize"))
+    );
+    // The failed pair is consumed; a good one works and a repeated block is refused.
+    let (info, wave) = encode_wave_pair(0, 0, 1, &sample).unwrap();
+    c.receive(&info, 0).unwrap();
+    c.receive(&wave, 0).unwrap();
+    c.receive(&info, 0).unwrap();
+    assert_eq!(
+        c.receive(&wave, 0),
+        Err(SndError::Duplicate("cBlockNo awaiting its confirm"))
+    );
+    assert_eq!(c.unconfirmed(), 1);
+}
+
+#[test]
+fn a_new_wave_info_abandons_the_half_sample() {
+    let mut c = started(policy(), 8);
+    let sample = vec![5u8; 40];
+    let (info0, _) = encode_wave_pair(0, 0, 0, &sample).unwrap();
+    let (info1, wave1) = encode_wave_pair(0, 0, 1, &sample).unwrap();
+    c.receive(&info0, 0).unwrap();
+    let o = c.receive(&info1, 0).unwrap();
+    assert_eq!(o.events, [Event::Abandoned { block_no: 0 }]);
+    let o = c.receive(&wave1, 0).unwrap();
+    assert_eq!(samples(&o)[0].block_no, 1);
+    // A new Formats PDU does the same, and restarts the negotiation.
+    c.receive(&info0, 0).unwrap();
+    let o = c.receive(&server_pdu(8, server_formats()), 0).unwrap();
+    assert_eq!(o.events[0], Event::Abandoned { block_no: 0 });
+    assert!(matches!(o.events[1], Event::Negotiated { .. }));
+}
+
+#[test]
+fn close_stops_rendering_but_not_confirming_and_formats_restart() {
+    let mut c = started(policy(), 8);
+    let w2 = |block| {
+        SndPdu::Wave2(rdpkit::rdpsnd::Wave2 {
+            timestamp: 0,
+            format_no: 0,
+            block_no: block,
+            audio_timestamp: 0,
+            data: vec![0; 8],
+        })
+        .encode()
+        .unwrap()
+    };
+    c.receive(&w2(0), 0).unwrap();
+    let o = c.receive(&SndPdu::Close.encode().unwrap(), 1).unwrap();
+    assert_eq!(o.events, [Event::Closed]);
+    assert!(c.is_closed());
+    // Audio after Close is refused; the sample before it can still be confirmed.
+    assert!(matches!(c.receive(&w2(1), 2), Err(SndError::Unexpected(_))));
+    assert!(c.confirm(0, 3).is_ok());
+    // Training is still answered (3.2.5.2.1.7), and a Formats PDU restarts everything.
+    let t = SndPdu::Training(Training::new(1, vec![]).unwrap())
+        .encode()
+        .unwrap();
+    assert_eq!(c.receive(&t, 4).unwrap().send.len(), 1);
+    c.receive(&server_pdu(8, server_formats()), 5).unwrap();
+    assert!(!c.is_closed());
+    assert_eq!(c.unconfirmed(), 0);
+    assert!(c.receive(&w2(0), 6).is_ok());
+}
+
+#[test]
+fn volume_pitch_and_udp_pdus() {
+    let mut c = started(policy(), 8);
+    let o = c
+        .receive(&SndPdu::Volume(0x8000_4000).encode().unwrap(), 0)
+        .unwrap();
+    assert_eq!(
+        o.events,
+        [Event::Volume {
+            left: 0x4000,
+            right: 0x8000
+        }]
+    );
+    // Pitch is ignored (3.2.5.3.1.2), the crypt key is accepted and unused.
+    assert_eq!(
+        c.receive(&SndPdu::Pitch(5).encode().unwrap(), 0).unwrap(),
+        Output::default()
+    );
+    let key = SndPdu::CryptKey(CryptKey { seed: [1; 32] })
+        .encode()
+        .unwrap();
+    assert_eq!(c.receive(&key, 0).unwrap(), Output::default());
+    // The client advertised no UDP port, so a UDP PDU on the channel is refused.
+    let udp = SndPdu::UdpWave(UdpWave {
+        block_no: 0,
+        frag_no: 0,
+        data: vec![1],
+    });
+    assert!(matches!(
+        c.receive(&udp.encode().unwrap(), 0),
+        Err(SndError::Unexpected(_))
+    ));
+    // Without TSSNDCAPS_VOLUME a Volume PDU is refused.
+    let mut c = started(
+        Policy {
+            flags: TSSNDCAPS_ALIVE | TSSNDCAPS_PITCH,
+            ..policy()
+        },
+        8,
+    );
+    assert!(matches!(
+        c.receive(&SndPdu::Volume(1).encode().unwrap(), 0),
+        Err(SndError::NotAllowed(_))
+    ));
+    // PDUs that only a client sends are errors here.
+    let wc = SndPdu::WaveConfirm(WaveConfirm {
+        timestamp: 0,
+        block_no: 0,
+    })
+    .encode()
+    .unwrap();
+    assert!(matches!(c.receive(&wc, 0), Err(SndError::Unexpected(_))));
+}
+
+#[test]
+fn a_lossy_transport_owes_no_confirm() {
+    let mut c = started(
+        Policy {
+            transport: Transport::DynamicLossy,
+            ..policy()
+        },
+        8,
+    );
+    let w2 = SndPdu::Wave2(rdpkit::rdpsnd::Wave2 {
+        timestamp: 0,
+        format_no: 0,
+        block_no: 0,
+        audio_timestamp: 0,
+        data: vec![0; 8],
+    })
+    .encode()
+    .unwrap();
+    // The same block number twice is fine here: nothing is held.
+    c.receive(&w2, 0).unwrap();
+    c.receive(&w2, 0).unwrap();
+    assert_eq!(c.unconfirmed(), 0);
+    assert!(c.confirm(0, 1).is_err());
+    assert_eq!(rdpkit::rdpsnd::DVC_LOSSY_NAME, "AUDIO_PLAYBACK_LOSSY_DVC");
+}
+
+#[test]
+fn caps_are_enforced() {
+    let mut c = started(
+        Policy {
+            max_unconfirmed: 2,
+            max_sample: 16,
+            ..policy()
+        },
+        8,
+    );
+    let w2 = |block: u8, len: usize| {
+        SndPdu::Wave2(rdpkit::rdpsnd::Wave2 {
+            timestamp: 0,
+            format_no: 0,
+            block_no: block,
+            audio_timestamp: 0,
+            data: vec![0; len],
+        })
+        .encode()
+        .unwrap()
+    };
+    assert_eq!(
+        c.receive(&w2(0, 17), 0),
+        Err(SndError::LimitExceeded("sample size"))
+    );
+    c.receive(&w2(0, 16), 0).unwrap();
+    c.receive(&w2(1, 16), 0).unwrap();
+    assert_eq!(
+        c.receive(&w2(2, 16), 0),
+        Err(SndError::LimitExceeded("unconfirmed samples"))
+    );
+    c.confirm(0, 0).unwrap();
+    c.receive(&w2(2, 16), 0).unwrap();
+    // A WaveInfo that announces an oversize sample is refused before the Wave arrives.
+    let (info, _) = encode_wave_pair(0, 0, 9, &[0; 17]).unwrap();
+    assert_eq!(
+        c.receive(&info, 0),
+        Err(SndError::LimitExceeded("sample size"))
+    );
+}
+
+#[test]
+fn malformed_input_never_panics() {
+    let mut c = started(policy(), 8);
+    let (info, wave) = encode_wave_pair(0, 0, 0, &[0; 30]).unwrap();
+    let msgs = [
+        server_dump(),
+        client_dump(),
+        info,
+        wave,
+        SndPdu::Close.encode().unwrap(),
+        vec![0, 0, 0, 0],
+        vec![0xff; 40],
+    ];
+    for m in &msgs {
+        for i in 0..m.len() {
+            let _ = c.receive(&m[..i], 0);
+            let _ = c.confirm(0, 0);
+        }
+        let _ = c.receive(m, 0);
+    }
+}
+
+#[test]
+#[ignore = "not implemented: the Wave Encrypt decryption and the signature check, because the text of 3.3.5.2.1.3 keys the cipher with a hash of the very data it encrypts"]
+fn udp_wave_encrypt_decryption_and_signature() {}
+
+#[test]
+#[ignore = "not implemented: the server side of the protocol (send formats, training, waves, close)"]
+fn server_state_machine() {}
+
+#[test]
+#[ignore = "not implemented: wiring the client to dvc_manager's channel for AUDIO_PLAYBACK_DVC and its lossy twin"]
+fn client_over_dvc_manager() {}

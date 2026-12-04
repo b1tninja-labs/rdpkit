@@ -34,7 +34,7 @@
 //!   [`dvc_manager`] (the client manager over them, with soft-sync, compressed data and priority
 //!   classes) and [`tunnel`] (the MS-RDPEMT tunnel PDUs and the auto-detect answers inside them, no
 //!   transport), [`egfx_client`] (the graphics pipeline client driver over [`dvc_manager`]), and the redirections carried on dynamic channels: [`clip`] (with [`clip_session`], its state machine), [`disp`] (display control), [`touch`],
-//!   [`webauthn`] and [`usb`].
+//!   [`webauthn`], [`usb`] and [`rdpsnd`] (audio output, MS-RDPEA, with its client state machine).
 //! * **Authentication:** [`credssp`] (the `TSRequest` and the NTLM messages), [`credssp_server`]
 //!   (the server side: NTLM, SPNEGO with mechanism fallback and Kerberos AP-REQ acceptance),
 //!   [`spnego`] (the optional wrapper) and [`kerberos`] (a sans-I/O Kerberos 5 client, usable as
@@ -58,7 +58,7 @@
 //! | Session driver | [`session`] |
 //! | Updates | [`fastpath`], [`update`], [`orders`], [`display`], [`input`], [`touch`] |
 //! | Codecs | [`nscodec`], [`planar`], [`rfx`], [`progressive`], [`clearcodec`], [`bulk`], [`egfx`] |
-//! | Channels | [`channel`], [`dvc`], [`dvc_manager`], [`tunnel`], [`egfx_client`], [`clip`], [`clip_session`], [`disp`], [`webauthn`], [`usb`] |
+//! | Channels | [`channel`], [`dvc`], [`dvc_manager`], [`tunnel`], [`egfx_client`], [`clip`], [`clip_session`], [`disp`], [`webauthn`], [`usb`], [`rdpsnd`] |
 //! | Authentication | [`credssp`], [`credssp_server`], [`spnego`], [`kerberos`] |
 //! | Support | [`provenance`], [`screen`], [`trace`] |
 //!
@@ -193,6 +193,7 @@ pub mod planar;
 pub mod preconnect;
 pub mod progressive;
 pub mod provenance;
+pub mod rdpsnd;
 pub mod redirect;
 pub mod rfx;
 pub mod screen;

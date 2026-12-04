@@ -1,0 +1,58 @@
+# Notes: audio output channel (`rdpsnd`)
+
+Read through `openspecs_read` on 2026-12-04 (owner direction of the same day: a complete set of native first-party libraries, no third-party dependency; audio is no longer a non-goal). No specification text is held here. All of MS-RDPEA was read except sections 1.1 to 1.6, 1.8, 1.9, 3.1.6, 3.1.7, 3.2.2, 3.2.4, 3.2.6, 3.3.2 to 3.3.4 beyond the product notes, 3.3.5.1.1.3 to 3.3.5.1.1.6, 3.3.5.2.1.6, 3.3.5.2.1.7, 3.3.5.3.x, 3.3.6, 3.3.7, 4.3.2, 5.2 and 7 (server-side details and change tracking; not needed by the client).
+
+## What was read
+
+| Source | Status | Facts confirmed |
+| --- | --- | --- |
+| MS-RDPEA 2.1 | read | Three transports: static channel `RDPSND`; dynamic channels `AUDIO_PLAYBACK_DVC` (reliable) and `AUDIO_PLAYBACK_LOSSY_DVC` (unreliable UDP); UDP datagrams to a port the client advertises. Negotiation, settings and control MUST use virtual channels |
+| 2.2.1 | read | Header: `msgType`, `bPad` (ignored), `BodySize`; thirteen `msgType` values; for `SNDC_WAVE` `BodySize` is explained at 2.2.3.3 |
+| 2.2.2.1, 2.2.2.1.1 | read | Server formats: unused `dwFlags`, `dwVolume`, `dwPitch`, `wDGramPort`; `wNumberOfFormats`, `cLastBlockConfirmed` (the first `cBlockNo` follows it), `wVersion`; `AUDIO_FORMAT` is the 18-octet `WAVEFORMATEX` plus `cbSize` octets |
+| 2.2.2.2 | read | Client formats: capability flags `ALIVE`/`VOLUME`/`PITCH`, initial volume and pitch, `wDGramPort` **big-endian**, format list a subset of the server's |
+| 2.2.2.3, 2.2.2.4 | read | Quality Mode (three values, only when both versions are at least 6); Crypt Key (4 reserved, 32-octet seed) |
+| 2.2.3.1 to 2.2.3.10 | read | Training and confirm, WaveInfo and Wave, Wave Encrypt (signature only when both versions are at least 5), UDP Wave with the 1- or 2-octet `cFragNo`, `AUDIO_FRAGDATA` (8-octet signature then data), UDP Wave Last, Wave Confirm, Close, Wave2 |
+| 2.2.4.1, 2.2.4.2 | read | Volume (needs `TSSNDCAPS_VOLUME`), Pitch (client MUST ignore) |
+| 3.1.1.1, 3.1.1.2, 3.1.1.4, 3.1.1.5, 3.1.3, 3.1.4.1, 3.1.2 | read | Quality only for both at least 6; the format list is kept for the whole protocol and `wFormatNo` indexes the client's list, zero-based; UDP is attempted only after a UDP Training round trip and a Crypt Key; no common timers |
+| 3.1.5 | read | The server's state diagram (22 arrows) and: malformed, unrecognized and out-of-sequence packets MUST be ignored by both ends |
+| 3.2.5.1.1.1 to 3.2.5.1.1.6 | read | Server formats are first; client acknowledges with a subset; wDGramPort 0 forces virtual channels; Quality Mode right after; Training MAY come at any time once versions were exchanged and the confirm echoes `wTimeStamp` and `wPackSize` on the same transport; Crypt Key only over virtual channels |
+| 3.2.5.2.1.1 to 3.2.5.2.1.7 | read | WaveInfo + Wave form a sample (first four octets prepended); a lost block is abandoned when a later block is built; Wave Confirm on the same channel, `cConfirmedBlockNo` equals `cBlockNo`, timestamp is the sample's plus the milliseconds from receipt to sending; no confirm owed on an unreliable transport (MS-RDPEUDP); after Close nothing after it is rendered, only Training and a new Server Formats PDU may follow |
+| 3.2.5.3.1.1, 3.2.5.3.1.2 | read | Volume applied; Pitch does nothing |
+| 3.3.5.1.1.1, 3.3.5.1.1.2, 3.3.5.2.1.1, 3.3.5.2.1.2, 3.3.5.2.1.3 to 3.3.5.2.1.5, 3.3.5.2.1.8 | read | The server's first message is Server Formats; `cBlockNo` is the previous plus one (255 then 0; the first is `cLastBlockConfirmed` plus one); WaveInfo `BodySize` is the sample plus 8 and the sample is over 4 octets; fragments are numbered from 0 |
+| 4.1.1 to 4.1.4, 4.2.1 to 4.2.4, 4.3.1, 4.4.1 to 4.4.3 | read | The dumps used by `tests/rdpsnd.rs`; where a dump elides data, the test fills it and says so |
+| 5.1 | read | UDP Wave is signed but not encrypted; Wave Encrypt uses RC4 and SHA-1 and the spec itself recommends virtual channels |
+| 6 | read | Version values 2, 5, 6, 8; the codec table with the `wFormatTag` values; Windows 8 and later use the dynamic channel; AAC is used only when the client lists tag 0xA106 with 12000 average bytes per second; Windows 8 always uses virtual channels |
+| RFC 2361 (the tag registry) | not read | `wFormatTag` values are taken from the 2.2.2.1.1 product notes and the 4.1.1 dump only |
+| `[MSDN-AUDIOFORMAT]` (block alignment, WAVEFORMAT PCM layout) | not read | Not in the spine; see "PCM" below |
+
+## What is this crate's choice (not stated)
+
+- **Strict sizes on decode.** A headered PDU must be exactly `4 + BodySize` octets (`Invalid("BodySize")` if longer, `Truncated` if shorter) and, for the fixed-size types, `BodySize` must be the fixed size. Reading one PDU per channel message is how the static channel and the dynamic channel deliver; trailing octets are refused rather than skipped (**unverified**: the text says only that `BodySize` is the size of what follows).
+- **WaveInfo.** Its `BodySize` also counts the Wave PDU that follows (2.2.3.3), so the message is checked as 16 octets and `BodySize` as at least 12. The sample length is `BodySize - 8`, the Wave's data `BodySize - 12`. The "sample over four octets" rule binds the sender (`encode_wave_pair` enforces it); a receiver accepts exactly four.
+- **Wave has no header.** The client recognises it as the next message after a WaveInfo by its four zero octets (a `msgType` is never 0). A Wave whose `bPad` is not zero would be mistaken for a new PDU (**unverified**; the text says the sender MUST write zero).
+- **One layout, two roles.** `SNDC_FORMATS` is one struct for both directions; `SNDC_TRAINING` is one struct for Training and Training Confirm (a Training with no data and a confirm are the same octets apart from `wPackSize`). `wDGramPort` is big-endian in both directions: the text says so for the client; the server's is unused (**unverified** for the server).
+- **bPad and reserved fields** are written as zero and ignored on read, so a re-encode of a dump differs from it exactly in those octets (the tests mask them).
+- **Quality Mode.** A value other than 0 to 2 is refused on decode (the text does not say what a receiver does; **unverified**).
+- **Negotiation.** The client lists the formats of `Policy::formats` that equal (all seven fields and `data`) a format the server offered, in the client's order, and refuses with `NotAvailable("no common audio format")` if there are none (the text is silent). `cLastBlockConfirmed` in the reply is 0 (unused). `dwVolume` and `dwPitch` are sent only with the matching capability flag. A new Server Formats PDU at any time restarts the protocol: the unconfirmed list is cleared, a half sample is abandoned, and Close is lifted (3.2.5.2.1.7).
+- **No UDP in the core.** The client always advertises port 0, which obliges the server to use the channel (3.3.5.1.1.2). A Wave Encrypt, UDP Wave or UDP Wave Last arriving on a channel is `Unexpected`. A Crypt Key is accepted and dropped (the key serves only the UDP path).
+- **Error, not ignore.** 3.1.5 says malformed, unrecognized and out-of-sequence packets MUST be ignored. The session returns `Err` and leaves its state as it was (a PDU that arrives in place of a Wave drops the half sample first), so a caller can log and continue, which is the specification's reading.
+- **Confirms.** Pending samples are held per `cBlockNo` (a second sample of a block still awaiting its confirm is `Duplicate`). `confirm(block, now)` returns the Wave Confirm with timestamp `wTimeStamp + (now - received) mod 2^16`. For a Wave2 the same rule is applied; 3.2.5.2.1.6 names only WaveInfo, Wave Encrypt and UDP Wave Last (**unverified** for Wave2). `Transport::DynamicLossy` owes no confirm (3.2.5.2.1.6 exempts an unreliable transport), so nothing is held.
+- **Block numbers** are not checked for continuity: 3.3.5.2.1.1 binds the server. A caller wanting gap detection can see `block_no` in each sample.
+- **Dynamic channels.** The specification names the two channels and gives no separate PDU set; the same PDUs run on them. The client accepts WaveInfo and Wave on any transport (the product notes say Windows 8 sends either them or Wave2 on its virtual channels; 2.2.3.3's "static virtual channels" is not enforced). Binding to `dvc_manager` is an open row.
+- **Bounds.** `Policy` caps the server format list, the unconfirmed samples and the sample size. The specification states no limit; they are this crate's.
+- **No clock, no RNG.** Timestamps come from the caller.
+
+## PCM
+
+`decode_pcm` reads 16-bit PCM as little-endian signed and 8-bit PCM as unsigned (the Windows `WAVEFORMAT` convention), and requires whole frames. The specification defers the layout to `[MSDN-AUDIOFORMAT]`, which is not in the spine, so the convention is **unverified**. Every other format's data is opaque and never touched: a lossy codec (ADPCM, GSM 610, G.723, MP3, AAC, TrueSpeech, Voxware) is not decoded here.
+
+## UDP fragments
+
+`UdpWaveAssembler` follows 3.2.5.2.1.5: fragments in `cFragNo` order, then the Last PDU's data, make the `AUDIO_FRAGDATA`. `wTotalSize` is read as the length of that whole structure including the 8-octet signature (the 4.4.2 dump has 0x2008 = 8 + 8192, which fits; **unverified** by an explicit statement). One block is held at a time; a fragment of another block discards the held one (3.2.5.2.1.4 says only that earlier blocks' fragments are disregarded once a sample was consumed; **unverified** beyond that). The signature is returned, not checked.
+
+## Not modelled (rows in `ROADMAP.md`, `#[ignore]` stubs)
+
+- **Wave Encrypt decryption and signature checks.** 3.3.5.2.1.3 keys RC4 with the SHA-1 of a 36-octet number "and the field data", and says the original (plain) audio is what is encrypted. Read literally the key then depends on the plaintext the receiver is trying to recover, so the text cannot be implemented as written; the same words are used for the signature. This is a finding to put to the owner, not something to guess at. The PDUs themselves decode and encode. SHA-1 and RC4 exist in the crate (`security::sha1`, `credssp::crypto::Rc4`), so no dependency would be added.
+- **The server side**: sending formats, training, waves and close, and the server's state diagram of 3.1.5.
+- **The dynamic-channel binding** over `dvc_manager`, including the choice of channel name and, for the lossy channel, the transport itself.
+- **UDP transport**, the datagram socket, the Training over UDP and the fallback timers (3.3.2 and the product notes give the Windows timeouts: 10 s for the client formats, 1 s with up to 10 retries for UDP training). The core owns no timer.
