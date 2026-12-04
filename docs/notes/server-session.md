@@ -32,7 +32,13 @@ No specification text is held here. Everything below was read through `openspecs
 | MS-RDPBCGR 4.1.2, 4.1.4, 4.1.7, 4.1.8 | read through earlier work | the dumps the tests pin the confirm, the merged parameters, the Network block, the Attach User Confirm and the Channel Join Confirms to |
 | MS-RDPBCGR 2.2.10.2 | read through `session.rs` | the Early User Authorization Result is four octets, no framing |
 | MS-RDPBCGR 3.3.5.9 and 3.3.5.4 to 3.3.5.8 (graphics, input and the other client PDUs on the server) | **not read** (the store returned no text for 3.3.5.4 and 3.3.5.5) | what the driver does with input, Refresh Rect, Suppress Output and Shutdown Request follows the client side's decoders in `input` and `update` |
-| MS-RDPBCGR 2.2.3 (Deactivate All), 1.3.1.3 (reactivation), 2.2.12 (Monitor Layout), 2.2.14 (auto-detect), 2.2.15, 2.2.16 | **not read for the server side** | not built, see below |
+| MS-RDPBCGR 1.3.1.3, 2.2.3.1, 2.2.3.1.1, 3.3.5.5.1, 1.3.1.4.2 | read 2026-12-04 | Deactivate All: layout (Share Control Header type 6 with version 1, `shareID`, `lengthSourceDescriptor`, `sourceDescriptor` SHOULD be 0x00), the security header rule, and after it the server MUST close the connection, with or without a Disconnect Provider Ultimatum, or re-execute the sequence from the Demand Active; Set Error Info, Deactivate All and the Ultimatum are the optional sequence of a server-side logoff. (3.3.5.5 itself returned no text; 3.3.5.5.1 holds the rules.) |
+| MS-RDPBCGR 1.3.1.1 (step 7), 2.2.12.1, 2.2.1.3.6 | read 2026-12-04 | the optional Monitor Layout PDU is sent after the Demand Active; its layout (Share Data Header with `pduType2` 55 and `pduSource` zero, `monitorCount`, `TS_MONITOR_DEF` array); `CS_MONITOR` is an Extended Client Data Block that MUST NOT go to a server that did not advertise `EXTENDED_CLIENT_DATA_SUPPORTED`, 200 to 32766 pixels of virtual desktop, at most 16 monitors |
+| MS-RDPBCGR 1.3.9, 1.3.1.1 (step 4), 2.2.14.1.1 to 2.2.14.1.5, 2.2.14.2.1 to 2.2.14.2.3, 2.2.14.3, 3.3.1.13, 3.3.5.14 | read 2026-12-04 | the five request and three response messages; the Auto-Detect Request PDU goes only on the message channel under a Basic header with `SEC_AUTODETECT_REQ`; the RTT store (timestamp and sequence number), the RTT sample as the difference of the clock, bandwidth as `(byteCount * 8) / timeDelta` kbit/s, a Network Characteristics Sync stops any measurement and supplies the values; payload messages exist only in the connect-time phase, after the sequence the traffic replaces them; connect-time detection is phase 4, between the Client Info and licensing |
+| MS-RDPBCGR 2.2.5.1, 2.2.5.1.1, 3.3.5.7.1, 2.2.2.2 | read 2026-12-04 | Set Error Info: `pduType2` 47, `pduSource` zero, `errorInfo`; MUST NOT be sent to a client that did not set `RNS_UD_CS_SUPPORT_ERRINFO_PDU` (0x0001), SHOULD NOT be compressed, and the server MUST disconnect after it |
+| MS-RDPBCGR 2.2.13.1, 2.2.13.2.1, 2.2.13.3.1, 3.3.5.13.1 | read 2026-12-04 | the Server Redirection Packet layout (the crate's `redirect` codec); the Standard Security form (not at level none, always encrypted, `SEC_REDIRECTION_PKT`) and the Enhanced Security form (Share Control Header type 10 with version zero, `pad2Octets`; not under Standard RDP Security, always encrypted by the External Security Protocol); the Standard form when Enhanced RDP Security is not in force, the Enhanced form when it is; neither is compressed |
+| MS-RDPBCGR 2.2.7.1.10, 3.1.5.2.1, 3.1.8, 3.1.8.2, 3.1.8.2.1, 2.2.8.1.1.1.2 | read 2026-12-04 | `VCChunkSize` and the chunk rule (1600 unless the server's set carries it and the client's set carries one); `VCCAPS_COMPR_SC` and `VCCAPS_COMPR_CS_8K`; client-to-server compression is RDP 4.0 only, server-to-client the highest type the client advertised and the server supports, compressed before encryption; compression applies to fast-path output, slow-path output and virtual channel data; the Share Data Header `compressedType` and its flags; a compressed packet MUST NOT be larger than the original, expansion is a flush and the data goes out uncompressed |
+| MS-RDPEPS 2.2.1, 3.1.5, 3.2.5.1 | read 2026-12-04 | the client sends the V1 or V2 PDU before any MS-RDPBCGR PDU; the server reads `cbSize` (four octets), exactly that many and no more, 16 is V1, 18 or more is V2, 17 and below 16 are disconnected, `cbSize` must cover `cchPCB * 2`, an unsupported type SHOULD be disconnected (2.2.1.1, 2.2.1.2 are the layouts of the crate's `preconnect` codec) |
 | MS-RDPELE | **not read** | licensing is the caller's `LicensingPolicy`; the default is the valid-client message only |
 
 ## Built
@@ -61,7 +67,70 @@ No specification text is held here. Everything below was read through `openspecs
   `send_slow_path_data` / `send_slow_path_update`, `send_fast_path_update` (fragmenting) and
   `send_fast_path_updates` (a raw update array), `send_message_channel`, `deny_shutdown`, `disconnect`.
 
+### Built on 2026-12-04, second pass
+
+- Reactivation: `deactivate_all` (state `Deactivated`, the client's in-flight input still read, output refused),
+  `reactivate` (a new Demand Active, the Confirm Active and the finalization again, `ServerEvent::Active` repeated),
+  `begin_reactivation`, `set_capabilities` (replace the sets of every later Demand Active), `resize_desktop` (a new
+  Bitmap set, then the Monitor Layout).
+- `send_monitor_layout`, and `ServerEvent::ClientMonitors` from the Connect Initial's `CS_MONITOR` / `CS_MONITOR_EX`.
+- `ServerAutoDetect`, a caller-clock helper, owned by the session: `set_time_ms`, `autodetect_rtt`,
+  `autodetect_bandwidth_start` / `_payload` / `_stop`, `autodetect_send_result`, `network_characteristics`,
+  `send_autodetect_request` (a raw message), and `ServerEvent::AutoDetectResponse` for the client's answers.
+- `send_error_info`, `disconnect_with_error`, `send_redirection` (both forms), `deny_shutdown` (as before).
+- `send_chunk_size` (the `VCChunkSize` read-back at the Confirm Active).
+- `set_compression`, `set_rdp6_bit_order`, `compression_type`: static channel chunks and `send_slow_path_update`
+  compressed to the client's level; the client's RDP 4.0 chunks decompressed when the server's Virtual Channel set
+  carries `VCCAPS_COMPR_CS_8K`.
+- `expect_preconnection` and `ServerEvent::Preconnection`.
+
 ## Readings chosen (each unverified unless said otherwise)
+
+- **Reactivation.** After `deactivate_all` the Demand Active is the caller's call (`reactivate`), because 3.3.5.5.1 gives
+  three courses; the same share id and session id are reused (the text does not say whether a new `shareID` is
+  allowed). The Deactivate All's `pduSource` is the server channel id, as for every other server Share Control PDU
+  here (3.3.5.1 was not read for it).
+- **Monitor Layout, Set Error Info.** The Share Control `pduSource` is zero, as 2.2.12.1 and 2.2.5.1.1 say; other
+  server Data PDUs keep the server channel id. One to 16 monitors in the server's layout PDU is the `CS_MONITOR` bound
+  applied by analogy, not read for 2.2.12.1. `resize_desktop` is this crate's composition (a reactivation with a
+  changed Bitmap set, then the layout); the specification pages read do not say a server resizes this way.
+- **Monitor blocks.** Surfaced as `ClientMonitors` only when the server advertised `EXTENDED_CLIENT_DATA_SUPPORTED`; a
+  client that sends them anyway has them ignored (2.2.1.3.6 says it MUST NOT).
+- **Auto-detect.** The measurement helper numbers messages from zero, wrapping at 16 bits, one counter for requests,
+  payloads, stops and results. The average RTT is the arithmetic mean of the samples (3.3.5.14 says "average or moving
+  average"). A zero `timeDelta` gives no bandwidth. A Network Characteristics Sync sets bandwidth, base and average RTT
+  to the values it carries. Payload messages are refused for a continuous measurement (2.2.14.2.2: after the sequence
+  the traffic replaces them) and at most 16371 octets, what one MCS Send Data PDU holds beside the headers.
+  Auto-detect requests are allowed from the licensing phase on; the connect-time phase (between the Client Info and
+  the licence, 1.3.1.1 step 4) cannot be held open yet, see below. The requests go out unencrypted under a Basic
+  header, which 2.2.14.3 allows at every level when `SEC_ENCRYPT` is absent; the client's responses are accepted
+  encrypted or not.
+- **Redirection.** The form follows the security in force: `PROTOCOL_RDP` with keys is the Standard form, always
+  encrypted even at level 1; any External Security Protocol is the Enhanced form; `PROTOCOL_RDP` without keys is
+  refused (neither form may be sent there by 2.2.13.2.1 and 2.2.13.3.1 read together). The state is not changed. The
+  Enhanced form's Share Control `pduSource` is the server channel id (not stated).
+- **Set Error Info** is allowed from the licensing phase on, and `disconnect_with_error` omits the optional Deactivate
+  All of 1.3.1.4.2.
+- **Chunk size.** From the Confirm Active: the server's `VCChunkSize` when both Virtual Channel sets carry the field and
+  the server's value is 1600 to 16256, else 1600 (3.1.5.2.1, 2.2.7.1.10). The client's value is only tested for
+  presence, as the specification says the server ignores it.
+- **Compression.** Off until `set_compression(true)`. The type is the highest of 0, 1 and (once a bit order was chosen)
+  2 not above what the Client Info advertised; RDP 6.1 has no compressor here. One compressor history serves all the
+  server's compressed output (channels and slow-path updates), the reading the client driver shares for channels;
+  whether slow-path and channel data share one history is not stated. Channel chunks are compressed when the client's
+  Virtual Channel set has `VCCAPS_COMPR_SC` and the Client Info a level, whatever the channel's own options. A chunk
+  or update that does not get smaller goes out as it is and flushes the history (3.1.8.2). A slow-path update is
+  compressed with `compressedType` set to the type and the flags and `compressedLength` the compressed body plus four,
+  as `uncompressedLength` is the body plus four in `DataPdu`; what these two lengths count is unverified (the dumps of
+  the client and server disagree, see `docs/notes/share.md`). Only `send_slow_path_update` compresses; the
+  finalization PDUs, Set Error Info and the redirection PDUs are never compressed (3.3.5.7.1, 3.3.5.13.1), and
+  fast-path output is not compressed. Client-to-server chunks must be type 0 (3.1.5.2.1) and are accepted only when
+  the server's own Virtual Channel set carries `VCCAPS_COMPR_CS_8K`; a compressed chunk otherwise fails the session.
+- **Pre-connection PDU.** Expected only after `expect_preconnection`: the octets of an X.224 Connection Request and a
+  pre-connection PDU are not told apart by the session (a `cbSize` of 0x0103 would look like a TPKT start). The PDU
+  is never mapped to a process; the event is the whole result.
+
+## Readings chosen in the first pass (each unverified unless said otherwise)
 
 - **Which protocol wins.** 3.3.5.3.2 does not rank them. Order here: `HYBRID_EX`, `HYBRID`, `RDSAAD`, `RDSTLS`,
   `SSL`, then Standard RDP Security when allowed. A client that sent no `rdpNegData` gets `PROTOCOL_RDP` and no
@@ -100,18 +169,21 @@ No specification text is held here. Everything below was read through `openspecs
 - **Fast-path input, encrypted.** The header `numEvents` counts the events when it is 1 to 15; a header count of 0
   on an encrypted PDU means the count is the first octet of the plaintext (`fastpath::InputPdu::encode`'s reading,
   not read in the specification pages here). The client driver never sends more than 15 encrypted.
-- **Chunk size.** Server output on static channels is cut at 1600 octets; `VCChunkSize` is not read back.
+- **Chunk size.** (First pass, superseded: see the second pass above, where `VCChunkSize` is read back.)
 - **Fast-path output** is refused unless the client's General set carries `FASTPATH_OUTPUT_SUPPORTED`. Fast-path
   output PDUs are not compressed.
 - **Disconnect.** The server's `disconnect` uses `rn-provider-initiated`.
 
 ## Not built
 
-- Deactivation-Reactivation from the server side (Deactivate All and a second Demand Active), the Monitor Layout,
-  auto-detect (connect-time and continuous), heartbeat and multitransport initiation (the raw
-  `send_message_channel` carries them), the pre-connection PDU, redirection, Set Error Info, compression of any
-  kind, `VCChunkSize`, X.509 server certificates generated here (the caller supplies certificate bytes).
-- The `#[ignore]` stub `server_session::reactivation_from_the_server` records the first of these.
+- A hold on the licensing exchange so that connect-time auto-detect (1.3.1.1 step 4) runs between the Client Info and
+  the licence: the policy runs at once, so a caller can only measure from the licensing phase on.
+- Fast-path output compression, RDP 6.1 output compression (the crate has only the decompressor), compression of
+  Share Data PDUs other than updates, and `CHANNEL_OPTION_COMPRESS` per channel on the server's output.
+- Heartbeat and multitransport initiation helpers (the raw `send_message_channel` carries them), the lossy-tunnel
+  auto-detect messages, X.509 server certificates generated here (the caller supplies certificate bytes).
+- The `#[ignore]` stub `server_session::connect_time_autodetect_holds_the_licensing_exchange` records these.
+- Nothing here was tried against a Windows client; every end-to-end test has this crate's client as the peer.
 
 ## Tests
 
@@ -127,5 +199,28 @@ to 2.2.1.2.2. Redaction: no `Debug` output of the session, its events or its con
 key material. Corruption: every octet of the recorded client stream flipped (no panic), and an octet flipped in any
 encrypted PDU after the Security Exchange never reaches `Active`.
 
-Mutation checks, each break made once and reverted, the failing test noted in the commit message of the row
-closure: see the list in `ROADMAP.md` rows.
+Second pass (same file): reactivation over TLS and Standard RDP Security (the Deactivate All pinned to hand-typed
+octets, the client's in-flight input read between the two Demand Actives, a changed capability set, a desktop resize
+with a Monitor Layout), the Monitor Layout, Set Error Info, Shutdown Denied and Enhanced Security redirection pinned to
+hand-typed octets, auto-detect requests pinned to hand-typed octets and measured end to end against the client's
+`set_autodetect_answers` with a stepped clock, the redirection PDU in both forms, the chunk size across seven
+combinations of the two Virtual Channel sets, compression at types 0 to 2 through the client's decompressors (and a
+slow-path update decompressed by hand with `MppcDecompressor`), and the pre-connection PDU through the client's
+`set_preconnection` in four splits and as hand-typed octets.
+
+Mutation checks of the second pass, each break made once, the named tests watched fail, then reverted: not setting
+`reactivating` (`between_deactivation_and_reactivation_input_is_read_and_output_is_refused`); leaving the state
+`Active` after the Deactivate All (six reactivation tests); `pduSource` the server channel in the Monitor Layout and
+Set Error Info (their octet tests); not writing the Bitmap size (`a_desktop_resize_is_a_reactivation...`); dropping the
+`RNS_UD_CS_SUPPORT_ERRINFO_PDU` check (`set_error_info_is_the_octets...`); ignoring `EXTENDED_CLIENT_DATA_SUPPORTED`
+for the monitor blocks (`the_clients_monitor_blocks_are_an_event`); the redirection flag dropped and the Standard form
+never chosen (`a_redirection_reaches_the_client_in_both_forms`, `a_redirection_is_refused_without_encryption...`);
+bandwidth without `* 8` (`bandwidth_is_measured...`, `the_network_characteristics_result...`); the RTT sample without
+the saved timestamp, 32 pending requests instead of 16 and a payload on a continuous measurement
+(`rtt_is_measured...`, `the_measurement_helper_is_bounded...`, `bandwidth_is_measured...`); the chunk size read without
+the client's `VCChunkSize` (`the_chunk_size_is_read_back...`); compression without the client's `VCCAPS_COMPR_SC`
+(`the_server_compresses_only_where_the_client_allows_it`), a zero `compressedLength`
+(`compressed_slow_path_updates...`), a decompressor that skips the `VCCAPS_COMPR_CS_8K` check
+(`the_server_decompresses_the_clients_channel_data...`), type 2 chosen without a bit order
+(`the_server_compresses_only_where...`); the pre-connection PDU drained at 16 octets
+(`the_preconnection_pdu_is_the_octets_of_2_2_1...`, `..._is_read_before_the_connection_request`).

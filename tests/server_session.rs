@@ -2203,8 +2203,1337 @@ fn garbage_at_every_state_is_an_error_not_a_panic() {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Reactivation (MS-RDPBCGR 1.3.1.3, 2.2.3, 3.3.5.5.1)
+// ---------------------------------------------------------------------------------------------
+
+/// The user data of the Send Data Indication a server packet carries, with its channel id.
+fn indication(pk: &[u8]) -> (u16, Vec<u8>) {
+    let McsPdu::SendData {
+        indication: true,
+        channel_id,
+        user_data,
+        ..
+    } = McsPdu::decode(&pk[7..]).unwrap()
+    else {
+        panic!("not a Send Data Indication")
+    };
+    (channel_id, user_data)
+}
+
+fn client_tags(p: &Pair) -> Vec<&'static str> {
+    p.client_events
+        .iter()
+        .filter_map(|e| match e {
+            Event::DeactivateAll => Some("deactivate"),
+            Event::DemandActive { .. } => Some("demand"),
+            Event::ServerCapabilities { .. } => Some("caps"),
+            Event::MonitorLayout(_) => Some("monitors"),
+            Event::Active => Some("active"),
+            _ => None,
+        })
+        .collect()
+}
+
 #[test]
-#[ignore = "not implemented: Deactivate All and the second capability exchange from the server side (MS-RDPBCGR 1.3.1.3, 2.2.3 not read for the server)"]
 fn reactivation_from_the_server() {
+    let (mut p, _, user) = server_after_confirm_active();
+    p.client_events.clear();
+    p.server_events.clear();
+    p.server.begin_reactivation().unwrap();
+    assert_eq!(p.server.state(), ServerState::AwaitConfirmActive);
+    p.run();
+    p.assert_active();
+    // The client saw Deactivate All, a new Demand Active and the finalization again.
+    assert_eq!(client_tags(&p), ["deactivate", "demand", "caps", "active"]);
+    let tags: Vec<&str> = p
+        .server_events
+        .iter()
+        .map(|e| match e {
+            ServerEvent::DeactivateAllSent => "deactivated",
+            ServerEvent::ClientCapabilities { .. } => "caps",
+            ServerEvent::Active => "active",
+            _ => "",
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    assert_eq!(tags, ["deactivated", "caps", "active"]);
+    // The finalization ran again in the 1.3.1.1 order: Synchronize, Cooperate, Granted Control,
+    // Font Map after the second Demand Active.
+    let last_demand = p
+        .server_packets
+        .iter()
+        .rposition(|pk| indication(pk).1.get(2) == Some(&0x11))
+        .unwrap();
+    let kinds = kinds_of(p.server_packets.iter().skip(last_demand + 1).cloned());
+    assert_eq!(kinds, [1, 2, 3, 4]);
+    // Traffic flows both ways afterwards.
+    p.server.send_channel("rdpsnd", b"again").unwrap();
+    p.client.send_channel("rdpdr", b"and back").unwrap();
+    p.run();
+    assert!(p.client_got(|e| matches!(e, Event::ChannelData { data, .. } if data == b"again")));
+    assert!(
+        p.server_got(|e| matches!(e, ServerEvent::ChannelData { data, .. } if data == b"and back"))
+    );
+    p.server.send_slow_path_update(&[2, 0, 0, 0]).unwrap();
+    p.server.feed(&share_data(user, 0x24, Vec::new())).unwrap();
+    p.drain_events();
+    assert!(p.server_got(|e| matches!(e, ServerEvent::ShutdownRequest)));
+    // And a second reactivation works the same.
+    p.client_events.clear();
+    p.server.begin_reactivation().unwrap();
+    p.run();
+    p.assert_active();
+    assert_eq!(client_tags(&p), ["deactivate", "demand", "caps", "active"]);
+}
+
+#[test]
+fn deactivate_all_is_the_octets_of_2_2_3_1_1() {
+    let (mut p, _, _) = server_after_confirm_active();
+    p.server.deactivate_all().unwrap();
+    assert_eq!(p.server.state(), ServerState::Deactivated);
+    let pk = p.server.poll_transmit().unwrap();
+    // TPKT, X.224 Data, the Send Data Indication (initiator 1002, channel 1003, priority high),
+    // then the Share Control Header (length 13, type 6 with version 1, source 0x03EA), shareID,
+    // lengthSourceDescriptor 1 and the descriptor 0x00.
+    assert_eq!(
+        pk,
+        hex("03 00 00 1b 02 f0 80 68 00 01 03 eb 70 0d
+             0d 00 16 00 ea 03 ea 03 01 00 01 00 00")
+    );
+    assert!(p.server.poll_transmit().is_none());
+}
+
+#[test]
+fn between_deactivation_and_reactivation_input_is_read_and_output_is_refused() {
+    let (mut p, _, user) = server_after_confirm_active();
+    // Reactivation needs a Deactivate All first; a second Deactivate All needs the Active state.
+    assert!(p.server.reactivate().is_err());
+    p.server.deactivate_all().unwrap();
+    assert!(p.server.deactivate_all().is_err());
+    p.server_events.clear();
+    assert!(p.server.send_channel("rdpsnd", b"no").is_err());
+    assert!(p.server.send_slow_path_update(&[2, 0, 0, 0]).is_err());
+    // Input the client sent before it read the Deactivate All is still read.
+    p.server.feed(&share_data(user, 0x24, Vec::new())).unwrap();
+    p.drain_events();
+    assert!(p.server_got(|e| matches!(e, ServerEvent::ShutdownRequest)));
+    p.server.reactivate().unwrap();
+    // And so is input that crosses the new Demand Active.
+    p.server.feed(&share_data(user, 0x24, Vec::new())).unwrap();
+    p.drain_events();
+    assert_eq!(
+        p.server_events
+            .iter()
+            .filter(|e| matches!(e, ServerEvent::ShutdownRequest))
+            .count(),
+        2
+    );
+    assert_eq!(p.server.state(), ServerState::AwaitConfirmActive);
+    // A Deactivated server can also end the connection instead.
+    let (mut q, _, _) = server_after_confirm_active();
+    q.server.deactivate_all().unwrap();
+    q.server.disconnect().unwrap();
+    assert_eq!(q.server.state(), ServerState::Disconnected);
+}
+
+#[test]
+fn reactivation_works_under_standard_rdp_security() {
+    for (method, level) in [
+        (EncryptionMethod::Bit128, 2),
+        (EncryptionMethod::Bit128, 1),
+        (EncryptionMethod::Fips, 4),
+    ] {
+        let mut p = run_standard(method, level);
+        p.assert_active();
+        p.client_events.clear();
+        p.server.begin_reactivation().unwrap();
+        p.run();
+        p.assert_active();
+        assert_eq!(client_tags(&p), ["deactivate", "demand", "caps", "active"]);
+        p.server.send_channel("rdpdr", b"after").unwrap();
+        p.client.send_channel("rdpdr", b"before").unwrap();
+        p.run();
+        assert!(p.client_got(|e| matches!(e, Event::ChannelData { data, .. } if data == b"after")));
+        assert!(p.server_got(
+            |e| matches!(e, ServerEvent::ChannelData { data, .. } if data == b"before")
+        ));
+    }
+}
+
+#[test]
+fn a_reactivation_can_change_the_capability_sets() {
+    let (mut p, _, _) = server_after_confirm_active();
+    let mut caps = rdpkit::session::default_capabilities(1024, 768);
+    for c in &mut caps {
+        if let CapabilitySet::Pointer(ptr) = c {
+            ptr.color_pointer_cache_size = 7;
+        }
+    }
+    assert!(p.server.set_capabilities(Vec::new()).is_err());
+    p.server.set_capabilities(caps).unwrap();
+    p.client_events.clear();
+    p.server.begin_reactivation().unwrap();
+    p.run();
+    p.assert_active();
+    let got = p.client_events.iter().find_map(|e| match e {
+        Event::ServerCapabilities { capabilities, .. } => Some(capabilities.clone()),
+        _ => None,
+    });
+    let got = got.expect("the second Demand Active");
+    assert!(
+        got.iter()
+            .any(|c| matches!(c, CapabilitySet::Pointer(ptr) if ptr.color_pointer_cache_size == 7))
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Monitors (MS-RDPBCGR 2.2.1.3.6, 2.2.12.1)
+// ---------------------------------------------------------------------------------------------
+
+fn client_monitors() -> Vec<rdpkit::gcc::MonitorDef> {
+    vec![
+        rdpkit::gcc::MonitorDef {
+            left: 0,
+            top: 0,
+            right: 1023,
+            bottom: 767,
+            flags: 1,
+        },
+        rdpkit::gcc::MonitorDef {
+            left: 1024,
+            top: 0,
+            right: 2047,
+            bottom: 767,
+            flags: 0,
+        },
+    ]
+}
+
+fn layout_def(left: i32, right: i32, flags: u32) -> rdpkit::update::MonitorDef {
+    rdpkit::update::MonitorDef {
+        left,
+        top: 0,
+        right,
+        bottom: 767,
+        flags,
+    }
+}
+
+#[test]
+fn the_clients_monitor_blocks_are_an_event() {
+    let attributes = [
+        rdpkit::gcc::MonitorAttributes {
+            physical_width: 520,
+            physical_height: 290,
+            orientation: 0,
+            desktop_scale_factor: 100,
+            device_scale_factor: 100,
+        },
+        rdpkit::gcc::MonitorAttributes {
+            physical_width: 600,
+            physical_height: 340,
+            orientation: 90,
+            desktop_scale_factor: 150,
+            device_scale_factor: 100,
+        },
+    ];
+    let mut p = Pair::new(Some(PROTOCOL_SSL), enhanced_config());
+    p.client
+        .set_monitors(&client_monitors(), Some(&attributes))
+        .unwrap();
+    p.through_security_upgrade();
+    p.assert_active();
+    assert!(p.client.monitor_blocks_sent());
+    let got = p.server_events.iter().find_map(|e| match e {
+        ServerEvent::ClientMonitors {
+            monitors,
+            attributes,
+        } => Some((monitors.clone(), attributes.clone())),
+        _ => None,
+    });
+    assert_eq!(got, Some((client_monitors(), attributes.to_vec())));
+
+    // Without CS_MONITOR_EX the attribute list is empty.
+    let mut q = Pair::new(Some(PROTOCOL_SSL), enhanced_config());
+    q.client.set_monitors(&client_monitors(), None).unwrap();
+    q.through_security_upgrade();
+    let got = q.server_events.iter().find_map(|e| match e {
+        ServerEvent::ClientMonitors { attributes, .. } => Some(attributes.len()),
+        _ => None,
+    });
+    assert_eq!(got, Some(0));
+
+    // The blocks are Extended Client Data Blocks: a server that did not advertise them ignores
+    // them (2.2.1.3.6), here fed to it by hand.
+    let gcc = edited_gcc(|blocks| {
+        blocks.push(ClientBlock::Monitor(rdpkit::gcc::ClientMonitorData {
+            monitors: client_monitors(),
+        }));
+    });
+    let mut r = Pair::with(
+        client_config(Some(PROTOCOL_SSL), Some(gcc)),
+        ServerConfig {
+            neg_flags: 0,
+            ..enhanced_config()
+        },
+    );
+    r.through_security_upgrade();
+    r.assert_active();
+    assert!(!r.server_got(|e| matches!(e, ServerEvent::ClientMonitors { .. })));
+}
+
+#[test]
+fn the_monitor_layout_pdu_is_the_octets_of_2_2_12_1() {
+    let (mut p, _, _) = server_after_confirm_active();
+    p.server
+        .send_monitor_layout(&[layout_def(0, 1023, 1)])
+        .unwrap();
+    let pk = p.server.poll_transmit().unwrap();
+    let (channel, user_data) = indication(&pk);
+    assert_eq!(channel, p.server.io_channel_id());
+    // Share Control Header (length 42, PDUTYPE_DATAPDU with version 1, pduSource ZERO), shareID,
+    // pad1, STREAM_LOW, uncompressedLength 28, pduType2 0x37, no compression, monitorCount 1 and
+    // one TS_MONITOR_DEF (0, 0, 1023, 767, TS_MONITOR_PRIMARY).
+    assert_eq!(
+        user_data,
+        hex("2a 00 17 00 00 00 ea 03 01 00 00 01 1c 00 37 00 00 00
+             01 00 00 00
+             00 00 00 00 00 00 00 00 ff 03 00 00 ff 02 00 00 01 00 00 00")
+    );
+    // The client reads it.
+    p.client.feed(&pk).unwrap();
+    let ev = p.client.poll_event().unwrap();
+    assert!(matches!(ev, Event::MonitorLayout(l) if l.monitors == vec![layout_def(0, 1023, 1)]));
+    // One to sixteen monitors.
+    assert!(p.server.send_monitor_layout(&[]).is_err());
+    let many: Vec<_> = (0..17).map(|i| layout_def(i * 10, i * 10 + 9, 0)).collect();
+    assert!(p.server.send_monitor_layout(&many).is_err());
+    assert!(p.server.send_monitor_layout(&many[..16]).is_ok());
+}
+
+#[test]
+fn a_desktop_resize_is_a_reactivation_with_a_new_bitmap_set_and_a_monitor_layout() {
+    let (mut p, _, _) = server_after_confirm_active();
+    p.client_events.clear();
+    let layout = [layout_def(0, 1279, 1)];
+    assert!(p.server.resize_desktop(0, 720, None).is_err());
+    assert!(p.server.resize_desktop(1280, 720, Some(&[])).is_err());
+    p.server.resize_desktop(1280, 720, Some(&layout)).unwrap();
+    p.run();
+    p.assert_active();
+    assert_eq!(
+        client_tags(&p),
+        ["deactivate", "demand", "caps", "monitors", "active"]
+    );
+    let size = p.client_events.iter().find_map(|e| match e {
+        Event::ServerCapabilities { capabilities, .. } => {
+            capabilities.iter().find_map(|c| match c {
+                CapabilitySet::Bitmap(b) => Some((b.desktop_width, b.desktop_height)),
+                _ => None,
+            })
+        }
+        _ => None,
+    });
+    assert_eq!(size, Some((1280, 720)));
+    assert!(
+        p.client_got(|e| matches!(e, Event::MonitorLayout(l) if l.monitors == layout.to_vec()))
+    );
+    // A second resize starts from the sets of the first.
+    p.client_events.clear();
+    p.server.resize_desktop(800, 600, None).unwrap();
+    p.run();
+    p.assert_active();
+    assert_eq!(client_tags(&p), ["deactivate", "demand", "caps", "active"]);
+    // Only from the Active state.
+    p.server.deactivate_all().unwrap();
+    assert!(p.server.resize_desktop(800, 600, None).is_err());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Set Error Info, Shutdown Denied, redirection (2.2.5.1, 2.2.2.2, 2.2.13, 3.3.5.7.1, 3.3.5.13.1)
+// ---------------------------------------------------------------------------------------------
+
+fn errinfo_pair(on: bool) -> Pair {
+    let gcc = edited_gcc(|blocks| {
+        for b in blocks {
+            if let ClientBlock::Core(c) = b {
+                c.optional.early_capability_flags = Some(u16::from(on));
+            }
+        }
+    });
+    let mut p = Pair::with(
+        client_config(Some(PROTOCOL_SSL), Some(gcc)),
+        enhanced_config(),
+    );
+    p.through_security_upgrade();
+    p.assert_active();
+    p
+}
+
+#[test]
+fn set_error_info_is_the_octets_of_2_2_5_1_1_and_needs_the_clients_flag() {
+    use rdpkit::update::ErrorInfo;
+    let mut p = errinfo_pair(true);
+    p.server
+        .send_error_info(ErrorInfo::SERVER_DENIED_CONNECTION)
+        .unwrap();
+    let pk = p.server.poll_transmit().unwrap();
+    // Length 22, PDUTYPE_DATAPDU, pduSource ZERO, shareID, pad1, STREAM_LOW, uncompressedLength 8,
+    // PDUTYPE2_SET_ERROR_INFO_PDU 0x2F, no compression, errorInfo 7.
+    assert_eq!(
+        indication(&pk).1,
+        hex("16 00 17 00 00 00 ea 03 01 00 00 01 08 00 2f 00 00 00 07 00 00 00")
+    );
+    p.client.feed(&pk).unwrap();
+    assert!(matches!(
+        p.client.poll_event(),
+        Some(Event::ErrorInfo(ErrorInfo::SERVER_DENIED_CONNECTION))
+    ));
+    // The server disconnects after it: both steps in one call.
+    p.client_events.clear();
+    p.server
+        .disconnect_with_error(ErrorInfo::IDLE_TIMEOUT)
+        .unwrap();
+    assert_eq!(p.server.state(), ServerState::Disconnected);
+    while let Some(pk) = p.server.poll_transmit() {
+        p.client.feed(&pk).unwrap();
+    }
+    p.drain_events();
+    assert!(p.client_got(|e| matches!(e, Event::ErrorInfo(ErrorInfo::IDLE_TIMEOUT))));
+    assert!(p.client_got(|e| matches!(e, Event::Disconnected { .. })));
+
+    // A client that did not set RNS_UD_CS_SUPPORT_ERRINFO_PDU is not sent one (3.3.5.7.1).
+    let mut q = errinfo_pair(false);
+    assert!(q.server.send_error_info(ErrorInfo::IDLE_TIMEOUT).is_err());
+    assert!(q.server.poll_transmit().is_none());
+    assert!(
+        q.server
+            .disconnect_with_error(ErrorInfo::IDLE_TIMEOUT)
+            .is_err()
+    );
+    assert_eq!(q.server.state(), ServerState::Active);
+}
+
+#[test]
+fn shutdown_denied_is_a_data_pdu_with_no_body() {
+    let (mut p, _, _) = server_after_confirm_active();
+    p.server.deny_shutdown().unwrap();
+    let pk = p.server.poll_transmit().unwrap();
+    assert_eq!(
+        indication(&pk).1,
+        hex("12 00 17 00 ea 03 ea 03 01 00 00 01 04 00 25 00 00 00")
+    );
+    p.client.feed(&pk).unwrap();
+    assert!(matches!(p.client.poll_event(), Some(Event::ShutdownDenied)));
+}
+
+fn redirect_packet() -> rdpkit::redirect::ServerRedirectionPacket {
+    use rdpkit::redirect::{
+        LB_DONTSTOREUSERNAME, Secret, ServerRedirectionPacket, encode_unicode_string,
+    };
+    ServerRedirectionPacket {
+        session_id: 0x0102_0304,
+        modifiers: LB_DONTSTOREUSERNAME,
+        target_net_address: Some(encode_unicode_string("10.1.2.3")),
+        load_balance_info: Some(Secret::new(b"tsv://MS Terminal Services Plugin".to_vec())),
+        user_name: Some(Secret::new(encode_unicode_string("alice"))),
+        domain: Some(encode_unicode_string("DOM")),
+        ..ServerRedirectionPacket::default()
+    }
+}
+
+#[test]
+fn the_enhanced_security_redirection_pdu_is_the_octets_of_2_2_13_3_1() {
+    use rdpkit::redirect::{ServerRedirectionPacket, encode_unicode_string};
+    let (mut p, _, _) = server_after_confirm_active();
+    let packet = ServerRedirectionPacket {
+        session_id: 0x0102_0304,
+        target_net_address: Some(encode_unicode_string("1.2")),
+        ..ServerRedirectionPacket::default()
+    };
+    p.server.send_redirection(&packet).unwrap();
+    let pk = p.server.poll_transmit().unwrap();
+    // Share Control Header: length 32, type PDUTYPE_SERVER_REDIR_PKT (0xA) with version ZERO,
+    // pduSource; pad2Octets; then the packet: Flags SEC_REDIRECTION_PKT, Length 24, SessionID,
+    // RedirFlags LB_TARGET_NET_ADDRESS, TargetNetAddress "1.2" in Unicode with its terminator.
+    assert_eq!(
+        indication(&pk).1,
+        hex("20 00 0a 00 ea 03 00 00
+             00 04 18 00 04 03 02 01 01 00 00 00
+             08 00 00 00 31 00 2e 00 32 00 00 00")
+    );
+    p.client.feed(&pk).unwrap();
+    assert!(matches!(p.client.poll_event(), Some(Event::Redirect(r)) if r == packet));
+}
+
+#[test]
+fn a_redirection_reaches_the_client_in_both_forms() {
+    // Enhanced Security (TLS): no security header.
+    let (mut p, _, _) = server_after_confirm_active();
+    p.client_events.clear();
+    p.server.send_redirection(&redirect_packet()).unwrap();
+    p.run();
+    assert!(p.client_got(|e| matches!(e, Event::Redirect(r) if *r == redirect_packet())));
+    // Standard RDP Security: the Standard Security form, always encrypted, also at level 1.
+    for (method, level) in [
+        (EncryptionMethod::Bit128, 1),
+        (EncryptionMethod::Bit128, 3),
+        (EncryptionMethod::Fips, 4),
+    ] {
+        let mut p = run_standard(method, level);
+        p.assert_active();
+        p.client_events.clear();
+        p.server.send_redirection(&redirect_packet()).unwrap();
+        let pk = p.server.poll_transmit().unwrap();
+        // The security header carries SEC_ENCRYPT (0x0008) and SEC_REDIRECTION_PKT (0x0400).
+        let (_, user_data) = indication(&pk);
+        let flags = u16::from_le_bytes([user_data[0], user_data[1]]);
+        assert_eq!(flags & 0x0408, 0x0408, "level {level}");
+        p.client.feed(&pk).unwrap();
+        p.drain_events();
+        assert!(p.client_got(|e| matches!(e, Event::Redirect(r) if *r == redirect_packet())));
+    }
+}
+
+#[test]
+fn a_redirection_is_refused_without_encryption_or_before_the_licensing_phase() {
+    // PROTOCOL_RDP with encryption level none: neither form may be sent (2.2.13.2.1, 2.2.13.3.1).
+    let mut p = Pair::new(Some(PROTOCOL_RDP), enhanced_config());
+    p.run();
+    p.assert_active();
+    assert!(p.server.send_redirection(&redirect_packet()).is_err());
+    assert!(p.server.poll_transmit().is_none());
+    let mut s = ServerSession::new(enhanced_config()).unwrap();
+    assert!(s.send_redirection(&redirect_packet()).is_err());
+}
+
+// ---------------------------------------------------------------------------------------------
+// VCChunkSize (2.2.7.1.10, 3.1.5.2.1)
+// ---------------------------------------------------------------------------------------------
+
+fn caps_with_chunk(chunk: Option<u32>, flags: u32) -> Vec<CapabilitySet> {
+    let mut caps = rdpkit::session::default_capabilities(1024, 768);
+    for c in &mut caps {
+        if let CapabilitySet::VirtualChannel(v) = c {
+            v.flags = flags;
+            v.vc_chunk_size = chunk;
+        }
+    }
+    caps
+}
+
+fn chunk_pair(server: Option<u32>, client: Option<u32>) -> Pair {
+    let mut config = client_config(Some(PROTOCOL_SSL), None);
+    config.capabilities = caps_with_chunk(client, 0);
+    let mut p = Pair::with(
+        config,
+        ServerConfig {
+            capabilities: caps_with_chunk(server, 0),
+            ..enhanced_config()
+        },
+    );
+    p.through_security_upgrade();
+    p.assert_active();
+    p
+}
+
+#[test]
+fn the_chunk_size_is_read_back_from_both_virtual_channel_sets() {
+    // (server value, client value, chunk size used)
+    for (server, client, want) in [
+        (None, None, 1600),
+        (Some(8000), None, 1600),
+        (None, Some(8000), 1600),
+        (Some(8000), Some(4000), 8000),
+        (Some(16256), Some(1600), 16256),
+        (Some(1000), Some(4000), 1600),
+        (Some(20000), Some(4000), 1600),
+    ] {
+        let mut p = chunk_pair(server, client);
+        assert_eq!(p.server.send_chunk_size(), want, "{server:?} {client:?}");
+        // 20000 octets: the number of chunks on the wire is the length over the chunk size.
+        let msg: Vec<u8> = (0..20_000u32).map(|i| (i % 253) as u8).collect();
+        let before = p.server_packets.len();
+        p.server.send_channel("rdpsnd", &msg).unwrap();
+        p.run();
+        let chunks = p.server_packets.len() - before;
+        assert_eq!(chunks, 20_000usize.div_ceil(want), "{server:?} {client:?}");
+        assert!(p.client_got(|e| matches!(e, Event::ChannelData { data, .. } if *data == msg)));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Auto-detect (MS-RDPBCGR 2.2.14, 3.3.5.14)
+// ---------------------------------------------------------------------------------------------
+
+use rdpkit::redirect::{AutoDetectRequest, AutoDetectResponse, BwResultsKind};
+use rdpkit::server_session::{MeasureKind, NetworkCharacteristics, ServerAutoDetect};
+
+fn message_pair() -> Pair {
+    let gcc = edited_gcc(|blocks| blocks.push(ClientBlock::MessageChannel));
+    let mut p = Pair::with(
+        client_config(Some(PROTOCOL_SSL), Some(gcc)),
+        enhanced_config(),
+    );
+    p.client.set_autodetect_answers(true);
+    p.through_security_upgrade();
+    p.assert_active();
+    assert_ne!(p.server.message_channel_id(), 0);
+    p
+}
+
+/// Deliver the server's packets to the client at client time `t`, and the client's answers to the
+/// server at server time `t`.
+fn exchange(p: &mut Pair, t: u64) {
+    p.client.set_time_ms(t);
+    p.server.set_time_ms(t);
+    while let Some(pk) = p.server.poll_transmit() {
+        p.client.feed(&pk).unwrap();
+    }
+    while let Some(pk) = p.client.poll_transmit() {
+        p.server.feed(&pk).unwrap();
+    }
+    p.drain_events();
+}
+
+#[test]
+fn rtt_is_measured_from_the_clock_and_the_clients_response() {
+    let mut p = message_pair();
+    p.server.set_time_ms(1000);
+    p.server.autodetect_rtt(MeasureKind::Continuous).unwrap();
+    exchange(&mut p, 1042);
+    assert!(p.server_got(|e| matches!(
+        e,
+        ServerEvent::AutoDetectResponse(AutoDetectResponse::RttResponse { sequence_number: 0 })
+    )));
+    assert_eq!(
+        p.server.network_characteristics(),
+        NetworkCharacteristics {
+            base_rtt: Some(42),
+            average_rtt: Some(42),
+            bandwidth_kbps: None
+        }
+    );
+    // A second sample: the base is the lowest, the average the mean.
+    p.server.set_time_ms(2000);
+    p.server.autodetect_rtt(MeasureKind::Continuous).unwrap();
+    exchange(&mut p, 2060);
+    let n = p.server.network_characteristics();
+    assert_eq!((n.base_rtt, n.average_rtt), (Some(42), Some(51)));
+    // The client saw RTT Measure Requests with the sequence numbers 0 and 1.
+    let seqs: Vec<u16> = p
+        .client_events
+        .iter()
+        .filter_map(|e| match e {
+            Event::AutoDetect(AutoDetectRequest::RttRequest {
+                sequence_number, ..
+            }) => Some(*sequence_number),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(seqs, [0, 1]);
+}
+
+#[test]
+fn bandwidth_is_measured_over_start_payloads_and_stop() {
+    for (kind, stop_payload, want_octets) in [
+        (MeasureKind::Continuous, Vec::new(), 3 * (1000 + 8)),
+        (
+            MeasureKind::ConnectTime,
+            vec![9u8; 100],
+            3 * (1000 + 8) + 100 + 8,
+        ),
+    ] {
+        let mut p = message_pair();
+        p.server.set_time_ms(2000);
+        p.server.autodetect_bandwidth_start(kind).unwrap();
+        exchange(&mut p, 2000);
+        for _ in 0..3 {
+            if kind == MeasureKind::ConnectTime {
+                p.server
+                    .autodetect_bandwidth_payload(vec![0x5A; 1000])
+                    .unwrap();
+            } else {
+                // After the connection sequence the traffic itself is the payload (2.2.14.2.2).
+                assert!(p.server.autodetect_bandwidth_payload(vec![1]).is_err());
+                p.server.send_channel("rdpsnd", &[0x5A; 1000]).unwrap();
+            }
+        }
+        exchange(&mut p, 2050);
+        p.server.autodetect_bandwidth_stop(stop_payload).unwrap();
+        exchange(&mut p, 2100);
+        let rsp = p.server_events.iter().find_map(|e| match e {
+            ServerEvent::AutoDetectResponse(r @ AutoDetectResponse::BwResults { .. }) => Some(*r),
+            _ => None,
+        });
+        let want_kind = if kind == MeasureKind::Continuous {
+            BwResultsKind::Continuous
+        } else {
+            BwResultsKind::ConnectTime
+        };
+        // Start 0, then (connect-time only) payloads 1 to 3, then the stop; the results echo the
+        // stop's sequence number, the clock difference and the octets the client counted.
+        assert_eq!(
+            rsp,
+            Some(AutoDetectResponse::BwResults {
+                sequence_number: if kind == MeasureKind::ConnectTime {
+                    4
+                } else {
+                    1
+                },
+                kind: want_kind,
+                time_delta: 100,
+                byte_count: want_octets,
+            })
+        );
+        // (byteCount * 8) / timeDelta kilobits per second (3.3.5.14 step 3).
+        let kbps = u64::from(want_octets) * 8 / 100;
+        assert_eq!(
+            p.server.network_characteristics().bandwidth_kbps,
+            Some(u32::try_from(kbps).unwrap())
+        );
+    }
+}
+
+#[test]
+fn the_network_characteristics_result_reaches_the_client() {
+    let mut p = message_pair();
+    // Nothing measured: nothing to send.
+    assert!(!p.server.autodetect_send_result().unwrap());
+    p.server.set_time_ms(0);
+    p.server.autodetect_rtt(MeasureKind::Continuous).unwrap();
+    exchange(&mut p, 30);
+    p.server
+        .autodetect_bandwidth_start(MeasureKind::Continuous)
+        .unwrap();
+    exchange(&mut p, 100);
+    p.server.send_channel("rdpsnd", &[1; 500]).unwrap();
+    p.server.autodetect_bandwidth_stop(Vec::new()).unwrap();
+    exchange(&mut p, 200);
+    p.client_events.clear();
+    assert!(p.server.autodetect_send_result().unwrap());
+    exchange(&mut p, 300);
+    // 508 octets in 100 ms: 40 kbit/s.
+    assert!(p.client_got(|e| matches!(
+        e,
+        Event::AutoDetect(AutoDetectRequest::NetCharResult {
+            form: rdpkit::redirect::NetCharForm::All {
+                base_rtt: 30,
+                bandwidth: 40,
+                average_rtt: 30
+            },
+            ..
+        })
+    )));
+    let n = p.client.network_characteristics();
+    assert_eq!(n.bandwidth, Some(40));
+}
+
+#[test]
+fn a_network_characteristics_sync_stops_the_measurement_and_sets_the_values() {
+    let mut p = message_pair();
+    p.client.set_reconnect_network_characteristics(8000, 25);
+    p.server.set_time_ms(10);
+    p.server
+        .autodetect_bandwidth_start(MeasureKind::ConnectTime)
+        .unwrap();
+    p.server.autodetect_rtt(MeasureKind::ConnectTime).unwrap();
+    exchange(&mut p, 20);
+    assert!(p.server_got(|e| matches!(
+        e,
+        ServerEvent::AutoDetectResponse(AutoDetectResponse::NetCharSync {
+            bandwidth: 8000,
+            rtt: 25,
+            ..
+        })
+    )));
+    let n = p.server.network_characteristics();
+    assert_eq!(n.bandwidth_kbps, Some(8000));
+    assert_eq!(n.average_rtt, Some(25));
+    // The measurement was stopped: no stop can be built now.
+    assert!(p.server.autodetect_bandwidth_stop(vec![1]).is_err());
+}
+
+#[test]
+fn auto_detect_request_octets_are_those_of_2_2_14() {
+    let mut p = message_pair();
+    let msg = p.server.message_channel_id();
+    p.server.autodetect_rtt(MeasureKind::ConnectTime).unwrap();
+    p.server
+        .autodetect_bandwidth_start(MeasureKind::ConnectTime)
+        .unwrap();
+    p.server
+        .autodetect_bandwidth_payload(vec![1, 2, 3])
+        .unwrap();
+    p.server
+        .autodetect_bandwidth_stop(vec![0xAA, 0xBB])
+        .unwrap();
+    let pkts: Vec<Vec<u8>> = core::iter::from_fn(|| p.server.poll_transmit()).collect();
+    let bodies: Vec<Vec<u8>> = pkts
+        .iter()
+        .map(|pk| {
+            let (channel, data) = indication(pk);
+            assert_eq!(channel, msg);
+            data
+        })
+        .collect();
+    // A Basic Security Header with SEC_AUTODETECT_REQ (0x1000), then the message: headerLength,
+    // headerTypeId 0 (request), sequenceNumber, requestType, and for the payload and the stop
+    // (0x002B) the payloadLength and payload.
+    assert_eq!(
+        bodies[0],
+        hex("00 10 00 00 06 00 00 00 01 10"),
+        "RTT 0x1001"
+    );
+    assert_eq!(
+        bodies[1],
+        hex("00 10 00 00 06 00 01 00 14 10"),
+        "start 0x1014"
+    );
+    assert_eq!(
+        bodies[2],
+        hex("00 10 00 00 08 00 02 00 02 00 03 00 01 02 03"),
+        "payload"
+    );
+    assert_eq!(
+        bodies[3],
+        hex("00 10 00 00 08 00 03 00 2b 00 02 00 aa bb"),
+        "stop 0x002B"
+    );
+    // The continuous forms: 0x0001, 0x0014, 0x0429.
+    p.server.autodetect_rtt(MeasureKind::Continuous).unwrap();
+    let pk = p.server.poll_transmit().unwrap();
+    assert_eq!(indication(&pk).1, hex("00 10 00 00 06 00 04 00 01 00"));
+}
+
+#[test]
+fn auto_detect_needs_the_message_channel_and_the_client_info() {
+    let (mut p, _, _) = server_after_confirm_active();
+    assert_eq!(p.server.message_channel_id(), 0);
+    assert!(p.server.autodetect_rtt(MeasureKind::Continuous).is_err());
+    let mut s = ServerSession::new(enhanced_config()).unwrap();
+    assert!(s.autodetect_rtt(MeasureKind::Continuous).is_err());
+    // No measurement running: no payload, no stop.
+    let mut q = message_pair();
+    assert!(q.server.autodetect_bandwidth_payload(vec![1]).is_err());
+    assert!(q.server.autodetect_bandwidth_stop(vec![1]).is_err());
+    // A connect-time stop needs a payload (2.2.14.1.4), a payload needs octets and a bound.
+    q.server
+        .autodetect_bandwidth_start(MeasureKind::ConnectTime)
+        .unwrap();
+    assert!(q.server.autodetect_bandwidth_stop(Vec::new()).is_err());
+    assert!(q.server.autodetect_bandwidth_payload(Vec::new()).is_err());
+    // The largest payload is what one MCS Send Data PDU carries.
+    assert!(
+        q.server
+            .autodetect_bandwidth_payload(vec![0; 16_372])
+            .is_err()
+    );
+    assert!(
+        q.server
+            .autodetect_bandwidth_payload(vec![0; 16_371])
+            .is_ok()
+    );
+    // Octets on the message channel that are not a response are handed out whole.
+    let _ = p.server.poll_transmit();
+}
+
+#[test]
+fn the_measurement_helper_is_bounded_and_ignores_what_it_did_not_ask_for() {
+    let mut a = ServerAutoDetect::new();
+    // Sequence numbers run from zero and wrap.
+    for want in 0..3u16 {
+        let r = a.rtt_request(u64::from(want), MeasureKind::Continuous);
+        assert_eq!(r.sequence_number(), want);
+    }
+    // At most 16 requests are remembered: the oldest is forgotten.
+    let mut a = ServerAutoDetect::new();
+    for i in 0..20u64 {
+        a.rtt_request(i * 10, MeasureKind::Continuous);
+    }
+    assert_eq!(a.pending_rtt_requests(), 16);
+    a.on_response(500, &AutoDetectResponse::RttResponse { sequence_number: 0 });
+    assert_eq!(
+        a.network_characteristics(),
+        NetworkCharacteristics::default(),
+        "sequence 0 was forgotten"
+    );
+    a.on_response(
+        500,
+        &AutoDetectResponse::RttResponse {
+            sequence_number: 19,
+        },
+    );
+    assert_eq!(a.network_characteristics().base_rtt, Some(500 - 190));
+    // A response is used once.
+    a.on_response(
+        900,
+        &AutoDetectResponse::RttResponse {
+            sequence_number: 19,
+        },
+    );
+    assert_eq!(a.network_characteristics().average_rtt, Some(310));
+    // The sequence counter wraps at 16 bits.
+    let mut w = ServerAutoDetect::new();
+    for _ in 0..65_536u32 {
+        w.rtt_request(0, MeasureKind::Continuous);
+    }
+    assert_eq!(
+        w.rtt_request(0, MeasureKind::Continuous).sequence_number(),
+        0
+    );
+    // A zero timeDelta gives no bandwidth.
+    let mut b = ServerAutoDetect::new();
+    b.bandwidth_start(MeasureKind::Continuous);
+    b.on_response(
+        0,
+        &AutoDetectResponse::BwResults {
+            sequence_number: 1,
+            kind: BwResultsKind::Continuous,
+            time_delta: 0,
+            byte_count: 1000,
+        },
+    );
+    assert_eq!(b.network_characteristics().bandwidth_kbps, None);
+    // A result needs an average RTT.
+    assert!(b.result_message().is_none());
+    // Forms of the Network Characteristics Result by what is known.
+    let mut f = ServerAutoDetect::new();
+    f.rtt_request(0, MeasureKind::Continuous);
+    f.on_response(7, &AutoDetectResponse::RttResponse { sequence_number: 0 });
+    assert!(matches!(
+        f.result_message(),
+        Some(AutoDetectRequest::NetCharResult {
+            form: rdpkit::redirect::NetCharForm::BaseAndAverageRtt {
+                base_rtt: 7,
+                average_rtt: 7
+            },
+            ..
+        })
+    ));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pre-connection PDU (MS-RDPEPS 2.2.1, 3.2.5.1)
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn the_preconnection_pdu_is_read_before_the_connection_request() {
+    use rdpkit::preconnect::PreconnectionPdu;
+    let guid = "8e6b5b27-4f2a-4a52-b6c1-0123456789ab";
+    for (pdu, split) in [
+        (PreconnectionPdu::V1 { id: 0x1234 }, 0usize),
+        (PreconnectionPdu::hyperv(guid, true).unwrap(), 0),
+        (PreconnectionPdu::hyperv(guid, false).unwrap(), 1),
+        (
+            PreconnectionPdu::V2 {
+                id: 9,
+                pcb: String::new(),
+            },
+            5,
+        ),
+    ] {
+        let mut p = Pair::new(Some(PROTOCOL_SSL), enhanced_config());
+        p.client.set_preconnection(&pdu).unwrap();
+        p.server.expect_preconnection().unwrap();
+        // Feed in pieces when asked: the PDU may arrive in any split of the stream.
+        while let Some(pk) = p.client.poll_transmit() {
+            if split == 0 {
+                p.server.feed(&pk).unwrap();
+            } else {
+                for c in pk.chunks(split) {
+                    p.server.feed(c).unwrap();
+                }
+            }
+        }
+        p.drain_events();
+        assert_eq!(p.server_events[0], ServerEvent::Preconnection(pdu.clone()));
+        assert!(matches!(
+            p.server_events[1],
+            ServerEvent::ConnectionRequested { .. }
+        ));
+        // And the connection goes on to the end.
+        p.run();
+        p.client.security_upgrade_done().unwrap();
+        p.server.security_upgrade_done().unwrap();
+        p.run();
+        p.assert_active();
+    }
+}
+
+#[test]
+fn the_preconnection_pdu_is_the_octets_of_2_2_1_and_is_read_exactly() {
+    use rdpkit::preconnect::PreconnectionPdu;
+    // V1: cbSize 16, Flags 0, Version 1, Id.
+    let v1 = hex("10 00 00 00 00 00 00 00 01 00 00 00 78 56 34 12");
+    let mut s = ServerSession::new(enhanced_config()).unwrap();
+    s.expect_preconnection().unwrap();
+    // The X.224 Connection Request follows in the same read: only cbSize octets are consumed.
+    let cr = cr_bytes(Some(PROTOCOL_SSL));
+    let mut both = v1.clone();
+    both.extend_from_slice(&cr);
+    s.feed(&both).unwrap();
+    assert_eq!(
+        s.poll_event(),
+        Some(ServerEvent::Preconnection(PreconnectionPdu::V1 {
+            id: 0x1234_5678
+        }))
+    );
+    assert!(matches!(
+        s.poll_event(),
+        Some(ServerEvent::ConnectionRequested { .. })
+    ));
+    // V2: cbSize 22, Flags, Version 2, Id, cchPCB 2, wszPCB "A" and its terminator.
+    let v2 = hex("16 00 00 00 00 00 00 00 02 00 00 00 07 00 00 00 02 00 41 00 00 00");
+    let mut s = ServerSession::new(enhanced_config()).unwrap();
+    s.expect_preconnection().unwrap();
+    s.feed(&v2).unwrap();
+    assert_eq!(
+        s.poll_event(),
+        Some(ServerEvent::Preconnection(PreconnectionPdu::V2 {
+            id: 7,
+            pcb: "A".to_owned()
+        }))
+    );
+}
+
+#[test]
+fn a_bad_preconnection_pdu_ends_the_session() {
+    // 17 octets, below 16, and above the bound: refused as soon as cbSize is read (3.2.5.1).
+    for head in [
+        hex("11 00 00 00"),
+        hex("0f 00 00 00"),
+        hex("ff ff ff ff"),
+        hex("00 00 00 00"),
+    ] {
+        let mut s = ServerSession::new(enhanced_config()).unwrap();
+        s.expect_preconnection().unwrap();
+        assert!(s.feed(&head).is_err(), "{head:?}");
+        assert_eq!(s.state(), ServerState::Failed);
+    }
+    // A V1 version with a V2 size, and cchPCB longer than the PDU.
+    for bad in [
+        hex("12 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00"),
+        hex("12 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 05 00"),
+    ] {
+        let mut s = ServerSession::new(enhanced_config()).unwrap();
+        s.expect_preconnection().unwrap();
+        assert!(s.feed(&bad).is_err());
+    }
+    // A short read waits for the rest.
+    let mut s = ServerSession::new(enhanced_config()).unwrap();
+    s.expect_preconnection().unwrap();
+    s.feed(&hex("10 00 00")).unwrap();
+    s.feed(&hex("00 00 00 00 00 01 00 00 00 00")).unwrap();
+    assert!(s.poll_event().is_none());
+    s.feed(&hex("00 00 00")).unwrap();
+    assert!(matches!(
+        s.poll_event(),
+        Some(ServerEvent::Preconnection(_))
+    ));
+    // Without the call a pre-connection PDU is not a TPKT and fails; the call is refused late.
+    let mut s = ServerSession::new(enhanced_config()).unwrap();
+    assert!(
+        s.feed(&hex("10 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00"))
+            .is_err()
+    );
+    let mut s = ServerSession::new(enhanced_config()).unwrap();
+    s.feed(&cr_bytes(Some(PROTOCOL_SSL))).unwrap();
+    assert!(s.expect_preconnection().is_err());
+    // Its blob is not in Debug output.
+    let pdu =
+        rdpkit::preconnect::PreconnectionPdu::hyperv("8e6b5b27-4f2a-4a52-b6c1-0123456789ab", true)
+            .unwrap();
+    assert!(!format!("{:?}", ServerEvent::Preconnection(pdu)).contains("8e6b5b27"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bulk compression of the server's output and of the client's channel data (3.1.8, 3.1.5.2.1)
+// ---------------------------------------------------------------------------------------------
+
+use rdpkit::bulk::{MppcDecompressor, MppcKind, Rdp6BitOrder};
+use rdpkit::channel::ChannelPduHeader;
+use rdpkit::info::{INFO_COMPRESSION, INFO_COMPRESSION_TYPE_SHIFT};
+
+const COMPRESSED_BIT: u32 = 0x0020_0000;
+
+fn compression_pair(client_type: Option<u8>, client_sc: bool, server_cs_8k: bool) -> Pair {
+    compression_pair_with(client_type, client_sc, server_cs_8k, true)
+}
+
+fn compression_pair_with(
+    client_type: Option<u8>,
+    client_sc: bool,
+    server_cs_8k: bool,
+    server_rdp6_order: bool,
+) -> Pair {
+    let mut config = client_config(Some(PROTOCOL_SSL), None);
+    config.capabilities = caps_with_chunk(None, u32::from(client_sc));
+    let mut p = Pair::with(
+        config,
+        ServerConfig {
+            capabilities: caps_with_chunk(None, if server_cs_8k { 2 } else { 0 }),
+            ..enhanced_config()
+        },
+    );
+    let mut info = client_info("DOM", "alice", Password::new(SECRET));
+    if let Some(t) = client_type {
+        info.flags |= INFO_COMPRESSION | (u32::from(t) << INFO_COMPRESSION_TYPE_SHIFT);
+    }
+    p.client.set_client_info(info).unwrap();
+    p.client.set_rdp6_bit_order(Rdp6BitOrder::MsbFirst);
+    if server_rdp6_order {
+        p.server.set_rdp6_bit_order(Rdp6BitOrder::MsbFirst);
+    }
+    p.server.set_compression(true);
+    p.through_security_upgrade();
+    p.assert_active();
+    p
+}
+
+fn text(n: usize) -> Vec<u8> {
+    b"the quick brown fox jumps over the lazy dog; "
+        .iter()
+        .copied()
+        .cycle()
+        .take(n)
+        .collect()
+}
+
+fn noise(n: usize) -> Vec<u8> {
+    let mut x = 0x2545_F491u32;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            ((x >> 11) & 0xFF) as u8
+        })
+        .collect()
+}
+
+/// How many of the server's packets since `from` carry compressed channel chunks.
+fn compressed_chunks(packets: &[Vec<u8>], from: usize) -> usize {
+    packets[from..]
+        .iter()
+        .filter(|pk| {
+            let (_, data) = indication(pk);
+            ChannelPduHeader::decode(&data).is_ok_and(|(h, _)| h.flags & COMPRESSED_BIT != 0)
+        })
+        .count()
+}
+
+fn got_message(p: &Pair, msg: &[u8]) -> usize {
+    p.client_events
+        .iter()
+        .filter(|e| matches!(e, Event::ChannelData { data, .. } if data == msg))
+        .count()
+}
+
+#[test]
+fn static_channel_data_is_compressed_to_the_clients_level_and_decompressed_by_it() {
+    for t in 0..=2u8 {
+        let mut p = compression_pair(Some(t), true, true);
+        assert_eq!(p.server.compression_type(), Some(t));
+        let msg = text(3000);
+        let from = p.server_packets.len();
+        p.server.send_channel("rdpdr", &msg).unwrap();
+        p.run();
+        assert!(compressed_chunks(&p.server_packets, from) > 0, "type {t}");
+        assert_eq!(got_message(&p, &msg), 1, "type {t}");
+        // The history carries over: the same text again, then a long message in many chunks,
+        // then data that does not compress (sent as it is, with a flush), then text again.
+        let long = text(50_000);
+        let rnd = noise(1500);
+        for m in [&msg, &long, &rnd, &msg, &long] {
+            p.server.send_channel("cliprdr", m).unwrap();
+        }
+        p.run();
+        let all: Vec<&Vec<u8>> = p
+            .client_events
+            .iter()
+            .filter_map(|e| match e {
+                Event::ChannelData { data, .. } => Some(data),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(all.len(), 6, "type {t}");
+        assert_eq!(*all[2], long, "type {t}");
+        assert_eq!(*all[3], rnd, "type {t}");
+        assert_eq!(*all[5], long, "type {t}");
+        // The compressed chunks are smaller on the wire than the plain ones would be.
+        let wire: usize = p.server_packets[from..].iter().map(Vec::len).sum();
+        assert!(wire < 3000 + 2 * (50_000 + 3000) + 1500, "type {t}: {wire}");
+    }
+}
+
+#[test]
+fn the_server_compresses_only_where_the_client_allows_it() {
+    let msg = text(3000);
+    // The client's Client Info names a level and its Virtual Channel set VCCAPS_COMPR_SC.
+    let mut p = compression_pair(Some(1), true, false);
+    let from = p.server_packets.len();
+    p.server.send_channel("rdpdr", &msg).unwrap();
+    p.run();
+    assert!(compressed_chunks(&p.server_packets, from) > 0);
+    // Compression off in the server (the default): nothing is compressed.
+    let mut p = compression_pair(Some(1), true, false);
+    p.server.set_compression(false);
+    assert_eq!(p.server.compression_type(), None);
+    let from = p.server_packets.len();
+    p.server.send_channel("rdpdr", &msg).unwrap();
+    p.run();
+    assert_eq!(compressed_chunks(&p.server_packets, from), 0);
+    assert_eq!(got_message(&p, &msg), 1);
+    // No VCCAPS_COMPR_SC in the client's set.
+    let mut p = compression_pair(Some(1), false, false);
+    let from = p.server_packets.len();
+    p.server.send_channel("rdpdr", &msg).unwrap();
+    p.run();
+    assert_eq!(compressed_chunks(&p.server_packets, from), 0);
+    assert_eq!(got_message(&p, &msg), 1);
+    // No compression level in the Client Info.
+    let mut p = compression_pair(None, true, false);
+    assert_eq!(p.server.compression_type(), None);
+    let from = p.server_packets.len();
+    p.server.send_channel("rdpdr", &msg).unwrap();
+    p.run();
+    assert_eq!(compressed_chunks(&p.server_packets, from), 0);
+    assert_eq!(got_message(&p, &msg), 1);
+    // RDP 6.1 (3) is not compressed here: the highest type the server supports is used (3.1.8),
+    // and RDP 6.0 needs the bit order chosen first: without it type 1 is used for a type 2 client.
+    let mut r = compression_pair_with(Some(2), true, false, false);
+    assert_eq!(r.server.compression_type(), Some(1));
+    let from = r.server_packets.len();
+    r.server.send_channel("rdpdr", &msg).unwrap();
+    r.run();
+    assert!(compressed_chunks(&r.server_packets, from) > 0);
+    assert_eq!(got_message(&r, &msg), 1);
+    let mut p = compression_pair(Some(3), true, false);
+    assert_eq!(p.server.compression_type(), Some(2));
+    let mut q = ServerSession::new(enhanced_config()).unwrap();
+    assert_eq!(q.compression_type(), None);
+    q.set_compression(true);
+    assert_eq!(q.compression_type(), None, "no Client Info yet");
+    let _ = p.server.poll_transmit();
+}
+
+#[test]
+fn the_server_decompresses_the_clients_channel_data_when_it_advertised_it() {
+    let msg = text(3000);
+    let mut p = compression_pair(Some(0), true, true);
+    // The client compresses up-link data on a channel with CHANNEL_OPTION_COMPRESS_RDP when the
+    // server's set carries VCCAPS_COMPR_CS_8K (RDP 4.0 bulk compression only).
+    p.client.send_channel("rdpdr", &msg).unwrap();
+    let mut compressed = 0;
+    while let Some(pk) = p.client.poll_transmit() {
+        if let McsPdu::SendData { user_data, .. } = McsPdu::decode(&pk[7..]).unwrap() {
+            if ChannelPduHeader::decode(&user_data)
+                .is_ok_and(|(h, _)| h.flags & COMPRESSED_BIT != 0)
+            {
+                compressed += 1;
+            }
+        }
+        p.server.feed(&pk).unwrap();
+    }
+    assert!(compressed > 0, "the client did compress");
+    p.drain_events();
+    assert!(p.server_got(|e| matches!(e, ServerEvent::ChannelData { data, .. } if *data == msg)));
+    // History across messages, then plain data after a flush.
+    let rnd = noise(1000);
+    for m in [&msg, &rnd, &msg] {
+        p.client.send_channel("rdpdr", m).unwrap();
+    }
+    p.run();
+    let got: Vec<Vec<u8>> = p
+        .server_events
+        .iter()
+        .filter_map(|e| match e {
+            ServerEvent::ChannelData { data, .. } => Some(data.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(got, [msg.clone(), msg.clone(), rnd, msg]);
+
+    // A compressed chunk to a server that did not advertise VCCAPS_COMPR_CS_8K is refused.
+    let (mut p, _, user) = server_after_confirm_active();
+    let hdr = ChannelPduHeader {
+        length: 3,
+        flags: 3 | COMPRESSED_BIT,
+    }
+    .encode();
+    let mut chunk = hdr.to_vec();
+    chunk.extend_from_slice(b"abc");
+    let pk = McsPdu::SendData {
+        indication: false,
+        initiator: user,
+        channel_id: 1004,
+        data_priority: 1,
+        segmentation: 3,
+        user_data: chunk,
+    }
+    .to_packet()
+    .unwrap();
+    assert!(p.server.feed(&pk).is_err());
+    assert_eq!(p.server.state(), ServerState::Failed);
+}
+
+#[test]
+fn compressed_slow_path_updates_carry_compressed_type_and_decompress() {
+    // Hand decoding with the bulk decompressor: the compressedType octet is the type and the flags,
+    // the body after the 18 octets of the two headers is the packet (2.2.8.1.1.1.2).
+    for (t, kind) in [(0u8, MppcKind::Rdp4), (1, MppcKind::Rdp5)] {
+        let mut p = compression_pair(Some(t), true, false);
+        let mut dec = MppcDecompressor::new(kind);
+        for body in [text(2000), text(2000), noise(300), text(1000)] {
+            let mut update = vec![0x01, 0x00];
+            update.extend_from_slice(&body);
+            p.server.send_slow_path_update(&update).unwrap();
+            let pk = p.server.poll_transmit().unwrap();
+            let (_, wire) = indication(&pk);
+            let total = u16::from_le_bytes([wire[0], wire[1]]);
+            assert_eq!(usize::from(total), wire.len());
+            assert_eq!(wire[2], 0x17, "PDUTYPE_DATAPDU with version 1");
+            assert_eq!(wire[14], 0x02, "PDUTYPE2_UPDATE");
+            let octet = wire[15];
+            let uncompressed = u16::from_le_bytes([wire[12], wire[13]]);
+            assert_eq!(usize::from(uncompressed), update.len() + 4);
+            let payload = &wire[18..];
+            if octet == 0 {
+                // Did not get smaller: sent as it is, uncompressed.
+                assert_eq!(payload, update.as_slice());
+                assert_eq!(&wire[16..18], &[0, 0]);
+                dec = MppcDecompressor::new(kind);
+                continue;
+            }
+            assert_eq!(octet & 0x0F, t);
+            assert_ne!(octet & 0x20, 0, "PACKET_COMPRESSED");
+            assert!(payload.len() < update.len());
+            let clen = u16::from_le_bytes([wire[16], wire[17]]);
+            assert_eq!(usize::from(clen), payload.len() + 4);
+            let mut out = Vec::new();
+            dec.decompress(octet, payload, &mut out).unwrap();
+            assert_eq!(out, update);
+        }
+    }
+    // Off, or no level in the Client Info: a plain Data PDU the client reads.
+    for (on, level) in [(false, Some(1)), (true, None)] {
+        let mut p = compression_pair(level, true, false);
+        p.server.set_compression(on);
+        p.server
+            .send_slow_path_update(&[0x01, 0x00, 1, 2, 3])
+            .unwrap();
+        let pk = p.server.poll_transmit().unwrap();
+        let (_, wire) = indication(&pk);
+        assert_eq!(wire[15], 0);
+        assert_eq!(&wire[16..18], &[0, 0]);
+        assert_eq!(wire.len(), 18 + 5);
+    }
+}
+
+#[test]
+#[ignore = "not implemented: a hold on the licensing exchange for the connect-time auto-detect phase (MS-RDPBCGR 1.3.1.1 step 4), fast-path and RDP 6.1 output compression, heartbeat and multitransport initiation"]
+fn connect_time_autodetect_holds_the_licensing_exchange() {
     unimplemented!();
 }

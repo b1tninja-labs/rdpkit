@@ -18,6 +18,14 @@
 //! what was read, the readings chosen and what stays unverified. The peer in this crate's tests is
 //! its own client, so a misreading shared by both ends would pass; no Windows client was tried.
 //!
+//! After the Active state the server can also repeat the capability exchange
+//! ([`ServerSession::deactivate_all`], [`ServerSession::reactivate`],
+//! [`ServerSession::resize_desktop`]), send the Monitor Layout, Set Error Info and Server
+//! Redirection PDUs, measure the network with the auto-detect messages ([`ServerAutoDetect`],
+//! driven by [`ServerSession::set_time_ms`]), read back `VCChunkSize` for its static channel
+//! chunks, compress its output ([`ServerSession::set_compression`]) and read a pre-connection PDU
+//! ([`ServerSession::expect_preconnection`]).
+//!
 //! Credentials never reach a log: the Client Info is handed out as an event whose password is a
 //! [`crate::info::Password`], redacted in `Debug`, and the session keeps no copy.
 
@@ -28,15 +36,22 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::Error;
+use crate::bulk::{MppcCompressor, MppcDecompressor, MppcKind, Rdp6BitOrder, Rdp6Compressor};
 use crate::caps::CapabilitySet;
-use crate::channel::{CHANNEL_CHUNK_LENGTH, Reassembler as ChannelReassembler, encode_chunks};
+use crate::channel::{
+    CHANNEL_CHUNK_LENGTH, CHANNEL_COMPRESSION_TYPE_MASK, CHANNEL_HEADER_LEN,
+    CHANNEL_PACKET_AT_FRONT, CHANNEL_PACKET_COMPRESSED, CHANNEL_PACKET_FLUSHED, ChannelPduHeader,
+    Reassembler as ChannelReassembler, encode_chunks,
+};
 use crate::credssp_server::CredSspServer;
 use crate::fastpath::{
     self, FipsInfo, InputPdu as FastInputPdu, OutputPdu, Security as FastSecurity, UpdateCode,
 };
 use crate::gcc::{
-    ChannelDef, ClientBlock, ConferenceCreateRequest, ConferenceCreateResponse, SC_MCS_MSGCHANNEL,
-    ServerBlock, ServerCoreData, ServerNetworkData, ServerSecurityData, UnknownBlock,
+    ChannelDef, ClientBlock, ConferenceCreateRequest, ConferenceCreateResponse,
+    MonitorAttributes as ClientMonitorAttributes, MonitorDef as ClientMonitorDef,
+    SC_MCS_MSGCHANNEL, ServerBlock, ServerCoreData, ServerNetworkData, ServerSecurityData,
+    UnknownBlock,
 };
 use crate::info::{
     HeaderForm, InfoPacket, LicenseErrorMessage, LicensePdu, Mac, SEC_ENCRYPT, SEC_EXCHANGE_PKT,
@@ -45,6 +60,12 @@ use crate::info::{
 };
 use crate::input::{FastPathEvent, InputPduData, decode_fast_path_events};
 use crate::mcs::{ConnectInitial, ConnectResponse, DomainParameters, McsResult};
+use crate::preconnect::{self, PreconnectionPdu};
+use crate::redirect::{
+    AutoDetectRequest, AutoDetectResponse, BwStartKind, BwStopKind, DeactivateAll,
+    EnhancedServerRedirection, NetCharForm, RttRequestKind, SEC_AUTODETECT_REQ, SEC_AUTODETECT_RSP,
+    SEC_REDIRECTION_PKT, ServerRedirectionPacket,
+};
 use crate::security::{EncryptionMethod, EncryptionPolicy, Role, RsaPrivateKey, SecurityContext};
 use crate::session::{
     DisconnectReason, EarlyUserAuthorization, McsPdu, PDUTYPE2_SHUTDOWN_DENIED,
@@ -54,7 +75,10 @@ use crate::share::{
     Control, ControlAction, DataBody, DataPdu, DemandActive, FontEntries, SERVER_CHANNEL_ID,
     STREAM_LOW, SharePdu, Synchronize,
 };
-use crate::update::{PDUTYPE2_REFRESH_RECT, PDUTYPE2_SUPPRESS_OUTPUT, PDUTYPE2_UPDATE};
+use crate::update::{
+    ErrorInfo, MonitorDef, MonitorLayout, PDUTYPE2_MONITOR_LAYOUT, PDUTYPE2_REFRESH_RECT,
+    PDUTYPE2_SET_ERROR_INFO, PDUTYPE2_SUPPRESS_OUTPUT, PDUTYPE2_UPDATE,
+};
 use crate::update::{RefreshRect, SuppressOutput};
 use crate::x224::{
     ConnectionConfirm, ConnectionRequest, DATA_TPDU_HEADER, NegData, TPKT_HEADER_LEN,
@@ -122,6 +146,29 @@ const LEVEL_LOW: u32 = 1;
 const LEVEL_CLIENT_COMPATIBLE: u32 = 2;
 const LEVEL_HIGH: u32 = 3;
 const LEVEL_FIPS: u32 = 4;
+/// `RNS_UD_CS_SUPPORT_ERRINFO_PDU`, bit 0 of the Client Core Data `earlyCapabilityFlags`: the
+/// client understands the Set Error Info PDU (3.3.5.7.1).
+const RNS_UD_CS_SUPPORT_ERRINFO_PDU: u16 = 0x0001;
+/// The bulk-compression bits of a Channel PDU Header's `flags`.
+const CHANNEL_COMPRESSION_BITS: u32 =
+    CHANNEL_PACKET_COMPRESSED | CHANNEL_PACKET_AT_FRONT | CHANNEL_PACKET_FLUSHED;
+/// `VCCAPS_COMPR_SC` and `VCCAPS_COMPR_CS_8K` of the Virtual Channel capability set `flags`
+/// (2.2.7.1.10).
+const VCCAPS_COMPR_SC: u32 = 0x0000_0001;
+const VCCAPS_COMPR_CS_8K: u32 = 0x0000_0002;
+/// The smallest and largest `VCChunkSize` (2.2.7.1.10).
+const VC_CHUNK_MIN: u32 = 1600;
+const VC_CHUNK_MAX: u32 = 16256;
+/// The most RTT Measure Requests [`ServerAutoDetect`] keeps unanswered.
+const MAX_PENDING_RTT: usize = 16;
+/// The largest bandwidth measure payload [`ServerAutoDetect`] builds: what one MCS Send Data PDU
+/// carries after the 4-octet Basic Security Header and the 8-octet payload header.
+const MAX_BW_PAYLOAD: usize = 16_383 - 4 - 8;
+/// The octets of share-control and share-data header that precede a Share Data body (2.2.8.1.1.1.1
+/// and 2.2.8.1.1.1.2).
+const SHARE_DATA_HEADER_LEN: usize = 18;
+/// The four octets after the body that the crate's `uncompressedLength` counts (`DataPdu`).
+const LENGTH_OVERHEAD: usize = 4;
 
 // ---------------------------------------------------------------------------------------------
 // Configuration
@@ -296,6 +343,10 @@ pub enum ServerState {
     Finalizing,
     /// The Font Map was sent: the connection is finalized.
     Active,
+    /// A Deactivate All PDU went out ([`ServerSession::deactivate_all`]); the client's in-flight
+    /// input is still read. [`ServerSession::reactivate`] sends the next Demand Active,
+    /// [`ServerSession::disconnect`] ends the connection.
+    Deactivated,
     /// A call returned an error; no more input is accepted.
     Failed,
     /// The connection ended: a Disconnect Provider Ultimatum was sent or received, or the
@@ -307,6 +358,25 @@ pub enum ServerState {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerEvent {
+    /// The pre-connection PDU (MS-RDPEPS 2.2.1) that [`ServerSession::expect_preconnection`]
+    /// asked for was read; the X.224 Connection Request follows.
+    Preconnection(PreconnectionPdu),
+    /// The client's `CS_MONITOR` block (and `CS_MONITOR_EX` when it sent one), read from the
+    /// Connect Initial. Only surfaced when the server advertised
+    /// [`EXTENDED_CLIENT_DATA_SUPPORTED`], the only case in which a client may send them
+    /// (2.2.1.3.6).
+    ClientMonitors {
+        /// `monitorDefArray`.
+        monitors: Vec<ClientMonitorDef>,
+        /// `monitorAttributesArray`, empty without `CS_MONITOR_EX`.
+        attributes: Vec<ClientMonitorAttributes>,
+    },
+    /// A Deactivate All PDU went out; the capability exchange is to be repeated or the
+    /// connection ended (3.3.5.5.1).
+    DeactivateAllSent,
+    /// An Auto-Detect Response from the client (2.2.14.4), already applied to the
+    /// [`ServerSession`]'s measurement ([`ServerSession::network_characteristics`]).
+    AutoDetectResponse(AutoDetectResponse),
     /// The X.224 Connection Request was read.
     ConnectionRequested {
         /// `requestedProtocols`, `None` when the request carried no negotiation request.
@@ -516,6 +586,296 @@ enum Selection {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Auto-detect (MS-RDPBCGR 2.2.14, 3.3.5.14)
+// ---------------------------------------------------------------------------------------------
+
+/// Whether a measurement belongs to the connect-time phase (`requestType` 0x1001, 0x1014, 0x002B)
+/// or runs after the connection sequence (0x0001, 0x0014, 0x0429), 2.2.14.1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeasureKind {
+    /// The Optional Connect-Time Auto-Detection phase (1.3.1.1 step 4, 1.3.9).
+    ConnectTime,
+    /// Continuous auto-detection after the connection sequence.
+    Continuous,
+}
+
+/// The round-trip times and bandwidth a [`ServerAutoDetect`] has measured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NetworkCharacteristics {
+    /// The lowest RTT sample, milliseconds.
+    pub base_rtt: Option<u32>,
+    /// The mean of the RTT samples (this crate's choice of average; 3.3.5.14 leaves it to the
+    /// server), milliseconds.
+    pub average_rtt: Option<u32>,
+    /// `(byteCount * 8) / timeDelta` of the last Bandwidth Measure Results, kilobits per second.
+    pub bandwidth_kbps: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BandwidthRun {
+    kind: MeasureKind,
+}
+
+/// A bounded network-characteristics measurement helper for the server side of MS-RDPBCGR 2.2.14
+/// and 3.3.5.14. It reads no clock and makes no random data: the caller passes the time of each
+/// event in milliseconds on any monotonic scale and supplies the payload octets. Sequence numbers
+/// run from zero and wrap. At most 16 RTT Measure Requests are remembered (the oldest is
+/// forgotten), a payload is at most 16371 octets (one MCS Send Data PDU), and the sums are 64-bit, so nothing grows with
+/// the client's behaviour.
+#[derive(Debug, Clone, Default)]
+pub struct ServerAutoDetect {
+    next_sequence: u16,
+    rtt_pending: Vec<(u16, u64)>,
+    bw: Option<BandwidthRun>,
+    rtt_sum: u64,
+    rtt_count: u32,
+    base_rtt: Option<u32>,
+    bandwidth: Option<u32>,
+}
+
+impl ServerAutoDetect {
+    /// A helper with nothing measured.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn take_sequence(&mut self) -> u16 {
+        let s = self.next_sequence;
+        self.next_sequence = s.wrapping_add(1);
+        s
+    }
+
+    /// Build an RTT Measure Request (2.2.14.1.1) and remember `now_ms` against its sequence number
+    /// (3.3.5.14 step 1).
+    pub fn rtt_request(&mut self, now_ms: u64, kind: MeasureKind) -> AutoDetectRequest {
+        let sequence_number = self.take_sequence();
+        if self.rtt_pending.len() >= MAX_PENDING_RTT {
+            self.rtt_pending.remove(0);
+        }
+        self.rtt_pending.push((sequence_number, now_ms));
+        AutoDetectRequest::RttRequest {
+            sequence_number,
+            kind: match kind {
+                MeasureKind::ConnectTime => RttRequestKind::ConnectTime,
+                MeasureKind::Continuous => RttRequestKind::Continuous,
+            },
+        }
+    }
+
+    /// Build a Bandwidth Measure Start (2.2.14.1.2) and begin a bandwidth measurement.
+    pub fn bandwidth_start(&mut self, kind: MeasureKind) -> AutoDetectRequest {
+        let sequence_number = self.take_sequence();
+        self.bw = Some(BandwidthRun { kind });
+        AutoDetectRequest::BwStart {
+            sequence_number,
+            kind: match kind {
+                MeasureKind::ConnectTime => BwStartKind::ConnectTime,
+                MeasureKind::Continuous => BwStartKind::Continuous,
+            },
+        }
+    }
+
+    /// Build a Bandwidth Measure Payload (2.2.14.1.3) carrying `payload`, which the caller makes
+    /// random.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] without a running measurement or with an empty payload;
+    /// [`Error::TooLong`] above 16371 octets.
+    pub fn bandwidth_payload(&mut self, payload: Vec<u8>) -> Result<AutoDetectRequest, Error> {
+        // 2.2.14.1.3, 2.2.14.2.2: payload messages belong to the connect-time phase; after the
+        // connection sequence "the PDUs sent from server to client (between start and stop
+        // messages) replace the payload messages", which the client counts as they arrive.
+        match self.bw {
+            None => return Err(Error::Invalid("no bandwidth measurement is running")),
+            Some(BandwidthRun {
+                kind: MeasureKind::Continuous,
+            }) => {
+                return Err(Error::Invalid(
+                    "payload messages belong to the connect-time measurement",
+                ));
+            }
+            Some(_) => {}
+        }
+        if payload.is_empty() {
+            return Err(Error::Invalid("empty bandwidth payload"));
+        }
+        if payload.len() > MAX_BW_PAYLOAD {
+            return Err(Error::TooLong("bandwidth payload"));
+        }
+        Ok(AutoDetectRequest::BwPayload {
+            sequence_number: self.take_sequence(),
+            payload,
+        })
+    }
+
+    /// Build the Bandwidth Measure Stop (2.2.14.1.4) of the running measurement. A connect-time
+    /// stop carries `payload` (which MUST be longer than zero); a continuous stop carries none and
+    /// `payload` is ignored.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] without a running measurement or, for a connect-time stop, with an empty
+    /// payload; [`Error::TooLong`] above 16371 octets.
+    pub fn bandwidth_stop(&mut self, payload: Vec<u8>) -> Result<AutoDetectRequest, Error> {
+        let Some(run) = self.bw else {
+            return Err(Error::Invalid("no bandwidth measurement is running"));
+        };
+        let kind = match run.kind {
+            MeasureKind::ConnectTime => {
+                if payload.is_empty() {
+                    return Err(Error::Invalid("connect-time stop needs a payload"));
+                }
+                if payload.len() > MAX_BW_PAYLOAD {
+                    return Err(Error::TooLong("bandwidth payload"));
+                }
+                BwStopKind::ConnectTime { payload }
+            }
+            MeasureKind::Continuous => BwStopKind::Continuous,
+        };
+        Ok(AutoDetectRequest::BwStop {
+            sequence_number: self.take_sequence(),
+            kind,
+        })
+    }
+
+    /// Apply a client response (3.3.5.14): an RTT Measure Response gives a sample against the
+    /// request it echoes (an unknown sequence number is ignored), Bandwidth Measure Results give
+    /// `(byteCount * 8) / timeDelta` (a zero `timeDelta` is ignored), and a Network
+    /// Characteristics Sync stops anything in progress and replaces the values.
+    pub fn on_response(&mut self, now_ms: u64, response: &AutoDetectResponse) {
+        match *response {
+            AutoDetectResponse::RttResponse { sequence_number } => {
+                let Some(at) = self
+                    .rtt_pending
+                    .iter()
+                    .position(|(s, _)| *s == sequence_number)
+                else {
+                    return;
+                };
+                let (_, sent) = self.rtt_pending.remove(at);
+                let sample = u32::try_from(now_ms.saturating_sub(sent)).unwrap_or(u32::MAX);
+                self.base_rtt = Some(self.base_rtt.map_or(sample, |b| b.min(sample)));
+                if self.rtt_count == u32::MAX {
+                    self.rtt_sum /= 2;
+                    self.rtt_count /= 2;
+                }
+                self.rtt_sum = self.rtt_sum.saturating_add(u64::from(sample));
+                self.rtt_count += 1;
+            }
+            AutoDetectResponse::BwResults {
+                time_delta,
+                byte_count,
+                ..
+            } => {
+                if time_delta == 0 {
+                    return;
+                }
+                let kbps = u64::from(byte_count) * 8 / u64::from(time_delta);
+                self.bandwidth = Some(u32::try_from(kbps).unwrap_or(u32::MAX));
+                self.bw = None;
+            }
+            AutoDetectResponse::NetCharSync { bandwidth, rtt, .. } => {
+                self.bw = None;
+                self.rtt_pending.clear();
+                self.bandwidth = Some(bandwidth);
+                self.base_rtt = Some(rtt);
+                self.rtt_sum = u64::from(rtt);
+                self.rtt_count = 1;
+            }
+        }
+    }
+
+    /// What has been measured so far.
+    #[must_use]
+    pub fn network_characteristics(&self) -> NetworkCharacteristics {
+        NetworkCharacteristics {
+            base_rtt: self.base_rtt,
+            average_rtt: (self.rtt_count > 0).then(|| {
+                u32::try_from(self.rtt_sum / u64::from(self.rtt_count)).unwrap_or(u32::MAX)
+            }),
+            bandwidth_kbps: self.bandwidth,
+        }
+    }
+
+    /// The Network Characteristics Result (2.2.14.1.5) for what is known: all three fields,
+    /// bandwidth and average, or base and average RTT. `None` when no average RTT exists.
+    pub fn result_message(&mut self) -> Option<AutoDetectRequest> {
+        let n = self.network_characteristics();
+        let average_rtt = n.average_rtt?;
+        let form = match (n.base_rtt, n.bandwidth_kbps) {
+            (Some(base_rtt), Some(bandwidth)) => NetCharForm::All {
+                base_rtt,
+                bandwidth,
+                average_rtt,
+            },
+            (None, Some(bandwidth)) => NetCharForm::BandwidthAndAverageRtt {
+                bandwidth,
+                average_rtt,
+            },
+            (Some(base_rtt), None) => NetCharForm::BaseAndAverageRtt {
+                base_rtt,
+                average_rtt,
+            },
+            (None, None) => return None,
+        };
+        Some(AutoDetectRequest::NetCharResult {
+            sequence_number: self.take_sequence(),
+            form,
+        })
+    }
+
+    /// RTT Measure Requests still waiting for a response.
+    #[must_use]
+    pub fn pending_rtt_requests(&self) -> usize {
+        self.rtt_pending.len()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bulk compression of the server's output (MS-RDPBCGR 3.1.8)
+// ---------------------------------------------------------------------------------------------
+
+/// One compressor and its history, the type chosen once (3.1.8: "this compression type is then
+/// used when performing all subsequent" compression).
+enum Encoder {
+    Mppc(MppcCompressor),
+    Rdp6(Rdp6Compressor),
+}
+
+impl Encoder {
+    fn new(kind: u8, order: Option<Rdp6BitOrder>) -> Option<Self> {
+        match kind {
+            0 => Some(Self::Mppc(MppcCompressor::new(MppcKind::Rdp4))),
+            1 => Some(Self::Mppc(MppcCompressor::new(MppcKind::Rdp5))),
+            2 => order.map(|o| Self::Rdp6(Rdp6Compressor::new(o))),
+            _ => None,
+        }
+    }
+
+    fn compress(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<u8, Error> {
+        match self {
+            Self::Mppc(c) => c.compress(data, out),
+            Self::Rdp6(c) => c.compress(data, out),
+        }
+    }
+
+    fn flush(&mut self) {
+        match self {
+            Self::Mppc(c) => c.flush(),
+            Self::Rdp6(c) => c.flush(),
+        }
+    }
+}
+
+/// The history of the compression type `kind`, which bounds the size of one packet.
+fn history_size(kind: u8) -> usize {
+    match kind {
+        0 => MppcKind::Rdp4.history_size(),
+        _ => MppcKind::Rdp5.history_size(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // The session
 // ---------------------------------------------------------------------------------------------
 
@@ -547,6 +907,27 @@ pub struct ServerSession {
     final_stage: u8,
     chan_rx: Vec<(u16, ChannelReassembler)>,
     credssp: Option<CredSspServer>,
+    /// [`ServerSession::expect_preconnection`]: the PDU has not arrived yet.
+    preconnection_pending: bool,
+    /// A Deactivate All went out and the Confirm Active of the second exchange is awaited.
+    reactivating: bool,
+    /// The capability sets of the next Demand Active, when the caller replaced them.
+    caps_override: Option<Vec<CapabilitySet>>,
+    /// The client set `RNS_UD_CS_SUPPORT_ERRINFO_PDU`.
+    client_errinfo: bool,
+    /// The highest compression type the Client Info advertises, when it does.
+    client_compression: Option<u8>,
+    /// The `flags` of the client's Virtual Channel capability set.
+    client_vc_flags: u32,
+    /// The largest static channel chunk the server sends (3.1.5.2.1).
+    send_chunk: usize,
+    /// [`ServerSession::set_compression`].
+    compress_out: bool,
+    rdp6_order: Option<Rdp6BitOrder>,
+    encoder: Option<(u8, Encoder)>,
+    decoder: Option<MppcDecompressor>,
+    autodetect: ServerAutoDetect,
+    now_ms: u64,
 }
 
 impl core::fmt::Debug for ServerSession {
@@ -621,7 +1002,39 @@ impl ServerSession {
             final_stage: 0,
             chan_rx: Vec::new(),
             credssp: None,
+            preconnection_pending: false,
+            reactivating: false,
+            caps_override: None,
+            client_errinfo: false,
+            client_compression: None,
+            client_vc_flags: 0,
+            send_chunk: CHANNEL_CHUNK_LENGTH,
+            compress_out: false,
+            rdp6_order: None,
+            encoder: None,
+            decoder: None,
+            autodetect: ServerAutoDetect::new(),
+            now_ms: 0,
         })
+    }
+
+    /// Expect a pre-connection PDU (MS-RDPEPS 2.2.1, V1 or V2) ahead of the X.224 Connection
+    /// Request: the first octets fed are read as one, exactly `cbSize` of them and no more
+    /// (3.2.5.1), and surfaced as [`ServerEvent::Preconnection`]. Without this call the first
+    /// octets are the Connection Request. The session does not map the PDU to a process; the
+    /// caller reads the event and decides (3.2.5.1: a PDU that maps to nothing SHOULD be
+    /// disconnected).
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] once the Connection Request was read or octets were fed.
+    pub fn expect_preconnection(&mut self) -> Result<(), Error> {
+        if self.state != ServerState::AwaitConnectionRequest || !self.rx.is_empty() {
+            return Err(Error::Invalid(
+                "pre-connection PDU must precede the Connection Request",
+            ));
+        }
+        self.preconnection_pending = true;
+        Ok(())
     }
 
     /// Replace the licensing policy (the default is [`ValidClientLicensing`]). Allowed until the
@@ -834,8 +1247,33 @@ impl ServerSession {
             let Some(&first) = self.rx.first() else {
                 return Ok(());
             };
+            if self.preconnection_pending && self.state == ServerState::AwaitConnectionRequest {
+                // MS-RDPEPS 3.2.5.1: read the four `cbSize` octets, then exactly that many.
+                if self.rx.len() < 4 {
+                    return Ok(());
+                }
+                let size = match preconnect::decode_size(&self.rx) {
+                    Ok(s) => s,
+                    Err(e) => return self.fail(e),
+                };
+                if self.rx.len() < size {
+                    return Ok(());
+                }
+                match PreconnectionPdu::decode_prefix(&self.rx) {
+                    Ok((pdu, used)) => {
+                        self.rx.drain(..used);
+                        self.preconnection_pending = false;
+                        self.events.push_back(ServerEvent::Preconnection(pdu));
+                        continue;
+                    }
+                    Err(e) => return self.fail(e),
+                }
+            }
             let fast = first.trailing_zeros() >= 2
-                && matches!(self.state, ServerState::Finalizing | ServerState::Active);
+                && (matches!(
+                    self.state,
+                    ServerState::Finalizing | ServerState::Active | ServerState::Deactivated
+                ) || (self.state == ServerState::AwaitConfirmActive && self.reactivating));
             let total = if fast {
                 match fastpath::pdu_length(&self.rx) {
                     Ok(t) => t,
@@ -1017,6 +1455,8 @@ impl ServerSession {
         let mut network: &[ChannelDef] = &[];
         let mut wants_message_channel = false;
         let mut wants_multitransport = false;
+        let mut monitors: Option<&[ClientMonitorDef]> = None;
+        let mut monitor_attributes: &[ClientMonitorAttributes] = &[];
         for block in &request.blocks {
             match block {
                 ClientBlock::Core(c) => core = Some(c),
@@ -1024,6 +1464,8 @@ impl ServerSession {
                 ClientBlock::Network(n) => network = &n.channels,
                 ClientBlock::MessageChannel => wants_message_channel = true,
                 ClientBlock::Multitransport(_) => wants_multitransport = true,
+                ClientBlock::Monitor(m) => monitors = Some(&m.monitors),
+                ClientBlock::MonitorEx(m) => monitor_attributes = &m.attributes,
                 _ => {}
             }
         }
@@ -1052,6 +1494,10 @@ impl ServerSession {
             .early_capability_flags
             .is_some_and(|f| f & RNS_UD_CS_SUPPORT_SKIP_CHANNELJOIN != 0);
         self.skip_join = client_skip && self.config.allow_skip_channel_join;
+        self.client_errinfo = core
+            .optional
+            .early_capability_flags
+            .is_some_and(|f| f & RNS_UD_CS_SUPPORT_ERRINFO_PDU != 0);
 
         // Standard RDP Security.
         let std = if self.selected_protocol == PROTOCOL_RDP {
@@ -1156,6 +1602,15 @@ impl ServerSession {
             static_channels: self.static_channels(),
             message_channel_id: self.message_channel_id,
         });
+        // 2.2.1.3.6: the monitor blocks are Extended Client Data Blocks, which a client MUST NOT
+        // send to a server that did not advertise EXTENDED_CLIENT_DATA_SUPPORTED; they are
+        // ignored then.
+        if let (true, Some(monitors)) = (self.extended_client_data, monitors) {
+            self.events.push_back(ServerEvent::ClientMonitors {
+                monitors: monitors.to_vec(),
+                attributes: monitor_attributes.to_vec(),
+            });
+        }
         self.state = ServerState::AwaitErectDomain;
         Ok(())
     }
@@ -1257,7 +1712,8 @@ impl ServerSession {
                 | ServerState::Licensing
                 | ServerState::AwaitConfirmActive
                 | ServerState::Finalizing
-                | ServerState::Active,
+                | ServerState::Active
+                | ServerState::Deactivated,
                 McsPdu::SendData {
                     indication: false,
                     initiator,
@@ -1284,7 +1740,8 @@ impl ServerSession {
                 | ServerState::Licensing
                 | ServerState::AwaitConfirmActive
                 | ServerState::Finalizing
-                | ServerState::Active,
+                | ServerState::Active
+                | ServerState::Deactivated,
                 McsPdu::DisconnectProviderUltimatum { reason },
             ) => {
                 self.events.push_back(ServerEvent::Disconnected {
@@ -1325,6 +1782,17 @@ impl ServerSession {
             } else {
                 data.to_vec()
             };
+            // 2.2.14.4: an Auto-Detect Response carries SEC_AUTODETECT_RSP and is applied to the
+            // measurement (3.3.5.14); anything else is handed out whole.
+            if let Ok((header, rest)) = SecurityHeader::decode(&data, HeaderForm::Basic) {
+                if header.flags & SEC_AUTODETECT_RSP != 0 {
+                    if let Ok(rsp) = AutoDetectResponse::decode(rest) {
+                        self.autodetect.on_response(self.now_ms, &rsp);
+                        self.events.push_back(ServerEvent::AutoDetectResponse(rsp));
+                        return Ok(());
+                    }
+                }
+            }
             self.events.push_back(ServerEvent::MessageChannelData(data));
             return Ok(());
         }
@@ -1333,7 +1801,10 @@ impl ServerSession {
         }
         if !matches!(
             self.state,
-            ServerState::AwaitConfirmActive | ServerState::Finalizing | ServerState::Active
+            ServerState::AwaitConfirmActive
+                | ServerState::Finalizing
+                | ServerState::Active
+                | ServerState::Deactivated
         ) {
             return Err(Error::Invalid(
                 "channel data before the capability exchange",
@@ -1354,6 +1825,30 @@ impl ServerSession {
             self.chan_rx
                 .push((channel_id, ChannelReassembler::new(MAX_CHANNEL_MESSAGE)));
             self.chan_rx.len() - 1
+        };
+        // 3.1.5.2.2: decompression precedes reassembly; the reassembler sees a chunk whose header
+        // has no compression bits.
+        let bits = match ChannelPduHeader::decode(chunk) {
+            Ok((h, _)) => h.flags & CHANNEL_COMPRESSION_BITS,
+            Err(_) => 0,
+        };
+        let plain;
+        let chunk = if bits == 0 {
+            chunk
+        } else {
+            let (header, data) = ChannelPduHeader::decode(chunk)?;
+            let data = self.decompress_client_chunk(header.flags, data)?;
+            let mut v = Vec::with_capacity(CHANNEL_HEADER_LEN + data.len());
+            v.extend_from_slice(
+                &ChannelPduHeader {
+                    length: header.length,
+                    flags: header.flags & !(bits | CHANNEL_COMPRESSION_TYPE_MASK),
+                }
+                .encode(),
+            );
+            v.extend_from_slice(&data);
+            plain = v;
+            plain.as_slice()
         };
         if let Some(message) = self.chan_rx[at].1.push(chunk)? {
             let name = self
@@ -1378,7 +1873,10 @@ impl ServerSession {
             ServerState::AwaitSecurityExchange => self.on_security_exchange(data),
             ServerState::AwaitClientInfo => self.on_client_info(data),
             ServerState::Licensing => self.on_license(data),
-            ServerState::AwaitConfirmActive | ServerState::Finalizing | ServerState::Active => {
+            ServerState::AwaitConfirmActive
+            | ServerState::Finalizing
+            | ServerState::Active
+            | ServerState::Deactivated => {
                 let payload = if let Some(ctx) = self.sec.as_mut() {
                     ctx.unprotect_expecting(data, EncryptionPolicy::Required)?.1
                 } else {
@@ -1435,6 +1933,7 @@ impl ServerSession {
             return Err(Error::Invalid("Client Info PDU without SEC_INFO_PKT"));
         }
         let info = InfoPacket::decode(&payload)?;
+        self.client_compression = info.compression_type();
         let step = self.licensing.start(&info);
         self.events
             .push_back(ServerEvent::ClientInfo(Box::new(info)));
@@ -1512,12 +2011,20 @@ impl ServerSession {
 
     // ---- capability exchange and finalization -------------------------------------------------
 
-    fn send_demand_active(&mut self) -> Result<(), Error> {
-        let capabilities = if self.config.capabilities.is_empty() {
+    /// The capability sets this end advertises: the caller's replacement for the next Demand
+    /// Active, else the configuration's, else the defaults for 1024x768.
+    fn own_capabilities(&self) -> Vec<CapabilitySet> {
+        if let Some(c) = &self.caps_override {
+            c.clone()
+        } else if self.config.capabilities.is_empty() {
             default_capabilities(1024, 768)
         } else {
             self.config.capabilities.clone()
-        };
+        }
+    }
+
+    fn send_demand_active(&mut self) -> Result<(), Error> {
+        let capabilities = self.own_capabilities();
         let demand = DemandActive {
             pdu_source: SERVER_CHANNEL_ID,
             share_id: self.config.share_id,
@@ -1536,7 +2043,12 @@ impl ServerSession {
             (ServerState::AwaitConfirmActive, SharePdu::ConfirmActive(c)) => {
                 self.on_confirm_active(c.capabilities, c.source_descriptor)
             }
-            (ServerState::Finalizing | ServerState::Active, SharePdu::Data(d)) => {
+            (
+                ServerState::Finalizing | ServerState::Active | ServerState::Deactivated,
+                SharePdu::Data(d),
+            ) => self.on_data_pdu(d),
+            // Input the client sent before it read the Deactivate All is still in flight.
+            (ServerState::AwaitConfirmActive, SharePdu::Data(d)) if self.reactivating => {
                 self.on_data_pdu(d)
             }
             _ => Err(Error::Invalid("share PDU not expected in this state")),
@@ -1556,12 +2068,29 @@ impl ServerSession {
                 _ => false,
             })
         };
-        let ours = if self.config.capabilities.is_empty() {
-            salted_flag(&default_capabilities(1024, 768))
-        } else {
-            salted_flag(&self.config.capabilities)
-        };
+        let own = self.own_capabilities();
+        let ours = salted_flag(&own);
         let salted = ours && salted_flag(&capabilities);
+        // 3.1.5.2.1: the data of a chunk is at most 1600 octets unless the server's Virtual Channel
+        // set carries a VCChunkSize and so does the client's, then at most the server's value.
+        let vc_of = |caps: &[CapabilitySet]| {
+            caps.iter().find_map(|c| match c {
+                CapabilitySet::VirtualChannel(v) => Some(*v),
+                _ => None,
+            })
+        };
+        let theirs = vc_of(&capabilities);
+        self.client_vc_flags = theirs.map_or(0, |v| v.flags);
+        self.send_chunk = match (
+            vc_of(&own).and_then(|v| v.vc_chunk_size),
+            theirs.and_then(|v| v.vc_chunk_size),
+        ) {
+            (Some(s), Some(_)) if (VC_CHUNK_MIN..=VC_CHUNK_MAX).contains(&s) => {
+                usize::try_from(s).unwrap_or(CHANNEL_CHUNK_LENGTH)
+            }
+            _ => CHANNEL_CHUNK_LENGTH,
+        };
+        self.reactivating = false;
         if let Some(ctx) = self.sec.as_mut() {
             ctx.set_salted_mac(salted);
         }
@@ -1807,8 +2336,14 @@ impl ServerSession {
     }
 
     fn queue_data_pdu(&mut self, body: DataBody) -> Result<(), Error> {
+        self.queue_data_pdu_from(SERVER_CHANNEL_ID, body)
+    }
+
+    /// A Data PDU with the given Share Control `pduSource` (zero for the Set Error Info and
+    /// Monitor Layout PDUs, 2.2.5.1.1 and 2.2.12.1).
+    fn queue_data_pdu_from(&mut self, pdu_source: u16, body: DataBody) -> Result<(), Error> {
         let pdu = DataPdu {
-            pdu_source: SERVER_CHANNEL_ID,
+            pdu_source,
             share_id: self.config.share_id,
             pad1: 0,
             stream_id: STREAM_LOW,
@@ -1819,8 +2354,10 @@ impl ServerSession {
     }
 
     /// Queue one message on the static channel `channel_id`, chunked with the Channel PDU Header
-    /// at 1600 octets (the server's `VCChunkSize` handling is not built), encrypted under
-    /// Standard RDP Security and sent at the channel's priority.
+    /// at [`Self::send_chunk_size`] octets (1600, or the server's `VCChunkSize` when both Virtual
+    /// Channel sets carry one), compressed when [`Self::set_compression`] is on and the client
+    /// advertised `VCCAPS_COMPR_SC` and a compression level, encrypted under Standard RDP
+    /// Security and sent at the channel's priority.
     ///
     /// # Errors
     /// [`Error::Invalid`] before [`ServerState::Active`] or for a channel that is not a granted
@@ -1831,7 +2368,8 @@ impl ServerSession {
             return Err(Error::Invalid("not a granted static channel"));
         }
         let priority = self.channel_priority(channel_id);
-        for chunk in encode_chunks(message, CHANNEL_CHUNK_LENGTH)? {
+        for chunk in encode_chunks(message, self.send_chunk)? {
+            let chunk = self.compress_chunk(chunk)?;
             self.queue_protected(channel_id, 0, &chunk, priority)?;
         }
         Ok(())
@@ -1863,12 +2401,46 @@ impl ServerSession {
     }
 
     /// Queue a slow-path Update Data PDU (`PDUTYPE2_UPDATE`) with the already-encoded `body`: the
-    /// `updateType` and the update after it (2.2.9.1.1.3).
+    /// `updateType` and the update after it (2.2.9.1.1.3). With [`Self::set_compression`] on and a
+    /// compression level in the Client Info the body is bulk compressed and the Share Data Header
+    /// carries `compressedType` (2.2.8.1.1.1.2); a body that does not get smaller goes out as it
+    /// is (3.1.8.2).
     ///
     /// # Errors
     /// As [`Self::send_slow_path_data`].
     pub fn send_slow_path_update(&mut self, body: &[u8]) -> Result<(), Error> {
-        self.send_slow_path_data(PDUTYPE2_UPDATE, body)
+        self.require_active()?;
+        if !self.compress_out || self.client_compression.is_none() {
+            return self.send_slow_path_data(PDUTYPE2_UPDATE, body);
+        }
+        let pdu = DataPdu {
+            pdu_source: SERVER_CHANNEL_ID,
+            share_id: self.config.share_id,
+            pad1: 0,
+            stream_id: STREAM_LOW,
+            uncompressed_length: None,
+            body: DataBody::Other {
+                pdu_type2: PDUTYPE2_UPDATE,
+                data: body.to_vec(),
+            },
+        };
+        let mut wire = pdu.encode()?;
+        if let Some((octet, packed)) = self.bulk_compress(body)? {
+            // totalLength at 0, compressedType at 15 and compressedLength at 16 of the Share
+            // Control and Share Data Headers (2.2.8.1.1.1.1, 2.2.8.1.1.1.2). The crate's
+            // uncompressedLength counts the body plus four, so compressedLength does too
+            // (unverified: peers disagree about what these counts include).
+            let total = u16::try_from(SHARE_DATA_HEADER_LEN + packed.len())
+                .map_err(|_| Error::TooLong("compressed share data PDU"))?;
+            let clen = u16::try_from(packed.len() + LENGTH_OVERHEAD)
+                .map_err(|_| Error::TooLong("compressedLength"))?;
+            wire.truncate(SHARE_DATA_HEADER_LEN);
+            wire[0..2].copy_from_slice(&total.to_le_bytes());
+            wire[15] = octet;
+            wire[16..18].copy_from_slice(&clen.to_le_bytes());
+            wire.extend_from_slice(&packed);
+        }
+        self.queue_protected(self.io_channel_id, 0, &wire, PRIORITY_HIGH)
     }
 
     /// Queue fast-path update array octets (one or more `TS_FP_UPDATE` structures, already
@@ -1959,6 +2531,10 @@ impl ServerSession {
     /// [`Error::Invalid`] when no message channel was granted or before [`ServerState::Active`].
     pub fn send_message_channel(&mut self, flags: u16, body: &[u8]) -> Result<(), Error> {
         self.require_active()?;
+        self.queue_message_channel(flags, body)
+    }
+
+    fn queue_message_channel(&mut self, flags: u16, body: &[u8]) -> Result<(), Error> {
         if self.message_channel_id == 0 {
             return Err(Error::Invalid("no message channel was granted"));
         }
@@ -1994,6 +2570,7 @@ impl ServerSession {
                 | ServerState::AwaitConfirmActive
                 | ServerState::Finalizing
                 | ServerState::Active
+                | ServerState::Deactivated
         ) {
             return Err(Error::Invalid("no MCS connection to disconnect"));
         }
@@ -2005,6 +2582,446 @@ impl ServerSession {
         );
         self.state = ServerState::Disconnected;
         self.rx.clear();
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reactivation, monitors, errors, redirection, auto-detect and compression
+// ---------------------------------------------------------------------------------------------
+
+impl ServerSession {
+    // ---- Deactivation-Reactivation (1.3.1.3, 3.3.5.5.1) ---------------------------------------
+
+    /// Queue a Deactivate All PDU (2.2.3.1.1: `shareID` of the share, `sourceDescriptor` 0x00) and
+    /// enter [`ServerState::Deactivated`]. 3.3.5.5.1 then lets the server close the connection
+    /// ([`Self::disconnect`]) or start a capability re-exchange ([`Self::reactivate`]).
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] unless [`ServerState::Active`].
+    pub fn deactivate_all(&mut self) -> Result<(), Error> {
+        self.require_active()?;
+        let pdu = DeactivateAll::new(SERVER_CHANNEL_ID, self.config.share_id);
+        self.queue_protected(self.io_channel_id, 0, &pdu.encode()?, PRIORITY_HIGH)?;
+        self.events.push_back(ServerEvent::DeactivateAllSent);
+        self.state = ServerState::Deactivated;
+        Ok(())
+    }
+
+    /// Re-execute the connection sequence from the Demand Active (3.3.5.5.1, third course): queue a
+    /// new Demand Active (the same capability sets as before unless [`Self::set_capabilities`]
+    /// replaced them) and await the Confirm Active; the finalization (Synchronize, Cooperate,
+    /// Granted Control, Font Map) then runs again and [`ServerEvent::Active`] is repeated.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] unless [`ServerState::Deactivated`].
+    pub fn reactivate(&mut self) -> Result<(), Error> {
+        if self.state != ServerState::Deactivated {
+            return Err(Error::Invalid("reactivation needs a Deactivate All first"));
+        }
+        self.reactivating = true;
+        self.send_demand_active()
+    }
+
+    /// [`Self::deactivate_all`] and [`Self::reactivate`] in one call.
+    ///
+    /// # Errors
+    /// As [`Self::deactivate_all`].
+    pub fn begin_reactivation(&mut self) -> Result<(), Error> {
+        self.deactivate_all()?;
+        self.reactivate()
+    }
+
+    /// Replace the capability sets of the next Demand Active (and of every one after it).
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] for an empty list.
+    pub fn set_capabilities(&mut self, capabilities: Vec<CapabilitySet>) -> Result<(), Error> {
+        if capabilities.is_empty() {
+            return Err(Error::Invalid("no capability sets"));
+        }
+        self.caps_override = Some(capabilities);
+        Ok(())
+    }
+
+    /// Change the desktop size the way the specification allows without a Display Control channel:
+    /// a Deactivate All, then a Demand Active whose Bitmap set carries `width` and `height`, then
+    /// (when `monitors` is given) the Monitor Layout PDU, which 1.3.1.1 places after the Demand
+    /// Active. The client answers with a Confirm Active and the finalization runs again.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] unless [`ServerState::Active`], for a zero size, for a monitor list that
+    /// [`Self::send_monitor_layout`] refuses, or when the capability sets have no Bitmap set.
+    pub fn resize_desktop(
+        &mut self,
+        width: u16,
+        height: u16,
+        monitors: Option<&[MonitorDef]>,
+    ) -> Result<(), Error> {
+        self.require_active()?;
+        if width == 0 || height == 0 {
+            return Err(Error::Invalid("desktop size"));
+        }
+        if let Some(m) = monitors {
+            check_monitor_count(m)?;
+        }
+        let mut caps = self.own_capabilities();
+        let mut found = false;
+        for c in &mut caps {
+            if let CapabilitySet::Bitmap(b) = c {
+                b.desktop_width = width;
+                b.desktop_height = height;
+                found = true;
+            }
+        }
+        if !found {
+            return Err(Error::Invalid("no Bitmap capability set to resize"));
+        }
+        self.caps_override = Some(caps);
+        self.begin_reactivation()?;
+        if let Some(m) = monitors {
+            self.send_monitor_layout(m)?;
+        }
+        Ok(())
+    }
+
+    // ---- Monitor Layout (2.2.12.1) -----------------------------------------------------------
+
+    /// Queue a Monitor Layout PDU (Share Data Header with `pduSource` zero, `monitorCount`, the
+    /// `TS_MONITOR_DEF` array). 1.3.1.1 sends it after the Demand Active, so it is allowed from
+    /// [`ServerState::AwaitConfirmActive`] on. One to 16 monitors (the `CS_MONITOR` bound, applied
+    /// here to the server's PDU too without the text saying so: unverified).
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] before the Demand Active or for a monitor count outside 1 to 16.
+    pub fn send_monitor_layout(&mut self, monitors: &[MonitorDef]) -> Result<(), Error> {
+        if !matches!(
+            self.state,
+            ServerState::AwaitConfirmActive | ServerState::Finalizing | ServerState::Active
+        ) {
+            return Err(Error::Invalid("Monitor Layout before the Demand Active"));
+        }
+        check_monitor_count(monitors)?;
+        let data = MonitorLayout {
+            monitors: monitors.to_vec(),
+        }
+        .encode()?;
+        self.queue_data_pdu_from(
+            0,
+            DataBody::Other {
+                pdu_type2: PDUTYPE2_MONITOR_LAYOUT,
+                data,
+            },
+        )
+    }
+
+    // ---- Set Error Info (2.2.5.1, 3.3.5.7.1) -------------------------------------------------
+
+    /// Queue a Set Error Info PDU (`pduSource` zero). It MUST NOT go to a client that did not set
+    /// `RNS_UD_CS_SUPPORT_ERRINFO_PDU`, and the server MUST disconnect after it
+    /// ([`Self::disconnect`], or [`Self::disconnect_with_error`] for both steps).
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] when the client did not advertise support or before the licensing
+    /// phase.
+    pub fn send_error_info(&mut self, code: ErrorInfo) -> Result<(), Error> {
+        if !self.client_errinfo {
+            return Err(Error::Invalid(
+                "the client did not set RNS_UD_CS_SUPPORT_ERRINFO_PDU",
+            ));
+        }
+        if !matches!(
+            self.state,
+            ServerState::Licensing
+                | ServerState::AwaitConfirmActive
+                | ServerState::Finalizing
+                | ServerState::Active
+                | ServerState::Deactivated
+        ) {
+            return Err(Error::Invalid("Set Error Info before the licensing phase"));
+        }
+        self.queue_data_pdu_from(
+            0,
+            DataBody::Other {
+                pdu_type2: PDUTYPE2_SET_ERROR_INFO,
+                data: code.encode(),
+            },
+        )
+    }
+
+    /// [`Self::send_error_info`], then the MCS Disconnect Provider Ultimatum
+    /// ([`Self::disconnect`]); 1.3.1.4.2 allows an optional Deactivate All between them.
+    ///
+    /// # Errors
+    /// As [`Self::send_error_info`] and [`Self::disconnect`].
+    pub fn disconnect_with_error(&mut self, code: ErrorInfo) -> Result<(), Error> {
+        self.send_error_info(code)?;
+        self.disconnect()
+    }
+
+    // ---- Server Redirection (2.2.13, 3.3.5.13.1) ---------------------------------------------
+
+    /// Queue a Server Redirection PDU for `packet`. The form follows the security in force
+    /// (3.3.5.13.1): under an External Security Protocol the Enhanced Security form (Share Control
+    /// Header of type `PDUTYPE_SERVER_REDIR_PKT`, `pad2Octets`, the packet; no security header);
+    /// under Standard RDP Security the Standard Security form, a Basic or Non-FIPS or FIPS
+    /// Security Header with `SEC_REDIRECTION_PKT` and always encrypted (2.2.13.2.1), which is
+    /// refused at encryption level none. The state does not change: the caller closes the
+    /// connection when the client has had time to read it.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] before the licensing phase or under Standard RDP Security without
+    /// keys; [`Error::TooLong`] for a packet that does not fit one PDU.
+    pub fn send_redirection(&mut self, packet: &ServerRedirectionPacket) -> Result<(), Error> {
+        if !matches!(
+            self.state,
+            ServerState::Licensing
+                | ServerState::AwaitConfirmActive
+                | ServerState::Finalizing
+                | ServerState::Active
+                | ServerState::Deactivated
+        ) {
+            return Err(Error::Invalid("redirection before the licensing phase"));
+        }
+        if self.selected_protocol == PROTOCOL_RDP {
+            let encoded = packet.encode()?;
+            if encoded.len() + 16 + 7 > MAX_USER_DATA {
+                return Err(Error::TooLong("userData"));
+            }
+            let Some(ctx) = self.sec.as_mut() else {
+                return Err(Error::Invalid(
+                    "the Standard Security redirection PDU needs encryption in force",
+                ));
+            };
+            let data = ctx.protect(SEC_REDIRECTION_PKT, &encoded)?;
+            self.queue_send_data(self.io_channel_id, data, PRIORITY_HIGH)
+        } else {
+            let pdu = EnhancedServerRedirection {
+                pdu_source: SERVER_CHANNEL_ID,
+                pad2: [0, 0],
+                packet: packet.clone(),
+                pad1: None,
+            }
+            .encode()?;
+            self.queue_protected(self.io_channel_id, 0, &pdu, PRIORITY_HIGH)
+        }
+    }
+
+    // ---- auto-detect (2.2.14, 3.3.5.14) ------------------------------------------------------
+
+    /// Set the caller's clock, in milliseconds on any monotonic scale, used for the RTT samples of
+    /// the client's responses and for the measurement helpers below. The session reads no clock.
+    pub fn set_time_ms(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn check_autodetect(&self) -> Result<(), Error> {
+        if self.message_channel_id == 0 {
+            return Err(Error::Invalid("no message channel was granted"));
+        }
+        if !matches!(
+            self.state,
+            ServerState::Licensing
+                | ServerState::AwaitConfirmActive
+                | ServerState::Finalizing
+                | ServerState::Active
+                | ServerState::Deactivated
+        ) {
+            return Err(Error::Invalid("auto-detect before the Client Info"));
+        }
+        Ok(())
+    }
+
+    /// Queue an Auto-Detect Request PDU (`SEC_AUTODETECT_REQ`, on the message channel, 2.2.14.3)
+    /// carrying the already-built `request`. Nothing is remembered about it; the helpers below
+    /// build and track their own messages.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] without a message channel or before the Client Info; the encode errors
+    /// of [`AutoDetectRequest::encode`].
+    pub fn send_autodetect_request(&mut self, request: &AutoDetectRequest) -> Result<(), Error> {
+        self.check_autodetect()?;
+        let body = request.encode()?;
+        self.queue_message_channel(SEC_AUTODETECT_REQ, &body)
+    }
+
+    /// Send an RTT Measure Request stamped with the clock ([`Self::set_time_ms`]); the client's
+    /// response yields a sample (3.3.5.14).
+    ///
+    /// # Errors
+    /// As [`Self::send_autodetect_request`].
+    pub fn autodetect_rtt(&mut self, kind: MeasureKind) -> Result<(), Error> {
+        self.check_autodetect()?;
+        let request = self.autodetect.rtt_request(self.now_ms, kind);
+        self.send_autodetect_request(&request)
+    }
+
+    /// Send a Bandwidth Measure Start and begin a bandwidth measurement.
+    ///
+    /// # Errors
+    /// As [`Self::send_autodetect_request`].
+    pub fn autodetect_bandwidth_start(&mut self, kind: MeasureKind) -> Result<(), Error> {
+        self.check_autodetect()?;
+        let request = self.autodetect.bandwidth_start(kind);
+        self.send_autodetect_request(&request)
+    }
+
+    /// Send a Bandwidth Measure Payload of `payload` (random octets, the caller's).
+    ///
+    /// # Errors
+    /// As [`ServerAutoDetect::bandwidth_payload`] and [`Self::send_autodetect_request`].
+    pub fn autodetect_bandwidth_payload(&mut self, payload: Vec<u8>) -> Result<(), Error> {
+        self.check_autodetect()?;
+        let request = self.autodetect.bandwidth_payload(payload)?;
+        self.send_autodetect_request(&request)
+    }
+
+    /// Send the Bandwidth Measure Stop of the running measurement.
+    ///
+    /// # Errors
+    /// As [`ServerAutoDetect::bandwidth_stop`] and [`Self::send_autodetect_request`].
+    pub fn autodetect_bandwidth_stop(&mut self, payload: Vec<u8>) -> Result<(), Error> {
+        self.check_autodetect()?;
+        let request = self.autodetect.bandwidth_stop(payload)?;
+        self.send_autodetect_request(&request)
+    }
+
+    /// Send a Network Characteristics Result for what has been measured; `Ok(false)` when there is
+    /// nothing to report yet.
+    ///
+    /// # Errors
+    /// As [`Self::send_autodetect_request`].
+    pub fn autodetect_send_result(&mut self) -> Result<bool, Error> {
+        self.check_autodetect()?;
+        match self.autodetect.result_message() {
+            Some(request) => self.send_autodetect_request(&request).map(|()| true),
+            None => Ok(false),
+        }
+    }
+
+    /// What the client's responses have measured so far.
+    #[must_use]
+    pub fn network_characteristics(&self) -> NetworkCharacteristics {
+        self.autodetect.network_characteristics()
+    }
+
+    // ---- static channel chunk size and bulk compression (3.1.5.2.1, 3.1.8) --------------------
+
+    /// The largest chunk of static channel data the server sends in one PDU: 1600 until the
+    /// Confirm Active, then 1600 or the `VCChunkSize` of the server's Virtual Channel set when both
+    /// sets carry one (3.1.5.2.1).
+    #[must_use]
+    pub fn send_chunk_size(&self) -> usize {
+        self.send_chunk
+    }
+
+    /// Compress the server's output where the client allows it: static channel data when the
+    /// client's Virtual Channel set carries `VCCAPS_COMPR_SC` and its Client Info a compression
+    /// level, and slow-path updates ([`Self::send_slow_path_update`]) when the Client Info does.
+    /// The type is the highest of RDP 4.0 (0), 5.0 (1) and, once [`Self::set_rdp6_bit_order`]
+    /// chose its packing, 6.0 (2) that the client advertised (3.1.8); RDP 6.1 is not compressed
+    /// here. One history serves every compressed output of the session (this crate's reading of
+    /// 3.1.8.1, unverified). Off by default.
+    pub fn set_compression(&mut self, on: bool) {
+        self.compress_out = on;
+    }
+
+    /// Name the bit packing of RDP 6.0 bulk compression, which the specification does not settle
+    /// (`docs/notes/bulk.md`); without a choice type 2 is not used.
+    pub fn set_rdp6_bit_order(&mut self, order: Rdp6BitOrder) {
+        self.rdp6_order = Some(order);
+    }
+
+    /// The compression type the server's output would use now: `None` when compression is off or
+    /// the Client Info advertised none.
+    #[must_use]
+    pub fn compression_type(&self) -> Option<u8> {
+        if !self.compress_out {
+            return None;
+        }
+        let max = self.client_compression?;
+        (0..=max.min(2))
+            .rev()
+            .find(|t| *t != 2 || self.rdp6_order.is_some())
+    }
+
+    /// Compress `data` as one packet of the shared output history. `None` when the packet is
+    /// empty, does not fit the history or does not get smaller (the history is flushed then,
+    /// 3.1.8.2).
+    fn bulk_compress(&mut self, data: &[u8]) -> Result<Option<(u8, Vec<u8>)>, Error> {
+        let Some(kind) = self.compression_type() else {
+            return Ok(None);
+        };
+        if data.is_empty() || data.len() >= history_size(kind) {
+            return Ok(None);
+        }
+        if self.encoder.as_ref().map(|(k, _)| *k) != Some(kind) {
+            let Some(e) = Encoder::new(kind, self.rdp6_order) else {
+                return Ok(None);
+            };
+            self.encoder = Some((kind, e));
+        }
+        let Some((_, encoder)) = self.encoder.as_mut() else {
+            return Ok(None);
+        };
+        let mut out = Vec::new();
+        let octet = encoder.compress(data, &mut out)?;
+        if out.len() >= data.len() {
+            encoder.flush();
+            return Ok(None);
+        }
+        Ok(Some((octet, out)))
+    }
+
+    /// Compress one chunk (Channel PDU Header and data) of server-to-client static channel data,
+    /// when the client can read it.
+    fn compress_chunk(&mut self, chunk: Vec<u8>) -> Result<Vec<u8>, Error> {
+        if self.client_vc_flags & VCCAPS_COMPR_SC == 0 || self.client_compression.is_none() {
+            return Ok(chunk);
+        }
+        let (header, data) = ChannelPduHeader::decode(&chunk)?;
+        let Some((octet, packed)) = self.bulk_compress(data)? else {
+            return Ok(chunk);
+        };
+        let mut v = Vec::with_capacity(CHANNEL_HEADER_LEN + packed.len());
+        v.extend_from_slice(
+            &ChannelPduHeader {
+                length: header.length,
+                flags: header.flags | (u32::from(octet) << 16),
+            }
+            .encode(),
+        );
+        v.extend_from_slice(&packed);
+        Ok(v)
+    }
+
+    /// Decompress one client-to-server chunk: RDP 4.0 bulk compression only (3.1.5.2.1), and only
+    /// when the server's Virtual Channel set carried `VCCAPS_COMPR_CS_8K`.
+    fn decompress_client_chunk(&mut self, flags: u32, data: &[u8]) -> Result<Vec<u8>, Error> {
+        let own_flags = self.own_capabilities().iter().find_map(|c| match c {
+            CapabilitySet::VirtualChannel(v) => Some(v.flags),
+            _ => None,
+        });
+        if own_flags.unwrap_or(0) & VCCAPS_COMPR_CS_8K == 0 {
+            return Err(Error::Unsupported("compressed channel chunk"));
+        }
+        if flags & CHANNEL_COMPRESSION_TYPE_MASK != 0 {
+            return Err(Error::Invalid("channel compression type"));
+        }
+        let octet = u8::try_from((flags >> 16) & 0xFF).unwrap_or(0);
+        let mut out = Vec::new();
+        self.decoder
+            .get_or_insert_with(|| MppcDecompressor::new(MppcKind::Rdp4))
+            .decompress(octet, data, &mut out)?;
+        Ok(out)
+    }
+}
+
+/// The monitor count bound of `CS_MONITOR` (2.2.1.3.6), applied to the server's Monitor Layout PDU.
+fn check_monitor_count(monitors: &[MonitorDef]) -> Result<(), Error> {
+    if monitors.is_empty() || monitors.len() > 16 {
+        Err(Error::Invalid("monitor count"))
+    } else {
         Ok(())
     }
 }
