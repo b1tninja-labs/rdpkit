@@ -9,10 +9,30 @@ specification text is held here.
 
 MS-RDPEDC defines no channel and no PDU of its own framing. It is a set of **alternate secondary drawing orders** of class
 `TS_ALTSEC_COMPDESK_FIRST` (0x0C) carried in the Orders Update structures of MS-RDPEGDI (1.3.2), so the module holds the
-order encode and decode and a client model, and `src/orders.rs` is untouched. It still answers `Unsupported` for the 0x0C
-class (the matrix row `Desktop composition orders inside an orders update` is open); a caller passes the octets from the
-header byte to `rdpedc::Order::decode`. The capability that negotiates the feature, `CAPSETTYPE_COMPDESK`, is already
+order encode and decode and a client model. Since 2026-12-04 `src/orders.rs` routes the 0x0C class to it (below); the
+capability that negotiates the feature, `CAPSETTYPE_COMPDESK`, is already
 `caps::CompDesk`.
+
+## Inside an orders update (`orders::Order::CompDesk`)
+
+Added 2026-12-04; no section beyond those listed below was needed (MS-RDPEDC 1.3.2 and the header byte of MS-RDPEGDI
+2.2.2.2.1.3.1.1 were already read). `OrderDecoder::decode_order` hands a drawing order whose control byte is class
+`TS_SECONDARY` with order type 0x0C to `rdpedc::Order::decode` (which reads from the header byte) and yields
+`orders::Order::CompDesk(..)`; `OrderEncoder::encode_order` writes it back. Both update framings (slow and fast path)
+reach it through `decode_orders`. The composition orders carry no field history, so they neither read nor change the state
+of the primary-order decoder (the test decodes a primary order between them). The only match on `orders::Order` outside
+`orders.rs` and `rdpedc.rs` is `Screen::count_orders` in `src/screen.rs`.
+
+- `Screen` holds a `CompositionClient` (`Screen::composition`) and `count_orders` processes each `CompDesk` order into it.
+  A refused order (a table bound, or `surfaceBpp` outside 1 to 32) is counted as `Unsupported::CompositionOrderRefused` and
+  the rest of the update goes on. Not rendered: nothing is drawn from the surfaces. Chosen: the client is not reset on a
+  Deactivate All (the text of 3.2.x was not read for it, **unverified**).
+- A composition order with an operation outside 1 to 7 makes the whole update an `Error::Unsupported` (an update must fill its
+  octets exactly, and the order's length cannot be trusted past an operation this module does not type); the text does not say
+  what a client does with one, **unverified**. A `size` that is not the layout's is `Error::Invalid`; a cut-off order is
+  `Error::Truncated`.
+- The old test line asserting `Unsupported` for `[0x32, 0, 0]` is now `Truncated` (three octets are less than the four of the
+  header). `WINDOW` (0x0B) is still `Unsupported` in `orders::decode`; the windowing orders are `rail::WindowOrder`.
 
 ## What was read
 
@@ -60,6 +80,7 @@ header byte to `rdpedc::Order::decode`. The capability that negotiates the featu
 
 ## What stays unverified
 
+- Whether a client resets the composition state on reactivation, and what it does with an unknown operation in an update.
 - Everything chosen above is unconfirmed against a real Windows server; no capture exists (row `Desktop composition
   against a live server`, ignored stub `rdpedc::live_server_exchange`).
 - The initial desktop mode and the effect of `COMPOSITION_OFF` on it.

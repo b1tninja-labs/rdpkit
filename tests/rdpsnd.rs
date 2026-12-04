@@ -1127,13 +1127,12 @@ fn snd_events(s: &rdpkit::rdpsnd::SndDvc) -> Vec<Event> {
 
 // ---- the server ----
 
-#[test]
-#[ignore = "not implemented: the UDP states of the server's diagram (3.1.5 arrows 7 and 9 to 16): Training through UDP, Crypt Key, UDP Wave and Wave Encrypt data"]
-fn server_over_udp() {}
-
 mod server {
     use super::*;
-    use rdpkit::rdpsnd::{ServerEvent, ServerPolicy, ServerState, SndServer};
+    use rdpkit::rdpsnd::{
+        SealedWave, ServerEvent, ServerOutput, ServerPolicy, ServerState, SndServer,
+        UdpServerPolicy, WaveCipher, frag_signature,
+    };
 
     fn offered() -> ServerPolicy {
         ServerPolicy {
@@ -1416,5 +1415,390 @@ mod server {
             }]
         );
         assert_eq!(srv.unconfirmed(), 0);
+    }
+
+    const SEED: [u8; 32] = [0x5a; 32];
+
+    fn udp_policy(version: u16, fragment_size: usize) -> ServerPolicy {
+        let mut u = UdpServerPolicy::new(SEED);
+        u.training_timeout_ms = Some(1000);
+        u.training_retries = 1;
+        u.fragment_size = fragment_size;
+        ServerPolicy {
+            version,
+            udp: Some(u),
+            ..offered()
+        }
+    }
+
+    fn reply_with_port(version: u16, port: u16) -> Vec<u8> {
+        SndPdu::Formats(Formats {
+            flags: TSSNDCAPS_ALIVE,
+            volume: 0,
+            pitch: 0,
+            dgram_port: port,
+            last_block_confirmed: 0,
+            version,
+            formats: server_formats(),
+        })
+        .encode()
+        .unwrap()
+    }
+
+    /// Up to the Training PDU: returns the server and the Training PDU it sent (over UDP or not).
+    fn to_training(policy: ServerPolicy, version: u16, port: u16) -> (SndServer, ServerOutput) {
+        let mut s = SndServer::new(policy).unwrap();
+        s.start(0).unwrap();
+        let mut o = s.receive(&reply_with_port(version, port), 1).unwrap();
+        if s.state() == ServerState::AwaitQuality {
+            let q = SndPdu::QualityMode(QualityMode::Dynamic).encode().unwrap();
+            o = s.receive(&q, 2).unwrap();
+        }
+        (s, o)
+    }
+
+    fn ready_udp(version: u16) -> SndServer {
+        let (mut s, o) = to_training(udp_policy(version, 10), version, 3389);
+        let [SndPdu::Training(t)] = o.udp.as_slice() else {
+            panic!("{o:?}")
+        };
+        s.receive_udp(&SndPdu::Training(t.confirm()).encode().unwrap(), 3)
+            .unwrap();
+        assert_eq!(s.state(), ServerState::ReadyUdp);
+        s
+    }
+
+    #[test]
+    pub fn server_over_udp() {
+        // Arrow 7: a valid port and a policy that attempts UDP: the Training PDU goes to the
+        // datagram port, nothing goes over the channel.
+        let (mut s, o) = to_training(udp_policy(8, 10), 8, 3389);
+        assert!(o.send.is_empty());
+        let [SndPdu::Training(t)] = o.udp.as_slice() else {
+            panic!("{o:?}")
+        };
+        assert_eq!(s.state(), ServerState::AwaitUdpTrainingConfirm);
+        assert_eq!(s.client_udp_port(), 3389);
+        // The confirm is taken from UDP only, and must echo the Training PDU; nothing flows yet.
+        let confirm = SndPdu::Training(t.confirm()).encode().unwrap();
+        assert_eq!(
+            s.receive(&confirm, 3),
+            Err(SndError::Unexpected("PDU out of sequence"))
+        );
+        assert_eq!(
+            s.send_sample_udp(3, 0, &[1; 9]),
+            Err(SndError::Unexpected("not ready to send data over UDP"))
+        );
+        let mut bad = t.confirm();
+        bad.pack_size ^= 1;
+        assert_eq!(
+            s.receive_udp(&SndPdu::Training(bad).encode().unwrap(), 3),
+            Err(SndError::Invalid("training confirm"))
+        );
+        assert_eq!(s.state(), ServerState::AwaitUdpTrainingConfirm);
+
+        // Arrow 11 with a retry: after the timeout the same Training PDU goes again, then the
+        // virtual channel takes over.
+        assert!(s.poll(1001).udp.is_empty());
+        let o = s.poll(1002);
+        assert_eq!(o.udp, vec![SndPdu::Training(t.clone())]);
+        assert!(o.events.is_empty());
+        assert!(s.poll(2001).udp.is_empty());
+        let o = s.poll(2002);
+        assert_eq!(o.events, vec![ServerEvent::UdpFallback("training confirm")]);
+        assert!(o.udp.is_empty());
+        let [SndPdu::Training(_)] = o.send.as_slice() else {
+            panic!("{o:?}")
+        };
+        assert_eq!(s.state(), ServerState::AwaitTrainingConfirm);
+        // A confirm of the earlier attempt is a datagram out of sequence now.
+        assert_eq!(
+            s.receive_udp(&confirm, 2002),
+            Err(SndError::Unexpected("datagram out of sequence"))
+        );
+
+        // Arrows 10 and 12: the confirm over UDP makes the Crypt Key PDU, over the channel.
+        let (mut s, o) = to_training(udp_policy(8, 10), 8, 3389);
+        let [SndPdu::Training(t)] = o.udp.as_slice() else {
+            panic!()
+        };
+        let o = s
+            .receive_udp(&SndPdu::Training(t.confirm()).encode().unwrap(), 5)
+            .unwrap();
+        assert_eq!(o.send, vec![SndPdu::CryptKey(CryptKey { seed: SEED })]);
+        assert_eq!(o.events, vec![ServerEvent::UdpReady]);
+        assert_eq!(s.state(), ServerState::ReadyUdp);
+        // The channel path no longer carries data.
+        assert_eq!(
+            s.send_sample(6, 0, &[1; 9]),
+            Err(SndError::Unexpected("not ready to send data"))
+        );
+
+        // Arrow 14: UDP Wave PDUs and a UDP Wave Last PDU, 10 octets at a time over a 33-octet
+        // Audio FragData (8 of signature and 25 of audio), block numbers from 0 (255 + 1).
+        let audio: Vec<u8> = (0..25).collect();
+        let dgrams = s.send_sample_udp(0x1_0007, 1, &audio).unwrap();
+        assert_eq!(dgrams.len(), 4);
+        let mut asm = UdpWaveAssembler::new(16, 4096);
+        let mut sample = None;
+        for (i, d) in dgrams.iter().enumerate() {
+            match SndPdu::decode(d).unwrap() {
+                SndPdu::UdpWave(w) => {
+                    assert_eq!((w.block_no, usize::from(w.frag_no)), (0, i));
+                    assert_eq!(w.data.len(), 10);
+                    asm.push_fragment(&w).unwrap();
+                }
+                SndPdu::UdpWaveLast(w) => {
+                    assert_eq!(i, 3);
+                    assert_eq!((w.total_size, w.timestamp, w.format_no), (33, 7, 1));
+                    assert_eq!(w.data.len(), 3);
+                    sample = Some(asm.push_last(&w).unwrap());
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        let sample = sample.unwrap();
+        assert_eq!(sample.data, audio);
+        // The signature is the first 8 octets of SHA-1 over seed, block number, three zeros, audio.
+        let mut m = SEED.to_vec();
+        m.extend_from_slice(&[0, 0, 0, 0]);
+        m.extend_from_slice(&audio);
+        assert_eq!(sample.signature, rdpkit::security::sha1(&m)[..8]);
+        assert_eq!(sample.signature, frag_signature(&SEED, 0, &audio));
+        assert_eq!(s.unconfirmed(), 1);
+        assert_eq!(s.next_block_no(), 1);
+        // A sample that fits one fragment is a lone UDP Wave Last PDU.
+        let one = s.send_sample_udp(8, 0, &[9; 2]).unwrap();
+        assert_eq!(one.len(), 1);
+        assert!(matches!(
+            SndPdu::decode(&one[0]).unwrap(),
+            SndPdu::UdpWaveLast(w) if w.block_no == 1 && w.total_size == 10 && w.data.len() == 10
+        ));
+        // Its signature is over the seed, its own block number (1) and its audio.
+        let SndPdu::UdpWaveLast(l) = SndPdu::decode(&one[0]).unwrap() else {
+            panic!()
+        };
+        let mut m = SEED.to_vec();
+        m.extend_from_slice(&[1, 0, 0, 0, 9, 9]);
+        assert_eq!(l.data[..8], rdpkit::security::sha1(&m)[..8]);
+        assert_eq!(l.data[8..], [9, 9]);
+        // Errors do not use a block number.
+        assert_eq!(s.next_block_no(), 2);
+        assert_eq!(
+            s.send_sample_udp(8, 5, &[9; 2]),
+            Err(SndError::NotAvailable("client format number"))
+        );
+        assert_eq!(
+            s.send_sample_udp(8, 0, &[]),
+            Err(SndError::Invalid("UDP sample or fragment size"))
+        );
+        assert_eq!(s.next_block_no(), 2);
+
+        // Arrow 15: a Wave Confirm clears the block, from UDP or from the channel.
+        let c = |b| {
+            SndPdu::WaveConfirm(WaveConfirm {
+                timestamp: 3,
+                block_no: b,
+            })
+            .encode()
+            .unwrap()
+        };
+        let o = s.receive_udp(&c(0), 9).unwrap();
+        assert_eq!(
+            o.events,
+            vec![ServerEvent::Confirmed {
+                block_no: 0,
+                timestamp: 3
+            }]
+        );
+        s.receive(&c(1), 9).unwrap();
+        assert_eq!(s.unconfirmed(), 0);
+        assert_eq!(
+            s.receive_udp(&c(1), 9),
+            Err(SndError::NotAvailable("sample awaiting confirm"))
+        );
+        // Arrow 16: a failure to send ends the protocol with a Close PDU.
+        assert_eq!(s.close(), Ok(SndPdu::Close));
+        assert_eq!(s.state(), ServerState::Terminated);
+    }
+
+    #[test]
+    pub fn server_udp_is_attempted_only_for_a_valid_port_and_a_policy() {
+        // Arrow 8: port 0 (version 2, so no Quality Mode either) is the channel.
+        let (s, o) = to_training(udp_policy(2, 10), 2, 0);
+        assert!(o.udp.is_empty());
+        assert!(matches!(o.send.as_slice(), [SndPdu::Training(_)]));
+        assert_eq!(s.state(), ServerState::AwaitTrainingConfirm);
+        // Arrow 8: a port but a server that does not attempt UDP.
+        let (s, o) = to_training(
+            ServerPolicy {
+                udp: None,
+                ..udp_policy(2, 10)
+            },
+            2,
+            3389,
+        );
+        assert!(o.udp.is_empty());
+        assert!(matches!(o.send.as_slice(), [SndPdu::Training(_)]));
+        assert_eq!(s.state(), ServerState::AwaitTrainingConfirm);
+        // The Quality Mode PDU comes first for versions of 6 and up, then the UDP Training PDU.
+        let mut s = SndServer::new(udp_policy(8, 10)).unwrap();
+        s.start(0).unwrap();
+        let o = s.receive(&reply_with_port(8, 3389), 1).unwrap();
+        assert!(o.udp.is_empty() && o.send.is_empty());
+        assert_eq!(s.state(), ServerState::AwaitQuality);
+        // ... and the quality timer reaches the UDP Training PDU as well.
+        let mut p = udp_policy(8, 10);
+        p.quality_timeout_ms = Some(50);
+        let mut s = SndServer::new(p).unwrap();
+        s.start(0).unwrap();
+        s.receive(&reply_with_port(8, 3389), 1).unwrap();
+        let o = s.poll(51);
+        assert!(matches!(o.udp.as_slice(), [SndPdu::Training(_)]));
+        assert_eq!(s.state(), ServerState::AwaitUdpTrainingConfirm);
+    }
+
+    #[test]
+    pub fn server_crypt_key_failure_falls_back_to_the_channel() {
+        let mut s = ready_udp(8);
+        // Arrow 13.
+        let o = s.crypt_key_failed(10).unwrap();
+        assert_eq!(o.events, vec![ServerEvent::UdpFallback("crypt key")]);
+        assert!(matches!(o.send.as_slice(), [SndPdu::Training(_)]));
+        assert_eq!(s.state(), ServerState::AwaitTrainingConfirm);
+        // Not in flight any more, and not before the key either.
+        assert!(s.crypt_key_failed(11).is_err());
+        // After a sample was sent the key is long since delivered.
+        let mut s = ready_udp(8);
+        s.send_sample_udp(1, 0, &[1; 4]).unwrap();
+        assert!(s.crypt_key_failed(11).is_err());
+        assert_eq!(s.state(), ServerState::ReadyUdp);
+    }
+
+    #[test]
+    pub fn server_udp_wave_needs_versions_of_five_and_bounds_fragments() {
+        // Client version 2: no UDP Wave (3.3.5.2.1.4), and the Wave Encrypt PDU has no signature.
+        let mut s = ready_udp(2);
+        assert_eq!(
+            s.send_sample_udp(1, 0, &[1; 20]),
+            Err(SndError::NotAllowed(
+                "UDP Wave needs versions of at least 5"
+            ))
+        );
+        // One end below 5 is enough, whichever end it is.
+        for (sv, cv) in [(8, 2), (2, 8)] {
+            let (mut s, o) = to_training(udp_policy(sv, 10), cv, 3389);
+            let [SndPdu::Training(t)] = o.udp.as_slice() else {
+                panic!("{o:?}")
+            };
+            s.receive_udp(&SndPdu::Training(t.confirm()).encode().unwrap(), 3)
+                .unwrap();
+            assert_eq!(
+                s.send_sample_udp(1, 0, &[1; 20]),
+                Err(SndError::NotAllowed(
+                    "UDP Wave needs versions of at least 5"
+                ))
+            );
+        }
+        // More than 0x8000 fragments, or a total over 16 bits, is refused.
+        let mut p = udp_policy(8, 1);
+        p.max_unconfirmed = 2;
+        let (mut s, o) = to_training(p, 8, 3389);
+        let [SndPdu::Training(t)] = o.udp.as_slice() else {
+            panic!()
+        };
+        s.receive_udp(&SndPdu::Training(t.confirm()).encode().unwrap(), 3)
+            .unwrap();
+        assert_eq!(
+            s.send_sample_udp(1, 0, &vec![0; 0x9000]),
+            Err(SndError::LimitExceeded("UDP fragments"))
+        );
+        assert!(matches!(
+            s.send_sample_udp(1, 0, &vec![0; 0x1_0000]),
+            Err(SndError::Codec(_))
+        ));
+        assert_eq!(s.next_block_no(), 0);
+        // max_unconfirmed bounds the samples in flight.
+        s.send_sample_udp(1, 0, &[1; 4]).unwrap();
+        s.send_sample_udp(1, 0, &[1; 4]).unwrap();
+        assert_eq!(
+            s.send_sample_udp(1, 0, &[1; 4]),
+            Err(SndError::LimitExceeded("unconfirmed samples"))
+        );
+    }
+
+    /// A stand-in cipher (not RC4): XOR with the block number, signature of the block number. It
+    /// records what the server handed it.
+    struct Xor {
+        seen: Option<([u8; 32], u8)>,
+        wrong_length: bool,
+    }
+    impl WaveCipher for Xor {
+        fn seal(
+            &mut self,
+            seed: &[u8; 32],
+            block_no: u8,
+            audio: &[u8],
+        ) -> Result<SealedWave, SndError> {
+            self.seen = Some((*seed, block_no));
+            let mut data: Vec<u8> = audio.iter().map(|b| b ^ block_no).collect();
+            if self.wrong_length {
+                data.pop();
+            }
+            Ok(SealedWave {
+                data,
+                signature: [block_no; 8],
+            })
+        }
+    }
+
+    #[test]
+    pub fn server_wave_encrypt_goes_through_the_callers_cipher() {
+        let mut s = ready_udp(8);
+        let mut c = Xor {
+            seen: None,
+            wrong_length: false,
+        };
+        let d = s
+            .send_sample_encrypted(0x42, 1, &[1, 2, 3, 4, 5], &mut c)
+            .unwrap();
+        assert_eq!(c.seen, Some((SEED, 0)));
+        let SndPdu::WaveEncrypt(w) = SndPdu::decode(&d).unwrap() else {
+            panic!()
+        };
+        assert_eq!((w.timestamp, w.format_no, w.block_no), (0x42, 1, 0));
+        assert_eq!(w.signature, Some([0; 8]));
+        assert_eq!(w.data, vec![1, 2, 3, 4, 5]);
+        assert_eq!(s.unconfirmed(), 1);
+        // The next block, and the data is the cipher's.
+        let d = s
+            .send_sample_encrypted(0x43, 0, &[1, 2, 3, 4, 5], &mut c)
+            .unwrap();
+        let SndPdu::WaveEncrypt(w) = SndPdu::decode(&d).unwrap() else {
+            panic!()
+        };
+        assert_eq!((w.block_no, w.data), (1, vec![0, 3, 2, 5, 4]));
+        // A cipher that changes the length is refused and no block number is used.
+        c.wrong_length = true;
+        assert_eq!(
+            s.send_sample_encrypted(1, 0, &[1; 5], &mut c),
+            Err(SndError::Invalid("encrypted data length"))
+        );
+        assert_eq!(s.next_block_no(), 2);
+        // Before the key exchange there is nothing to encrypt with.
+        let (mut early, _) = to_training(udp_policy(8, 10), 8, 3389);
+        assert_eq!(
+            early.send_sample_encrypted(1, 0, &[1; 5], &mut c),
+            Err(SndError::Unexpected("not ready to send data over UDP"))
+        );
+        // Versions below 5: no signature on the wire.
+        let mut s = ready_udp(2);
+        c.wrong_length = false;
+        let d = s.send_sample_encrypted(1, 0, &[7; 5], &mut c).unwrap();
+        let SndPdu::WaveEncrypt(w) = SndPdu::decode_with(&d, false).unwrap() else {
+            panic!()
+        };
+        assert_eq!(w.signature, None);
+        assert_eq!(w.data.len(), 5);
     }
 }

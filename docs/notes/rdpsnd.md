@@ -53,7 +53,7 @@ Read through `openspecs_read` on 2026-12-04 (owner direction of the same day: a 
 ## Not modelled (rows in `ROADMAP.md`, `#[ignore]` stubs)
 
 - **Wave Encrypt decryption and signature checks.** 3.3.5.2.1.3 keys RC4 with the SHA-1 of a 36-octet number "and the field data", and says the original (plain) audio is what is encrypted. Read literally the key then depends on the plaintext the receiver is trying to recover, so the text cannot be implemented as written; the same words are used for the signature. This is a finding to put to the owner, not something to guess at. The PDUs themselves decode and encode. SHA-1 and RC4 exist in the crate (`security::sha1`, `credssp::crypto::Rc4`), so no dependency would be added.
-- **The UDP states of the server's diagram** (arrows 7, 9 to 16 of 3.1.5): `SndServer` follows the virtual-channel path only and ignores `wDGramPort`; open row `rdpsnd::server_over_udp`.
+- **The UDP states of the server's diagram** are built (see "The server over UDP" below); the datagram socket, the timer durations and the Wave Encrypt keying are not.
 - **UDP transport**, the datagram socket, the Training over UDP and the fallback timers (3.3.2 and the product notes give the Windows timeouts: 10 s for the client formats, 1 s with up to 10 retries for UDP training). The core owns no timer.
 
 ## The client on the `dvc_manager` channels (`SndDvc`)
@@ -87,7 +87,7 @@ the earlier pass's reads of 3.2.5.1.1.x and 3.3.5.2.1.x stand. Sans-I/O, virtual
 | 1 | connected | `start` returns the formats PDU; `wDGramPort` 0, flags, volume and pitch unused |
 | 2, 3 | client formats / timeout | `receive`; `formats_timeout_ms` (caller's) ends the protocol (`ServerEvent::Terminated`) |
 | 4, 5, 6 | versions / quality / timeout | both versions at least 6 wait for Quality Mode; `quality_timeout_ms` goes on without it; otherwise Training at once |
-| 7 to 16 | UDP | not modelled (the port is ignored; the virtual-channel arrows 8 and 17 are taken) |
+| 7 to 16 | UDP | see "The server over UDP" below; with no `ServerPolicy::udp`, or a port of 0, arrow 8 and the virtual-channel arrows are taken |
 | 17, 18, 19 | training | the Training PDU is sent; the confirm must echo `wTimeStamp` and `wPackSize`; `training_timeout_ms` ends the protocol |
 | 20, 21 | data / confirm | `send_sample` returns the WaveInfo and Wave messages (block numbers as above); a confirm clears its block |
 | 16, 22 | failure | `close` returns the Close PDU and ends the protocol (the failure to send is the caller's to detect) |
@@ -107,3 +107,44 @@ each reverted and each failing a test: allowing a second channel, not setting th
 freeing the channel on close, not counting dropped events, no confirm bound, skipping quality only for the client, not
 checking the offered formats, not checking the training echo, not advancing the block number, each of the three timers at
 `>` instead of `>=`, the first block number, the format-number bound and not clearing a confirmed block.
+
+## The server over UDP
+
+Added 2026-12-04 from MS-RDPEA 3.1.5 (the arrows 7 to 16), 3.1.1.5, 3.3.5.1.1.4, 3.3.5.1.1.5, 3.3.5.1.1.6, 3.3.5.2.1.3,
+3.3.5.2.1.4, 3.3.5.2.1.5, 2.2.3.6.1 and 2.2.3.7, all read through `openspecs_read`. Not read for this change: 3.3.2 and the
+product notes with Windows' timeouts (the durations are the caller's), 3.3.5.2.1.6 to 3.3.5.2.1.8 again. Sans-I/O: the server
+returns the datagrams (`ServerOutput::udp`, `send_sample_udp`, `send_sample_encrypted`) for the client's `wDGramPort`
+(`client_udp_port`) and takes datagrams with `receive_udp`; the socket, MS-RDPEUDP and every timer are the caller's.
+
+| Arrow | Event | What `SndServer` does |
+| --- | --- | --- |
+| 7, 8 | the Training step | `ServerPolicy::udp` is `Some` and the client's port is nonzero: the Training PDU goes in `ServerOutput::udp` and the state is `AwaitUdpTrainingConfirm`; otherwise it goes over the channel as before |
+| 9, 10 | Training over UDP, confirm | `receive_udp` takes the confirm only if it echoes `wTimeStamp` and `wPackSize` (else `Err`, state kept); the Crypt Key PDU is queued in `ServerOutput::send` (the channel: 3.3.5.1.1.6 says only virtual channels) and `ServerEvent::UdpReady` is raised |
+| 11 | timeout | `poll` sends the same Training PDU again for `training_retries` times ("additional Training PDUs ... several retries", 3.3.5.1.1.5), then trains over the channel with `ServerEvent::UdpFallback` |
+| 12, 13 | Crypt Key sent / failed | state `ReadyUdp`; `crypt_key_failed` (caller reports the failure) falls back like arrow 11, allowed only before any sample went out |
+| 14 | data | `send_sample_udp`: UDP Wave PDUs, `cFragNo` from 0, and a UDP Wave Last PDU (3.3.5.2.1.4; both versions at least 5, else `NotAllowed`); `send_sample_encrypted`: one Wave Encrypt PDU through the caller's `WaveCipher` |
+| 15 | Wave Confirm | taken in `ReadyUdp` from `receive_udp` and from `receive` |
+| 16 | failure | `close` as before |
+
+Chosen, **unverified** readings:
+
+- **A valid port** is any nonzero `wDGramPort` (the text does not define "valid"). The Training PDU is the same encoding over UDP as over the channel.
+- **The `Audio FragData` signature** is the first 8 octets of SHA-1 over the 32-octet `Seed`, `cBlockNo`, three zero octets and the **audio data**
+  (2.2.3.6.1 says "the same as" 3.3.5.2.1.3). For a UDP Wave the audio is not encrypted, so the "field data" in the hash is read as the audio and
+  there is no circularity; `frag_signature` is the function. `wTotalSize` is the length of the whole `Audio FragData` including the signature
+  (as for the assembler). A sample of at most 0xFFF8 octets fits; more is refused. `fragment_size` (default 1200) is this crate's.
+- **The Wave Confirm over UDP** (arrow 15): 3.2.5.2.1.6 says the same channel the sample came on, and no confirm is owed on an unreliable transport,
+  so a client may send none; the server accepts one from either path.
+- **Retries** resend the first Training PDU unchanged so a confirm of any attempt matches; the number and the interval are the caller's.
+- **The Wave Encrypt keying is still an owner question.** 3.3.5.2.1.3 hashes "the field data" into the RC4 key, and that data is the encrypted data
+  it produces. The server therefore does not guess: `WaveCipher::seal(seed, block_no, audio)` returns the data and the signature, the server checks
+  only that the length is unchanged, and sends the signature only when both versions are at least 5. No `WaveCipher` is shipped.
+  Rows `rdpsnd::udp_wave_encrypt_decryption_and_signature` (the client side) stays open.
+- **UDP is for samples only**: `send_sample` (WaveInfo and Wave) is refused in `ReadyUdp`, and a Training over UDP is only the initial one.
+
+Tests (`tests/rdpsnd.rs`): `server_over_udp`, `server_udp_is_attempted_only_for_a_valid_port_and_a_policy`,
+`server_crypt_key_failure_falls_back_to_the_channel`, `server_udp_wave_needs_versions_of_five_and_bounds_fragments`,
+`server_wave_encrypt_goes_through_the_callers_cipher`. Mutation checks, each reverted and each failing a test: the port test, the retry
+boundary, the retry count, the echo check on the UDP confirm, the Crypt Key not sent, the block number in the signature, each side of the
+version-5 rule, the signature gate on Wave Encrypt, the cipher length check, `crypt_key_failed` after a sample, the last-fragment choice, a
+Wave Confirm over UDP, not recording the port.

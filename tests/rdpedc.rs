@@ -563,8 +563,144 @@ fn bytes_are_decoded_and_processed_in_one_step() {
 }
 
 #[test]
-#[ignore = "not implemented: orders::decode still reports the desktop composition class as unsupported; it is another owner's file"]
-fn orders_update_routes_compdesk_orders() {}
+#[allow(clippy::too_many_lines)]
+fn orders_update_routes_compdesk_orders() {
+    use rdpkit::orders::{Order as Drawing, OrderDecoder, OrderEncoder};
+    use rdpkit::screen::{Screen, Unsupported};
+    use rdpkit::session::Event;
+
+    let toggle = hex("32 01 01 00 03");
+    // Built from the encoder so no octet is typed twice: toggle on, create a redirection surface,
+    // a primary order between them (it must still decode with its own history), associate, then
+    // switch to the surface.
+    let surf = Order::Surface(SurfaceObject {
+        cache_id: 9,
+        destroy: false,
+        bpp: 32,
+        flags: 0,
+        h_surf: 0x0705_0184,
+        cx: 64,
+        cy: 64,
+    });
+    let assoc = Order::Associate {
+        associate: true,
+        h_lsurface: 0x0712_018C,
+        h_surf: 0x0705_0184,
+    };
+    let switch = Order::SwitchSurface { cache_id: 9 };
+    let lsurf = Order::LogicalSurface(LogicalSurface {
+        create: true,
+        flags: HLSURF_REDIRECTION,
+        h_lsurface: 0x0712_018C,
+        width: 0,
+        height: 0,
+        hwnd: 0x1234,
+        luid: 0,
+    });
+    let dst_blt = hex("09 00 0c 48 00 37 01");
+    let mut update = Vec::new();
+    for part in [
+        &toggle,
+        &lsurf.encode().unwrap(),
+        &dst_blt,
+        &surf.encode().unwrap(),
+        &assoc.encode().unwrap(),
+        &switch.encode().unwrap(),
+    ] {
+        update.extend_from_slice(part);
+    }
+    // Fast-path framing: numberOrders, then the orders.
+    let mut fast = vec![6, 0];
+    fast.extend_from_slice(&update);
+    let orders = OrderDecoder::new().decode_fast_path_update(&fast).unwrap();
+    assert_eq!(orders.len(), 6);
+    assert_eq!(
+        orders[0],
+        Drawing::CompDesk(Order::Toggle(EventType::COMPOSITION_ON))
+    );
+    assert_eq!(orders[1], Drawing::CompDesk(lsurf));
+    assert!(matches!(orders[2], Drawing::Primary { .. }));
+    assert_eq!(orders[3], Drawing::CompDesk(surf));
+    assert_eq!(orders[4], Drawing::CompDesk(assoc));
+    assert_eq!(orders[5], Drawing::CompDesk(switch));
+    // The primary order decodes as it does alone: the composition orders leave its history alone.
+    let alone = OrderDecoder::new()
+        .decode_fast_path_update(&[1, 0, 0x09, 0x00, 0x0c, 0x48, 0x00, 0x37, 0x01])
+        .unwrap();
+    assert_eq!(orders[2], alone[0]);
+    // The slow-path framing carries the same orders.
+    let mut slow = vec![0, 0, 0, 0, 6, 0, 0, 0];
+    slow.extend_from_slice(&update);
+    assert_eq!(
+        OrderDecoder::new().decode_slow_path_update(&slow).unwrap(),
+        orders
+    );
+    // The encoder writes the same octets back.
+    let mut enc = OrderEncoder::new();
+    let mut back = Vec::new();
+    enc.encode_order(&orders[1], &mut back).unwrap();
+    enc.encode_order(&orders[5], &mut back).unwrap();
+    assert_eq!(
+        back,
+        [lsurf_bytes(&orders[1]), lsurf_bytes(&orders[5])].concat()
+    );
+
+    // Malformed: an unknown operation, a wrong size and a cut-off order are errors, not panics.
+    let mut d = OrderDecoder::new();
+    assert!(matches!(
+        d.decode_fast_path_update(&[1, 0, 0x32, 0x08, 0x01, 0x00, 0x00]),
+        Err(Error::Unsupported(_))
+    ));
+    assert!(matches!(
+        d.decode_fast_path_update(&[1, 0, 0x32, 0x01, 0x02, 0x00, 0x03, 0x00]),
+        Err(Error::Invalid(_))
+    ));
+    assert_eq!(
+        d.decode_fast_path_update(&[1, 0, 0x32, 0x06, 0x04, 0x00, 0x8f]),
+        Err(Error::Truncated)
+    );
+    assert_eq!(d.decode_order(&[0x32, 0, 0]), Err(Error::Truncated));
+
+    // Through the screen: the composition state follows, the primary order is counted and
+    // nothing is refused.
+    let mut screen = Screen::new();
+    screen.on_event(&Event::Orders(orders)).unwrap();
+    let c = screen.composition();
+    assert_eq!(c.drawing_mode(), DrawingMode::Composed);
+    assert_eq!(c.logical_surface_count(), 1);
+    assert_eq!(c.surface(9).unwrap().h_surf, 0x0705_0184);
+    assert_eq!(c.association(0x0712_018C), Some(0x0705_0184));
+    assert_eq!(c.target(), Some(9));
+    assert_eq!(screen.unsupported(), vec![(Unsupported::PrimaryOrder, 1)]);
+    // A new surface the manager refuses (0 bits per pixel) is counted and the update goes on.
+    let bad = Order::Surface(SurfaceObject {
+        cache_id: 10,
+        h_surf: 0x99,
+        bpp: 0,
+        ..match surf {
+            Order::Surface(s) => s,
+            _ => unreachable!(),
+        }
+    });
+    let again = OrderDecoder::new()
+        .decode_fast_path_update(&[&[2, 0][..], &bad.encode().unwrap(), &toggle].concat())
+        .unwrap();
+    screen.on_event(&Event::Orders(again)).unwrap();
+    assert_eq!(
+        screen.unsupported(),
+        vec![
+            (Unsupported::PrimaryOrder, 1),
+            (Unsupported::CompositionOrderRefused, 1)
+        ]
+    );
+}
+
+fn lsurf_bytes(o: &rdpkit::orders::Order) -> Vec<u8> {
+    match o {
+        rdpkit::orders::Order::CompDesk(c) => c.encode().unwrap(),
+        _ => unreachable!(),
+    }
+}
 
 #[test]
 #[ignore = "not implemented: no live-peer capture of desktop composition orders; every vector is a specification dump"]

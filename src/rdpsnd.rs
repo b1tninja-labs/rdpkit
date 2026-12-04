@@ -1842,6 +1842,86 @@ pub struct ServerPolicy {
     pub max_formats: usize,
     /// The most samples sent and not yet confirmed.
     pub max_unconfirmed: usize,
+    /// `Some` to attempt UDP when the client advertises a valid port (3.1.5 arrow 7); `None`
+    /// never attempts it (arrow 8).
+    pub udp: Option<UdpServerPolicy>,
+}
+
+/// What the server needs to attempt the UDP path (3.1.5 arrows 7 and 9 to 16). The core has no
+/// RNG and no timer, so the seed and the durations come from the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UdpServerPolicy {
+    /// The Crypt Key PDU's seed (2.2.2.4), sent over the virtual channel once the UDP Training
+    /// round trip succeeded. `Debug` redacts it.
+    pub crypt_key: CryptKey,
+    /// How long to wait for the Training Confirm PDU over UDP before sending another Training PDU
+    /// (3.3.5.1.1.5 says "a certain amount of time"; Windows' own is in the product notes, not read
+    /// for this change). `None` for no timer.
+    pub training_timeout_ms: Option<u32>,
+    /// Training PDUs sent again after the first before falling back to the virtual channel
+    /// ("several retries", 3.3.5.1.1.5; the number is the caller's).
+    pub training_retries: u32,
+    /// The most octets of `Audio FragData` in one UDP Wave PDU or UDP Wave Last PDU. At least 1.
+    pub fragment_size: usize,
+}
+
+impl UdpServerPolicy {
+    /// A policy with `seed`, no timer, no retry and 1,200-octet fragments (this crate's choice, so
+    /// a datagram stays under a common path MTU; the text states no size).
+    #[must_use]
+    pub fn new(seed: [u8; 32]) -> Self {
+        Self {
+            crypt_key: CryptKey { seed },
+            training_timeout_ms: None,
+            training_retries: 0,
+            fragment_size: 1200,
+        }
+    }
+}
+
+/// The encryption of a Wave Encrypt PDU (3.3.5.2.1.3), supplied by the caller.
+///
+/// The text keys RC4 with a SHA-1 hash that includes "the field data", which is the data being
+/// encrypted, so it cannot be followed as written (`docs/notes/rdpsnd.md`; an owner question). The
+/// server therefore does not choose a keying: it hands the seed, the block number and the audio to
+/// the implementor and sends what comes back.
+pub trait WaveCipher {
+    /// The encrypted data (the same length as `audio`) and the 8-octet signature for `audio` under
+    /// `seed` and `block_no`. The signature is sent only when both versions are at least 5.
+    ///
+    /// # Errors
+    /// Whatever the implementor refuses; the sample is not sent and no block number is used.
+    fn seal(&mut self, seed: &[u8; 32], block_no: u8, audio: &[u8])
+    -> Result<SealedWave, SndError>;
+}
+
+/// The result of [`WaveCipher::seal`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct SealedWave {
+    /// The encrypted audio, as it goes in the `data` field.
+    pub data: Vec<u8>,
+    /// The 8-octet `signature`.
+    pub signature: [u8; 8],
+}
+
+impl fmt::Debug for SealedWave {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SealedWave({} octets)", self.data.len())
+    }
+}
+
+/// The 8-octet signature of an `Audio FragData` (2.2.3.6.1, "the same as" 3.3.5.2.1.3): the first
+/// eight octets of SHA-1 over the 32-octet seed, `cBlockNo` and three zero octets, then the audio
+/// data. **Chosen reading, unverified**: for a UDP Wave the "field data" is read as the audio data
+/// (which is not encrypted there), so the text is not circular as it is for Wave Encrypt.
+#[must_use]
+pub fn frag_signature(seed: &[u8; 32], block_no: u8, audio: &[u8]) -> [u8; 8] {
+    let mut m = Vec::with_capacity(36 + audio.len());
+    m.extend_from_slice(seed);
+    m.extend_from_slice(&[block_no, 0, 0, 0]);
+    m.extend_from_slice(audio);
+    let h = crate::security::sha1(&m);
+    [h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]]
 }
 
 impl Default for ServerPolicy {
@@ -1856,11 +1936,12 @@ impl Default for ServerPolicy {
             training_timeout_ms: None,
             max_formats: 256,
             max_unconfirmed: 64,
+            udp: None,
         }
     }
 }
 
-/// Where the server is, after the state diagram of 3.1.5 (the UDP states are not modelled).
+/// Where the server is, after the state diagram of 3.1.5.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerState {
     /// Before [`SndServer::start`].
@@ -1873,6 +1954,10 @@ pub enum ServerState {
     AwaitTrainingConfirm,
     /// "Ready to Send Data through Virtual Channel".
     Ready,
+    /// The Training PDU is out over UDP; waiting for the confirm over UDP (arrows 9 to 11).
+    AwaitUdpTrainingConfirm,
+    /// "Ready to Send Data through UDP" (arrows 12 to 15).
+    ReadyUdp,
     /// The protocol ended (a timeout, or a Close PDU was sent).
     Terminated,
 }
@@ -1902,13 +1987,21 @@ pub enum ServerEvent {
     },
     /// The protocol ended (arrow 3 or 19).
     Terminated(&'static str),
+    /// The UDP Training round trip succeeded and the Crypt Key PDU is in [`ServerOutput::send`]
+    /// (arrows 10 and 12): samples go over UDP once the caller has sent it
+    /// ([`SndServer::crypt_key_failed`] reports that it could not be).
+    UdpReady,
+    /// The UDP path was given up for the virtual channel (arrows 11 and 13).
+    UdpFallback(&'static str),
 }
 
 /// The result of one input of the server.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ServerOutput {
-    /// PDUs to send, in order.
+    /// PDUs to send over the virtual channel, in order.
     pub send: Vec<SndPdu>,
+    /// PDUs to send as datagrams to the client's advertised port ([`SndServer::client_udp_port`]).
+    pub udp: Vec<SndPdu>,
     /// Things for the caller to act on.
     pub events: Vec<ServerEvent>,
 }
@@ -1929,6 +2022,8 @@ pub struct SndServer {
     training: Option<(u16, u16)>,
     next_block: u8,
     unconfirmed: Vec<u8>,
+    client_port: u16,
+    udp_retries_left: u32,
 }
 
 impl SndServer {
@@ -1955,6 +2050,8 @@ impl SndServer {
             training: None,
             next_block,
             unconfirmed: Vec::new(),
+            client_port: 0,
+            udp_retries_left: 0,
         })
     }
 
@@ -1982,6 +2079,13 @@ impl SndServer {
     #[must_use]
     pub fn next_block_no(&self) -> u8 {
         self.next_block
+    }
+    /// The `wDGramPort` the client advertised (0 before its formats arrive or when it wants the
+    /// channel). Datagrams in [`ServerOutput::udp`] and the samples of
+    /// [`Self::send_sample_udp`] go to this port.
+    #[must_use]
+    pub fn client_udp_port(&self) -> u16 {
+        self.client_port
     }
 
     /// The connection is up (arrow 1): the Server Audio Formats and Version PDU to send first
@@ -2015,7 +2119,45 @@ impl SndServer {
         Ok(SndPdu::Training(t))
     }
 
-    /// Timers (arrows 3, 6 and 19). Call whenever the caller's clock moves.
+    /// Arrows 4 to 8: the Training PDU, over UDP when the client advertised a valid port (nonzero;
+    /// the text does not define "valid" further, **unverified**) and the policy attempts UDP,
+    /// else over the virtual channel.
+    fn begin_training(&mut self, now_ms: u32, out: &mut ServerOutput) -> Result<(), SndError> {
+        let retries = self.policy.udp.as_ref().map(|u| u.training_retries);
+        match retries {
+            Some(n) if self.client_port != 0 => {
+                let pdu = self.training_pdu(now_ms)?;
+                self.state = ServerState::AwaitUdpTrainingConfirm;
+                self.udp_retries_left = n;
+                out.udp.push(pdu);
+            }
+            _ => out.send.push(self.training_pdu(now_ms)?),
+        }
+        Ok(())
+    }
+
+    /// Arrows 11 and 13: give the UDP path up and train over the virtual channel.
+    fn fall_back(&mut self, now_ms: u32, why: &'static str, out: &mut ServerOutput) {
+        out.events.push(ServerEvent::UdpFallback(why));
+        if let Ok(t) = self.training_pdu(now_ms) {
+            out.send.push(t);
+        }
+    }
+
+    /// Arrow 13: the Crypt Key PDU could not be sent. The server trains over the virtual channel.
+    ///
+    /// # Errors
+    /// [`SndError::Unexpected`] unless [`ServerState::ReadyUdp`] with no sample sent yet.
+    pub fn crypt_key_failed(&mut self, now_ms: u32) -> Result<ServerOutput, SndError> {
+        if self.state != ServerState::ReadyUdp || !self.unconfirmed.is_empty() {
+            return Err(SndError::Unexpected("no Crypt Key in flight"));
+        }
+        let mut out = ServerOutput::default();
+        self.fall_back(now_ms, "crypt key", &mut out);
+        Ok(out)
+    }
+
+    /// Timers (arrows 3, 6, 11 and 19). Call whenever the caller's clock moves.
     pub fn poll(&mut self, now_ms: u32) -> ServerOutput {
         let mut out = ServerOutput::default();
         let waited = now_ms.wrapping_sub(self.since_ms);
@@ -2029,8 +2171,29 @@ impl SndServer {
             ServerState::AwaitQuality
                 if self.policy.quality_timeout_ms.is_some_and(|t| waited >= t) =>
             {
-                if let Ok(t) = self.training_pdu(now_ms) {
-                    out.send.push(t);
+                // Cannot fail: the same Training PDU was built from the same data once already.
+                let _ = self.begin_training(now_ms, &mut out);
+            }
+            ServerState::AwaitUdpTrainingConfirm
+                if self
+                    .policy
+                    .udp
+                    .as_ref()
+                    .and_then(|u| u.training_timeout_ms)
+                    .is_some_and(|t| waited >= t) =>
+            {
+                if self.udp_retries_left > 0 {
+                    // 3.3.5.1.1.5: send additional Training PDUs over UDP (the same one, so a
+                    // confirm of any attempt echoes it).
+                    self.udp_retries_left -= 1;
+                    self.since_ms = now_ms;
+                    if let Some((stamp, _)) = self.training {
+                        if let Ok(t) = Training::new(stamp, self.policy.training_data.clone()) {
+                            out.udp.push(SndPdu::Training(t));
+                        }
+                    }
+                } else {
+                    self.fall_back(now_ms, "training confirm", &mut out);
                 }
             }
             ServerState::AwaitTrainingConfirm
@@ -2067,6 +2230,7 @@ impl SndServer {
                 }
                 self.client_version = f.version;
                 self.client_flags = f.flags;
+                self.client_port = f.dgram_port;
                 self.client_formats.clone_from(&f.formats);
                 out.events.push(ServerEvent::ClientFormats {
                     version: f.version,
@@ -2077,12 +2241,12 @@ impl SndServer {
                     self.state = ServerState::AwaitQuality;
                     self.since_ms = now_ms;
                 } else {
-                    out.send.push(self.training_pdu(now_ms)?);
+                    self.begin_training(now_ms, &mut out)?;
                 }
             }
             (ServerState::AwaitQuality, SndPdu::QualityMode(q)) => {
                 out.events.push(ServerEvent::Quality(q));
-                out.send.push(self.training_pdu(now_ms)?);
+                self.begin_training(now_ms, &mut out)?;
             }
             (ServerState::AwaitTrainingConfirm, SndPdu::Training(t)) => {
                 if self.training != Some((t.timestamp, t.pack_size)) || !t.data.is_empty() {
@@ -2091,22 +2255,189 @@ impl SndServer {
                 self.state = ServerState::Ready;
                 out.events.push(ServerEvent::Trained);
             }
-            (ServerState::Ready, SndPdu::WaveConfirm(c)) => {
-                let i = self
-                    .unconfirmed
-                    .iter()
-                    .position(|b| *b == c.block_no)
-                    .ok_or(SndError::NotAvailable("sample awaiting confirm"))?;
-                self.unconfirmed.remove(i);
-                out.events.push(ServerEvent::Confirmed {
-                    block_no: c.block_no,
-                    timestamp: c.timestamp,
-                });
+            (ServerState::Ready | ServerState::ReadyUdp, SndPdu::WaveConfirm(c)) => {
+                self.confirm_block(c, &mut out)?;
             }
             (ServerState::Terminated, _) => return Err(SndError::Unexpected("protocol ended")),
             _ => return Err(SndError::Unexpected("PDU out of sequence")),
         }
         Ok(out)
+    }
+
+    fn confirm_block(&mut self, c: WaveConfirm, out: &mut ServerOutput) -> Result<(), SndError> {
+        let i = self
+            .unconfirmed
+            .iter()
+            .position(|b| *b == c.block_no)
+            .ok_or(SndError::NotAvailable("sample awaiting confirm"))?;
+        self.unconfirmed.remove(i);
+        out.events.push(ServerEvent::Confirmed {
+            block_no: c.block_no,
+            timestamp: c.timestamp,
+        });
+        Ok(())
+    }
+
+    /// Process one datagram from the client's port (arrows 10 and 15). Only the Training Confirm PDU
+    /// in [`ServerState::AwaitUdpTrainingConfirm`] and the Wave Confirm PDU in
+    /// [`ServerState::ReadyUdp`] are taken. That a Wave Confirm may come over UDP is this crate's
+    /// reading (3.2.5.2.1.6 says the same channel; **unverified**): it is also taken from
+    /// [`Self::receive`].
+    ///
+    /// On the Training Confirm the Crypt Key PDU is queued in [`ServerOutput::send`]: it MUST go over
+    /// a virtual channel (3.3.5.1.1.6) and is sent only after this round trip.
+    ///
+    /// # Errors
+    /// As [`Self::receive`]; the state is unchanged.
+    pub fn receive_udp(&mut self, datagram: &[u8], now_ms: u32) -> Result<ServerOutput, SndError> {
+        let _ = now_ms;
+        let pdu = SndPdu::decode(datagram)?;
+        let mut out = ServerOutput::default();
+        match (self.state, pdu) {
+            (ServerState::AwaitUdpTrainingConfirm, SndPdu::Training(t)) => {
+                if self.training != Some((t.timestamp, t.pack_size)) || !t.data.is_empty() {
+                    return Err(SndError::Invalid("training confirm"));
+                }
+                let key = self
+                    .policy
+                    .udp
+                    .as_ref()
+                    .ok_or(SndError::Unexpected("UDP not attempted"))?
+                    .crypt_key
+                    .clone();
+                self.state = ServerState::ReadyUdp;
+                out.send.push(SndPdu::CryptKey(key));
+                out.events.push(ServerEvent::UdpReady);
+            }
+            (ServerState::ReadyUdp, SndPdu::WaveConfirm(c)) => {
+                self.confirm_block(c, &mut out)?;
+            }
+            (ServerState::Terminated, _) => return Err(SndError::Unexpected("protocol ended")),
+            _ => return Err(SndError::Unexpected("datagram out of sequence")),
+        }
+        Ok(out)
+    }
+
+    fn udp_ready(&self, format_no: u16) -> Result<&UdpServerPolicy, SndError> {
+        if self.state != ServerState::ReadyUdp {
+            return Err(SndError::Unexpected("not ready to send data over UDP"));
+        }
+        if usize::from(format_no) >= self.client_formats.len() {
+            return Err(SndError::NotAvailable("client format number"));
+        }
+        if self.unconfirmed.len() >= self.policy.max_unconfirmed {
+            return Err(SndError::LimitExceeded("unconfirmed samples"));
+        }
+        self.policy
+            .udp
+            .as_ref()
+            .ok_or(SndError::Unexpected("UDP not attempted"))
+    }
+
+    fn both_at_least_5(&self) -> bool {
+        self.client_version >= 5 && self.policy.version >= 5
+    }
+
+    /// Send one sample as UDP Wave PDUs and a final UDP Wave Last PDU (arrow 14, 3.3.5.2.1.4 and
+    /// 3.3.5.2.1.5): the datagrams, in order, for the client's port. The `Audio FragData` is the
+    /// signature ([`frag_signature`]) then `sample`, cut into pieces of at most
+    /// `UdpServerPolicy::fragment_size`; `cFragNo` counts from 0 and `wTotalSize` is the length of the
+    /// whole `Audio FragData` (the reading of `docs/notes/rdpsnd.md`). The data is signed, not
+    /// encrypted. `cBlockNo` is as for [`Self::send_sample`].
+    ///
+    /// # Errors
+    /// [`SndError::Unexpected`] unless [`ServerState::ReadyUdp`]; [`SndError::NotAllowed`] unless both
+    /// versions are at least 5; [`SndError::NotAvailable`] for a format number outside the client's
+    /// list; [`SndError::LimitExceeded`] at `max_unconfirmed` or for a sample needing more than
+    /// 0x8000 fragments; [`SndError::Invalid`] for an empty sample or a zero fragment size;
+    /// [`SndError::Codec`] when `wTotalSize` does not fit. A failed send does not use the block number.
+    pub fn send_sample_udp(
+        &mut self,
+        now_ms: u32,
+        format_no: u16,
+        sample: &[u8],
+    ) -> Result<Vec<Vec<u8>>, SndError> {
+        let policy = self.udp_ready(format_no)?;
+        if !self.both_at_least_5() {
+            return Err(SndError::NotAllowed(
+                "UDP Wave needs versions of at least 5",
+            ));
+        }
+        let size = policy.fragment_size;
+        if sample.is_empty() || size == 0 {
+            return Err(SndError::Invalid("UDP sample or fragment size"));
+        }
+        let block_no = self.next_block;
+        let mut frag_data = Vec::with_capacity(8 + sample.len());
+        frag_data.extend_from_slice(&frag_signature(&policy.crypt_key.seed, block_no, sample));
+        frag_data.extend_from_slice(sample);
+        let total_size =
+            u16::try_from(frag_data.len()).map_err(|_| Error::TooLong("wTotalSize"))?;
+        let pieces: Vec<&[u8]> = frag_data.chunks(size).collect();
+        if pieces.len() > 0x8000 {
+            return Err(SndError::LimitExceeded("UDP fragments"));
+        }
+        let stamp = u16::try_from(now_ms & 0xFFFF).unwrap_or(0);
+        let mut out = Vec::with_capacity(pieces.len());
+        for (i, piece) in pieces.iter().enumerate() {
+            let pdu = if i + 1 == pieces.len() {
+                SndPdu::UdpWaveLast(UdpWaveLast {
+                    total_size,
+                    timestamp: stamp,
+                    format_no,
+                    block_no,
+                    data: piece.to_vec(),
+                })
+            } else {
+                SndPdu::UdpWave(UdpWave {
+                    block_no,
+                    frag_no: u16::try_from(i)
+                        .map_err(|_| SndError::LimitExceeded("UDP fragments"))?,
+                    data: piece.to_vec(),
+                })
+            };
+            out.push(pdu.encode()?);
+        }
+        self.unconfirmed.push(block_no);
+        self.next_block = block_no.wrapping_add(1);
+        Ok(out)
+    }
+
+    /// Send one sample as a Wave Encrypt PDU (arrow 14, 3.3.5.2.1.3): the datagram for the client's
+    /// port. The encryption and the signature are `cipher`'s: the specification's keying cannot be
+    /// followed as written (see [`WaveCipher`]), so this crate does not choose one. The signature
+    /// goes on the wire only when both versions are at least 5.
+    ///
+    /// # Errors
+    /// As [`Self::send_sample_udp`] without the version rule; [`SndError::Invalid`] when the cipher
+    /// returns data of another length than the sample, and whatever the cipher returns.
+    pub fn send_sample_encrypted(
+        &mut self,
+        now_ms: u32,
+        format_no: u16,
+        sample: &[u8],
+        cipher: &mut dyn WaveCipher,
+    ) -> Result<Vec<u8>, SndError> {
+        let policy = self.udp_ready(format_no)?;
+        if sample.is_empty() {
+            return Err(SndError::Invalid("UDP sample"));
+        }
+        let block_no = self.next_block;
+        let sealed = cipher.seal(&policy.crypt_key.seed, block_no, sample)?;
+        if sealed.data.len() != sample.len() {
+            return Err(SndError::Invalid("encrypted data length"));
+        }
+        let pdu = SndPdu::WaveEncrypt(WaveEncrypt {
+            timestamp: u16::try_from(now_ms & 0xFFFF).unwrap_or(0),
+            format_no,
+            block_no,
+            signature: self.both_at_least_5().then_some(sealed.signature),
+            data: sealed.data,
+        })
+        .encode()?;
+        self.unconfirmed.push(block_no);
+        self.next_block = block_no.wrapping_add(1);
+        Ok(pdu)
     }
 
     /// Send one sample (arrow 20, 3.3.5.2.1.1): the `WaveInfo` and Wave messages, in that order, each

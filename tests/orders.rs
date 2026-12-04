@@ -1331,10 +1331,9 @@ fn alternate_secondary_orders_without_spec_vectors() {
         d.decode_order(&[0x2e, 0, 0]),
         Err(Error::Unsupported(_))
     ));
-    assert!(matches!(
-        d.decode_order(&[0x32, 0, 0]),
-        Err(Error::Unsupported(_))
-    ));
+    // Desktop composition orders are routed to `rdpedc` (see `rdpedc::orders_update_routes_compdesk_orders`):
+    // three octets are less than its four-octet header.
+    assert_eq!(d.decode_order(&[0x32, 0, 0]), Err(Error::Truncated));
 }
 
 #[test]

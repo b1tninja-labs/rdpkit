@@ -1768,8 +1768,10 @@ fn decode_altsec(ty: u8, rest: &[u8]) -> Result<(Order, usize), Error> {
             })
         }
         a::FRAME_MARKER => Order::FrameMarker { action: r.u32()? },
+        // `COMPDESK_FIRST` never reaches here: `decode_order` hands those to `rdpedc`, whose
+        // decoder reads the header byte this function is not given.
         a::WINDOW | a::COMPDESK_FIRST => {
-            return Err(Error::Unsupported("windowing or desktop composition order"));
+            return Err(Error::Unsupported("windowing order"));
         }
         _ => return Err(Error::Unsupported("alternate secondary order type")),
     };
@@ -1815,6 +1817,9 @@ pub enum Order {
     FrameMarker {
         action: u32,
     },
+    /// A desktop composition alternate secondary order (`TS_ALTSEC_COMPDESK_FIRST`, MS-RDPEDC); the
+    /// bytes are decoded and encoded by [`crate::rdpedc::Order`].
+    CompDesk(crate::rdpedc::Order),
 }
 
 /// The stateful decoder: the last value of every field of every primary order, the last primary
@@ -1941,6 +1946,11 @@ impl OrderDecoder {
         match ctrl & (TS_STANDARD | TS_SECONDARY) {
             TS_STANDARD => self.decode_primary(input),
             3 => decode_secondary(input),
+            // MS-RDPEDC 1.3.2: the composition orders are alternate secondary orders of
+            // `TS_ALTSEC_COMPDESK_FIRST`; `rdpedc::Order::decode` reads from the header byte.
+            TS_SECONDARY if ctrl >> 2 == altsec_type::COMPDESK_FIRST => {
+                crate::rdpedc::Order::decode(input).map(|(o, n)| (Order::CompDesk(o), n))
+            }
             TS_SECONDARY => decode_altsec(ctrl >> 2, &input[1..]).map(|(o, n)| (o, n + 1)),
             _ => Err(Error::Invalid("drawing order class")),
         }
@@ -3728,10 +3738,15 @@ impl OrderEncoder {
         self.hist.last_type
     }
 
-    /// Encodes any [`Order`]; only primary orders are supported.
+    /// Encodes any [`Order`]; only primary orders and desktop composition orders are supported.
+    /// A composition order carries no history, so it neither reads nor changes the primary state.
     pub fn encode_order(&mut self, order: &Order, out: &mut Vec<u8>) -> Result<(), Error> {
         match order {
             Order::Primary { bounds, order } => self.encode(*bounds, order, out),
+            Order::CompDesk(c) => {
+                out.extend_from_slice(&c.encode()?);
+                Ok(())
+            }
             _ => Err(Error::Unsupported("encoding non-primary orders")),
         }
     }

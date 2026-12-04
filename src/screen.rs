@@ -63,6 +63,7 @@ use crate::egfx::{self, CodecId, Pdu};
 use crate::egfx_client::{self, EgfxClient};
 use crate::orders::Order;
 use crate::provenance::{Pixels, Provenance, Screenshot};
+use crate::rdpedc::CompositionClient;
 use crate::session::Event;
 use crate::update::{
     ColorPointer, LargePointer, MAX_LARGE_POINTER_DIM, MAX_POINTER_DIM, PointerUpdate, SurfaceBits,
@@ -145,6 +146,9 @@ pub enum Unsupported {
     /// A pointer with pixels that invert the screen (AND set, XOR non-zero): rendered
     /// transparent, which is not what a real cursor does there.
     PointerInvertPixels,
+    /// A desktop composition order the surface manager refused (a table bound, or a `surfaceBpp`
+    /// outside 1 to 32); the rest of the update is still processed.
+    CompositionOrderRefused,
 }
 
 impl Unsupported {
@@ -409,6 +413,7 @@ pub struct Screen {
     rdp8: Rdp8Decompressor,
     clear: ClearCodec,
     work: Work,
+    composition: CompositionClient,
 }
 
 /// What one graphics pipeline message may still cost; see [`EGFX_WORK_FACTOR`].
@@ -478,7 +483,16 @@ impl Screen {
             rdp8: Rdp8Decompressor::new(),
             clear: ClearCodec::new(),
             work: Work::default(),
+            composition: CompositionClient::new(),
         }
+    }
+
+    /// The desktop composition state: the orders of `TS_ALTSEC_COMPDESK_FIRST` that arrived in
+    /// orders updates, applied by [`Self::count_orders`]. Metadata only (MS-RDPEDC); nothing is
+    /// drawn from it.
+    #[must_use]
+    pub fn composition(&self) -> &CompositionClient {
+        &self.composition
     }
 
     /// Set the `codecID` values the client assigned in its Bitmap Codecs capability set, so that a
@@ -748,6 +762,13 @@ impl Screen {
                 | Order::SecondaryUnknown { .. } => Unsupported::CacheOrder,
                 // A frame marker draws nothing.
                 Order::FrameMarker { .. } => continue,
+                // Composition orders change the surface manager's state, not the picture.
+                Order::CompDesk(c) => {
+                    if self.composition.process(c).is_err() {
+                        self.count(Unsupported::CompositionOrderRefused);
+                    }
+                    continue;
+                }
             };
             self.count(kind);
         }
