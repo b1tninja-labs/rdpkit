@@ -1,0 +1,2240 @@
+//! Rows `rdp.rail.*`: Remote Programs (MS-RDPERP) channel PDUs, windowing orders, capability sets
+//! and the client state machine.
+//!
+//! Vectors marked SPEC are the dumps of MS-RDPERP section 4 (read through `openspecs_read`,
+//! 2026-12-04); vectors marked DERIVED are built from the field tables of 2.2.1 and 2.2.2 because
+//! section 4 has no dump for them. Anomalies in the dumps are noted where they are used.
+
+#![allow(clippy::too_many_lines)] // one assertion per annotated PDU
+
+use rdpkit::Error;
+use rdpkit::rail::*;
+
+fn hex(s: &str) -> Vec<u8> {
+    let s: String = s.split_whitespace().collect();
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// Decode, check the value, encode again and expect the same octets.
+fn cli_round(bytes: &str, want: &ClientPdu) {
+    let raw = hex(bytes);
+    assert_eq!(&ClientPdu::decode(&raw).unwrap(), want);
+    assert_eq!(want.encode().unwrap(), raw);
+}
+fn srv_round(bytes: &str, want: &ServerPdu) {
+    let raw = hex(bytes);
+    assert_eq!(&ServerPdu::decode(&raw).unwrap(), want);
+    assert_eq!(want.encode().unwrap(), raw);
+}
+
+fn ws(s: &str) -> WString {
+    WString::from_text(s)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Initialization and launching: SPEC dumps 4.2.1, 4.2.2, 4.3.1, 4.3.2
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn handshake_dump_both_directions() {
+    // SPEC 4.2.1: server to client and client to server are the same octets.
+    let h = "05 00 08 00 71 17 00 00";
+    cli_round(
+        h,
+        &ClientPdu::Handshake(Handshake {
+            build_number: 0x1771,
+        }),
+    );
+    srv_round(
+        h,
+        &ServerPdu::Handshake(Handshake {
+            build_number: 0x1771,
+        }),
+    );
+}
+
+#[test]
+fn handshake_ex_and_client_information() {
+    // DERIVED from 2.2.2.2.3: header, buildNumber, railHandshakeFlags (HIDEF | SNAP_ARRANGE).
+    srv_round(
+        "13 00 0c 00 71 17 00 00 05 00 00 00",
+        &ServerPdu::HandshakeEx(HandshakeEx {
+            build_number: 0x1771,
+            flags: handshake_ex::HIDEF | handshake_ex::SNAP_ARRANGE_SUPPORTED,
+        }),
+    );
+    // SPEC 4.2.2.
+    cli_round(
+        "0b 00 08 00 01 00 00 00",
+        &ClientPdu::Status(ClientStatus {
+            flags: client_status::ALLOWLOCALMOVESIZE,
+        }),
+    );
+}
+
+#[test]
+fn execute_dump_decodes_and_re_encodes() {
+    // SPEC 4.3.1. The dump prints 96 octets for an orderLength of 94: the last two are a
+    // tail the header does not count, so they are left out of the vector and tested below.
+    let dump = "01 00 5e 00 08 00 14 00 26 00 18 00 7c 00 7c 00 \
+        69 00 65 00 78 00 70 00 6c 00 6f 00 72 00 65 00 \
+        66 00 3a 00 5c 00 77 00 69 00 6e 00 64 00 6f 00 \
+        77 00 73 00 5c 00 73 00 79 00 73 00 74 00 65 00 \
+        6d 00 33 00 32 00 77 00 77 00 77 00 2e 00 62 00 \
+        69 00 6e 00 67 00 2e 00 63 00 6f 00 6d 00";
+    let want = ClientPdu::Exec(ClientExec {
+        flags: exec_flag::EXPAND_ARGUMENTS,
+        exe_or_file: ws("||iexplore"),
+        working_dir: ws(r"f:\windows\system32"),
+        arguments: ws("www.bing.com"),
+    });
+    cli_round(dump, &want);
+    let mut with_tail = hex(dump);
+    with_tail.extend_from_slice(&[0, 0]);
+    assert_eq!(
+        ClientPdu::decode(&with_tail),
+        Err(Error::Invalid("rail orderLength"))
+    );
+}
+
+#[test]
+fn execute_result_dump() {
+    // SPEC 4.3.2.
+    srv_round(
+        "80 00 24 00 08 00 03 00 15 00 00 00 00 00 14 00 \
+         7c 00 7c 00 57 00 72 00 6f 00 6e 00 67 00 41 00 70 00 70 00",
+        &ServerPdu::ExecResult(ExecResult {
+            flags: exec_flag::EXPAND_ARGUMENTS,
+            exec_result: exec_result::E_NOT_IN_ALLOWLIST,
+            raw_result: 0x15,
+            exe_or_file: ws("||WrongApp"),
+        }),
+    );
+}
+
+#[test]
+fn execute_limits_and_flag_rules() {
+    let ok = ClientExec {
+        flags: 0,
+        exe_or_file: ws("a"),
+        working_dir: WString::default(),
+        arguments: WString::default(),
+    };
+    assert!(ClientPdu::Exec(ok.clone()).encode().is_ok());
+    // ExeOrFile is required (2.2.2.3.1: the length MUST be nonzero).
+    let empty = ClientExec {
+        exe_or_file: WString::default(),
+        ..ok.clone()
+    };
+    assert_eq!(
+        ClientPdu::Exec(empty).encode(),
+        Err(Error::Invalid("execute ExeOrFile empty"))
+    );
+    // 520 octets is the most for ExeOrFile and WorkingDir, 16000 for Arguments.
+    let long = |n: usize| WString::new(vec![0x41; n]);
+    let at_max = ClientExec {
+        exe_or_file: long(260),
+        working_dir: long(260),
+        arguments: long(8000),
+        ..ok.clone()
+    };
+    let bytes = ClientPdu::Exec(at_max.clone()).encode().unwrap();
+    assert_eq!(ClientPdu::decode(&bytes).unwrap(), ClientPdu::Exec(at_max));
+    for over in [
+        ClientExec {
+            exe_or_file: long(261),
+            ..ok.clone()
+        },
+        ClientExec {
+            working_dir: long(261),
+            ..ok.clone()
+        },
+        ClientExec {
+            arguments: long(8001),
+            ..ok.clone()
+        },
+    ] {
+        assert!(matches!(
+            ClientPdu::Exec(over).encode(),
+            Err(Error::TooLong(_))
+        ));
+    }
+    // TRANSLATE_FILES needs FILE (2.2.2.3.1, flag B).
+    let bad = ClientExec {
+        flags: exec_flag::TRANSLATE_FILES,
+        ..ok.clone()
+    };
+    assert!(ClientPdu::Exec(bad).encode().is_err());
+    let good = ClientExec {
+        flags: exec_flag::TRANSLATE_FILES | exec_flag::FILE,
+        ..ok
+    };
+    assert!(ClientPdu::Exec(good).encode().is_ok());
+    // An odd length field is refused on decode.
+    let mut raw = ClientPdu::Exec(ClientExec {
+        flags: 0,
+        exe_or_file: ws("ab"),
+        working_dir: WString::default(),
+        arguments: WString::default(),
+    })
+    .encode()
+    .unwrap();
+    raw[6] = 3;
+    assert!(ClientPdu::decode(&raw).is_err());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Local client events, window moves: SPEC dumps 4.5.x, 4.6.x, 4.7.1, 4.8.1
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn client_event_dumps() {
+    // SPEC 4.5.1 Activate.
+    cli_round(
+        "02 00 09 00 4e 01 01 00 01",
+        &ClientPdu::Activate {
+            window_id: 0x1014e,
+            enabled: true,
+        },
+    );
+    // SPEC 4.5.2 System Menu, a negative Left.
+    cli_round(
+        "0c 00 0c 00 22 01 09 00 a4 ff 4a 02",
+        &ClientPdu::SysMenu(SysMenu {
+            window_id: 0x90122,
+            left: -92,
+            top: 0x024a,
+        }),
+    );
+    // SPEC 4.5.3 System Command, SC_MINIMIZE.
+    cli_round(
+        "04 00 0a 00 52 00 02 00 20 f0",
+        &ClientPdu::SysCommand(SysCommand {
+            window_id: 0x20052,
+            command: sys_command::SC_MINIMIZE,
+        }),
+    );
+    // SPEC 4.5.4 Notify Event, NIN_BALLOONSHOW... the dump's Message is 0x0204 (WM_RBUTTONDOWN).
+    cli_round(
+        "06 00 10 00 aa 01 02 00 02 00 00 00 04 02 00 00",
+        &ClientPdu::NotifyEvent(NotifyEvent {
+            window_id: 0x201aa,
+            notify_icon_id: 2,
+            message: 0x204,
+        }),
+    );
+    // SPEC 4.5.6 Get Application ID.
+    cli_round(
+        "0e 00 08 00 52 00 02 00",
+        &ClientPdu::GetAppId { window_id: 0x20052 },
+    );
+    // SPEC 4.6.1 Window Move.
+    cli_round(
+        "08 00 10 00 20 00 02 00 09 03 00 01 db 05 88 01",
+        &ClientPdu::WindowMove(WindowRect {
+            window_id: 0x20020,
+            left: 0x0309,
+            top: 0x0100,
+            right: 0x05db,
+            bottom: 0x0188,
+        }),
+    );
+}
+
+#[test]
+fn language_bar_dump_both_directions() {
+    // SPEC 4.5.5 (the dump omits the offsets; the three fields are as printed).
+    cli_round("0d 00 08 00 01 00 00 00", &ClientPdu::LangBar { status: 1 });
+    srv_round("0d 00 08 00 01 00 00 00", &ServerPdu::LangBar { status: 1 });
+}
+
+#[test]
+fn server_window_dumps() {
+    // SPEC 4.6.2 Move/Size Start: BOTTOMRIGHT at (0x052c, 0x03e9).
+    srv_round(
+        "09 00 10 00 94 00 01 00 01 00 08 00 2c 05 e9 03",
+        &ServerPdu::LocalMoveSize(LocalMoveSize {
+            window_id: 0x10094,
+            start: true,
+            move_size_type: wmsz::BOTTOMRIGHT,
+            x: 0x052c,
+            y: 0x03e9,
+        }),
+    );
+    // DERIVED from 2.2.2.7.3: the End PDU has IsMoveSizeStart 0.
+    srv_round(
+        "09 00 10 00 94 00 01 00 00 00 09 00 10 00 20 00",
+        &ServerPdu::LocalMoveSize(LocalMoveSize {
+            window_id: 0x10094,
+            start: false,
+            move_size_type: wmsz::MOVE,
+            x: 16,
+            y: 32,
+        }),
+    );
+    // SPEC 4.6.3 Min Max Info.
+    srv_round(
+        "0a 00 18 00 94 00 01 00 48 06 b8 04 00 00 00 00 70 00 1b 00 4c 06 bc 04",
+        &ServerPdu::MinMaxInfo(MinMaxInfo {
+            window_id: 0x10094,
+            max_width: 0x0648,
+            max_height: 0x04b8,
+            max_pos_x: 0,
+            max_pos_y: 0,
+            min_track_width: 0x70,
+            min_track_height: 0x1b,
+            max_track_width: 0x064c,
+            max_track_height: 0x04bc,
+        }),
+    );
+    // SPEC 4.7.1 Z-Order Sync.
+    srv_round(
+        "14 00 08 00 10 05 40 00",
+        &ServerPdu::ZOrderSync {
+            window_id_marker: 0x0040_0510,
+        },
+    );
+    // SPEC 4.8.1 Power Display Request.
+    srv_round(
+        "16 00 08 00 01 00 00 00",
+        &ServerPdu::PowerDisplayRequest { active: true },
+    );
+}
+
+#[test]
+fn move_size_type_and_power_state_are_checked() {
+    for bad in [0u16, 12, 0x1000] {
+        let mut raw = hex("09 00 10 00 94 00 01 00 01 00 08 00 2c 05 e9 03");
+        raw[10..12].copy_from_slice(&bad.to_le_bytes());
+        assert!(ServerPdu::decode(&raw).is_err(), "type {bad}");
+    }
+    assert!(ServerPdu::decode(&hex("16 00 08 00 02 00 00 00")).is_err());
+}
+
+#[test]
+fn application_id_dump_and_widths() {
+    // SPEC 4.5.7: a 512-octet ApplicationId, orderLength 520.
+    let mut raw = hex("0f 00 08 02 52 00 02 00");
+    let mut field: Vec<u8> = "microsoft.windows.notepad"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    field.resize(512, 0);
+    raw.extend_from_slice(&field);
+    let want = ServerPdu::AppId(AppIdResponse {
+        window_id: 0x20052,
+        application_id: ws("microsoft.windows.notepad"),
+    });
+    assert_eq!(ServerPdu::decode(&raw).unwrap(), want);
+    assert_eq!(want.encode().unwrap(), raw);
+
+    // 2.2.2.8.1 prints 520 octets for the same field; a PDU with that width is accepted too.
+    let mut wide = hex("0f 00 10 02 52 00 02 00");
+    field.resize(520, 0);
+    wide.extend_from_slice(&field);
+    assert_eq!(ServerPdu::decode(&wide).unwrap(), want);
+
+    // Any other width is refused, and a string that cannot keep a NUL is not encoded.
+    let mut odd = hex("0f 00 0a 02 52 00 02 00");
+    odd.extend_from_slice(&[0; 514]);
+    assert!(ServerPdu::decode(&odd).is_err());
+    let too_long = ServerPdu::AppId(AppIdResponse {
+        window_id: 1,
+        application_id: WString::new(vec![0x41; 256]),
+    });
+    assert!(matches!(too_long.encode(), Err(Error::TooLong(_))));
+}
+
+#[test]
+fn application_id_extended_round_trip() {
+    // DERIVED from 2.2.2.8.2.
+    let pdu = ServerPdu::AppIdEx(AppIdResponseEx {
+        window_id: 7,
+        application_id: ws("app.id"),
+        process_id: 4242,
+        process_image_name: ws(r"C:\Windows\notepad.exe"),
+    });
+    let raw = pdu.encode().unwrap();
+    assert_eq!(raw.len(), 4 + 4 + 512 + 4 + 512);
+    assert_eq!(&raw[..4], &[0x18, 0x00, 0x0c, 0x04]);
+    assert_eq!(ServerPdu::decode(&raw).unwrap(), pdu);
+}
+
+// ---------------------------------------------------------------------------------------------
+// System parameters
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn high_contrast_dump() {
+    // SPEC 4.4.1: SPI_SETHIGHCONTRAST, Flags 0x7e, a ColorScheme of one NUL unit.
+    cli_round(
+        "03 00 12 00 43 00 00 00 7e 00 00 00 02 00 00 00 00 00",
+        &ClientPdu::SysParam(ClientSysParam::HighContrast(HighContrast {
+            flags: 0x7e,
+            color_scheme: WString::new(vec![0]),
+        })),
+    );
+}
+
+#[test]
+fn every_client_system_parameter_round_trips() {
+    use ClientSysParam as P;
+    let all = vec![
+        P::DragFullWindows(true),
+        P::KeyboardCues(false),
+        P::KeyboardPref(true),
+        P::MouseButtonSwap(true),
+        P::WorkArea(Rect16 {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        }),
+        P::DisplayChange(Rect16 {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        }),
+        P::TaskbarPos(Rect16 {
+            left: 0,
+            top: 1040,
+            right: 1920,
+            bottom: 1080,
+        }),
+        P::CaretWidth(2),
+        P::StickyKeys(0x1_00FF),
+        P::ToggleKeys(0x13),
+        P::FilterKeys(FilterKeys {
+            flags: 0x7f,
+            wait_time: 1,
+            delay_time: 2,
+            repeat_time: 3,
+            bounce_time: 4,
+        }),
+        P::DisplayAnimationsEnabled(true),
+        P::DisplayAdvancedEffectsEnabled(false),
+        P::DisplayAutoHideScrollbars(true),
+        P::DisplayMessageDuration(5),
+        P::ClosedCaption {
+            param: spi::RAIL_CLOSED_CAPTION_FONT_COLOR,
+            value: 3,
+        },
+        P::ClosedCaption {
+            param: spi::RAIL_CLOSED_CAPTION_REGION_OPACITY,
+            value: 1,
+        },
+        P::AccentColor(AccentColor {
+            fields_valid_flags: 0x0801,
+            accent_color: 0xFF00_00FF,
+            colorization_color: 1,
+            colorization_color_balance: 2,
+            colorization_afterglow: 3,
+            colorization_afterglow_balance: 4,
+            colorization_blur_balance: 5,
+            colorization_glass_attribute: 6,
+            color_prevalence: 7,
+            enable_window_colorization: 8,
+            accent_color_menu: 9,
+            start_color_menu: 10,
+            accent_palette: vec![1, 2, 3, 4, 5, 6, 7, 8],
+        }),
+        P::SystemUsesLightTheme(true),
+        P::AppsUseLightTheme(false),
+    ];
+    for p in all {
+        let pdu = ClientPdu::SysParam(p.clone());
+        let raw = pdu.encode().unwrap();
+        assert_eq!(u16::from_le_bytes([raw[0], raw[1]]), order_type::SYSPARAM);
+        assert_eq!(usize::from(u16::from_le_bytes([raw[2], raw[3]])), raw.len());
+        assert_eq!(
+            u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
+            p.param_id()
+        );
+        assert_eq!(ClientPdu::decode(&raw).unwrap(), pdu, "{p:?}");
+    }
+}
+
+#[test]
+fn system_parameter_body_sizes_follow_2_2_2_4_1() {
+    // DERIVED: a boolean body is one octet, a rectangle eight, caret width four, filter keys 20.
+    let size = |p: ClientSysParam| ClientPdu::SysParam(p).encode().unwrap().len() - 8;
+    assert_eq!(size(ClientSysParam::DragFullWindows(true)), 1);
+    assert_eq!(size(ClientSysParam::WorkArea(Rect16::default())), 8);
+    assert_eq!(size(ClientSysParam::CaretWidth(1)), 4);
+    assert_eq!(
+        size(ClientSysParam::FilterKeys(FilterKeys {
+            flags: 0,
+            wait_time: 0,
+            delay_time: 0,
+            repeat_time: 0,
+            bounce_time: 0
+        })),
+        20
+    );
+    assert_eq!(size(ClientSysParam::SystemUsesLightTheme(true)), 4);
+    // The minimum caret width is 1; a closed-caption id outside 0xF006..=0xF00E is not one.
+    assert!(
+        ClientPdu::SysParam(ClientSysParam::CaretWidth(0))
+            .encode()
+            .is_err()
+    );
+    assert!(
+        ClientPdu::SysParam(ClientSysParam::ClosedCaption {
+            param: 0xF00F,
+            value: 0
+        })
+        .encode()
+        .is_err()
+    );
+    // A boolean body with an octet too many is refused, as is an unknown parameter.
+    assert!(ClientPdu::decode(&hex("03 00 0a 00 25 00 00 00 01 00")).is_err());
+    assert!(ClientPdu::decode(&hex("03 00 09 00 99 99 00 00 01")).is_err());
+}
+
+#[test]
+fn server_system_parameters() {
+    // DERIVED from 2.2.2.5.1: SPI_SETSCREENSAVEACTIVE 0x11 and SPI_SETSCREENSAVESECURE 0x77.
+    srv_round(
+        "03 00 09 00 11 00 00 00 01",
+        &ServerPdu::SysParam(ServerSysParam::ScreenSaveActive(true)),
+    );
+    srv_round(
+        "03 00 09 00 77 00 00 00 00",
+        &ServerPdu::SysParam(ServerSysParam::ScreenSaveSecure(false)),
+    );
+    // The client reads 0x0003 differently: 0x11 is not a client parameter.
+    assert!(ClientPdu::decode(&hex("03 00 09 00 11 00 00 00 01")).is_err());
+}
+
+#[test]
+fn extended_parameters_name_the_handshake_flag_that_gates_them() {
+    use ClientSysParam as P;
+    assert_eq!(P::DragFullWindows(true).required_handshake_flag(), None);
+    assert_eq!(
+        P::CaretWidth(1).required_handshake_flag(),
+        Some(handshake_ex::EXTENDED_SPI_SUPPORTED)
+    );
+    assert_eq!(
+        P::FilterKeys(FilterKeys {
+            flags: 0,
+            wait_time: 0,
+            delay_time: 0,
+            repeat_time: 0,
+            bounce_time: 0
+        })
+        .required_handshake_flag(),
+        Some(handshake_ex::EXTENDED_SPI_SUPPORTED)
+    );
+    assert_eq!(
+        P::DisplayAnimationsEnabled(true).required_handshake_flag(),
+        Some(handshake_ex::EXTENDED_SPI_2_SUPPORTED)
+    );
+    assert_eq!(
+        P::ClosedCaption {
+            param: 0xF00E,
+            value: 0
+        }
+        .required_handshake_flag(),
+        Some(handshake_ex::EXTENDED_SPI_2_SUPPORTED)
+    );
+    assert_eq!(
+        P::SystemUsesLightTheme(true).required_handshake_flag(),
+        Some(handshake_ex::EXTENDED_SPI_3_SUPPORTED)
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Language, IME, cloak, taskbar, snap, accessibility: DERIVED from 2.2.2.x
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn language_profile_information() {
+    // DERIVED from 2.2.2.10.1: type 1 (input processor), LANGID 0x0411, the Japanese IME CLSID,
+    // the Microsoft Japanese IME profile, HKL 0xE0010411. GUIDs go on the wire as Data1 (LE),
+    // Data2 (LE), Data3 (LE), then 8 octets.
+    let pdu = ClientPdu::LanguageImeInfo(LanguageImeInfo {
+        profile_type: TF_PROFILETYPE_INPUTPROCESSOR,
+        language_id: 0x0411,
+        language_profile_clsid: GUID_MSIME_JPN,
+        profile_guid: GUID_PROFILE_MSIME_JPN,
+        keyboard_layout: 0xE001_0411,
+    });
+    let want = "11 00 2e 00 01 00 00 00 11 04 \
+        5f 83 b5 03 3c f0 1b 41 9c e2 aa 23 e1 17 1e 36 \
+        d9 93 6c a7 23 55 90 4e aa fa 4d b1 12 f9 ac 76 \
+        11 04 01 e0";
+    assert_eq!(pdu.encode().unwrap(), hex(want));
+    assert_eq!(ClientPdu::decode(&hex(want)).unwrap(), pdu);
+    assert_eq!(hex(want).len(), 46);
+}
+
+#[test]
+fn keyboard_layout_profiles_need_null_guids() {
+    // 2.2.2.10.1: both GUIDs MUST be GUID_NULL for TF_PROFILETYPE_KEYBOARDLAYOUT.
+    let layout = |clsid, guid| {
+        ClientPdu::LanguageImeInfo(LanguageImeInfo {
+            profile_type: TF_PROFILETYPE_KEYBOARDLAYOUT,
+            language_id: 0x0409,
+            language_profile_clsid: clsid,
+            profile_guid: guid,
+            keyboard_layout: 0x0409_0409,
+        })
+    };
+    let good = layout(GUID_NULL, GUID_NULL).encode().unwrap();
+    assert_eq!(
+        ClientPdu::decode(&good).unwrap(),
+        layout(GUID_NULL, GUID_NULL)
+    );
+    assert!(layout(GUID_CHSIME, GUID_NULL).encode().is_err());
+    assert!(layout(GUID_NULL, GUID_PROFILE_PINYIN).encode().is_err());
+    let mut raw = good;
+    raw[10] = 1; // CLSID no longer null
+    assert!(ClientPdu::decode(&raw).is_err());
+}
+
+#[test]
+fn compartment_cloak_taskbar_and_the_small_ones() {
+    let comp = Compartment {
+        ime_state: 1,
+        ime_conv_mode: 0x09,
+        ime_sentence_mode: 0,
+        kana_mode: 1,
+    };
+    let comp_bytes = "12 00 14 00 01 00 00 00 09 00 00 00 00 00 00 00 01 00 00 00";
+    cli_round(comp_bytes, &ClientPdu::Compartment(comp));
+    srv_round(comp_bytes, &ServerPdu::Compartment(comp));
+
+    // Cloak: both directions, 0 or 1 only.
+    cli_round(
+        "15 00 09 00 05 00 00 00 01",
+        &ClientPdu::Cloak {
+            window_id: 5,
+            cloaked: true,
+        },
+    );
+    srv_round(
+        "15 00 09 00 05 00 00 00 00",
+        &ServerPdu::Cloak {
+            window_id: 5,
+            cloaked: false,
+        },
+    );
+    assert!(ServerPdu::decode(&hex("15 00 09 00 05 00 00 00 02")).is_err());
+
+    // Taskbar Tab Info: all five messages, others refused.
+    for m in 1..=5u32 {
+        let pdu = ServerPdu::TaskbarInfo(TaskbarInfo {
+            message: m,
+            window_id_tab: 0x30,
+            body: 0x40,
+        });
+        let raw = pdu.encode().unwrap();
+        assert_eq!(raw.len(), 16);
+        assert_eq!(ServerPdu::decode(&raw).unwrap(), pdu);
+    }
+    for m in [0u32, 6] {
+        assert!(
+            ServerPdu::TaskbarInfo(TaskbarInfo {
+                message: m,
+                window_id_tab: 0,
+                body: 0
+            })
+            .encode()
+            .is_err()
+        );
+    }
+
+    // Window Snap shares the Window Move body under orderType 0x0017.
+    cli_round(
+        "17 00 10 00 20 00 02 00 09 03 00 01 db 05 88 01",
+        &ClientPdu::WindowSnap(WindowRect {
+            window_id: 0x20020,
+            left: 0x0309,
+            top: 0x0100,
+            right: 0x05db,
+            bottom: 0x0188,
+        }),
+    );
+
+    // Text scale 100..=225, caret blink with INFINITE.
+    cli_round(
+        "19 00 08 00 e1 00 00 00",
+        &ClientPdu::TextScale { factor: 225 },
+    );
+    assert!(ClientPdu::TextScale { factor: 99 }.encode().is_err());
+    assert!(ClientPdu::TextScale { factor: 226 }.encode().is_err());
+    cli_round(
+        "1a 00 08 00 ff ff ff ff",
+        &ClientPdu::CaretBlink { rate: 0xFFFF_FFFF },
+    );
+}
+
+#[test]
+fn system_command_must_be_listed() {
+    assert!(
+        ClientPdu::SysCommand(SysCommand {
+            window_id: 1,
+            command: 0xF040
+        })
+        .encode()
+        .is_err()
+    );
+    for c in [
+        0xF000u16, 0xF010, 0xF020, 0xF030, 0xF060, 0xF100, 0xF120, 0xF160,
+    ] {
+        assert!(
+            ClientPdu::SysCommand(SysCommand {
+                window_id: 1,
+                command: c
+            })
+            .encode()
+            .is_ok()
+        );
+    }
+}
+
+#[test]
+fn header_length_must_match_the_buffer() {
+    let good = hex("05 00 08 00 71 17 00 00");
+    assert!(ClientPdu::decode(&good).is_ok());
+    assert_eq!(ClientPdu::decode(&good[..7]), Err(Error::Truncated));
+    assert_eq!(ClientPdu::decode(&good[..3]), Err(Error::Truncated));
+    let mut longer = good.clone();
+    longer.push(0);
+    assert_eq!(
+        ClientPdu::decode(&longer),
+        Err(Error::Invalid("rail orderLength"))
+    );
+    let mut short = good;
+    short[2] = 3;
+    assert_eq!(
+        ClientPdu::decode(&short),
+        Err(Error::Invalid("rail orderLength"))
+    );
+    // A fixed body with an octet too many inside a consistent length is refused too.
+    assert!(ClientPdu::decode(&hex("05 00 09 00 71 17 00 00 00")).is_err());
+    // A server orderType is not a client PDU and the other way round.
+    assert!(ClientPdu::decode(&hex("80 00 04 00")).is_err());
+    assert!(ServerPdu::decode(&hex("0b 00 08 00 01 00 00 00")).is_err());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Capability sets
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn capability_sets_round_trip_and_validate() {
+    // DERIVED from 2.2.1.1.1: type 0x0017, length 8, SUPPORTED | HANDSHAKE_EX (0x81).
+    let rp = RemoteProgramsCaps {
+        rail_support_level: level::SUPPORTED | level::HANDSHAKE_EX_SUPPORTED,
+    };
+    assert_eq!(rp.encode().unwrap(), hex("17 00 08 00 81 00 00 00"));
+    assert_eq!(
+        RemoteProgramsCaps::decode(&hex("17 00 08 00 81 00 00 00")).unwrap(),
+        rp
+    );
+    // Every other flag MUST be 0 when SUPPORTED is 0; bits above bit 7 are not defined.
+    assert!(
+        RemoteProgramsCaps {
+            rail_support_level: level::DOCKED_LANGBAR_SUPPORTED
+        }
+        .encode()
+        .is_err()
+    );
+    assert!(
+        RemoteProgramsCaps {
+            rail_support_level: 0x101
+        }
+        .encode()
+        .is_err()
+    );
+    assert!(RemoteProgramsCaps::decode(&hex("18 00 08 00 01 00 00 00")).is_err());
+    assert!(RemoteProgramsCaps::decode(&hex("17 00 09 00 01 00 00 00 00")).is_err());
+
+    // DERIVED from 2.2.1.1.2: type 0x0018, length 11, level 2, 3 caches of 12 entries.
+    let wl = WindowListCaps {
+        wnd_support_level: window_level::SUPPORTED_EX,
+        num_icon_caches: 3,
+        num_icon_cache_entries: 12,
+    };
+    assert_eq!(
+        wl.encode().unwrap(),
+        hex("18 00 0b 00 02 00 00 00 03 0c 00")
+    );
+    assert_eq!(
+        WindowListCaps::decode(&hex("18 00 0b 00 02 00 00 00 03 0c 00")).unwrap(),
+        wl
+    );
+    assert!(WindowListCaps::decode(&hex("18 00 0b 00 03 00 00 00 03 0c 00")).is_err());
+    assert_eq!(
+        WindowListCaps::decode(&hex("18 00 0b 00 02 00 00 00 03 0c")),
+        Err(Error::Truncated)
+    );
+}
+
+#[test]
+fn confirmed_window_caps_never_exceed_the_servers() {
+    // 3.2.5.1.4: the minimum of the client's and the server's values.
+    let server = WindowListCaps {
+        wnd_support_level: window_level::SUPPORTED,
+        num_icon_caches: 3,
+        num_icon_cache_entries: 12,
+    };
+    let client = WindowListCaps {
+        wnd_support_level: window_level::SUPPORTED_EX,
+        num_icon_caches: 5,
+        num_icon_cache_entries: 8,
+    };
+    assert_eq!(
+        client.confirm(&server),
+        WindowListCaps {
+            wnd_support_level: window_level::SUPPORTED,
+            num_icon_caches: 3,
+            num_icon_cache_entries: 8,
+        }
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Windowing orders
+// ---------------------------------------------------------------------------------------------
+
+/// SPEC 4.1.1.1, the 128 octets the dump shows.
+const WINDOW_DUMP: &str = "2e 81 00 9e df 08 19 58 01 12 00 00 00 00 00 00 \
+    00 cf 14 00 01 00 00 05 1a 00 46 00 69 00 6c 00 \
+    65 00 20 00 45 00 78 00 70 00 6c 00 6f 00 72 00 \
+    65 00 72 00 1b 01 00 00 34 01 00 00 07 00 00 00 \
+    07 00 00 00 00 00 00 00 07 00 00 00 8d 00 00 00 \
+    9a 00 00 00 8e 00 00 00 9a 00 00 00 e6 05 00 00 \
+    42 03 00 00 01 00 00 00 00 00 e6 05 42 03 8d 00 \
+    00 00 9a 00 00 00 01 00 00 00 00 00 e6 05 42 03";
+
+fn explorer_window() -> WindowInfo {
+    WindowInfo {
+        window_id: 0x0012_0158,
+        is_new: true,
+        owner_window_id: Some(0),
+        style: Some((0x14cf_0000, 0x100)),
+        show_state: Some(5),
+        title: Some(ws("File Explorer")),
+        client_offset: Some((283, 308)),
+        resize_margin_x: Some((7, 7)),
+        resize_margin_y: Some((0, 7)),
+        window_offset: Some((141, 154)),
+        window_client_delta: Some((142, 154)),
+        window_size: Some((1510, 834)),
+        window_rects: Some(vec![Rect16 {
+            left: 0,
+            top: 0,
+            right: 1510,
+            bottom: 834,
+        }]),
+        visible_offset: Some((141, 154)),
+        visibility_rects: Some(vec![Rect16 {
+            left: 0,
+            top: 0,
+            right: 1510,
+            bottom: 834,
+        }]),
+        enforce_server_zorder: Some(0),
+        ..WindowInfo::default()
+    }
+}
+
+#[test]
+fn window_information_dump() {
+    // The dump prints 128 octets and its OrderSize is 129: the flags (0x1908df9e) set
+    // WINDOW_ORDER_FIELD_ENFORCE_SERVER_ZORDER, a one-octet field the dump does not show. The
+    // vector appends 0, a value of this test's own.
+    let mut raw = hex(WINDOW_DUMP);
+    assert_eq!(raw.len(), 128);
+    assert_eq!(
+        WindowOrder::decode(&raw),
+        Err(Error::Truncated),
+        "the dump alone is shorter than its OrderSize"
+    );
+    raw.push(0);
+    let (order, used) = WindowOrder::decode(&raw).unwrap();
+    assert_eq!(used, 129);
+    assert_eq!(order, WindowOrder::Window(explorer_window()));
+    assert_eq!(order.encode().unwrap(), raw);
+    // Octets inside OrderSize after the last defined field are skipped.
+    let mut padded = raw.clone();
+    padded[1] = 130;
+    padded.push(0xEE);
+    assert_eq!(WindowOrder::decode(&padded).unwrap(), (order, 130));
+}
+
+#[test]
+fn deleted_window_dump() {
+    // SPEC 4.1.1.2.
+    let raw = hex("2e 0b 00 00 00 00 21 24 00 03 00");
+    let want = WindowOrder::DeletedWindow { window_id: 0x30024 };
+    assert_eq!(WindowOrder::decode(&raw).unwrap(), (want.clone(), 11));
+    assert_eq!(want.encode().unwrap(), raw);
+}
+
+#[test]
+fn window_fields_follow_their_flags() {
+    // Every optional field alone and all at once, including the three that need
+    // TS_WINDOW_LEVEL_SUPPORTED_EX.
+    let all = WindowInfo {
+        window_id: 9,
+        is_new: false,
+        owner_window_id: Some(8),
+        style: Some((1, 2)),
+        show_state: Some(3),
+        title: Some(ws("t")),
+        client_offset: Some((-1, -2)),
+        client_area_size: Some((10, 20)),
+        resize_margin_x: Some((1, 2)),
+        resize_margin_y: Some((3, 4)),
+        rp_content: Some(1),
+        root_parent_handle: Some(0xABCD),
+        window_offset: Some((-5, 6)),
+        window_client_delta: Some((7, -8)),
+        window_size: Some((30, 40)),
+        window_rects: Some(vec![]),
+        visible_offset: Some((9, 10)),
+        visibility_rects: Some(vec![
+            Rect16 {
+                left: 1,
+                top: 2,
+                right: 3,
+                bottom: 4
+            };
+            3
+        ]),
+        overlay_description: Some(ws("overlay")),
+        icon_overlay_null: true,
+        taskbar_button: Some(1),
+        enforce_server_zorder: Some(1),
+        app_bar_state: Some(1),
+        app_bar_edge: Some(3),
+    };
+    assert!(all.needs_supported_ex());
+    assert!(!explorer_window().needs_supported_ex());
+    let order = WindowOrder::Window(all);
+    let raw = order.encode().unwrap();
+    assert_eq!(WindowOrder::decode(&raw).unwrap(), (order, raw.len()));
+
+    // One field at a time: the flags word names exactly that field.
+    let one = |w: WindowInfo, flag: u32| {
+        let raw = WindowOrder::Window(WindowInfo { window_id: 1, ..w })
+            .encode()
+            .unwrap();
+        let flags = u32::from_le_bytes([raw[3], raw[4], raw[5], raw[6]]);
+        assert_eq!(flags, order_flag::TYPE_WINDOW | flag);
+        assert_eq!(WindowOrder::decode(&raw).unwrap().1, raw.len());
+    };
+    one(
+        WindowInfo {
+            owner_window_id: Some(1),
+            ..Default::default()
+        },
+        order_flag::FIELD_OWNER,
+    );
+    one(
+        WindowInfo {
+            style: Some((1, 1)),
+            ..Default::default()
+        },
+        order_flag::FIELD_STYLE,
+    );
+    one(
+        WindowInfo {
+            show_state: Some(0),
+            ..Default::default()
+        },
+        order_flag::FIELD_SHOW,
+    );
+    one(
+        WindowInfo {
+            title: Some(ws("x")),
+            ..Default::default()
+        },
+        order_flag::FIELD_TITLE,
+    );
+    one(
+        WindowInfo {
+            client_offset: Some((1, 1)),
+            ..Default::default()
+        },
+        order_flag::FIELD_CLIENTAREAOFFSET,
+    );
+    one(
+        WindowInfo {
+            client_area_size: Some((1, 1)),
+            ..Default::default()
+        },
+        order_flag::FIELD_CLIENTAREASIZE,
+    );
+    one(
+        WindowInfo {
+            resize_margin_x: Some((1, 1)),
+            ..Default::default()
+        },
+        order_flag::FIELD_RESIZE_MARGIN_X,
+    );
+    one(
+        WindowInfo {
+            resize_margin_y: Some((1, 1)),
+            ..Default::default()
+        },
+        order_flag::FIELD_RESIZE_MARGIN_Y,
+    );
+    one(
+        WindowInfo {
+            rp_content: Some(0),
+            ..Default::default()
+        },
+        order_flag::FIELD_RPCONTENT,
+    );
+    one(
+        WindowInfo {
+            root_parent_handle: Some(1),
+            ..Default::default()
+        },
+        order_flag::FIELD_ROOTPARENT,
+    );
+    one(
+        WindowInfo {
+            window_offset: Some((1, 1)),
+            ..Default::default()
+        },
+        order_flag::FIELD_WNDOFFSET,
+    );
+    one(
+        WindowInfo {
+            window_client_delta: Some((1, 1)),
+            ..Default::default()
+        },
+        order_flag::FIELD_CLIENTDELTA,
+    );
+    one(
+        WindowInfo {
+            window_size: Some((1, 1)),
+            ..Default::default()
+        },
+        order_flag::FIELD_WNDSIZE,
+    );
+    one(
+        WindowInfo {
+            window_rects: Some(vec![]),
+            ..Default::default()
+        },
+        order_flag::FIELD_WNDRECTS,
+    );
+    one(
+        WindowInfo {
+            visible_offset: Some((1, 1)),
+            ..Default::default()
+        },
+        order_flag::FIELD_VISOFFSET,
+    );
+    one(
+        WindowInfo {
+            visibility_rects: Some(vec![]),
+            ..Default::default()
+        },
+        order_flag::FIELD_VISIBILITY,
+    );
+    one(
+        WindowInfo {
+            overlay_description: Some(ws("o")),
+            ..Default::default()
+        },
+        order_flag::FIELD_OVERLAY_DESCRIPTION,
+    );
+    one(
+        WindowInfo {
+            icon_overlay_null: true,
+            ..Default::default()
+        },
+        order_flag::FIELD_ICON_OVERLAY_NULL,
+    );
+    one(
+        WindowInfo {
+            taskbar_button: Some(0),
+            ..Default::default()
+        },
+        order_flag::FIELD_TASKBAR_BUTTON,
+    );
+    one(
+        WindowInfo {
+            enforce_server_zorder: Some(0),
+            ..Default::default()
+        },
+        order_flag::FIELD_ENFORCE_SERVER_ZORDER,
+    );
+    one(
+        WindowInfo {
+            app_bar_state: Some(0),
+            ..Default::default()
+        },
+        order_flag::FIELD_APPBAR_STATE,
+    );
+    one(
+        WindowInfo {
+            app_bar_edge: Some(0),
+            ..Default::default()
+        },
+        order_flag::FIELD_APPBAR_EDGE,
+    );
+}
+
+#[test]
+fn window_values_are_checked_both_ways() {
+    let enc = |w: WindowInfo| WindowOrder::Window(w).encode();
+    let base = WindowInfo {
+        window_id: 1,
+        ..Default::default()
+    };
+    assert!(
+        enc(WindowInfo {
+            show_state: Some(4),
+            ..base.clone()
+        })
+        .is_err()
+    );
+    assert!(
+        enc(WindowInfo {
+            rp_content: Some(2),
+            ..base.clone()
+        })
+        .is_err()
+    );
+    assert!(
+        enc(WindowInfo {
+            app_bar_edge: Some(4),
+            ..base.clone()
+        })
+        .is_err()
+    );
+    // A title is at most 520 octets.
+    assert!(
+        enc(WindowInfo {
+            title: Some(WString::new(vec![65; 260])),
+            ..base.clone()
+        })
+        .is_ok()
+    );
+    assert!(
+        enc(WindowInfo {
+            title: Some(WString::new(vec![65; 261])),
+            ..base.clone()
+        })
+        .is_err()
+    );
+    // Decoding: a show state outside the list, an unknown flag, a count the octets cannot hold.
+    let mut raw = enc(WindowInfo {
+        show_state: Some(5),
+        ..base.clone()
+    })
+    .unwrap();
+    *raw.last_mut().unwrap() = 4;
+    assert!(WindowOrder::decode(&raw).is_err());
+    let mut unknown = enc(base.clone()).unwrap();
+    unknown[3] |= 0x20; // 0x20 is no window field
+    assert_eq!(
+        WindowOrder::decode(&unknown),
+        Err(Error::Unsupported("window order flag"))
+    );
+    let mut rects = enc(WindowInfo {
+        window_rects: Some(vec![]),
+        ..base
+    })
+    .unwrap();
+    let end = rects.len();
+    rects[end - 2] = 0xFF;
+    rects[end - 1] = 0xFF;
+    assert_eq!(WindowOrder::decode(&rects), Err(Error::Truncated));
+}
+
+#[test]
+fn window_icon_and_cached_icon() {
+    // DERIVED from 2.2.1.3.1.2.2, 2.2.1.2.3: a 2x2 32-bit icon, no colour table.
+    let icon = IconInfo {
+        cache_entry: 1,
+        cache_id: 0,
+        bpp: 32,
+        width: 2,
+        height: 2,
+        color_table: None,
+        bits_mask: vec![0xC0, 0xC0],
+        bits_color: (0..16).collect(),
+    };
+    let order = WindowOrder::Icon(WindowIcon {
+        window_id: 0x20,
+        is_new: true,
+        big: true,
+        overlay: false,
+        icon: icon.clone(),
+    });
+    let raw = order.encode().unwrap();
+    // flags: WINDOW | NEW | ICON | ICON_BIG.
+    assert_eq!(&raw[3..7], &[0x00, 0x20, 0x00, 0x51]);
+    assert_eq!(raw.len(), 11 + 4 + 2 + 2 + 2 + 2 + 2 + 16);
+    assert_eq!(WindowOrder::decode(&raw).unwrap(), (order, raw.len()));
+
+    // A 4-bit icon carries CbColorTable and the table sits between the two bitmaps.
+    let paletted = IconInfo {
+        bpp: 4,
+        color_table: Some(vec![9; 8]),
+        bits_color: vec![7; 2],
+        ..icon.clone()
+    };
+    let p = WindowOrder::Icon(WindowIcon {
+        window_id: 0x20,
+        is_new: false,
+        big: false,
+        overlay: true,
+        icon: paletted,
+    });
+    let pr = p.encode().unwrap();
+    assert_eq!(WindowOrder::decode(&pr).unwrap(), (p, pr.len()));
+    // Colour depth and table presence must agree.
+    let bad_depth = IconInfo {
+        bpp: 5,
+        ..icon.clone()
+    };
+    let bad_table = IconInfo {
+        color_table: Some(vec![]),
+        ..icon
+    };
+    for i in [bad_depth, bad_table] {
+        assert!(
+            WindowOrder::Icon(WindowIcon {
+                window_id: 1,
+                is_new: false,
+                big: false,
+                overlay: false,
+                icon: i
+            })
+            .encode()
+            .is_err()
+        );
+    }
+
+    // DERIVED from 2.2.1.3.1.2.3.
+    let cached = WindowOrder::CachedIcon(WindowCachedIcon {
+        window_id: 0x20,
+        is_new: false,
+        big: false,
+        overlay: true,
+        cached: CachedIconInfo {
+            cache_entry: 0x0102,
+            cache_id: 3,
+        },
+    });
+    let cr = cached.encode().unwrap();
+    assert_eq!(cr, hex("2e 0e 00 00 00 10 81 20 00 00 00 02 01 03"));
+    assert_eq!(WindowOrder::decode(&cr).unwrap(), (cached, 14));
+}
+
+/// SPEC 4.1.1.3: the octets the dump prints (0x120 of the 1181); the icon data it elides is
+/// continued with zeros in the test.
+const NOTIFY_DUMP: &str = "2e 9d 04 01 00 00 52 8e 00 01 00 d2 9c 00 00 40 \
+    00 2a 20 0e 20 43 00 6f 00 6d 00 6d 00 75 00 6e \
+    00 69 00 63 00 61 00 74 00 6f 00 72 00 20 00 2d \
+    00 20 00 4e 00 6f 00 74 00 20 00 73 00 69 00 67 \
+    00 6e 00 65 00 64 00 20 00 69 00 6e 00 0e 20 2c \
+    20 00 00 02 20 10 00 10 00 40 00 00 04 fe 03 00 \
+    00 fc 01 00 00 fc 01 00 00 c0 01 00 00 80 00 00 \
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 \
+    00 00 00 00 00 00 00 00 00 00 00 00 00 80 00 00 \
+    00 80 01 00 00 f0 3f 00 00 f8 7f 00 00 00 00 00 \
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 \
+    00 00 00 00 00 00 00 00 00 18 36 80 18 1e 38 7f \
+    9c 19 35 96 ef 1a 3c b5 fe 1e 3e ad ee 15 34 8c \
+    8d 14 30 77 1b 00 00 00 00 00 00 00 00 00 00 00 \
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 \
+    00 00 00 00 00 1c 38 85 17 1a 34 87 c6 17 31 9d \
+    ff 0d 2c af ff 15 39 cd ff 1a 42 e3 ff 22 49 e0 \
+    fc 17 39 a4 c1 13 30 78 1b 00 00 00 00 00 00 00";
+
+#[test]
+fn notification_icon_dump() {
+    let mut raw = hex(NOTIFY_DUMP);
+    assert_eq!(raw.len(), 0x120);
+    raw.resize(1181, 0);
+    let (order, used) = WindowOrder::decode(&raw).unwrap();
+    assert_eq!(used, 1181);
+    let WindowOrder::NotifyIcon(n) = &order else {
+        panic!("not a notification icon: {order:?}")
+    };
+    assert_eq!(n.window_id, 0x0001_008e);
+    assert_eq!(n.notify_icon_id, 0x9cd2);
+    assert!(n.is_new);
+    assert_eq!(n.version, None);
+    assert_eq!(n.info_tip, None);
+    assert_eq!(n.state, None);
+    assert_eq!(n.cached_icon, None);
+    let tip = n.tool_tip.as_ref().unwrap();
+    assert_eq!(tip.len(), 32);
+    assert!(tip.to_string_lossy().contains("Communicator"));
+    let icon = n.icon.as_ref().unwrap();
+    assert_eq!(
+        (
+            icon.cache_entry,
+            icon.cache_id,
+            icon.bpp,
+            icon.width,
+            icon.height
+        ),
+        (0, 2, 32, 16, 16)
+    );
+    assert_eq!((icon.bits_mask.len(), icon.bits_color.len()), (64, 1024));
+    assert_eq!(icon.color_table, None);
+    assert_eq!(order.encode().unwrap(), raw);
+}
+
+#[test]
+fn notification_icon_deleted_dump_and_fields() {
+    // SPEC 4.1.1.4. The dump's flags (0x62000001) carry tooltip and icon bits besides NOTIFY and
+    // DELETED; the text says a deleted order holds no other information, so they are ignored.
+    let raw = hex("2e 0f 00 01 00 00 62 f4 01 03 00 00 00 00 00");
+    let want = WindowOrder::DeletedNotifyIcon {
+        window_id: 0x301f4,
+        notify_icon_id: 0,
+    };
+    assert_eq!(WindowOrder::decode(&raw).unwrap(), (want.clone(), 15));
+    assert_eq!(
+        want.encode().unwrap(),
+        hex("2e 0f 00 00 00 00 22 f4 01 03 00 00 00 00 00")
+    );
+
+    // Every optional field, with a cached icon in place of an icon.
+    let full = WindowOrder::NotifyIcon(NotifyIconInfo {
+        window_id: 5,
+        notify_icon_id: 6,
+        is_new: true,
+        version: Some(4),
+        tool_tip: Some(ws("tip")),
+        info_tip: Some(InfoTip {
+            timeout: 5000,
+            info_flags: 1,
+            text: ws("balloon"),
+            title: ws("title"),
+        }),
+        state: Some(1),
+        icon: None,
+        cached_icon: Some(CachedIconInfo {
+            cache_entry: 4,
+            cache_id: 1,
+        }),
+    });
+    let r = full.encode().unwrap();
+    assert_eq!(WindowOrder::decode(&r).unwrap(), (full, r.len()));
+}
+
+#[test]
+fn notification_icon_rules() {
+    let base = NotifyIconInfo {
+        window_id: 1,
+        notify_icon_id: 2,
+        is_new: false,
+        version: None,
+        tool_tip: None,
+        info_tip: None,
+        state: None,
+        icon: None,
+        cached_icon: None,
+    };
+    let enc = |n: NotifyIconInfo| WindowOrder::NotifyIcon(n).encode();
+    assert!(enc(base.clone()).is_ok());
+    // A new icon needs an icon or a cached icon, never both.
+    assert!(
+        enc(NotifyIconInfo {
+            is_new: true,
+            ..base.clone()
+        })
+        .is_err()
+    );
+    let c = CachedIconInfo {
+        cache_entry: 0,
+        cache_id: 0,
+    };
+    let i = IconInfo {
+        cache_entry: 0,
+        cache_id: 0,
+        bpp: 1,
+        width: 1,
+        height: 1,
+        color_table: Some(vec![]),
+        bits_mask: vec![],
+        bits_color: vec![],
+    };
+    assert!(
+        enc(NotifyIconInfo {
+            icon: Some(i.clone()),
+            cached_icon: Some(c),
+            ..base.clone()
+        })
+        .is_err()
+    );
+    assert!(
+        enc(NotifyIconInfo {
+            is_new: true,
+            icon: Some(i),
+            ..base.clone()
+        })
+        .is_ok()
+    );
+    // Version 0, 3 or 4; balloon text 510 octets, balloon title 126.
+    assert!(
+        enc(NotifyIconInfo {
+            version: Some(2),
+            ..base.clone()
+        })
+        .is_err()
+    );
+    let tip = |n: usize, t: usize| InfoTip {
+        timeout: 0,
+        info_flags: 0,
+        text: WString::new(vec![65; n]),
+        title: WString::new(vec![65; t]),
+    };
+    assert!(
+        enc(NotifyIconInfo {
+            info_tip: Some(tip(255, 63)),
+            ..base.clone()
+        })
+        .is_ok()
+    );
+    assert!(
+        enc(NotifyIconInfo {
+            info_tip: Some(tip(256, 0)),
+            ..base.clone()
+        })
+        .is_err()
+    );
+    assert!(
+        enc(NotifyIconInfo {
+            info_tip: Some(tip(0, 64)),
+            ..base
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn desktop_dumps() {
+    // SPEC 4.1.1.5, with the window ids of the annotation (the hex row of the dump omits the
+    // first one; 20 octets is what OrderSize says).
+    let raw = hex("2e 14 00 30 00 00 04 a0 00 01 00 02 66 00 02 00 a0 00 01 00");
+    let want = WindowOrder::Desktop(MonitoredDesktop {
+        active_window_id: Some(0x1_00a0),
+        window_ids: Some(vec![0x2_0066, 0x1_00a0]),
+        ..MonitoredDesktop::default()
+    });
+    assert_eq!(WindowOrder::decode(&raw).unwrap(), (want.clone(), 20));
+    assert_eq!(want.encode().unwrap(), raw);
+
+    // SPEC 4.1.1.6.
+    let raw = hex("2e 07 00 01 00 00 04");
+    assert_eq!(
+        WindowOrder::decode(&raw).unwrap(),
+        (WindowOrder::NonMonitoredDesktop, 7)
+    );
+    assert_eq!(WindowOrder::NonMonitoredDesktop.encode().unwrap(), raw);
+}
+
+#[test]
+fn desktop_synchronisation_flags() {
+    // 1.3.2.3 and 2.2.1.3.3.2.1: ARC_BEGAN needs HOOKED; ARC_COMPLETED stands alone.
+    let began = WindowOrder::Desktop(MonitoredDesktop {
+        hooked: true,
+        arc_began: true,
+        ..MonitoredDesktop::default()
+    });
+    assert_eq!(began.encode().unwrap(), hex("2e 07 00 0a 00 00 04"));
+    assert_eq!(
+        WindowOrder::decode(&hex("2e 07 00 0a 00 00 04")).unwrap().0,
+        began
+    );
+    let done = WindowOrder::Desktop(MonitoredDesktop {
+        arc_completed: true,
+        ..MonitoredDesktop::default()
+    });
+    assert_eq!(done.encode().unwrap(), hex("2e 07 00 04 00 00 04"));
+    assert_eq!(
+        WindowOrder::decode(&hex("2e 07 00 04 00 00 04")).unwrap().0,
+        done
+    );
+    assert!(
+        WindowOrder::Desktop(MonitoredDesktop {
+            arc_began: true,
+            ..Default::default()
+        })
+        .encode()
+        .is_err()
+    );
+    assert!(
+        WindowOrder::Desktop(MonitoredDesktop {
+            hooked: true,
+            arc_completed: true,
+            ..Default::default()
+        })
+        .encode()
+        .is_err()
+    );
+    assert!(WindowOrder::decode(&hex("2e 07 00 08 00 00 04")).is_err());
+    assert!(WindowOrder::decode(&hex("2e 07 00 06 00 00 04")).is_err());
+    // An id list is at most 255 long, and its count is checked against the octets.
+    let many = WindowOrder::Desktop(MonitoredDesktop {
+        window_ids: Some(vec![1; 256]),
+        ..Default::default()
+    });
+    assert!(many.encode().is_err());
+    assert_eq!(
+        WindowOrder::decode(&hex("2e 08 00 10 00 00 04 05")),
+        Err(Error::Truncated)
+    );
+}
+
+#[test]
+fn window_order_framing_is_checked() {
+    assert!(WindowOrder::decode(&[]).is_err());
+    assert!(WindowOrder::decode(&hex("2f 0b 00 00 00 00 21 24 00 03 00")).is_err());
+    // OrderSize shorter than the common header.
+    assert!(WindowOrder::decode(&hex("2e 0a 00 00 00 00 21 24 00 03 00")).is_err());
+    // No type flag, or two.
+    assert!(WindowOrder::decode(&hex("2e 0b 00 00 00 00 00 24 00 03 00")).is_err());
+    assert!(WindowOrder::decode(&hex("2e 0f 00 00 00 00 03 24 00 03 00 00 00 00 00")).is_err());
+    // Window icon and cached icon at once.
+    assert!(WindowOrder::decode(&hex("2e 0e 00 00 00 00 c1 20 00 00 00 02 01 03")).is_err());
+}
+
+// ---------------------------------------------------------------------------------------------
+// The client machine
+// ---------------------------------------------------------------------------------------------
+
+fn policy() -> Policy {
+    Policy {
+        build_number: 0x4a61,
+        client_status: client_status::ALLOWLOCALMOVESIZE | client_status::ZORDER_SYNC,
+        ..Policy::default()
+    }
+}
+
+fn server_handshake() -> Vec<u8> {
+    ServerPdu::Handshake(Handshake {
+        build_number: 0x1771,
+    })
+    .encode()
+    .unwrap()
+}
+
+fn started(p: Policy) -> RailClient {
+    let mut c = RailClient::new(p);
+    c.start(1_000).unwrap();
+    c
+}
+
+fn active(p: Policy, ex_flags: Option<u32>) -> RailClient {
+    let mut c = started(p);
+    let hs = match ex_flags {
+        None => server_handshake(),
+        Some(f) => ServerPdu::HandshakeEx(HandshakeEx {
+            build_number: 0x1771,
+            flags: f,
+        })
+        .encode()
+        .unwrap(),
+    };
+    c.receive(1_001, &hs).unwrap();
+    assert_eq!(c.state(), ClientState::Active);
+    c
+}
+
+fn exec(flags: u16, name: &str) -> ClientPdu {
+    ClientPdu::Exec(ClientExec {
+        flags,
+        exe_or_file: ws(name),
+        working_dir: WString::default(),
+        arguments: WString::default(),
+    })
+}
+
+fn result(flags: u16, name: &str, code: u16) -> Vec<u8> {
+    ServerPdu::ExecResult(ExecResult {
+        flags,
+        exec_result: code,
+        raw_result: 0,
+        exe_or_file: ws(name),
+    })
+    .encode()
+    .unwrap()
+}
+
+#[test]
+fn handshake_answers_with_handshake_then_client_information() {
+    let mut c = started(policy());
+    assert_eq!(c.state(), ClientState::AwaitingHandshake);
+    let out = c.receive(1_001, &server_handshake()).unwrap();
+    assert_eq!(
+        out.send,
+        vec![
+            ClientPdu::Handshake(Handshake {
+                build_number: 0x4a61
+            }),
+            ClientPdu::Status(ClientStatus {
+                flags: client_status::ALLOWLOCALMOVESIZE | client_status::ZORDER_SYNC
+            }),
+        ]
+    );
+    assert_eq!(
+        out.events,
+        vec![Event::Handshake {
+            build_number: 0x1771,
+            flags: None
+        }]
+    );
+    assert_eq!(c.server_build_number(), Some(0x1771));
+    assert_eq!(c.server_handshake_flags(), 0);
+    assert!(!c.enhanced_remote_app());
+    // A second handshake is refused and changes nothing.
+    assert!(matches!(
+        c.receive(1_002, &server_handshake()),
+        Err(RailError::Unexpected(_))
+    ));
+    assert_eq!(c.state(), ClientState::Active);
+}
+
+#[test]
+fn handshake_ex_records_flags_and_enhanced_remote_app() {
+    let c = active(
+        policy(),
+        Some(handshake_ex::HIDEF | handshake_ex::TEXT_SCALE_SUPPORTED),
+    );
+    assert!(c.enhanced_remote_app());
+    assert_eq!(
+        c.server_handshake_flags(),
+        handshake_ex::HIDEF | handshake_ex::TEXT_SCALE_SUPPORTED
+    );
+}
+
+#[test]
+fn nothing_is_processed_before_the_handshake() {
+    // 3.1.5.2 and 3.2.5.2.1.2: no other PDU is processed until the handshake arrived.
+    let mut c = RailClient::new(policy());
+    assert_eq!(c.receive(0, &server_handshake()), Err(RailError::NotReady));
+    assert_eq!(c.send(0, &exec(0, "a")), Err(RailError::NotReady));
+    c.start(0).unwrap();
+    assert!(c.start(0).is_err());
+    let early = ServerPdu::ZOrderSync {
+        window_id_marker: 1,
+    }
+    .encode()
+    .unwrap();
+    assert!(matches!(
+        c.receive(1, &early),
+        Err(RailError::Unexpected(_))
+    ));
+    assert_eq!(c.state(), ClientState::AwaitingHandshake);
+    // Nor may the client send before it answered.
+    assert_eq!(c.send(1, &exec(0, "a")), Err(RailError::NotReady));
+    // Garbage does not change the state either.
+    assert!(matches!(c.receive(1, &[1, 2, 3]), Err(RailError::Codec(_))));
+    assert_eq!(c.state(), ClientState::AwaitingHandshake);
+    c.receive(2, &server_handshake()).unwrap();
+}
+
+#[test]
+fn handshake_timer_is_the_callers_clock() {
+    let mut c = started(Policy {
+        handshake_timeout_ms: Some(500),
+        ..policy()
+    });
+    assert_eq!(c.poll(1_499), Vec::new());
+    // A clock that moves backwards expires nothing.
+    assert_eq!(c.poll(10), Vec::new());
+    assert_eq!(c.poll(1_500), vec![Event::HandshakeTimedOut]);
+    assert_eq!(c.state(), ClientState::Failed);
+    assert!(c.receive(1_501, &server_handshake()).is_err());
+    assert_eq!(c.poll(9_999), Vec::new());
+    // With the handshake in time, the timer never fires.
+    let mut ok = started(Policy {
+        handshake_timeout_ms: Some(500),
+        ..policy()
+    });
+    ok.receive(1_100, &server_handshake()).unwrap();
+    assert_eq!(ok.poll(100_000), Vec::new());
+    assert_eq!(ok.state(), ClientState::Active);
+}
+
+#[test]
+fn execute_result_pairs_with_its_request() {
+    let mut c = active(policy(), None);
+    let bytes = c
+        .send(2_000, &exec(exec_flag::EXPAND_ARGUMENTS, "||iexplore"))
+        .unwrap();
+    assert_eq!(&bytes[..2], &[0x01, 0x00]);
+    c.send(2_001, &exec(0, "||notepad")).unwrap();
+    assert_eq!(c.pending_executions(), 2);
+
+    // A result for the second request, which names it by flags and ExeOrFile.
+    let out = c
+        .receive(2_100, &result(0, "||notepad", exec_result::S_OK))
+        .unwrap();
+    assert_eq!(
+        out.events,
+        vec![Event::ExecResult {
+            flags: 0,
+            status: ExecStatus::Ok,
+            raw_result: 0,
+            exe_or_file: ws("||notepad"),
+        }]
+    );
+    assert_eq!(c.pending_executions(), 1);
+    // The same result again, or one that matches nothing, is unsolicited.
+    assert_eq!(
+        c.receive(2_101, &result(0, "||notepad", 0)),
+        Err(RailError::Unsolicited("execute result"))
+    );
+    assert_eq!(
+        c.receive(2_102, &result(exec_flag::FILE, "||iexplore", 0)),
+        Err(RailError::Unsolicited("execute result"))
+    );
+    let out = c
+        .receive(
+            2_103,
+            &result(
+                exec_flag::EXPAND_ARGUMENTS,
+                "||iexplore",
+                exec_result::E_NOT_IN_ALLOWLIST,
+            ),
+        )
+        .unwrap();
+    assert!(matches!(
+        out.events[0],
+        Event::ExecResult {
+            status: ExecStatus::NotInAllowlist,
+            ..
+        }
+    ));
+    assert_eq!(c.pending_executions(), 0);
+    // A value the text does not list is reported as it came.
+    c.send(2_200, &exec(0, "x")).unwrap();
+    let out = c.receive(2_201, &result(0, "x", 0x0042)).unwrap();
+    assert!(matches!(
+        out.events[0],
+        Event::ExecResult {
+            status: ExecStatus::Other(0x42),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn identical_requests_are_answered_oldest_first() {
+    let mut c = active(policy(), None);
+    c.send(10, &exec(0, "a")).unwrap();
+    c.send(20, &exec(0, "a")).unwrap();
+    assert_eq!(c.pending_executions(), 2);
+    c.receive(30, &result(0, "a", 0)).unwrap();
+    assert_eq!(c.pending_executions(), 1);
+    // The timeout belongs to the younger request now: sent at 20.
+    let c2 = Policy {
+        exec_timeout_ms: Some(100),
+        ..policy()
+    };
+    let mut c = active(c2, None);
+    c.send(10, &exec(0, "a")).unwrap();
+    c.send(20, &exec(0, "a")).unwrap();
+    c.receive(30, &result(0, "a", 0)).unwrap();
+    assert_eq!(c.poll(115), Vec::new());
+    assert_eq!(c.poll(120).len(), 1);
+}
+
+#[test]
+fn pending_executes_are_bounded_and_expire() {
+    let mut c = active(
+        Policy {
+            max_pending_exec: 2,
+            exec_timeout_ms: Some(1_000),
+            ..policy()
+        },
+        None,
+    );
+    c.send(0, &exec(0, "a")).unwrap();
+    c.send(0, &exec(0, "b")).unwrap();
+    assert_eq!(
+        c.send(0, &exec(0, "c")),
+        Err(RailError::LimitExceeded("pending execute requests"))
+    );
+    assert_eq!(c.pending_executions(), 2);
+    let ev = c.poll(1_000);
+    assert_eq!(
+        ev,
+        vec![
+            Event::ExecTimedOut {
+                flags: 0,
+                exe_or_file: ws("a")
+            },
+            Event::ExecTimedOut {
+                flags: 0,
+                exe_or_file: ws("b")
+            },
+        ]
+    );
+    assert_eq!(c.pending_executions(), 0);
+    c.send(1_000, &exec(0, "c")).unwrap();
+    // A request that does not encode is not remembered.
+    assert!(c.send(1_000, &exec(0, "")).is_err());
+    assert_eq!(c.pending_executions(), 1);
+}
+
+#[test]
+fn the_machine_sends_the_handshake_and_status_itself() {
+    let mut c = active(policy(), None);
+    assert!(matches!(
+        c.send(0, &ClientPdu::Handshake(Handshake { build_number: 1 })),
+        Err(RailError::Unexpected(_))
+    ));
+    assert!(matches!(
+        c.send(0, &ClientPdu::Status(ClientStatus { flags: 0 })),
+        Err(RailError::Unexpected(_))
+    ));
+}
+
+#[test]
+fn sending_is_gated_by_what_the_server_advertised() {
+    // Without HandshakeEx flags: no extended parameters, no snap, no text scale, no caret blink.
+    let mut c = active(policy(), None);
+    let denied = |c: &mut RailClient, p: ClientPdu| {
+        assert!(
+            matches!(c.send(0, &p), Err(RailError::NotAllowed(_))),
+            "{p:?}"
+        );
+    };
+    denied(&mut c, ClientPdu::SysParam(ClientSysParam::CaretWidth(2)));
+    denied(
+        &mut c,
+        ClientPdu::SysParam(ClientSysParam::DisplayAnimationsEnabled(true)),
+    );
+    denied(
+        &mut c,
+        ClientPdu::SysParam(ClientSysParam::SystemUsesLightTheme(true)),
+    );
+    denied(&mut c, ClientPdu::TextScale { factor: 150 });
+    denied(&mut c, ClientPdu::CaretBlink { rate: 500 });
+    denied(
+        &mut c,
+        ClientPdu::WindowSnap(WindowRect {
+            window_id: 1,
+            left: 0,
+            top: 0,
+            right: 1,
+            bottom: 1,
+        }),
+    );
+    // The language bar, IME and cloak PDUs need both ends' RailSupportLevel bits.
+    denied(&mut c, ClientPdu::LangBar { status: 1 });
+    denied(
+        &mut c,
+        ClientPdu::Compartment(Compartment {
+            ime_state: 0,
+            ime_conv_mode: 0,
+            ime_sentence_mode: 0,
+            kana_mode: 0,
+        }),
+    );
+    denied(
+        &mut c,
+        ClientPdu::Cloak {
+            window_id: 1,
+            cloaked: true,
+        },
+    );
+    // Ungated PDUs flow.
+    for p in [
+        ClientPdu::SysParam(ClientSysParam::DragFullWindows(true)),
+        ClientPdu::Activate {
+            window_id: 1,
+            enabled: true,
+        },
+        ClientPdu::GetAppId { window_id: 1 },
+        ClientPdu::WindowMove(WindowRect {
+            window_id: 1,
+            left: 0,
+            top: 0,
+            right: 1,
+            bottom: 1,
+        }),
+    ] {
+        assert!(c.send(0, &p).is_ok(), "{p:?}");
+    }
+
+    let everything = handshake_ex::EXTENDED_SPI_SUPPORTED
+        | handshake_ex::EXTENDED_SPI_2_SUPPORTED
+        | handshake_ex::EXTENDED_SPI_3_SUPPORTED
+        | handshake_ex::SNAP_ARRANGE_SUPPORTED
+        | handshake_ex::TEXT_SCALE_SUPPORTED
+        | handshake_ex::CARET_BLINK_SUPPORTED;
+    let rich = level::SUPPORTED
+        | level::HANDSHAKE_EX_SUPPORTED
+        | level::DOCKED_LANGBAR_SUPPORTED
+        | level::LANGUAGE_IME_SYNC_SUPPORTED
+        | level::WINDOW_CLOAKING_SUPPORTED;
+    let mut c = active(
+        Policy {
+            rail_level: rich,
+            server_rail_level: rich,
+            ..policy()
+        },
+        Some(everything),
+    );
+    for p in [
+        ClientPdu::SysParam(ClientSysParam::CaretWidth(2)),
+        ClientPdu::SysParam(ClientSysParam::DisplayAnimationsEnabled(true)),
+        ClientPdu::SysParam(ClientSysParam::SystemUsesLightTheme(true)),
+        ClientPdu::TextScale { factor: 150 },
+        ClientPdu::CaretBlink { rate: 500 },
+        ClientPdu::WindowSnap(WindowRect {
+            window_id: 1,
+            left: 0,
+            top: 0,
+            right: 1,
+            bottom: 1,
+        }),
+        ClientPdu::LangBar { status: 1 },
+        ClientPdu::Compartment(Compartment {
+            ime_state: 0,
+            ime_conv_mode: 0,
+            ime_sentence_mode: 0,
+            kana_mode: 0,
+        }),
+        ClientPdu::Cloak {
+            window_id: 1,
+            cloaked: true,
+        },
+    ] {
+        assert!(c.send(0, &p).is_ok(), "{p:?}");
+    }
+    // One end alone is not enough for the language bar.
+    let mut half = active(
+        Policy {
+            rail_level: rich,
+            server_rail_level: level::SUPPORTED,
+            ..policy()
+        },
+        None,
+    );
+    assert!(half.send(0, &ClientPdu::LangBar { status: 1 }).is_err());
+}
+
+#[test]
+fn receiving_is_gated_by_what_the_client_advertised() {
+    let mut c = active(
+        Policy {
+            client_status: 0,
+            ..policy()
+        },
+        None,
+    );
+    for pdu in [
+        ServerPdu::ZOrderSync {
+            window_id_marker: 1,
+        },
+        ServerPdu::PowerDisplayRequest { active: true },
+        ServerPdu::Cloak {
+            window_id: 1,
+            cloaked: true,
+        },
+        ServerPdu::TaskbarInfo(TaskbarInfo {
+            message: 1,
+            window_id_tab: 1,
+            body: 1,
+        }),
+        ServerPdu::LangBar { status: 1 },
+    ] {
+        assert!(
+            matches!(
+                c.receive(0, &pdu.encode().unwrap()),
+                Err(RailError::NotAllowed(_))
+            ),
+            "{pdu:?}"
+        );
+    }
+    // Move/size PDUs are valid but ignored by a client that did not ask for local move/size.
+    let mm = ServerPdu::MinMaxInfo(MinMaxInfo {
+        window_id: 1,
+        max_width: 1,
+        max_height: 1,
+        max_pos_x: 0,
+        max_pos_y: 0,
+        min_track_width: 1,
+        min_track_height: 1,
+        max_track_width: 1,
+        max_track_height: 1,
+    });
+    let out = c.receive(0, &mm.encode().unwrap()).unwrap();
+    assert_eq!(
+        out.events,
+        vec![Event::Ignored("local move/size not supported")]
+    );
+    let ms = ServerPdu::LocalMoveSize(LocalMoveSize {
+        window_id: 1,
+        start: true,
+        move_size_type: wmsz::MOVE,
+        x: 0,
+        y: 0,
+    });
+    assert!(matches!(
+        c.receive(0, &ms.encode().unwrap()).unwrap().events[0],
+        Event::Ignored(_)
+    ));
+
+    // A client that advertised them takes them all.
+    let all = client_status::ALLOWLOCALMOVESIZE
+        | client_status::ZORDER_SYNC
+        | client_status::POWER_DISPLAY_REQUEST_SUPPORTED
+        | client_status::BIDIRECTIONAL_CLOAK_SUPPORTED;
+    let rich = level::SUPPORTED
+        | level::SHELL_INTEGRATION_SUPPORTED
+        | level::DOCKED_LANGBAR_SUPPORTED
+        | level::LANGUAGE_IME_SYNC_SUPPORTED;
+    let mut c = active(
+        Policy {
+            client_status: all,
+            rail_level: rich,
+            server_rail_level: rich,
+            ..policy()
+        },
+        None,
+    );
+    let marker = ServerPdu::ZOrderSync {
+        window_id_marker: 0x0040_0510,
+    };
+    let out = c.receive(0, &marker.encode().unwrap()).unwrap();
+    assert_eq!(
+        out.events,
+        vec![Event::ZOrderSync {
+            window_id_marker: 0x0040_0510
+        }]
+    );
+    assert_eq!(c.marker_window_id(), Some(0x0040_0510));
+    for pdu in [
+        ServerPdu::PowerDisplayRequest { active: false },
+        ServerPdu::Cloak {
+            window_id: 1,
+            cloaked: true,
+        },
+        ServerPdu::TaskbarInfo(TaskbarInfo {
+            message: 4,
+            window_id_tab: 1,
+            body: 2,
+        }),
+        ServerPdu::LangBar { status: 2 },
+        ServerPdu::Compartment(Compartment {
+            ime_state: 1,
+            ime_conv_mode: 1,
+            ime_sentence_mode: 0,
+            kana_mode: 0,
+        }),
+        ServerPdu::SysParam(ServerSysParam::ScreenSaveActive(true)),
+        mm,
+        ms,
+    ] {
+        let out = c.receive(0, &pdu.encode().unwrap()).unwrap();
+        assert_eq!(out.events.len(), 1, "{pdu:?}");
+        assert!(!matches!(out.events[0], Event::Ignored(_)), "{pdu:?}");
+    }
+}
+
+#[test]
+fn a_message_longer_than_its_pdu_is_read_as_the_pdu() {
+    // The 4.3.1 dump shows two octets after orderLength; the machine reads the PDU and ignores
+    // the tail.
+    let mut c = active(policy(), None);
+    let mut bytes = ServerPdu::ZOrderSync {
+        window_id_marker: 9,
+    }
+    .encode()
+    .unwrap();
+    bytes.extend_from_slice(&[0, 0]);
+    let out = c.receive(0, &bytes).unwrap();
+    assert_eq!(
+        out.events,
+        vec![Event::ZOrderSync {
+            window_id_marker: 9
+        }]
+    );
+    let (pdu, rest) = split_pdu(&bytes).unwrap();
+    assert_eq!((pdu.len(), rest.len()), (8, 2));
+}
+
+#[test]
+fn application_ids_reach_the_caller() {
+    let mut c = active(policy(), None);
+    let pdu = ServerPdu::AppId(AppIdResponse {
+        window_id: 4,
+        application_id: ws("a.b"),
+    });
+    let out = c.receive(0, &pdu.encode().unwrap()).unwrap();
+    assert!(matches!(&out.events[0], Event::AppId(a) if a.window_id == 4));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Robustness and redaction
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn strings_and_secrets_stay_out_of_debug_output() {
+    let secret = "hunter2-token";
+    let pdu = ClientPdu::Exec(ClientExec {
+        flags: 0,
+        exe_or_file: ws("app.exe"),
+        working_dir: WString::default(),
+        arguments: ws(&format!("--password {secret}")),
+    });
+    let shown = format!("{pdu:?}");
+    assert!(!shown.contains(secret), "{shown}");
+    assert!(shown.contains("redacted"));
+    let title = WindowOrder::Window(WindowInfo {
+        window_id: 1,
+        title: Some(ws("Inbox - secret subject")),
+        ..Default::default()
+    });
+    assert!(!format!("{title:?}").contains("secret subject"));
+    // Errors carry static text only.
+    let e = ClientPdu::decode(&hex("03 00 09 00 99 99 00 00 01")).unwrap_err();
+    assert!(!format!("{e} {e:?}").contains("99"));
+    // The unpaired surrogate survives a round trip.
+    let odd = WString::new(vec![0xD800, 0x41]);
+    assert_eq!(odd.to_string_lossy(), "\u{FFFD}A");
+    let raw = ClientPdu::Exec(ClientExec {
+        flags: 0,
+        exe_or_file: odd.clone(),
+        working_dir: WString::default(),
+        arguments: WString::default(),
+    })
+    .encode()
+    .unwrap();
+    let ClientPdu::Exec(back) = ClientPdu::decode(&raw).unwrap() else {
+        panic!()
+    };
+    assert_eq!(back.exe_or_file, odd);
+}
+
+fn corpus() -> Vec<Vec<u8>> {
+    let mut v: Vec<Vec<u8>> = vec![
+        hex("05 00 08 00 71 17 00 00"),
+        hex("0b 00 08 00 01 00 00 00"),
+        hex("03 00 12 00 43 00 00 00 7e 00 00 00 02 00 00 00 00 00"),
+        hex("09 00 10 00 94 00 01 00 01 00 08 00 2c 05 e9 03"),
+        hex(
+            "80 00 24 00 08 00 03 00 15 00 00 00 00 00 14 00 7c 00 7c 00 57 00 72 00 6f 00 6e 00 67 00 41 00 70 00 70 00",
+        ),
+        hex("2e 14 00 30 00 00 04 a0 00 01 00 02 66 00 02 00 a0 00 01 00"),
+        hex("2e 0f 00 01 00 00 62 f4 01 03 00 00 00 00 00"),
+        hex(WINDOW_DUMP),
+    ];
+    let mut raw = hex(NOTIFY_DUMP);
+    raw.resize(1181, 0);
+    v.push(raw);
+    v.push(
+        ServerPdu::AppIdEx(AppIdResponseEx {
+            window_id: 1,
+            application_id: ws("x"),
+            process_id: 2,
+            process_image_name: ws("y"),
+        })
+        .encode()
+        .unwrap(),
+    );
+    v
+}
+
+#[test]
+fn truncation_and_corruption_never_panic() {
+    for v in corpus() {
+        for n in 0..v.len() {
+            let cut = &v[..n];
+            let _ = ClientPdu::decode(cut);
+            let _ = ServerPdu::decode(cut);
+            let _ = WindowOrder::decode(cut);
+            let _ = split_pdu(cut);
+        }
+        // Flip each octet in turn (a few values) and decode again.
+        for i in 0..v.len() {
+            for x in [0x00u8, 0x01, 0x7f, 0x80, 0xff] {
+                let mut m = v.clone();
+                m[i] ^= x;
+                let _ = ClientPdu::decode(&m);
+                let _ = ServerPdu::decode(&m);
+                let _ = WindowOrder::decode(&m);
+                let mut c = active(policy(), None);
+                let _ = c.receive(0, &m);
+            }
+        }
+    }
+    let _ = RemoteProgramsCaps::decode(&[0x17, 0, 8, 0, 1]);
+    let _ = WindowListCaps::decode(&[]);
+}
+
+#[test]
+fn counts_larger_than_the_data_are_errors() {
+    // 65535 rectangles claimed with no octets behind them.
+    let w = WindowOrder::Window(WindowInfo {
+        window_id: 1,
+        window_rects: Some(vec![]),
+        ..Default::default()
+    });
+    let mut raw = w.encode().unwrap();
+    let n = raw.len();
+    raw[n - 2..].copy_from_slice(&u16::MAX.to_le_bytes());
+    assert_eq!(WindowOrder::decode(&raw), Err(Error::Truncated));
+    // A claimed high-contrast scheme length beyond the PDU.
+    let hc = hex("03 00 12 00 43 00 00 00 7e 00 00 00 ff ff ff ff 00 00");
+    assert!(ClientPdu::decode(&hc).is_err());
+    // An accent palette length beyond the PDU.
+    let mut acc = ClientPdu::SysParam(ClientSysParam::AccentColor(AccentColor {
+        fields_valid_flags: 0,
+        accent_color: 0,
+        colorization_color: 0,
+        colorization_color_balance: 0,
+        colorization_afterglow: 0,
+        colorization_afterglow_balance: 0,
+        colorization_blur_balance: 0,
+        colorization_glass_attribute: 0,
+        color_prevalence: 0,
+        enable_window_colorization: 0,
+        accent_color_menu: 0,
+        start_color_menu: 0,
+        accent_palette: vec![],
+    }))
+    .encode()
+    .unwrap();
+    let n = acc.len();
+    acc[n - 4..].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(ClientPdu::decode(&acc).is_err());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Open rows
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+#[ignore = "not implemented: the RAIL server role (3.3 state machine, local move/size ability store, marker window)"]
+fn server_state_machine_is_modelled() {
+    unreachable!("no RailServer yet");
+}
+
+#[test]
+#[ignore = "not implemented: the application-ID field width and the 2.2.2.4.1 body sizes are unverified against a real peer"]
+fn application_id_width_is_confirmed_by_a_real_peer() {
+    unreachable!("no real-peer capture");
+}
+
+#[test]
+#[ignore = "not implemented: the client's handling of window orders (3.2.5.1.6 to 3.2.5.1.8), the icon caches (3.1.1.2) and the window-to-local-window association"]
+fn window_order_processing_is_modelled() {
+    unreachable!("no window table yet");
+}
