@@ -22,7 +22,7 @@ The list grows with the matrix; the crate documentation in `src/lib.rs` is the m
 | Session driver | `session` |
 | Updates | `fastpath`, `update`, `orders`, `display`, `input`, `touch` |
 | Codecs | `nscodec`, `planar`, `rfx`, `progressive`, `clearcodec`, `bulk`, `egfx` |
-| Channels | `channel`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `clip`, `clip_session`, `disp`, `webauthn`, `usb`, `rdpsnd`, `rdpdr`, `rail` |
+| Channels | `channel`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `clip`, `clip_session`, `disp`, `webauthn`, `usb`, `rdpsnd`, `rdpdr`, `rail`, `camera` |
 | Authentication | `credssp`, `credssp_server`, `spnego`, `kerberos` |
 | Support | `error` (private; `Error` is re-exported), `provenance`, `screen`, `trace` |
 
@@ -52,6 +52,7 @@ Every file in `docs/notes/`, one line each (checked against the directory on 202
 notes file is added):
 
 - `bulk.md`: bulk compression beyond RDP 8.0 (MPPC, NCRUSH, RDP 6.1) and the EGFX wiring.
+- `camera.md`: video capture device redirection, the MS-RDPECAM PDUs and the client driver (`camera`).
 - `caps.md`: capability sets (`caps`), typed and opaque.
 - `clearcodec.md`: RDP 8.0 bulk decompression and ClearCodec.
 - `clip.md`: the MS-RDPECLIP clipboard PDUs (`clip`).
