@@ -22,7 +22,7 @@ The list grows with the matrix; the crate documentation in `src/lib.rs` is the m
 | Session driver | `session` |
 | Updates | `fastpath`, `update`, `orders`, `display`, `input`, `touch` |
 | Codecs | `nscodec`, `planar`, `rfx`, `progressive`, `clearcodec`, `bulk`, `egfx` |
-| Channels | `channel`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `clip`, `clip_session`, `disp`, `webauthn`, `usb`, `rdpsnd` |
+| Channels | `channel`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `clip`, `clip_session`, `disp`, `webauthn`, `usb`, `rdpsnd`, `rdpdr` |
 | Authentication | `credssp`, `credssp_server`, `spnego`, `kerberos` |
 | Support | `error` (private; `Error` is re-exported), `provenance`, `screen`, `trace` |
 
@@ -78,6 +78,7 @@ notes file is added):
 - `preconnect.md`: the MS-RDPEPS pre-connection PDU (`preconnect`).
 - `progressive.md`: RemoteFX Progressive blocks, the first and upgrade passes and the 4.1.2 example (`progressive`).
 - `rdpsnd.md`: the audio output channel (MS-RDPEA) PDUs and client state machine, what was read and the unverified readings (`rdpsnd`).
+- `rdpdr.md`: the device redirection channel (MS-RDPEFS, `RDPDR`): PDUs, the MS-FSCC information classes it names, and the drive client (`rdpdr`).
 - `redirect.md`: redirection, auto-detect, multitransport and heartbeat PDUs (`redirect`).
 - `review-2026-12-02.md`: the independent review rounds, with each finding and what was done about it.
 - `rfx.md`: RemoteFX framing, RLGR, the inverse DWT and the colour step (`rfx`).
