@@ -34,6 +34,8 @@
 //!   [`dvc_manager`] (the client manager over them, with soft-sync, compressed data and priority
 //!   classes) and [`tunnel`] (the MS-RDPEMT tunnel PDUs and the auto-detect answers inside them, no
 //!   transport), [`egfx_client`] (the graphics pipeline client driver over [`dvc_manager`]), [`egfx_server`] (its server counterpart), and the redirections carried on dynamic channels: [`clip`] (with [`clip_session`], its state machine), [`disp`] (display control), [`touch`],
+//!   classes), [`dvc_server`] (the server manager: capabilities, creating channels, data, close, soft-sync) and [`tunnel`] (the MS-RDPEMT tunnel PDUs and the auto-detect answers inside them, no
+//!   transport), [`egfx_client`] (the graphics pipeline client driver over [`dvc_manager`]), and the redirections carried on dynamic channels: [`clip`] (with [`clip_session`], its state machine), [`disp`] (display control), [`touch`],
 //!   [`webauthn`], [`usb`], [`rdpsnd`] (audio output, MS-RDPEA), [`rdpeai`] (audio input, MS-RDPEAI),
 //!   [`rdpdr`] (device redirection on the `RDPDR` static channel, MS-RDPEFS, with a drive client that serves
 //!   files through a caller-supplied trait, and [`rdpdr_server`], the server role) and its extensions [`scard`] (smart cards, MS-RDPESC: the NDR call and
@@ -51,7 +53,7 @@
 //!   (the server side: NTLM, SPNEGO with mechanism fallback and Kerberos AP-REQ acceptance),
 //!   [`spnego`] (the optional wrapper) and [`kerberos`] (a sans-I/O Kerberos 5 client, usable as
 //!   the `CredSSP` mechanism through [`credssp`]), [`rdstls`] (RDSTLS redirection credentials) and [`rdsaad`] (RDS Azure AD
-//!   authentication). [`tsgu`] carries the Remote Desktop Gateway packets of MS-TSGU's HTTP transport, [`tsgu_rpc`] its RPC
+//!   authentication). [`licensing_server`] is the MS-RDPELE licensing server state machine, with the licensing key schedule and MAC. [`tsgu`] carries the Remote Desktop Gateway packets of MS-TSGU's HTTP transport, [`tsgu_rpc`] its RPC
 //!   transport (the `TsProxy*` calls over [`rpce`], connection-oriented RPC, with [`ndr`] for the encoding) and [`rdgudp`] its UDP
 //!   transport's packets and client over a DTLS association the caller runs.
 //! * **Support:** [`provenance`] marks captured screen data as untrusted, and [`screen`] assembles
@@ -73,9 +75,9 @@
 //! | Session driver | [`session`] |
 //! | Updates | [`fastpath`], [`update`], [`orders`], [`display`], [`input`], [`touch`], [`update_server`] |
 //! | Codecs | [`nscodec`], [`planar`], [`rfx`], [`progressive`], [`clearcodec`], [`bulk`], [`egfx`] |
-//! | Channels | [`channel`], [`dvc`], [`dvc_manager`], [`tunnel`], [`egfx_client`], [`egfx_server`], [`clip`], [`clip_session`], [`disp`], [`webauthn`], [`usb`], [`rdpsnd`], [`rdpdr`], [`rail`], [`camera`], [`rdpeai`], [`rdpegt`], [`rdpedc`], [`rdpev`], [`rdpevor`], [`scard`], [`rdpepc`], [`rdpesp`], [`rdpepnp`], [`rdpexps`], [`channel_host`], [`rdpdr_server`], [`rail_server`] |
+//! | Channels | [`channel`], [`dvc`], [`dvc_manager`], [`tunnel`], [`egfx_client`], [`egfx_server`], [`clip`], [`clip_session`], [`disp`], [`webauthn`], [`usb`], [`rdpsnd`], [`rdpdr`], [`rail`], [`camera`], [`rdpeai`], [`rdpegt`], [`rdpedc`], [`rdpev`], [`rdpevor`], [`scard`], [`rdpepc`], [`rdpesp`], [`rdpepnp`], [`rdpexps`], [`channel_host`], [`rdpdr_server`], [`rail_server`], [`dvc_server`] |
 //! | Datagram transport | [`udp`], [`udp2`] |
-//! | Authentication | [`credssp`], [`credssp_server`], [`spnego`], [`kerberos`], [`rdstls`], [`rdsaad`] |
+//! | Authentication | [`credssp`], [`credssp_server`], [`spnego`], [`kerberos`], [`rdstls`], [`rdsaad`], [`licensing_server`] |
 //! | Gateway | [`tsgu`], [`tsgu_rpc`], [`rpce`], [`ndr`], [`rdgudp`] |
 //! | Support | [`provenance`], [`screen`], [`trace`] |
 //!
@@ -198,6 +200,7 @@ pub mod disp;
 pub mod display;
 pub mod dvc;
 pub mod dvc_manager;
+pub mod dvc_server;
 pub mod egfx;
 pub mod egfx_client;
 pub mod egfx_server;
@@ -206,6 +209,7 @@ pub mod gcc;
 pub mod info;
 pub mod input;
 pub mod kerberos;
+pub mod licensing_server;
 pub mod mcs;
 pub mod ndr;
 pub mod nscodec;
