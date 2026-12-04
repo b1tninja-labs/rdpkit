@@ -23,6 +23,8 @@ The list grows with the matrix; the crate documentation in `src/lib.rs` is the m
 | Updates | `fastpath`, `update`, `orders`, `display`, `input`, `touch` |
 | Codecs | `nscodec`, `planar`, `rfx`, `progressive`, `clearcodec`, `bulk`, `egfx` |
 | Channels | `channel`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `clip`, `clip_session`, `disp`, `webauthn`, `usb`, `rdpsnd`, `rdpdr`, `rail`, `camera` |
+| Channels | `channel`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `clip`, `clip_session`, `disp`, `webauthn`, `usb` |
+| Datagram transport | `udp`, `udp2` |
 | Authentication | `credssp`, `credssp_server`, `spnego`, `kerberos` |
 | Support | `error` (private; `Error` is re-exported), `provenance`, `screen`, `trace` |
 
@@ -48,7 +50,7 @@ named after a module; some cover several modules, a row or a research question. 
 that reproduce tables and vectors the crate embeds (not part of the crate or CI; see its `README.md`); `tools/labrun/` is
 a separate std-only crate, outside any workspace, that runs the library against a lab VM (`docs/notes/lab-runner.md`).
 
-Every file in `docs/notes/`, one line each (checked against the directory on 2026-12-03; keep it in step when a
+Every file in `docs/notes/`, one line each (checked against the directory on 2026-12-04; keep it in step when a
 notes file is added):
 
 - `bulk.md`: bulk compression beyond RDP 8.0 (MPPC, NCRUSH, RDP 6.1) and the EGFX wiring.
@@ -98,6 +100,7 @@ notes file is added):
 - `touch.md`: the MS-RDPEI touch and pen extension and the contact tracker (`touch`).
 - `update.md`: update PDU bodies and error info codes (`update`).
 - `usb.md`: MS-RDPEUSB device channel messages (`usb`).
+- `udp.md`: the RDP-UDP and RDP-UDP2 transports (MS-RDPEUDP, MS-RDPEUDP2), the datagram hand-off to the tunnel and the DVC manager (`udp`, `udp2`).
 - `webauthn.md`: MS-RDPEWA WebAuthn redirection (`webauthn`).
 - `x224.md`: TPKT, X.224 Connection Request and Confirm and the Data TPDU header (`x224`).
 - `lab-runner.md`: the standalone lab runner `tools/labrun` (plain TCP, Standard RDP Security), how the owner runs it against a lab VM and what becomes a test vector.

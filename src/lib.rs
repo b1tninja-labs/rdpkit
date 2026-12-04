@@ -39,6 +39,9 @@
 //!   serves files through a caller-supplied trait), [`rail`] (Remote Programs: the channel PDUs, the
 //!   windowing orders and a client state machine for the handshake and execute exchange) and [`camera`]
 //!   (video capture device redirection, with its client driver).
+//! * **Datagram transport:** [`udp`] (MS-RDPEUDP: datagram layouts, FEC, the handshake and the version 1 and 2 data
+//!   transfer) and [`udp2`] (MS-RDPEUDP2, the version 3 data transfer), sans-I/O state machines whose octets are the
+//!   (D)TLS stream of a [`tunnel`]; the secure channel itself is not in the crate.
 //! * **Authentication:** [`credssp`] (the `TSRequest` and the NTLM messages), [`credssp_server`]
 //!   (the server side: NTLM, SPNEGO with mechanism fallback and Kerberos AP-REQ acceptance),
 //!   [`spnego`] (the optional wrapper) and [`kerberos`] (a sans-I/O Kerberos 5 client, usable as
@@ -63,6 +66,8 @@
 //! | Updates | [`fastpath`], [`update`], [`orders`], [`display`], [`input`], [`touch`] |
 //! | Codecs | [`nscodec`], [`planar`], [`rfx`], [`progressive`], [`clearcodec`], [`bulk`], [`egfx`] |
 //! | Channels | [`channel`], [`dvc`], [`dvc_manager`], [`tunnel`], [`egfx_client`], [`clip`], [`clip_session`], [`disp`], [`webauthn`], [`usb`], [`rdpsnd`], [`rdpdr`], [`rail`], [`camera`] |
+//! | Channels | [`channel`], [`dvc`], [`dvc_manager`], [`tunnel`], [`egfx_client`], [`clip`], [`clip_session`], [`disp`], [`webauthn`], [`usb`] |
+//! | Datagram transport | [`udp`], [`udp2`] |
 //! | Authentication | [`credssp`], [`credssp_server`], [`spnego`], [`kerberos`] |
 //! | Support | [`provenance`], [`screen`], [`trace`] |
 //!
@@ -211,6 +216,8 @@ pub mod spnego;
 pub mod touch;
 pub mod trace;
 pub mod tunnel;
+pub mod udp;
+pub mod udp2;
 pub mod update;
 pub mod usb;
 pub mod webauthn;
