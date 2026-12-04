@@ -3874,3 +3874,574 @@ impl RailClient {
         Ok(bytes)
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Local windows: the association of a window of the table with a local window, resize margins
+// ---------------------------------------------------------------------------------------------
+
+/// A rectangle in screen coordinates: the top-left corner and the size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+fn clamp_i32(v: i64) -> i32 {
+    i32::try_from(v).unwrap_or(if v < 0 { i32::MIN } else { i32::MAX })
+}
+
+fn clamp_u32(v: i64) -> u32 {
+    u32::try_from(v).unwrap_or(if v < 0 { 0 } else { u32::MAX })
+}
+
+impl LocalRect {
+    /// Whether the point is inside (the right and bottom edges are outside).
+    #[must_use]
+    pub fn contains(&self, px: i32, py: i32) -> bool {
+        let (x, y) = (i64::from(self.x), i64::from(self.y));
+        let (px, py) = (i64::from(px), i64::from(py));
+        px >= x && py >= y && px < x + i64::from(self.width) && py < y + i64::from(self.height)
+    }
+
+    /// The rectangle grown by the resize margins on every side (they extend the window geometry, 1.3.4,
+    /// 2.2.1.3.1.2.1); values that do not fit saturate.
+    #[must_use]
+    pub fn expand(&self, m: &ResizeMargins) -> Self {
+        Self {
+            x: clamp_i32(i64::from(self.x) - i64::from(m.left)),
+            y: clamp_i32(i64::from(self.y) - i64::from(m.top)),
+            width: clamp_u32(i64::from(self.width) + i64::from(m.left) + i64::from(m.right)),
+            height: clamp_u32(i64::from(self.height) + i64::from(m.top) + i64::from(m.bottom)),
+        }
+    }
+
+    /// The rectangle of a Client Window Move or Window Snap PDU for this one (left, top, and right and
+    /// bottom as left plus width and top plus height). Unverified: whether the PDU's right and bottom
+    /// are exclusive; this crate reads them as exclusive. A value outside 16 bits is `LimitExceeded`.
+    pub fn to_window_rect(&self, window_id: u32) -> Result<WindowRect, RailError> {
+        let f = |v: i64| {
+            i16::try_from(v).map_err(|_| RailError::LimitExceeded("window coordinate over 16 bits"))
+        };
+        Ok(WindowRect {
+            window_id,
+            left: f(i64::from(self.x))?,
+            top: f(i64::from(self.y))?,
+            right: f(i64::from(self.x) + i64::from(self.width))?,
+            bottom: f(i64::from(self.y) + i64::from(self.height))?,
+        })
+    }
+
+    /// The reverse of [`Self::to_window_rect`]; `None` when right or bottom is before left or top.
+    #[must_use]
+    pub fn from_window_rect(r: &WindowRect) -> Option<Self> {
+        let w = i32::from(r.right) - i32::from(r.left);
+        let h = i32::from(r.bottom) - i32::from(r.top);
+        Some(Self {
+            x: i32::from(r.left),
+            y: i32::from(r.top),
+            width: u32::try_from(w).ok()?,
+            height: u32::try_from(h).ok()?,
+        })
+    }
+}
+
+/// The transparent hit-testable margins around a window (1.3.4): input inside them goes to the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ResizeMargins {
+    pub left: u32,
+    pub right: u32,
+    pub top: u32,
+    pub bottom: u32,
+}
+
+impl ResizeMargins {
+    /// No margins.
+    pub const NONE: Self = Self {
+        left: 0,
+        right: 0,
+        top: 0,
+        bottom: 0,
+    };
+
+    /// The margins a Window Information order set (each pair is zero until an order carries it).
+    #[must_use]
+    pub fn of(info: &WindowInfo) -> Self {
+        let (left, right) = info.resize_margin_x.unwrap_or((0, 0));
+        let (top, bottom) = info.resize_margin_y.unwrap_or((0, 0));
+        Self {
+            left,
+            right,
+            top,
+            bottom,
+        }
+    }
+}
+
+/// Which edges of the visible area a point in the margins is beyond (a corner is two).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Edges {
+    pub left: bool,
+    pub right: bool,
+    pub top: bool,
+    pub bottom: bool,
+}
+
+/// Where an input point falls on a window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HitTest {
+    /// Not on the window or its margins.
+    Outside,
+    /// On the visible area.
+    Window,
+    /// In a resize margin (send the input to the server, 1.3.4).
+    Margin(Edges),
+}
+
+/// The local geometry of a window: the visible area the server reported, the margins and the
+/// rectangle with the margins, which is what the local window is (2.2.2.7.4: Move PDUs include them).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalGeometry {
+    /// `WindowOffsetX`, `WindowOffsetY`, `WindowWidth` and `WindowHeight`: without the margins
+    /// (3.2.5.1.6).
+    pub visible: LocalRect,
+    pub margins: ResizeMargins,
+    /// `visible` grown by `margins`.
+    pub outer: LocalRect,
+}
+
+impl LocalGeometry {
+    /// The geometry of a window from its merged information; `None` until both its offset and its size
+    /// have been sent. The margins are zero when `use_margins` is false (the client did not advertise
+    /// `TS_RAIL_CLIENTSTATUS_WINDOW_RESIZE_MARGIN_SUPPORTED`). The shape in `window_rects` is not used:
+    /// the bounding rectangle is the geometry (unverified).
+    #[must_use]
+    pub fn of(info: &WindowInfo, use_margins: bool) -> Option<Self> {
+        let (x, y) = info.window_offset?;
+        let (width, height) = info.window_size?;
+        let visible = LocalRect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let margins = if use_margins {
+            ResizeMargins::of(info)
+        } else {
+            ResizeMargins::NONE
+        };
+        Some(Self {
+            visible,
+            margins,
+            outer: visible.expand(&margins),
+        })
+    }
+
+    /// Hit-test a point (3.2.5.1.6, 1.3.4): the visible area, a margin (with the edges it is beyond) or
+    /// neither.
+    #[must_use]
+    pub fn hit_test(&self, px: i32, py: i32) -> HitTest {
+        if self.visible.contains(px, py) {
+            return HitTest::Window;
+        }
+        let (px, py) = (i64::from(px), i64::from(py));
+        let (vx, vy) = (i64::from(self.visible.x), i64::from(self.visible.y));
+        let (vr, vb) = (
+            vx + i64::from(self.visible.width),
+            vy + i64::from(self.visible.height),
+        );
+        let m = &self.margins;
+        let inside = px >= vx - i64::from(m.left)
+            && px < vr + i64::from(m.right)
+            && py >= vy - i64::from(m.top)
+            && py < vb + i64::from(m.bottom);
+        if !inside {
+            return HitTest::Outside;
+        }
+        HitTest::Margin(Edges {
+            left: px < vx,
+            right: px >= vr,
+            top: py < vy,
+            bottom: py >= vb,
+        })
+    }
+}
+
+/// The result of reconciling the boundaries the server reported with what the client last sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reconciliation {
+    /// The rectangle the local window should have: the reported visible area plus the margins.
+    pub target: LocalRect,
+    /// Whether it differs from the rectangle of the last Window Move or Window Snap PDU sent for the window.
+    /// Expected, never an error (3.2.5.1.6: do not expect the two to match).
+    pub differs_from_last_move: bool,
+}
+
+/// What the host's windowing system does for the association. The crate makes no windows: it tells the
+/// backend what the server's orders mean, and keeps the handle the backend returns. Every method runs
+/// synchronously inside [`LocalWindows`]; none may call back into it.
+pub trait LocalWindowBackend {
+    /// The host's handle for one local window.
+    type Handle;
+    /// Make the local RAIL window for a new server window (3.2.5.1.6). `None` means it could not be made;
+    /// no association is stored.
+    fn create_window(
+        &mut self,
+        window_id: u32,
+        window: &WindowState,
+        geometry: Option<&LocalGeometry>,
+    ) -> Option<Self::Handle>;
+    /// Apply the merged state of an updated window.
+    fn update_window(
+        &mut self,
+        handle: &Self::Handle,
+        window_id: u32,
+        window: &WindowState,
+        geometry: Option<&LocalGeometry>,
+    );
+    /// An icon of the window was set.
+    fn window_icon_changed(
+        &mut self,
+        _handle: &Self::Handle,
+        _window_id: u32,
+        _slot: IconSlot,
+        _window: &WindowState,
+    ) {
+    }
+    /// Destroy the local window (a deleted window, or a desktop reset).
+    fn destroy_window(&mut self, handle: Self::Handle);
+    /// Register the window as an application desktop toolbar, anchored to `edge` when known.
+    fn register_toolbar(&mut self, _handle: &Self::Handle, _edge: Option<u8>) {}
+    /// Deregister the application desktop toolbar.
+    fn deregister_toolbar(&mut self, _handle: &Self::Handle) {}
+    /// The toolbar's anchored edge changed (0 left, 1 top, 2 right, 3 bottom).
+    fn toolbar_edge(&mut self, _handle: &Self::Handle, _edge: u8) {}
+}
+
+/// What [`LocalWindows`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalEvent {
+    Created {
+        window_id: u32,
+    },
+    /// The backend could not make the window, or the cap was reached: no association is held.
+    CreateFailed {
+        window_id: u32,
+    },
+    Updated {
+        window_id: u32,
+    },
+    IconUpdated {
+        window_id: u32,
+        slot: IconSlot,
+    },
+    Destroyed {
+        window_id: u32,
+    },
+    ToolbarRegistered {
+        window_id: u32,
+    },
+    ToolbarDeregistered {
+        window_id: u32,
+    },
+    ToolbarEdge {
+        window_id: u32,
+        edge: u8,
+    },
+    /// A desktop reset destroyed this many local windows.
+    Reset {
+        destroyed: usize,
+    },
+    /// Valid and ignored (3.2.5.1.6: no such window).
+    Ignored(&'static str),
+}
+
+/// Bounds and choices of [`LocalWindows`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalWindowPolicy {
+    /// Apply the resize margins the server sends (the client advertised
+    /// `TS_RAIL_CLIENTSTATUS_WINDOW_RESIZE_MARGIN_SUPPORTED`); otherwise they count as zero.
+    pub resize_margins: bool,
+    /// The most local windows held at once.
+    pub max_windows: usize,
+}
+
+impl Default for LocalWindowPolicy {
+    fn default() -> Self {
+        Self {
+            resize_margins: true,
+            max_windows: 256,
+        }
+    }
+}
+
+struct Association<H> {
+    handle: H,
+    last_move: Option<LocalRect>,
+    toolbar: bool,
+}
+
+/// The association of the server's windows (a [`WindowTable`]) with local windows made by a
+/// [`LocalWindowBackend`]. No I/O of its own.
+pub struct LocalWindows<B: LocalWindowBackend> {
+    backend: B,
+    policy: LocalWindowPolicy,
+    windows: BTreeMap<u32, Association<B::Handle>>,
+}
+
+impl<B: LocalWindowBackend> LocalWindows<B> {
+    #[must_use]
+    pub fn new(backend: B, policy: LocalWindowPolicy) -> Self {
+        Self {
+            backend,
+            policy,
+            windows: BTreeMap::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+
+    /// Local windows held.
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.windows.len()
+    }
+
+    /// The handle of the local window of a server window.
+    #[must_use]
+    pub fn handle(&self, window_id: u32) -> Option<&B::Handle> {
+        self.windows.get(&window_id).map(|a| &a.handle)
+    }
+
+    /// The geometry of a window of `table` with this policy's margins.
+    #[must_use]
+    pub fn geometry(&self, table: &WindowTable, window_id: u32) -> Option<LocalGeometry> {
+        let w = table.window(window_id)?;
+        LocalGeometry::of(&w.info, self.policy.resize_margins)
+    }
+
+    /// Hit-test a point against a window; `None` when the table does not hold it or has no geometry for it.
+    #[must_use]
+    pub fn hit_test(
+        &self,
+        table: &WindowTable,
+        window_id: u32,
+        px: i32,
+        py: i32,
+    ) -> Option<HitTest> {
+        Some(self.geometry(table, window_id)?.hit_test(px, py))
+    }
+
+    /// Apply one windowing order to `table` and then to the local windows. If the table refuses the order,
+    /// nothing changes here.
+    pub fn apply(
+        &mut self,
+        table: &mut WindowTable,
+        order: &WindowOrder,
+    ) -> Result<(Vec<Event>, Vec<LocalEvent>), RailError> {
+        let events = table.apply(order)?;
+        let local = self.reconcile(table, order, &events);
+        Ok((events, local))
+    }
+
+    /// Bring the local windows in step with `table` after `order` produced `events` there (for a caller that
+    /// drives the table itself, such as [`RailClient::window_order`]).
+    pub fn reconcile(
+        &mut self,
+        table: &WindowTable,
+        order: &WindowOrder,
+        events: &[Event],
+    ) -> Vec<LocalEvent> {
+        let mut out = Vec::new();
+        for ev in events {
+            match ev {
+                Event::WindowCreated { window_id } => {
+                    self.created(table, order, *window_id, &mut out);
+                }
+                Event::WindowUpdated { window_id } => {
+                    let id = *window_id;
+                    let geometry = self.geometry(table, id);
+                    match (self.windows.get(&id), table.window(id)) {
+                        (Some(a), Some(w)) => {
+                            self.backend
+                                .update_window(&a.handle, id, w, geometry.as_ref());
+                            out.push(LocalEvent::Updated { window_id: id });
+                            self.toolbar(order, id, &mut out);
+                        }
+                        _ => out.push(LocalEvent::Ignored("no local window")),
+                    }
+                }
+                Event::WindowDeleted { window_id } => match self.windows.remove(window_id) {
+                    Some(a) => {
+                        self.backend.destroy_window(a.handle);
+                        out.push(LocalEvent::Destroyed {
+                            window_id: *window_id,
+                        });
+                    }
+                    None => out.push(LocalEvent::Ignored("no local window")),
+                },
+                Event::WindowIcon { window_id, slot } => {
+                    match (self.windows.get(window_id), table.window(*window_id)) {
+                        (Some(a), Some(w)) => {
+                            self.backend
+                                .window_icon_changed(&a.handle, *window_id, *slot, w);
+                            out.push(LocalEvent::IconUpdated {
+                                window_id: *window_id,
+                                slot: *slot,
+                            });
+                        }
+                        _ => out.push(LocalEvent::Ignored("no local window")),
+                    }
+                }
+                Event::DesktopReset => {
+                    let all = core::mem::take(&mut self.windows);
+                    let destroyed = all.len();
+                    for (_, a) in all {
+                        self.backend.destroy_window(a.handle);
+                    }
+                    out.push(LocalEvent::Reset { destroyed });
+                }
+                Event::Ignored(why) => out.push(LocalEvent::Ignored(why)),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn created(
+        &mut self,
+        table: &WindowTable,
+        order: &WindowOrder,
+        id: u32,
+        out: &mut Vec<LocalEvent>,
+    ) {
+        // A new order for a held id replaces the window (the table does), so the local one goes too.
+        if let Some(old) = self.windows.remove(&id) {
+            self.backend.destroy_window(old.handle);
+        }
+        let Some(w) = table.window(id) else {
+            out.push(LocalEvent::CreateFailed { window_id: id });
+            return;
+        };
+        if self.windows.len() >= self.policy.max_windows {
+            out.push(LocalEvent::CreateFailed { window_id: id });
+            return;
+        }
+        let geometry = LocalGeometry::of(&w.info, self.policy.resize_margins);
+        match self.backend.create_window(id, w, geometry.as_ref()) {
+            Some(handle) => {
+                self.windows.insert(
+                    id,
+                    Association {
+                        handle,
+                        last_move: None,
+                        toolbar: false,
+                    },
+                );
+                out.push(LocalEvent::Created { window_id: id });
+                self.toolbar(order, id, out);
+            }
+            None => out.push(LocalEvent::CreateFailed { window_id: id }),
+        }
+    }
+
+    /// The toolbar registration, deregistration and edge fields the order carried (3.2.5.1.6).
+    fn toolbar(&mut self, order: &WindowOrder, id: u32, out: &mut Vec<LocalEvent>) {
+        let WindowOrder::Window(w) = order else {
+            return;
+        };
+        if w.window_id != id {
+            return;
+        }
+        let Some(a) = self.windows.get_mut(&id) else {
+            return;
+        };
+        match w.app_bar_state {
+            Some(0) => {
+                if a.toolbar {
+                    a.toolbar = false;
+                    self.backend.deregister_toolbar(&a.handle);
+                    out.push(LocalEvent::ToolbarDeregistered { window_id: id });
+                }
+            }
+            Some(_) => {
+                a.toolbar = true;
+                self.backend.register_toolbar(&a.handle, w.app_bar_edge);
+                out.push(LocalEvent::ToolbarRegistered { window_id: id });
+            }
+            None => {
+                if let (true, Some(edge)) = (a.toolbar, w.app_bar_edge) {
+                    self.backend.toolbar_edge(&a.handle, edge);
+                    out.push(LocalEvent::ToolbarEdge {
+                        window_id: id,
+                        edge,
+                    });
+                }
+            }
+        }
+    }
+
+    fn local_pdu(
+        &mut self,
+        window_id: u32,
+        outer: LocalRect,
+        snap: bool,
+    ) -> Result<ClientPdu, RailError> {
+        let rect = outer.to_window_rect(window_id)?;
+        let a = self
+            .windows
+            .get_mut(&window_id)
+            .ok_or(RailError::Unexpected("no local window"))?;
+        a.last_move = Some(outer);
+        Ok(if snap {
+            ClientPdu::WindowSnap(rect)
+        } else {
+            ClientPdu::WindowMove(rect)
+        })
+    }
+
+    /// The Client Window Move PDU for a local window that was moved or resized to `outer`, which includes
+    /// its resize margins (2.2.2.7.4), and remember it as the last rectangle sent. Pass the PDU to
+    /// [`RailClient::send`].
+    pub fn window_move(
+        &mut self,
+        window_id: u32,
+        outer: LocalRect,
+    ) -> Result<ClientPdu, RailError> {
+        self.local_pdu(window_id, outer, false)
+    }
+
+    /// As [`Self::window_move`], the Client Window Snap PDU (2.2.2.7.5).
+    pub fn window_snap(
+        &mut self,
+        window_id: u32,
+        outer: LocalRect,
+    ) -> Result<ClientPdu, RailError> {
+        self.local_pdu(window_id, outer, true)
+    }
+
+    /// Reconcile the boundaries the server reported for a window with the last Window Move or Snap PDU sent
+    /// for it (3.2.5.1.6): the local window should be the reported visible area plus its margins, and the
+    /// difference from the last rectangle sent is information, not an error.
+    #[must_use]
+    pub fn reconcile_boundaries(
+        &self,
+        table: &WindowTable,
+        window_id: u32,
+    ) -> Option<Reconciliation> {
+        let a = self.windows.get(&window_id)?;
+        let g = self.geometry(table, window_id)?;
+        Some(Reconciliation {
+            target: g.outer,
+            differs_from_last_move: a.last_move.is_some_and(|m| m != g.outer),
+        })
+    }
+}

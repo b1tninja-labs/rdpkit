@@ -211,6 +211,7 @@ pub mod preconnect;
 pub mod progressive;
 pub mod provenance;
 pub mod rail;
+pub mod rail_server;
 pub mod rdpdr;
 pub mod rdpdr_server;
 pub mod rdpeai;

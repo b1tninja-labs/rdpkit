@@ -2223,12 +2223,6 @@ fn counts_larger_than_the_data_are_errors() {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-#[ignore = "not implemented: the RAIL server role (3.3 state machine, local move/size ability store, marker window)"]
-fn server_state_machine_is_modelled() {
-    unreachable!("no RailServer yet");
-}
-
-#[test]
 #[ignore = "not implemented: the application-ID field width and the 2.2.2.4.1 body sizes are unverified against a real peer"]
 fn application_id_width_is_confirmed_by_a_real_peer() {
     unreachable!("no real-peer capture");
@@ -2753,10 +2747,520 @@ fn window_table_bounds_are_enforced() {
     assert_eq!(t.icon_octets(), 18);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Local windows (MS-RDPERP 3.2.5.1.6, 1.3.4, 2.2.1.3.1.2.1, 2.2.2.7.4): the association with the table, resize
+// margins, boundaries. The backend is a recorder; the crate makes no windows.
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Default)]
+struct Rec {
+    log: Vec<String>,
+    next: u32,
+    refuse: bool,
+}
+
+impl LocalWindowBackend for Rec {
+    type Handle = u32;
+    fn create_window(
+        &mut self,
+        window_id: u32,
+        window: &WindowState,
+        geometry: Option<&LocalGeometry>,
+    ) -> Option<u32> {
+        if self.refuse {
+            self.log.push(format!("refused {window_id}"));
+            return None;
+        }
+        self.next += 1;
+        let g = geometry.map(|g| (g.visible, g.outer));
+        self.log.push(format!(
+            "create {window_id} -> {} title={} {:?}",
+            self.next,
+            window.info.title.as_ref().map_or(0, WString::len),
+            g
+        ));
+        Some(self.next)
+    }
+    fn update_window(
+        &mut self,
+        handle: &u32,
+        window_id: u32,
+        _window: &WindowState,
+        geometry: Option<&LocalGeometry>,
+    ) {
+        self.log.push(format!(
+            "update {window_id} h{handle} {:?}",
+            geometry.map(|g| g.outer)
+        ));
+    }
+    fn window_icon_changed(
+        &mut self,
+        handle: &u32,
+        window_id: u32,
+        slot: IconSlot,
+        _window: &WindowState,
+    ) {
+        self.log
+            .push(format!("icon {window_id} h{handle} {slot:?}"));
+    }
+    fn destroy_window(&mut self, handle: u32) {
+        self.log.push(format!("destroy h{handle}"));
+    }
+    fn register_toolbar(&mut self, handle: &u32, edge: Option<u8>) {
+        self.log.push(format!("toolbar+ h{handle} {edge:?}"));
+    }
+    fn deregister_toolbar(&mut self, handle: &u32) {
+        self.log.push(format!("toolbar- h{handle}"));
+    }
+    fn toolbar_edge(&mut self, handle: &u32, edge: u8) {
+        self.log.push(format!("edge h{handle} {edge}"));
+    }
+}
+
+fn margined(id: u32) -> WindowInfo {
+    WindowInfo {
+        resize_margin_x: Some((5, 7)),
+        resize_margin_y: Some((3, 9)),
+        ..new_window(id)
+    }
+}
+
+fn locals(policy: LocalWindowPolicy) -> LocalWindows<Rec> {
+    LocalWindows::new(Rec::default(), policy)
+}
+
+fn rect(x: i32, y: i32, width: u32, height: u32) -> LocalRect {
+    LocalRect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
 #[test]
-#[ignore = "not implemented: making a local window from the table, applying resize margins to hit testing and reconciling the reported boundaries with a Window Move or Snap PDU are the host's (3.2.5.1.6)"]
 fn local_window_association_and_resize_margins() {
-    unreachable!("host side");
+    let mut t = table();
+    let mut lw = locals(LocalWindowPolicy::default());
+
+    // A new window makes a local one, with the margins extending the reported geometry (3.2.5.1.6).
+    let (ev, local) = lw.apply(&mut t, &WindowOrder::Window(margined(1))).unwrap();
+    assert_eq!(ev, vec![Event::WindowCreated { window_id: 1 }]);
+    assert_eq!(local, vec![LocalEvent::Created { window_id: 1 }]);
+    assert_eq!(lw.handle(1), Some(&1));
+    assert_eq!(lw.count(), 1);
+    assert_eq!(
+        lw.backend().log,
+        vec![
+            "create 1 -> 1 title=3 Some((LocalRect { x: 10, y: 20, width: 300, height: 200 }, \
+             LocalRect { x: 5, y: 17, width: 312, height: 212 }))"
+                .to_owned()
+        ]
+    );
+
+    // An update goes to the local window with the merged state; the margins are kept.
+    let upd = WindowInfo {
+        window_id: 1,
+        title: Some(ws("renamed")),
+        window_offset: Some((40, 50)),
+        ..WindowInfo::default()
+    };
+    let (_, local) = lw.apply(&mut t, &WindowOrder::Window(upd)).unwrap();
+    assert_eq!(local, vec![LocalEvent::Updated { window_id: 1 }]);
+    assert_eq!(
+        lw.backend().log[1],
+        "update 1 h1 Some(LocalRect { x: 35, y: 47, width: 312, height: 212 })"
+    );
+
+    // An order for a window nobody made is ignored (SHOULD ignore).
+    let ghost = WindowInfo {
+        window_id: 9,
+        title: Some(ws("x")),
+        ..WindowInfo::default()
+    };
+    let (_, local) = lw.apply(&mut t, &WindowOrder::Window(ghost)).unwrap();
+    assert_eq!(
+        local,
+        vec![LocalEvent::Ignored(
+            "window information for an unknown window"
+        )]
+    );
+
+    // An icon is passed on with its slot.
+    let (_, local) = lw
+        .apply(&mut t, &win_icon(1, true, icon(0xFF, 0, 1)))
+        .unwrap();
+    assert_eq!(
+        local,
+        vec![LocalEvent::IconUpdated {
+            window_id: 1,
+            slot: IconSlot::Big
+        }]
+    );
+    assert_eq!(lw.backend().log[2], "icon 1 h1 Big");
+
+    // A new order for a held id replaces the window: the old local window goes, a new one is made.
+    let (_, local) = lw
+        .apply(&mut t, &WindowOrder::Window(new_window(1)))
+        .unwrap();
+    assert_eq!(local, vec![LocalEvent::Created { window_id: 1 }]);
+    assert_eq!(lw.backend().log[3], "destroy h1");
+    assert!(lw.backend().log[4].starts_with("create 1 -> 2"));
+    assert_eq!(lw.handle(1), Some(&2));
+    assert_eq!(lw.count(), 1);
+
+    // A deleted window destroys its local window; deleting it again is ignored.
+    let (_, local) = lw
+        .apply(&mut t, &WindowOrder::DeletedWindow { window_id: 1 })
+        .unwrap();
+    assert_eq!(local, vec![LocalEvent::Destroyed { window_id: 1 }]);
+    assert_eq!(lw.backend().log[5], "destroy h2");
+    assert_eq!(lw.handle(1), None);
+    let (_, local) = lw
+        .apply(&mut t, &WindowOrder::DeletedWindow { window_id: 1 })
+        .unwrap();
+    assert_eq!(local, vec![LocalEvent::Ignored("deleted window not held")]);
+
+    // The begin of a desktop synchronisation discards every local window (3.2.5.1.8).
+    for id in [1, 2] {
+        lw.apply(&mut t, &WindowOrder::Window(new_window(id)))
+            .unwrap();
+    }
+    assert_eq!(lw.count(), 2);
+    let begin = WindowOrder::Desktop(MonitoredDesktop {
+        hooked: true,
+        arc_began: true,
+        ..MonitoredDesktop::default()
+    });
+    let (_, local) = lw.apply(&mut t, &begin).unwrap();
+    assert_eq!(local, vec![LocalEvent::Reset { destroyed: 2 }]);
+    assert_eq!(
+        &lw.backend().log[lw.backend().log.len() - 2..],
+        ["destroy h3", "destroy h4"]
+    );
+    assert_eq!(lw.count(), 0);
+
+    // The backend could not make a window: no association, later orders for it are ignored.
+    let mut lw = locals(LocalWindowPolicy::default());
+    lw.backend_mut().refuse = true;
+    let mut t = table();
+    let (_, local) = lw
+        .apply(&mut t, &WindowOrder::Window(new_window(1)))
+        .unwrap();
+    assert_eq!(local, vec![LocalEvent::CreateFailed { window_id: 1 }]);
+    assert_eq!(lw.count(), 0);
+    let upd = WindowInfo {
+        window_id: 1,
+        title: Some(ws("t")),
+        ..WindowInfo::default()
+    };
+    let (_, local) = lw.apply(&mut t, &WindowOrder::Window(upd)).unwrap();
+    assert_eq!(local, vec![LocalEvent::Ignored("no local window")]);
+
+    // The cap on local windows.
+    let mut lw = locals(LocalWindowPolicy {
+        max_windows: 1,
+        ..LocalWindowPolicy::default()
+    });
+    let mut t = table();
+    lw.apply(&mut t, &WindowOrder::Window(new_window(1)))
+        .unwrap();
+    let (_, local) = lw
+        .apply(&mut t, &WindowOrder::Window(new_window(2)))
+        .unwrap();
+    assert_eq!(local, vec![LocalEvent::CreateFailed { window_id: 2 }]);
+    assert_eq!(lw.count(), 1);
+    // The table still holds the window the cap refused (the table is the server's state).
+    assert!(t.window(2).is_some());
+
+    // A table that refuses the order leaves the local windows alone.
+    let mut lw = locals(LocalWindowPolicy::default());
+    let mut t = table();
+    t.set_caps(&caps(window_level::NOT_SUPPORTED, 0, 0));
+    assert!(
+        lw.apply(&mut t, &WindowOrder::Window(new_window(1)))
+            .is_err()
+    );
+    assert_eq!(lw.count(), 0);
+    assert!(lw.backend().log.is_empty());
+
+    // A client that drives the table itself reconciles with the events it got.
+    let mut c = RailClient::new(Policy::default());
+    c.set_window_caps(&caps(window_level::SUPPORTED_EX, 3, 4));
+    let mut lw = locals(LocalWindowPolicy::default());
+    let o = WindowOrder::Window(margined(4));
+    let ev = c.window_order(&o).unwrap();
+    assert_eq!(
+        lw.reconcile(c.windows(), &o, &ev),
+        vec![LocalEvent::Created { window_id: 4 }]
+    );
+    assert_eq!(
+        lw.geometry(c.windows(), 4).unwrap().outer,
+        rect(5, 17, 312, 212)
+    );
+}
+
+#[test]
+fn resize_margins_extend_the_geometry_for_hit_testing() {
+    let g = LocalGeometry::of(&margined(1), true).unwrap();
+    assert_eq!(g.visible, rect(10, 20, 300, 200));
+    assert_eq!(
+        g.margins,
+        ResizeMargins {
+            left: 5,
+            right: 7,
+            top: 3,
+            bottom: 9
+        }
+    );
+    assert_eq!(g.outer, rect(5, 17, 312, 212));
+    let edges = |l: bool, r: bool, t: bool, b: bool| {
+        HitTest::Margin(Edges {
+            left: l,
+            right: r,
+            top: t,
+            bottom: b,
+        })
+    };
+    // Inside the visible area, edges included on the left and top and excluded on the right and bottom.
+    assert_eq!(g.hit_test(10, 20), HitTest::Window);
+    assert_eq!(g.hit_test(309, 219), HitTest::Window);
+    assert_eq!(g.hit_test(100, 100), HitTest::Window);
+    // The margins: left 5, right 7, top 3, bottom 9 (input in them is sent to the server, 1.3.4).
+    assert_eq!(g.hit_test(5, 100), edges(true, false, false, false));
+    assert_eq!(g.hit_test(9, 100), edges(true, false, false, false));
+    assert_eq!(g.hit_test(310, 100), edges(false, true, false, false));
+    assert_eq!(g.hit_test(316, 100), edges(false, true, false, false));
+    assert_eq!(g.hit_test(100, 17), edges(false, false, true, false));
+    assert_eq!(g.hit_test(100, 19), edges(false, false, true, false));
+    assert_eq!(g.hit_test(100, 220), edges(false, false, false, true));
+    assert_eq!(g.hit_test(100, 228), edges(false, false, false, true));
+    // Corners are two edges.
+    assert_eq!(g.hit_test(6, 18), edges(true, false, true, false));
+    assert_eq!(g.hit_test(315, 225), edges(false, true, false, true));
+    assert_eq!(g.hit_test(7, 222), edges(true, false, false, true));
+    assert_eq!(g.hit_test(312, 18), edges(false, true, true, false));
+    // Just beyond the margins is outside.
+    for (x, y) in [(4, 100), (317, 100), (100, 16), (100, 229), (-1000, -1000)] {
+        assert_eq!(g.hit_test(x, y), HitTest::Outside, "{x},{y}");
+    }
+
+    // Without the margins advertised they count as zero: the geometry is the visible area.
+    let g0 = LocalGeometry::of(&margined(1), false).unwrap();
+    assert_eq!(g0.margins, ResizeMargins::NONE);
+    assert_eq!(g0.outer, g0.visible);
+    assert_eq!(g0.hit_test(7, 100), HitTest::Outside);
+    // Margins the server has not sent are zero; no geometry until offset and size are both known.
+    let plain = LocalGeometry::of(&new_window(1), true).unwrap();
+    assert_eq!(plain.outer, plain.visible);
+    let no_size = WindowInfo {
+        window_size: None,
+        ..new_window(1)
+    };
+    assert_eq!(LocalGeometry::of(&no_size, true), None);
+    let no_off = WindowInfo {
+        window_offset: None,
+        ..new_window(1)
+    };
+    assert_eq!(LocalGeometry::of(&no_off, true), None);
+
+    // The policy applies them through the association, from the table.
+    let mut t = table();
+    t.apply(&WindowOrder::Window(margined(1))).unwrap();
+    let lw = locals(LocalWindowPolicy::default());
+    assert_eq!(
+        lw.hit_test(&t, 1, 7, 100),
+        Some(HitTest::Margin(Edges {
+            left: true,
+            ..Edges::default()
+        }))
+    );
+    assert_eq!(lw.hit_test(&t, 2, 7, 100), None);
+    let lw = locals(LocalWindowPolicy {
+        resize_margins: false,
+        ..LocalWindowPolicy::default()
+    });
+    assert_eq!(lw.hit_test(&t, 1, 7, 100), Some(HitTest::Outside));
+
+    // Values that do not fit saturate instead of wrapping.
+    let huge = ResizeMargins {
+        left: u32::MAX,
+        right: u32::MAX,
+        top: u32::MAX,
+        bottom: u32::MAX,
+    };
+    let big = rect(i32::MIN + 1, 0, u32::MAX, 10).expand(&huge);
+    assert_eq!(
+        (big.x, big.width, big.height),
+        (i32::MIN, u32::MAX, u32::MAX)
+    );
+    assert!(rect(0, 0, 5, 5).contains(4, 4) && !rect(0, 0, 5, 5).contains(5, 4));
+    assert!(!rect(0, 0, 5, 5).contains(4, -1));
+}
+
+#[test]
+fn window_move_and_snap_include_the_margins_and_need_not_match_the_reported_boundaries() {
+    let mut t = table();
+    let mut lw = locals(LocalWindowPolicy::default());
+    lw.apply(&mut t, &WindowOrder::Window(margined(1))).unwrap();
+
+    // 2.2.2.7.4: the Window Move PDU carries the local window's rectangle with its margins. The right and bottom are
+    // left plus width and top plus height (a reading, unverified).
+    let outer = lw.geometry(&t, 1).unwrap().outer;
+    let want = WindowRect {
+        window_id: 1,
+        left: 5,
+        top: 17,
+        right: 317,
+        bottom: 229,
+    };
+    assert_eq!(
+        lw.window_move(1, outer).unwrap(),
+        ClientPdu::WindowMove(want)
+    );
+    assert_eq!(
+        lw.window_snap(1, outer).unwrap(),
+        ClientPdu::WindowSnap(want)
+    );
+    assert_eq!(LocalRect::from_window_rect(&want), Some(outer));
+    assert_eq!(
+        LocalRect::from_window_rect(&WindowRect { right: 4, ..want }),
+        None
+    );
+    // A coordinate over 16 bits cannot be sent; an unknown window has no local window.
+    assert_eq!(
+        lw.window_move(1, rect(0, 0, 40_000, 5)),
+        Err(RailError::LimitExceeded("window coordinate over 16 bits"))
+    );
+    assert_eq!(
+        lw.window_move(1, rect(-40_000, 0, 5, 5)),
+        Err(RailError::LimitExceeded("window coordinate over 16 bits"))
+    );
+    assert_eq!(
+        lw.window_move(7, outer),
+        Err(RailError::Unexpected("no local window"))
+    );
+
+    // Nothing was sent yet (the failures above recorded nothing): nothing differs.
+    let r = lw.reconcile_boundaries(&t, 1).unwrap();
+    assert_eq!(r.target, outer);
+    assert!(!r.differs_from_last_move);
+    // The rectangle just sent is the reported visible area plus the margins: nothing to reconcile.
+    lw.window_move(1, outer).unwrap();
+    assert!(
+        !lw.reconcile_boundaries(&t, 1)
+            .unwrap()
+            .differs_from_last_move
+    );
+
+    // The user moves the local window (margins included) and the Move PDU is sent. The server then reports its
+    // own boundaries, which are the visible area without margins and need not match (3.2.5.1.6): the target is the
+    // reported area plus margins, and the difference is information.
+    lw.window_move(1, rect(100, 100, 400, 300)).unwrap();
+    let r = lw.reconcile_boundaries(&t, 1).unwrap();
+    assert!(r.differs_from_last_move);
+    assert_eq!(r.target, outer);
+    let moved = WindowInfo {
+        window_id: 1,
+        window_offset: Some((105, 103)),
+        window_size: Some((388, 288)),
+        ..WindowInfo::default()
+    };
+    lw.apply(&mut t, &WindowOrder::Window(moved)).unwrap();
+    let r = lw.reconcile_boundaries(&t, 1).unwrap();
+    assert_eq!(r.target, rect(100, 100, 400, 300));
+    assert!(
+        !r.differs_from_last_move,
+        "margins made the rectangles agree again"
+    );
+    // No association: nothing to reconcile.
+    assert_eq!(lw.reconcile_boundaries(&t, 9), None);
+
+    // The snap PDU goes through the client machine, which wants the server's HandshakeEx flag for it.
+    let pdu = lw.window_snap(1, outer).unwrap();
+    let mut c = active(
+        Policy::default(),
+        Some(handshake_ex::SNAP_ARRANGE_SUPPORTED),
+    );
+    assert!(c.send(2_000, &pdu).is_ok());
+    let mut c = active(Policy::default(), Some(0));
+    assert_eq!(
+        c.send(2_000, &pdu),
+        Err(RailError::NotAllowed("window snap not advertised"))
+    );
+}
+
+#[test]
+fn local_windows_register_application_desktop_toolbars() {
+    let mut t = table();
+    let mut lw = locals(LocalWindowPolicy::default());
+    let bar = |state: Option<u8>, edge: Option<u8>| {
+        WindowOrder::Window(WindowInfo {
+            window_id: 1,
+            app_bar_state: state,
+            app_bar_edge: edge,
+            ..WindowInfo::default()
+        })
+    };
+    // Registered when created as a toolbar.
+    let create = WindowInfo {
+        app_bar_state: Some(1),
+        app_bar_edge: Some(3),
+        ..new_window(1)
+    };
+    let (_, local) = lw.apply(&mut t, &WindowOrder::Window(create)).unwrap();
+    assert_eq!(
+        local,
+        vec![
+            LocalEvent::Created { window_id: 1 },
+            LocalEvent::ToolbarRegistered { window_id: 1 }
+        ]
+    );
+    assert_eq!(lw.backend().log[1], "toolbar+ h1 Some(3)");
+    // An edge update.
+    let (_, local) = lw.apply(&mut t, &bar(None, Some(0))).unwrap();
+    assert_eq!(
+        local,
+        vec![
+            LocalEvent::Updated { window_id: 1 },
+            LocalEvent::ToolbarEdge {
+                window_id: 1,
+                edge: 0
+            }
+        ]
+    );
+    assert_eq!(lw.backend().log[3], "edge h1 0");
+    // Deregistered.
+    let (_, local) = lw.apply(&mut t, &bar(Some(0), None)).unwrap();
+    assert_eq!(
+        local,
+        vec![
+            LocalEvent::Updated { window_id: 1 },
+            LocalEvent::ToolbarDeregistered { window_id: 1 }
+        ]
+    );
+    assert_eq!(lw.backend().log[5], "toolbar- h1");
+    // Deregistering a window that is no toolbar, and an edge for one, do nothing more.
+    let (_, local) = lw.apply(&mut t, &bar(Some(0), None)).unwrap();
+    assert_eq!(local, vec![LocalEvent::Updated { window_id: 1 }]);
+    let (_, local) = lw.apply(&mut t, &bar(None, Some(2))).unwrap();
+    assert_eq!(local, vec![LocalEvent::Updated { window_id: 1 }]);
+    // Registered by an update.
+    let (_, local) = lw.apply(&mut t, &bar(Some(1), Some(2))).unwrap();
+    assert_eq!(
+        local,
+        vec![
+            LocalEvent::Updated { window_id: 1 },
+            LocalEvent::ToolbarRegistered { window_id: 1 }
+        ]
+    );
+    assert_eq!(lw.backend().log.last().unwrap(), "toolbar+ h1 Some(2)");
+}
+
+#[test]
+#[ignore = "not implemented: adjusting the local window from a Server Move/Size End PDU and hit testing across windows in Z-order are not modelled; what the End PDU's position and the Z-order list measure is unverified"]
+fn move_size_end_and_desktop_hit_testing() {
+    unreachable!("not modelled");
 }
 
 #[test]
