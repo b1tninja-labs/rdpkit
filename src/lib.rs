@@ -41,6 +41,9 @@
 //!   (video capture device redirection, with its client driver), [`rdpeai`] (audio input redirection, MS-RDPEAI, with
 //!   its client driver), [`rdpegt`] (geometry tracking, MS-RDPEGT, with a client mapping store) and [`rdpedc`]
 //!   (desktop composition remoting, MS-RDPEDC: the alternate secondary orders and a client model of them).
+//!   (video capture device redirection, with its client driver), [`rdpev`] (video redirection on the `TSMF` channel, with a
+//!   client driver serving a caller-supplied playback backend) and [`rdpevor`] (video optimized remoting: its control and
+//!   data channel PDUs and a client driver that reassembles samples for a caller-supplied sink).
 //! * **Datagram transport:** [`udp`] (MS-RDPEUDP: datagram layouts, FEC, the handshake and the version 1 and 2 data
 //!   transfer) and [`udp2`] (MS-RDPEUDP2, the version 3 data transfer), sans-I/O state machines whose octets are the
 //!   (D)TLS stream of a [`tunnel`]; the secure channel itself is not in the crate.
@@ -67,7 +70,7 @@
 //! | Session driver | [`session`] |
 //! | Updates | [`fastpath`], [`update`], [`orders`], [`display`], [`input`], [`touch`] |
 //! | Codecs | [`nscodec`], [`planar`], [`rfx`], [`progressive`], [`clearcodec`], [`bulk`], [`egfx`] |
-//! | Channels | [`channel`], [`dvc`], [`dvc_manager`], [`tunnel`], [`egfx_client`], [`clip`], [`clip_session`], [`disp`], [`webauthn`], [`usb`], [`rdpsnd`], [`rdpdr`], [`rail`], [`camera`], [`rdpeai`], [`rdpegt`], [`rdpedc`] |
+//! | Channels | [`channel`], [`dvc`], [`dvc_manager`], [`tunnel`], [`egfx_client`], [`clip`], [`clip_session`], [`disp`], [`webauthn`], [`usb`], [`rdpsnd`], [`rdpdr`], [`rail`], [`camera`], [`rdpeai`], [`rdpegt`], [`rdpedc`], [`rdpev`], [`rdpevor`] |
 //! | Channels | [`channel`], [`dvc`], [`dvc_manager`], [`tunnel`], [`egfx_client`], [`clip`], [`clip_session`], [`disp`], [`webauthn`], [`usb`] |
 //! | Datagram transport | [`udp`], [`udp2`] |
 //! | Authentication | [`credssp`], [`credssp_server`], [`spnego`], [`kerberos`] |
@@ -210,6 +213,8 @@ pub mod rdpdr;
 pub mod rdpeai;
 pub mod rdpedc;
 pub mod rdpegt;
+pub mod rdpev;
+pub mod rdpevor;
 pub mod rdpsnd;
 pub mod redirect;
 pub mod rfx;
