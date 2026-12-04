@@ -23,6 +23,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::Error;
+use crate::redirect::{CS_MULTITRANSPORT, SC_MULTITRANSPORT};
 
 /// `CS_CORE` block type (MS-RDPBCGR 2.2.1.3.1).
 pub const CS_CORE: u16 = 0xC001;
@@ -328,6 +329,10 @@ pub enum ClientBlock {
     MonitorEx(ClientMonitorExData),
     /// `CS_MCS_MSGCHANNEL` (2.2.1.3.7); the reserved `flags` word is zero.
     MessageChannel,
+    /// `CS_MULTITRANSPORT` (2.2.1.3.8): the `flags` word, kept whole so that bits this crate does
+    /// not name survive a round trip. The block MUST NOT be sent to a server that did not set
+    /// `EXTENDED_CLIENT_DATA_SUPPORTED`.
+    Multitransport(u32),
     /// `CS_UNUSED1` (2.2.1.3.9); the two pad octets are ignored by a receiver and kept here.
     Unused1(u16),
     /// Any other type, kept opaque.
@@ -542,6 +547,8 @@ pub enum ServerBlock {
     Security(ServerSecurityData),
     /// `SC_NET`.
     Network(ServerNetworkData),
+    /// `SC_MULTITRANSPORT` (2.2.1.4.6): the `flags` word, kept whole so that unknown bits survive.
+    Multitransport(u32),
     /// Any other type, kept opaque.
     Unknown(UnknownBlock),
 }
@@ -732,6 +739,7 @@ impl ClientBlock {
                 put_block(out, CS_MONITOR_EX, &b)
             }
             Self::MessageChannel => put_block(out, CS_MCS_MSGCHANNEL, &0u32.to_le_bytes()),
+            Self::Multitransport(f) => put_block(out, CS_MULTITRANSPORT, &f.to_le_bytes()),
             Self::Unused1(pad) => put_block(out, CS_UNUSED1, &pad.to_le_bytes()),
             Self::Unknown(u) => put_block(out, u.block_type, &u.data),
         }
@@ -757,6 +765,11 @@ impl ClientBlock {
                 }
                 finish(&r, "client message channel data")?;
                 Ok(Self::MessageChannel)
+            }
+            CS_MULTITRANSPORT => {
+                let flags = r.u32()?;
+                finish(&r, "client multitransport data")?;
+                Ok(Self::Multitransport(flags))
             }
             CS_UNUSED1 => {
                 let pad = r.u16()?;
@@ -953,6 +966,7 @@ impl ServerBlock {
                 }
                 put_block(out, SC_NET, &b)
             }
+            Self::Multitransport(f) => put_block(out, SC_MULTITRANSPORT, &f.to_le_bytes()),
             Self::Unknown(u) => put_block(out, u.block_type, &u.data),
         }
     }
@@ -960,6 +974,11 @@ impl ServerBlock {
     fn decode(block_type: u16, body: &[u8]) -> Result<Self, Error> {
         let mut r = Reader::new(body);
         match block_type {
+            SC_MULTITRANSPORT => {
+                let flags = r.u32()?;
+                finish(&r, "server multitransport data")?;
+                Ok(Self::Multitransport(flags))
+            }
             SC_CORE => {
                 let version = r.u32()?;
                 let client_requested_protocols = if r.is_empty() { None } else { Some(r.u32()?) };
@@ -1656,6 +1675,12 @@ pub fn with_client_blocks(user_data: &[u8], blocks: Vec<ClientBlock>) -> Result<
                 request
                     .blocks
                     .retain(|b| !matches!(b, ClientBlock::MonitorEx(_)));
+                request.blocks.push(new);
+            }
+            ClientBlock::Multitransport(_) => {
+                request
+                    .blocks
+                    .retain(|b| !matches!(b, ClientBlock::Multitransport(_)));
                 request.blocks.push(new);
             }
             _ => request.blocks.push(new),

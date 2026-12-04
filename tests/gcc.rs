@@ -385,7 +385,7 @@ fn server_variants_round_trip() {
             channel_ids: vec![1004],
         }),
         ServerBlock::Unknown(UnknownBlock {
-            block_type: 0x0C08,
+            block_type: 0x0C0F,
             data: vec![1, 2, 3, 4],
         }),
     ];

@@ -590,3 +590,9 @@ Tests: `gcc_blocks::session_config_requests_multi_monitor_desktop`, `gcc_blocks:
 `session_lifecycle::connect_time_autodetect_is_short_circuited_by_a_sync_on_reconnect`. Mutation checks (each reverted): ignoring
 the `EXTENDED_CLIENT_DATA_SUPPORTED` flag failed the first; not inserting the blocks failed the first; dropping the exactly-one-primary
 rule failed the second; disabling the Sync arm failed the third.
+
+**Multitransport channel data (2026-12-03).** The note above that the session does not read the 2.2.1.3.8 and 2.2.1.4.6
+blocks is superseded: `Session::set_multitransport_request(flags)` sends `CS_MULTITRANSPORT` (gated on
+`EXTENDED_CLIENT_DATA_SUPPORTED`), the Connect Response's `SC_MULTITRANSPORT` is kept (`server_multitransport_flags`), and
+`finish_multitransport` sends `S_OK` when both sides have `SOFTSYNC_TCP_TO_UDP`; `set_multitransport_softsync` still
+overrides. See `docs/notes/gcc.md`. Test: `session_lifecycle::softsync_follows_both_sides_multitransport_flags_unless_the_caller_declares`.

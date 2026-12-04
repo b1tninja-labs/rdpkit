@@ -109,3 +109,23 @@ The follow-ups above are done in `src/session.rs`: `gcc::monitor_blocks`, `gcc::
 `TS_MONITOR_PRIMARY` (this crate's reading of 2.2.1.3.6.1; the decoder still accepts a list with none). The `EXTENDED_CLIENT_DATA_SUPPORTED`
 gate, read from 2.2.1.2.1, lives in the session. Not done: `DISP`/`Screen` use of the primary monitor size; the specification states
 no overlap rule, so none is applied.
+
+## Multitransport channel data (2026-12-03)
+
+MS-RDPBCGR 2.2.1.3.8 (`CS_MULTITRANSPORT`, 0xC00A) and 2.2.1.4.6 (`SC_MULTITRANSPORT`, 0x0C08) were read through
+`openspecs`: each is the 4-octet user data header followed by one 32-bit `flags` word (8 octets in all). The flag values
+are `TRANSPORTTYPE_UDPFECR` 0x01, `TRANSPORTTYPE_UDPFECL` 0x04, `TRANSPORTTYPE_UDP_PREFERRED` 0x100 and
+`SOFTSYNC_TCP_TO_UDP` 0x200 (constants in `redirect.rs`). `ClientBlock::Multitransport(u32)` and
+`ServerBlock::Multitransport(u32)` keep the word whole, so bits the tables do not name survive a round trip; a body of any
+other length is an `Error`, not a panic. 2.2.1.3.8 says the client block is an Extended Client Data Block that MUST NOT go
+to a server that did not set `EXTENDED_CLIENT_DATA_SUPPORTED`; `Session::set_multitransport_request` honours that the way
+`set_monitors` does (`multitransport_sent` tells what happened). The server flags are read in the Connect Response
+(`server_multitransport_flags`). Soft-sync is in force when the caller declared it (`set_multitransport_softsync`, which
+still wins) or, failing that, when this client sent the block with `SOFTSYNC_TCP_TO_UDP` and the server's block has it
+(2.2.1.4.6: such a server MUST accept an `S_OK` Initiate Multitransport Response).
+Unverified: against a peer; that a server sets `SC_MULTITRANSPORT` only when the client sent the block (the text read does
+not say, so a block without a request is still recorded). The footnote <15> on `UDPFECL` was not followed up.
+Tests: `gcc_blocks::multitransport_blocks_round_trip_and_keep_unknown_bits`,
+`gcc_blocks::multitransport_blocks_reject_a_wrong_length_with_an_error`,
+`gcc_blocks::session_sends_cs_multitransport_only_to_a_server_with_extended_client_data`,
+`session_lifecycle::softsync_follows_both_sides_multitransport_flags_unless_the_caller_declares`.

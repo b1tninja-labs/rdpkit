@@ -528,3 +528,65 @@ fn session_refuses_bad_monitor_requests_with_an_error() {
 fn u(v: i32) -> u32 {
     u32::from_le_bytes(v.to_le_bytes())
 }
+
+// ---- multitransport channel data (MS-RDPBCGR 2.2.1.3.8, 2.2.1.4.6) ----
+
+#[test]
+fn multitransport_blocks_round_trip_and_keep_unknown_bits() {
+    use rdpkit::gcc::{ServerBlock, decode_server_blocks, encode_server_blocks};
+    // TS_UD_HEADER type 0xC00A, length 8, then flags: UDPFECR 0x01 | UDPFECL 0x04 |
+    // UDP_PREFERRED 0x100 | SOFTSYNC_TCP_TO_UDP 0x200 = 0x305 (derived from the 2.2.1.3.8 table).
+    let client = [0x0a, 0xc0, 0x08, 0x00, 0x05, 0x03, 0x00, 0x00];
+    let blocks = decode_client_blocks(&client).unwrap();
+    assert_eq!(blocks, [ClientBlock::Multitransport(0x305)]);
+    assert_eq!(encode_client_blocks(&blocks).unwrap(), client);
+    // Bits the table does not name are kept.
+    let odd = [0x0a, 0xc0, 0x08, 0x00, 0x01, 0x03, 0x00, 0x80];
+    let blocks = decode_client_blocks(&odd).unwrap();
+    assert_eq!(blocks, [ClientBlock::Multitransport(0x8000_0301)]);
+    assert_eq!(encode_client_blocks(&blocks).unwrap(), odd);
+
+    // SC_MULTITRANSPORT is type 0x0C08, same layout (2.2.1.4.6).
+    let server = [0x08, 0x0c, 0x08, 0x00, 0x00, 0x03, 0x00, 0x00];
+    let blocks = decode_server_blocks(&server).unwrap();
+    assert_eq!(blocks, [ServerBlock::Multitransport(0x300)]);
+    assert_eq!(encode_server_blocks(&blocks).unwrap(), server);
+}
+
+#[test]
+fn multitransport_blocks_reject_a_wrong_length_with_an_error() {
+    use rdpkit::gcc::decode_server_blocks;
+    // Three octets of flags, a trailing word and no flags at all.
+    for body in [&[1u8, 3, 0][..], &[1, 3, 0, 0, 0, 0, 0, 0], &[]] {
+        assert!(decode_client_blocks(&block(0xC00A, body)).is_err());
+        assert!(decode_server_blocks(&block(0x0C08, body)).is_err());
+    }
+}
+
+#[test]
+fn session_sends_cs_multitransport_only_to_a_server_with_extended_client_data() {
+    // The caller's dump carries no multitransport block; the request adds one, flags as given.
+    let mut s = session();
+    s.set_multitransport_request(0x305).unwrap();
+    let blocks = connect_initial_blocks(&mut s, 0x01);
+    assert!(s.multitransport_sent());
+    let found: Vec<_> = blocks
+        .iter()
+        .filter(|b| matches!(b, ClientBlock::Multitransport(_)))
+        .collect();
+    assert_eq!(found, [&ClientBlock::Multitransport(0x305)]);
+
+    // 2.2.1.3.8: MUST NOT be sent without EXTENDED_CLIENT_DATA_SUPPORTED.
+    let mut s = session();
+    s.set_multitransport_request(0x305).unwrap();
+    let blocks = connect_initial_blocks(&mut s, 0x00);
+    assert!(!s.multitransport_sent());
+    assert!(
+        !blocks
+            .iter()
+            .any(|b| matches!(b, ClientBlock::Multitransport(_)))
+    );
+
+    // After the Connect Initial the setter is an error, not a panic.
+    assert!(s.set_multitransport_request(0x305).is_err());
+}

@@ -1418,6 +1418,9 @@ impl Trace {
                         p = p.with("message_channel", Val::num(id));
                     }
                 }
+                ServerBlock::Multitransport(f) => {
+                    p = p.with("multitransport_flags", Val::hex(*f));
+                }
                 ServerBlock::Unknown(_) => {}
             }
         }

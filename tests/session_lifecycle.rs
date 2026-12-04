@@ -1371,6 +1371,78 @@ fn multitransport_request_becomes_a_tunnel_and_a_response() {
     }
 }
 
+/// The first nine packets of this file's server, with `EXTENDED_CLIENT_DATA_SUPPORTED` in the
+/// Connection Confirm and, when given, an `SC_MULTITRANSPORT` block in the Connect Response.
+fn joined_with_multitransport(
+    client_flags: Option<u32>,
+    server_flags: Option<u32>,
+    declared: Option<bool>,
+) -> Session {
+    let mut s = new_session();
+    if let Some(f) = client_flags {
+        s.set_multitransport_request(f).unwrap();
+    }
+    if let Some(d) = declared {
+        s.set_multitransport_softsync(d);
+    }
+    let mut packets = server_packets();
+    packets[0][12] = 0x01;
+    if let Some(f) = server_flags {
+        let rsp = ConnectResponse::decode(&packets[1]).unwrap();
+        let mut gcc = ConferenceCreateResponse::decode(&rsp.user_data).unwrap();
+        gcc.blocks.push(ServerBlock::Multitransport(f));
+        packets[1] = ConnectResponse {
+            user_data: gcc.encode().unwrap(),
+            ..rsp
+        }
+        .encode()
+        .unwrap();
+    }
+    for p in &packets[..9] {
+        s.feed(p).unwrap();
+    }
+    assert_eq!(s.state(), State::AwaitDemandActive);
+    drain(&mut s);
+    s
+}
+
+/// Runs one accepted request to completion and returns what the session queued.
+fn finish_one(s: &mut Session) -> Vec<Vec<u8>> {
+    feed_mt(s, &mt_request(9, RequestedProtocol::UdpFecReliable));
+    s.accept_multitransport(9).unwrap();
+    s.finish_multitransport(9, true).unwrap();
+    drain(s).1
+}
+
+#[test]
+fn softsync_follows_both_sides_multitransport_flags_unless_the_caller_declares() {
+    const SOFT: u32 = 0x200 | 0x01;
+    // Both sides advertise SOFTSYNC_TCP_TO_UDP (2.2.1.3.8, 2.2.1.4.6): S_OK goes out unasked.
+    let mut s = joined_with_multitransport(Some(SOFT), Some(SOFT), None);
+    assert!(s.multitransport_sent());
+    assert_eq!(s.server_multitransport_flags(), Some(SOFT));
+    assert_eq!(finish_one(&mut s), [mt_response(9, 0)]);
+
+    // The server lacks the flag, the client lacks it, or a block is missing: nothing is sent
+    // after a created channel.
+    for (c, sv) in [
+        (Some(SOFT), Some(0x01)),
+        (Some(0x01), Some(SOFT)),
+        (Some(SOFT), None),
+        (None, Some(SOFT)),
+    ] {
+        let mut s = joined_with_multitransport(c, sv, None);
+        assert_eq!(s.server_multitransport_flags(), sv);
+        assert!(finish_one(&mut s).is_empty(), "client {c:?} server {sv:?}");
+    }
+
+    // The caller's declaration wins in both directions.
+    let mut s = joined_with_multitransport(Some(SOFT), Some(SOFT), Some(false));
+    assert!(finish_one(&mut s).is_empty());
+    let mut s = joined_with_multitransport(None, None, Some(true));
+    assert_eq!(finish_one(&mut s), [mt_response(9, 0)]);
+}
+
 #[test]
 fn a_refused_multitransport_request_sends_e_abort_and_forbids_a_tunnel() {
     let mut s = joined();

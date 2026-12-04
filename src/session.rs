@@ -96,7 +96,7 @@ use crate::redirect::{
     EnhancedServerRedirection, HeartbeatPdu, InitiateMultitransportRequest,
     InitiateMultitransportResponse, MultitransportResult, NetCharForm, RequestedProtocol,
     SEC_AUTODETECT_REQ, SEC_AUTODETECT_RSP, SEC_HEARTBEAT, SEC_REDIRECTION_PKT, SEC_TRANSPORT_REQ,
-    SEC_TRANSPORT_RSP, ServerRedirectionPacket,
+    SEC_TRANSPORT_RSP, SOFTSYNC_TCP_TO_UDP, ServerRedirectionPacket,
 };
 use crate::security::{
     EncryptionMethod, EncryptionPolicy, ProprietaryCertificate, Role, RsaPublicKey,
@@ -1644,8 +1644,15 @@ pub struct Session {
     lossy_outbox: Vec<Vec<u8>>,
     /// Initiate Multitransport Requests not yet finished.
     transports: Vec<PendingTransport>,
-    /// [`Session::set_multitransport_softsync`].
-    softsync: bool,
+    /// [`Session::set_multitransport_softsync`]: the caller's declaration, which wins over the
+    /// flags of the two sides when set.
+    softsync: Option<bool>,
+    /// [`Session::set_multitransport_request`]: the `flags` of the `CS_MULTITRANSPORT` block to send.
+    multitransport_request: Option<u32>,
+    /// The Connect Initial carried `CS_MULTITRANSPORT`.
+    multitransport_sent: bool,
+    /// The `flags` of the server's `SC_MULTITRANSPORT` block, when the Connect Response had one.
+    server_multitransport: Option<u32>,
     /// The last Network Characteristics Result values.
     net_chars: NetworkCharacteristics,
     /// [`Session::set_reconnect_network_characteristics`]: previously detected bandwidth (kbit/s)
@@ -1784,7 +1791,10 @@ impl Session {
             bw_sequence: None,
             lossy_outbox: Vec::new(),
             transports: Vec::new(),
-            softsync: false,
+            softsync: None,
+            multitransport_request: None,
+            multitransport_sent: false,
+            server_multitransport: None,
             net_chars: NetworkCharacteristics::default(),
             reconnect_net: None,
             monitor_request: None,
@@ -2223,13 +2233,53 @@ impl Session {
         self.queue_protected(self.message_channel_id, SEC_TRANSPORT_RSP, &rsp.encode())
     }
 
-    /// Say whether both sides advertised `SOFTSYNC_TCP_TO_UDP` (0x200) in the multitransport
-    /// channel data (2.2.1.3.8, 2.2.1.4.6). The session does not read those blocks; the caller does.
+    /// Declare whether both sides advertised `SOFTSYNC_TCP_TO_UDP` (0x200) in the multitransport
+    /// channel data (2.2.1.3.8, 2.2.1.4.6). This overrides what the session derived from
+    /// [`Self::set_multitransport_request`] and the server's `SC_MULTITRANSPORT` block
+    /// ([`Self::server_multitransport_flags`]); without a call the derived value is used.
     /// With soft-sync the Initiate Multitransport Response MUST be sent whether the sideband channel
     /// came up or not (3.2.5.15.1), and `S_OK` may only go to a server that advertised it
     /// (2.2.15.2); without it only a failure is reported, and that with SHOULD. Off by default.
     pub fn set_multitransport_softsync(&mut self, on: bool) {
-        self.softsync = on;
+        self.softsync = Some(on);
+    }
+
+    /// Ask for multitransport: the Connect Initial then carries `CS_MULTITRANSPORT` with `flags`
+    /// (`TRANSPORTTYPE_*` and `SOFTSYNC_TCP_TO_UDP`, see [`crate::redirect`]; unknown bits are
+    /// sent as given), replacing any such block in the caller's Conference Create Request. It is an
+    /// Extended Client Data Block that MUST NOT be sent to a server that did not set
+    /// `EXTENDED_CLIENT_DATA_SUPPORTED` (2.2.1.3.8, 2.2.1.2.1), so it is left out when the server
+    /// did not; [`Self::multitransport_sent`] tells which happened.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] after the Connect Initial was queued.
+    pub fn set_multitransport_request(&mut self, flags: u32) -> Result<(), Error> {
+        self.check_before_connect_initial()?;
+        self.multitransport_request = Some(flags);
+        Ok(())
+    }
+
+    /// Whether the Connect Initial carried `CS_MULTITRANSPORT`.
+    #[must_use]
+    pub fn multitransport_sent(&self) -> bool {
+        self.multitransport_sent
+    }
+
+    /// The `flags` of the server's `SC_MULTITRANSPORT` block (2.2.1.4.6), once the Connect
+    /// Response was read; `None` when it carried none.
+    #[must_use]
+    pub fn server_multitransport_flags(&self) -> Option<u32> {
+        self.server_multitransport
+    }
+
+    /// Soft-sync in force: the caller's declaration when there is one, else both sides having
+    /// advertised `SOFTSYNC_TCP_TO_UDP` (this client's block was sent and the server's has the flag).
+    fn softsync_in_force(&self) -> bool {
+        self.softsync.unwrap_or_else(|| {
+            self.multitransport_sent
+                && self.multitransport_request.unwrap_or(0) & SOFTSYNC_TCP_TO_UDP != 0
+                && self.server_multitransport.unwrap_or(0) & SOFTSYNC_TCP_TO_UDP != 0
+        })
     }
 
     /// An Initiate Multitransport Request that was handed out as [`Event::Multitransport`] and has
@@ -2302,7 +2352,7 @@ impl Session {
             .position(|t| t.request.request_id == request_id)
             .ok_or(Error::Invalid("no such pending multitransport request"))?;
         let result = if created {
-            self.softsync.then_some(MultitransportResult::Ok)
+            self.softsync_in_force().then_some(MultitransportResult::Ok)
         } else {
             Some(MultitransportResult::Abort)
         };
@@ -2678,6 +2728,12 @@ impl Session {
                 self.monitor_blocks_sent = true;
             }
         }
+        if let Some(f) = self.multitransport_request {
+            if self.server_neg_flags & EXTENDED_CLIENT_DATA_SUPPORTED != 0 {
+                extra.push(ClientBlock::Multitransport(f));
+                self.multitransport_sent = true;
+            }
+        }
         if !extra.is_empty() {
             initial.user_data = with_client_blocks(&initial.user_data, extra)?;
         }
@@ -2714,6 +2770,7 @@ impl Session {
                 }
                 ServerBlock::Security(s) => sec_block = Some(s),
                 ServerBlock::Network(n) => net = Some(n),
+                ServerBlock::Multitransport(f) => self.server_multitransport = Some(f),
                 ServerBlock::Unknown(_) => {}
             }
         }
