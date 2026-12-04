@@ -25,7 +25,8 @@
 //!   exchange, RC4, the MACs, and Triple DES with the FIPS packet path) and [`x509`] (X.509
 //!   server certificate chains; the `Session` uses it through `session::X509Trust`).
 //! * **Session driver:** [`session`], a client state machine that reassembles TPKT frames from
-//!   any split of the stream and drives the basic connection sequence to `Active`.
+//!   any split of the stream and drives the basic connection sequence to `Active`; [`server_session`] is the
+//!   same sequence from the server side, for test peers and lab tools.
 //! * **Updates and graphics:** [`fastpath`], [`update`], [`orders`] and [`display`] frame and
 //!   decode what the server draws; the codecs are [`nscodec`], [`planar`], [`rfx`], [`progressive`], [`clearcodec`],
 //!   [`bulk`] (MPPC, NCRUSH, RDP 6.1 and RDP 8.0 bulk compression) and [`egfx`] (the graphics pipeline PDUs). [`input`] carries
@@ -74,6 +75,8 @@
 //! | Standard RDP Security | [`security`], [`x509`] |
 //! | Session driver | [`session`] |
 //! | Updates | [`fastpath`], [`update`], [`orders`], [`display`], [`input`], [`touch`], [`update_server`] |
+//! | Session driver | [`session`], [`server_session`] |
+//! | Updates | [`fastpath`], [`update`], [`orders`], [`display`], [`input`], [`touch`] |
 //! | Codecs | [`nscodec`], [`planar`], [`rfx`], [`progressive`], [`clearcodec`], [`bulk`], [`egfx`] |
 //! | Channels | [`channel`], [`dvc`], [`dvc_manager`], [`tunnel`], [`egfx_client`], [`egfx_server`], [`clip`], [`clip_session`], [`disp`], [`webauthn`], [`usb`], [`rdpsnd`], [`rdpdr`], [`rail`], [`camera`], [`rdpeai`], [`rdpegt`], [`rdpedc`], [`rdpev`], [`rdpevor`], [`scard`], [`rdpepc`], [`rdpesp`], [`rdpepnp`], [`rdpexps`], [`channel_host`], [`rdpdr_server`], [`rail_server`], [`dvc_server`] |
 //! | Datagram transport | [`udp`], [`udp2`] |
@@ -241,6 +244,7 @@ pub mod rpce;
 pub mod scard;
 pub mod screen;
 pub mod security;
+pub mod server_session;
 pub mod session;
 pub mod share;
 pub mod spnego;
