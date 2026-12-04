@@ -1036,3 +1036,544 @@ fn an_original_first_pass_discards_the_old_tile_and_a_difference_one_adds_to_it(
     assert_eq!(c.sign[0], 1);
     assert_eq!(c.sign[9], 0, "the sign state is cleared by a first pass");
 }
+
+// ---------------------------------------------------------------------------------------------
+// Encoder (rows `rdp.progressive.encoder`): the inverse of the passes and the block parser above.
+// Property tests use a deterministic xorshift generator.
+
+mod encoder {
+    #![allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        clippy::cast_sign_loss,
+        clippy::items_after_statements,
+        clippy::needless_lifetimes,
+        clippy::elidable_lifetime_names,
+        clippy::many_single_char_names,
+        clippy::assert_is_empty,
+        clippy::similar_names
+    )]
+    use super::*;
+    use progressive::{
+        Coeffs, ProgressiveQuant, Region, TileFirst, TileSimple, TileUpgrade, build_context,
+        build_frame_begin, build_frame_end, build_region, build_sync, build_tile,
+        encode_first_pass, encode_upgrade_pass, quantize_bands, tile_to_coefficients,
+    };
+    use rdpkit::rfx::{Band, Rect, TILE_COEFFS};
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// What a pass at bit position `bp` keeps of `v`: the magnitude shifted (toward zero) for a
+    /// signed band, an arithmetic shift for LL, scaled back.
+    fn truncated(v: i32, bp: u8, ll: bool) -> i32 {
+        if ll {
+            (v >> bp) << bp
+        } else {
+            let m = (v.abs() >> bp) << bp;
+            if v < 0 { -m } else { m }
+        }
+    }
+
+    fn random_target(r: &mut Rng, layout: &[Segment]) -> Vec<i32> {
+        let mut out = Vec::new();
+        for seg in layout {
+            let density = 1 + r.below(100);
+            let bits = 1 + r.below(10) as u32;
+            for _ in 0..seg.len {
+                if !seg.ll && r.below(100) >= density {
+                    out.push(0);
+                } else {
+                    let m = (r.next() as u32 & ((1 << bits) - 1)) as i32;
+                    out.push(if r.below(2) == 0 { m } else { -m });
+                }
+            }
+        }
+        out
+    }
+
+    fn random_bit_pos(r: &mut Rng, max: &[u8; 10]) -> [u8; 10] {
+        let mut b = [0u8; 10];
+        for (o, &m) in b.iter_mut().zip(max) {
+            *o = r.below(u64::from(m) + 1) as u8;
+        }
+        b
+    }
+
+    fn check_state(c: &Coeffs, layout: &[Segment], target: &[i32], bp: &[u8; 10], what: &str) {
+        let mut at = 0;
+        for (seg, &b) in layout.iter().zip(bp) {
+            for i in at..at + seg.len {
+                assert_eq!(
+                    c.dwt[i],
+                    truncated(target[i], b, seg.ll),
+                    "{what}: element {i}"
+                );
+                if !seg.ll {
+                    // The sign is known once a nonzero value was seen at this or a coarser stage.
+                    let want = if c.dwt[i] == 0 {
+                        0
+                    } else {
+                        c.dwt[i].signum() as i8
+                    };
+                    assert_eq!(c.sign[i], want, "{what}: sign {i}");
+                }
+            }
+            at += seg.len;
+        }
+    }
+
+    #[test]
+    fn first_pass_then_every_upgrade_reproduces_the_coefficients() {
+        let mut r = Rng(0x2545_F491_4F6C_DD1D);
+        for round in 0..120 {
+            let re = round % 2 == 1;
+            let layout = tile_layout(re);
+            let target = random_target(&mut r, &layout);
+            // Bit positions fall from at most 8 (the progressive tables' bound) to zero in two or
+            // three stages, so a band can be skipped by a stage, learn its sign in an upgrade, or
+            // be all raw.
+            let bp0 = random_bit_pos(&mut r, &[8; 10]);
+            let bp1 = random_bit_pos(&mut r, &bp0);
+            let bp2 = random_bit_pos(&mut r, &bp1);
+            let stages = [bp0, bp1, bp2, [0u8; 10]];
+            let mut c = Coeffs::new(TILE_COEFFS);
+            let first = encode_first_pass(&layout, &stages[0], &target).unwrap();
+            c.first_pass(&layout, &stages[0], &first, false).unwrap();
+            check_state(&c, &layout, &target, &stages[0], "first");
+            for w in stages.windows(2) {
+                let (srl, raw) = encode_upgrade_pass(&layout, &w[0], &w[1], &target).unwrap();
+                c.upgrade_pass(&layout, &w[0], &w[1], &srl, &raw).unwrap();
+                check_state(&c, &layout, &target, &w[1], "upgrade");
+            }
+            assert_eq!(c.dwt, target, "round {round}: all bits delivered");
+        }
+    }
+
+    #[test]
+    fn a_simple_tile_is_a_first_pass_at_bit_position_zero() {
+        let mut r = Rng(99);
+        for re in [false, true] {
+            let layout = tile_layout(re);
+            let target = random_target(&mut r, &layout);
+            let data = encode_first_pass(&layout, &[0; 10], &target).unwrap();
+            let mut c = Coeffs::new(TILE_COEFFS);
+            c.first_pass(&layout, &[0; 10], &data, false).unwrap();
+            assert_eq!(c.dwt, target);
+        }
+    }
+
+    #[test]
+    fn the_encoder_reproduces_the_spec_example_streams_of_4_1_2() {
+        // Frame 1 at 25% (4.1.2.2.1) back to the printed bytes of 4.1.2.1.1, and the upgrade to 50%
+        // (4.1.2.2.2) back to the printed SRL and raw streams of 4.1.2.1.2.
+        let at25 = frame1_at_25();
+        let bytes = encode_first_pass(&EX_LAYOUT, &[4, 3, 2], &at25.dwt).unwrap();
+        assert_eq!(bytes, F1_25_BYTES);
+        let at50 = [-34, -13, 15, -3, 0, 0, -6, 4, -2, 8, 12, 16, -12, 12];
+        let (srl, raw) = encode_upgrade_pass(&EX_LAYOUT, &[4, 3, 2], &[0, 1, 2], &at50).unwrap();
+        assert_eq!(raw, F1_50_RAW);
+        assert_eq!(srl, F1_50_SRL[..srl.len()]);
+        // The printed stream ends with a padding zero octet at most.
+        assert!(F1_50_SRL[srl.len()..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn the_srl_stream_of_a_long_zero_run_survives_the_parameter_adaptation() {
+        // A nonzero element after 1900 zeros, one after a single zero, and one in the next band:
+        // the long run is chunked with the kp adaptation, then short runs follow the decrease.
+        let layout = tile_layout(false);
+        let mut target = vec![0i32; TILE_COEFFS];
+        target[1900] = -3;
+        target[1902] = 2;
+        target[Band::Hh1.offset() + 5] = 1;
+        let prev = [2u8; 10];
+        let tgt = [0u8; 10];
+        let (srl, raw) = encode_upgrade_pass(&layout, &prev, &tgt, &target).unwrap();
+        let mut c = Coeffs::new(TILE_COEFFS);
+        let first = encode_first_pass(&layout, &prev, &target).unwrap();
+        c.first_pass(&layout, &prev, &first, false).unwrap();
+        c.upgrade_pass(&layout, &prev, &tgt, &srl, &raw).unwrap();
+        assert_eq!(c.dwt, target);
+    }
+
+    #[test]
+    fn the_largest_magnitude_a_band_can_carry_uses_the_unterminated_code() {
+        // n_bits = 3: magnitudes 1..=7, the last without its terminating one.
+        let layout = [Segment { len: 7, ll: false }, Segment { len: 1, ll: true }];
+        let target = [1, -2, 3, -4, 5, -6, 7, 0];
+        let (srl, raw) = encode_upgrade_pass(&layout, &[3, 0], &[0, 0], &target).unwrap();
+        assert!(raw.is_empty());
+        let mut c = Coeffs::new(8);
+        c.upgrade_pass(&layout, &[3, 0], &[0, 0], &srl, &raw)
+            .unwrap();
+        assert_eq!(c.dwt, target);
+    }
+
+    #[test]
+    fn encoder_refuses_what_the_decoder_would() {
+        let layout = tile_layout(false);
+        let t = vec![0i32; TILE_COEFFS];
+        assert!(encode_first_pass(&layout, &[0; 10], &t[..4095]).is_err());
+        assert!(encode_first_pass(&layout, &[16; 10], &t).is_err());
+        assert!(encode_first_pass(&layout, &[0; 9], &t).is_err());
+        let mut big = t.clone();
+        big[0] = 40000;
+        assert!(
+            encode_first_pass(&layout, &[0; 10], &big).is_err(),
+            "beyond 16 bits"
+        );
+        assert!(encode_first_pass(&layout, &[1; 10], &big).is_ok());
+        let mut ll = t.clone();
+        ll[TILE_COEFFS - 1] = 20000;
+        ll[TILE_COEFFS - 2] = -20000;
+        assert!(
+            encode_first_pass(&layout, &[0; 10], &ll).is_err(),
+            "LL delta beyond 16 bits"
+        );
+        assert!(
+            encode_upgrade_pass(&layout, &[1; 10], &[2; 10], &t).is_err(),
+            "raises a position"
+        );
+        assert!(encode_upgrade_pass(&layout, &[16; 10], &[0; 10], &t).is_err());
+        assert!(encode_upgrade_pass(&layout, &[1; 10], &[0; 10], &t[..10]).is_err());
+        let wrong = [Segment { len: 10, ll: false }];
+        assert!(encode_first_pass(&wrong, &[0], &t).is_err());
+    }
+
+    #[test]
+    fn encoders_never_panic_on_hostile_values() {
+        let mut r = Rng(0x0BAD_C0DE_1234_5678);
+        let layout = tile_layout(true);
+        for _ in 0..30 {
+            let t: Vec<i32> = (0..TILE_COEFFS).map(|_| r.next() as i32).collect();
+            let _ = encode_first_pass(&layout, &[r.below(16) as u8; 10], &t);
+            let _ = encode_upgrade_pass(&layout, &[15; 10], &[0; 10], &t);
+            let _ = quantize_bands(&t, &ComponentQuant::default());
+        }
+        let px: Vec<u32> = (0..TILE_COEFFS).map(|_| r.next() as u32).collect();
+        let q = ComponentQuant {
+            ll3: 1,
+            hl3: 15,
+            lh3: 1,
+            hh3: 1,
+            hl2: 1,
+            lh2: 1,
+            hh2: 1,
+            hl1: 1,
+            lh1: 1,
+            hh1: 1,
+        };
+        let _ = tile_to_coefficients(&px, &[q; 3]);
+    }
+
+    #[test]
+    fn quantize_bands_divides_with_rounding_and_refuses_a_zero_factor() {
+        let mut b = vec![0i32; TILE_COEFFS];
+        let ll = Band::Ll3.offset();
+        b[ll] = 16;
+        b[ll + 1] = 15;
+        b[ll + 2] = -17;
+        b[0] = 8; // HL1
+        let mut q = ComponentQuant {
+            ll3: 6,
+            hl3: 1,
+            lh3: 1,
+            hh3: 1,
+            hl2: 1,
+            lh2: 1,
+            hh2: 1,
+            hl1: 5,
+            lh1: 1,
+            hh1: 1,
+        };
+        let out = quantize_bands(&b, &q).unwrap();
+        assert_eq!(&out[ll..ll + 3], &[1, 0, -1]);
+        assert_eq!(out[0], 1, "8 / 16 rounds up");
+        q.hh2 = 0;
+        assert!(quantize_bands(&b, &q).is_err());
+        assert!(quantize_bands(&b[..100], &q).is_err());
+    }
+
+    // --- block builders ---
+
+    #[test]
+    fn fixed_blocks_equal_the_hand_built_ones_derived() {
+        assert_eq!(build_sync(), sync());
+        assert_eq!(build_context(0, 1), context(1));
+        assert_eq!(build_context(0, 0), context(0));
+        assert_eq!(build_frame_begin(77, 1), frame_begin(77, 1));
+        assert_eq!(
+            build_frame_begin(u32::MAX, 0xFFFF),
+            frame_begin(u32::MAX, 0xFFFF)
+        );
+        assert_eq!(build_frame_end(), frame_end());
+    }
+
+    #[test]
+    fn a_region_with_every_tile_type_is_rebuilt_exactly_derived() {
+        let q = [0x21, 0x43, 0x65, 0x87, 0xA9];
+        let tiles = vec![
+            tile_simple([0, 0, 0], 1, 2, 1, [&[1, 2], &[3], &[]], &[9, 9]),
+            tile_first([1, 0, 0], 3, 4, 0, FULL_QUALITY, [&[7], &[], &[8, 8]]),
+            tile_first([0, 1, 0], 5, 6, 0xFE, 0, [&[], &[], &[]]),
+            tile_upgrade([0, 0, 1], 7, 8, 1, [&[1], &[2, 2], &[]], [&[3], &[], &[4]]),
+        ];
+        let want = region(
+            1,
+            &[[1, 2, 3, 4], [5, 6, 7, 8]],
+            &[q, quant_all(6)],
+            &[prog_all(25, 4), prog_all(100, 0)],
+            &tiles,
+        );
+        let (Block::Region(r), used) = progressive::parse_block(&want).unwrap() else {
+            panic!("region")
+        };
+        assert_eq!(used, want.len());
+        assert_eq!(build_region(&r).unwrap(), want);
+        // And every tile block alone.
+        for (t, hand) in r.tiles.iter().zip(&tiles) {
+            assert_eq!(&build_tile(t).unwrap(), hand);
+        }
+    }
+
+    #[test]
+    fn builders_refuse_what_the_parser_would() {
+        let t = TileFirst {
+            quant_idx: [0, 0, 0],
+            x_idx: 0,
+            y_idx: 0,
+            flags: 0,
+            progressive_quality: FULL_QUALITY,
+            data: [&[], &[], &[]],
+            tail: &[],
+        };
+        let base = || Region {
+            flags: 0,
+            rects: vec![Rect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            }],
+            quant_vals: vec![ComponentQuant::default()],
+            quant_prog_vals: vec![],
+            tiles: vec![Tile::First(t.clone())],
+        };
+        assert!(build_region(&base()).is_ok());
+        let mut r = base();
+        r.rects.clear();
+        assert!(build_region(&r).is_err(), "no rectangle");
+        let mut r = base();
+        r.quant_vals = vec![ComponentQuant::default(); 8];
+        assert!(build_region(&r).is_err(), "eight tables");
+        let mut r = base();
+        r.quant_vals[0].ll3 = 16;
+        assert!(build_region(&r).is_err(), "value above 15");
+        let mut r = base();
+        r.quant_prog_vals = vec![ProgressiveQuant {
+            quality: 1,
+            components: [ComponentQuant {
+                hh1: 9,
+                ..ComponentQuant::default()
+            }; 3],
+        }];
+        assert!(build_region(&r).is_err(), "progressive value above 8");
+        let mut r = base();
+        r.quant_vals.clear();
+        assert!(build_region(&r).is_err(), "tile index past the tables");
+        let mut r = base();
+        r.tiles = vec![Tile::First(TileFirst {
+            progressive_quality: 0,
+            ..t.clone()
+        })];
+        assert!(build_region(&r).is_err(), "quality index past the tables");
+        let long = vec![0u8; 65536];
+        let mut r = base();
+        r.tiles = vec![Tile::Simple(TileSimple {
+            quant_idx: [0; 3],
+            x_idx: 0,
+            y_idx: 0,
+            flags: 0,
+            data: [&long, &[], &[]],
+            tail: &[],
+        })];
+        assert!(build_region(&r).is_err(), "component past 65535");
+        let up = TileUpgrade {
+            quant_idx: [0; 3],
+            x_idx: 0,
+            y_idx: 0,
+            progressive_quality: 0,
+            srl: [&long, &[], &[]],
+            raw: [&[], &[], &[]],
+        };
+        assert!(build_tile(&Tile::Upgrade(up)).is_err());
+    }
+
+    // --- the whole path ---
+
+    fn gradient_tile(r: &mut Rng) -> Vec<u32> {
+        (0..TILE_COEFFS)
+            .map(|i| {
+                let (x, y) = ((i % 64) as u32, (i / 64) as u32);
+                let n = r.below(6) as u32;
+                (((x * 3 + n).min(255)) << 16) | (((y * 3 + n).min(255)) << 8) | (150 + x / 2)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_built_stream_is_decoded_by_the_decoder_through_both_passes() {
+        let mut r = Rng(4242);
+        let px = gradient_tile(&mut r);
+        // Regular quantisation: factor 3 everywhere; progressive stages at bit positions 3 then 0.
+        let flat = |n: u8| ComponentQuant {
+            ll3: n,
+            hl3: n,
+            lh3: n,
+            hh3: n,
+            hl2: n,
+            lh2: n,
+            hh2: n,
+            hl1: n,
+            lh1: n,
+            hh1: n,
+        };
+        let quant = flat(3);
+        let coeffs = tile_to_coefficients(&px, &[quant; 3]).unwrap();
+        let layout = tile_layout(false);
+        let stage = |n: u8| ProgressiveQuant {
+            quality: 50,
+            components: [flat(n); 3],
+        };
+        let bp = [3u8; 10];
+        let first: Vec<Vec<u8>> = coeffs
+            .iter()
+            .map(|c| encode_first_pass(&layout, &bp, c).unwrap())
+            .collect();
+        let up: Vec<(Vec<u8>, Vec<u8>)> = coeffs
+            .iter()
+            .map(|c| encode_upgrade_pass(&layout, &bp, &[0; 10], c).unwrap())
+            .collect();
+        fn mk_region<'a>(
+            tile: Tile<'a>,
+            quant: ComponentQuant,
+            progs: Vec<ProgressiveQuant>,
+        ) -> Region<'a> {
+            Region {
+                flags: 0,
+                rects: vec![Rect {
+                    x: 0,
+                    y: 0,
+                    width: 64,
+                    height: 64,
+                }],
+                quant_vals: vec![quant],
+                quant_prog_vals: progs,
+                tiles: vec![tile],
+            }
+        }
+        let progs = vec![stage(3), stage(0)];
+        let frame = |reg: &Region<'_>, i: u32| {
+            let mut s = build_frame_begin(i, 1);
+            s.extend(build_region(reg).unwrap());
+            s.extend(build_frame_end());
+            s
+        };
+        let mut stream = build_sync();
+        stream.extend(build_context(0, 0));
+        stream.extend(frame(
+            &mk_region(
+                Tile::First(TileFirst {
+                    quant_idx: [0; 3],
+                    x_idx: 0,
+                    y_idx: 0,
+                    flags: 0,
+                    progressive_quality: 0,
+                    data: [&first[0], &first[1], &first[2]],
+                    tail: &[],
+                }),
+                quant,
+                progs.clone(),
+            ),
+            0,
+        ));
+        let mut d = Decoder::new();
+        let out = d.process(&stream).unwrap();
+        assert_eq!(out.applied.len(), 1);
+        let st = d.tile(0, 0).unwrap();
+        for c in 0..3 {
+            for (i, (&got, &want)) in st.components[c].dwt.iter().zip(&coeffs[c]).enumerate() {
+                let ll = i >= Band::Ll3.offset();
+                assert_eq!(
+                    got,
+                    truncated(want, 3, ll),
+                    "first pass, component {c} element {i}"
+                );
+            }
+        }
+        // The first pass alone is a coarse picture; the upgrade completes it.
+        let coarse = st.pixels().unwrap();
+        let stream = frame(
+            &mk_region(
+                Tile::Upgrade(TileUpgrade {
+                    quant_idx: [0; 3],
+                    x_idx: 0,
+                    y_idx: 0,
+                    progressive_quality: 1,
+                    srl: [&up[0].0, &up[1].0, &up[2].0],
+                    raw: [&up[0].1, &up[1].1, &up[2].1],
+                }),
+                quant,
+                progs.clone(),
+            ),
+            1,
+        );
+        d.process(&stream).unwrap();
+        let st = d.tile(0, 0).unwrap();
+        assert!(st.complete());
+        for c in 0..3 {
+            assert_eq!(
+                st.components[c].dwt, coeffs[c],
+                "every bit delivered, component {c}"
+            );
+        }
+        let err = |pixels: &[u32]| {
+            pixels
+                .iter()
+                .zip(&px)
+                .map(|(a, b)| {
+                    [16, 8, 0]
+                        .iter()
+                        .map(|&s| (((a >> s) & 255) as i32 - ((b >> s) & 255) as i32).abs())
+                        .max()
+                        .unwrap()
+                })
+                .max()
+                .unwrap()
+        };
+        let fine = st.pixels().unwrap();
+        assert!(err(&fine) <= 40, "complete tile error {}", err(&fine));
+        assert!(
+            err(&fine) <= err(&coarse),
+            "the upgrade does not make it worse"
+        );
+    }
+
+    #[test]
+    #[ignore = "not implemented: the encoder writes original first passes only; a difference tile (RFX_TILE_DIFFERENCE, 3.3.8.2.1.1) needs the encoder to keep the reference, and the forward Reduce-Extrapolate DWT is not built (docs/notes/progressive.md)"]
+    fn encoder_difference_tiles_and_reduce_extrapolate_pixels() {}
+}

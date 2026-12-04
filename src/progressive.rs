@@ -15,6 +15,11 @@
 //! [`Error::Unsupported`] for it), and every pixel this module produces is unverified against a
 //! peer: the example of 4.1.2 stops at DWT coefficients. The mapping of the region's quantisation tables
 //! to bit positions, and the 12.4 versus 11.5 fixed-point question, are open (`docs/notes/progressive.md`).
+//!
+//! The encoder half inverts the passes and the parser: [`encode_first_pass`],
+//! [`encode_upgrade_pass`], [`tile_to_coefficients`] and the block builders ([`build_region`],
+//! [`build_tile`] and the fixed blocks). Decoding what it writes reproduces the coefficients
+//! through both passes. Difference tiles and the forward Reduce-Extrapolate DWT are not built.
 
 use alloc::collections::BTreeMap;
 use alloc::vec;
@@ -1166,4 +1171,445 @@ impl Decoder {
         self.tiles.insert(key, st);
         Ok(Applied { x_idx, y_idx, kind })
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Encoder
+//
+// The inverse of the coefficient decoder and the block parser above. The target of a pass is the
+// full-precision coefficient array of a tile component in the region's regular quantised domain
+// (what `Coeffs::dwt` holds once every pass has been applied); a pass at bit positions `bp`
+// carries each band truncated to `bp` bits. Truncation is of the magnitude (toward zero) for a
+// band with a sign, and an arithmetic shift for LL (whose upgrade bits are unsigned), the
+// choices the decoder's add-and-multiply arithmetic implies. Not built: a difference first pass
+// (`RFX_TILE_DIFFERENCE`) and the forward Reduce-Extrapolate DWT; the coefficient passes work
+// with either layout.
+
+/// The most elements the SRL and first-pass encoders accept: the size of one tile component.
+const MAX_ENCODE_ELEMENTS: usize = 4096;
+
+fn check_layout(layout: &[Segment], len: usize, bit_pos: &[u8]) -> Result<(), Error> {
+    let total = layout.iter().try_fold(0usize, |a, s| a.checked_add(s.len));
+    if total != Some(len) || len > MAX_ENCODE_ELEMENTS || bit_pos.len() != layout.len() {
+        return Err(Error::Invalid("progressive band layout"));
+    }
+    if bit_pos.iter().any(|&b| b > 15) {
+        return Err(Error::Invalid("progressive bit position above 15"));
+    }
+    Ok(())
+}
+
+/// Encode the first pass (3.3.8.2.1.1) of one tile component: the bytes [`Coeffs::first_pass`]
+/// decodes (RLGR1 over all the bands, LL3 delta coded) to `target` truncated to `bit_pos`.
+/// Also the data of a simple tile, with every bit position zero.
+///
+/// # Errors
+///
+/// [`Error::Invalid`] for a layout that does not match `target`, a bit position above 15, or a
+/// truncated value or LL delta that does not fit the 16 bits RLGR carries.
+pub fn encode_first_pass(
+    layout: &[Segment],
+    bit_pos: &[u8],
+    target: &[i32],
+) -> Result<Vec<u8>, Error> {
+    check_layout(layout, target.len(), bit_pos)?;
+    let mut coded = vec![0i16; target.len()];
+    let mut at = 0;
+    for (seg, &bp) in layout.iter().zip(bit_pos) {
+        let mut prev = 0i64;
+        for i in at..at + seg.len {
+            let v = i64::from(target[i]);
+            let q = if seg.ll {
+                v >> bp
+            } else {
+                let m = v.abs() >> bp;
+                if v < 0 { -m } else { m }
+            };
+            let c = if seg.ll {
+                let d = q - prev;
+                prev = q;
+                d
+            } else {
+                q
+            };
+            coded[i] = i16::try_from(c)
+                .map_err(|_| Error::Invalid("progressive coefficient beyond 16 bits"))?;
+        }
+        at += seg.len;
+    }
+    rfx::rlgr_encode(Rlgr::Rlgr1, &coded)
+}
+
+/// The Simplified Run-Length encoder (3.1.8.1.5), the inverse of `Srl`: alternating zero runs and
+/// signed values. A run is `1 << k` chunks, each a "0" bit, then a "1" bit and `k` remainder bits,
+/// with `k = kp / 8`; a value is a sign bit and a unary magnitude. Zeros after the last value are
+/// not written (the decoder reads a stream that ended as zeros).
+struct SrlWriter {
+    w: rfx::BitWriter,
+    kp: u32,
+    zeros: u64,
+}
+
+impl SrlWriter {
+    fn new() -> Self {
+        Self {
+            w: rfx::BitWriter::new(),
+            kp: 8,
+            zeros: 0,
+        }
+    }
+
+    /// One element of an upgrade band of `n_bits` bits; `v` is its signed value.
+    fn element(&mut self, v: i64, n_bits: u32) {
+        if v == 0 {
+            self.zeros += 1;
+            return;
+        }
+        let mut run = self.zeros;
+        self.zeros = 0;
+        loop {
+            let k = self.kp / 8;
+            if run >= 1u64 << k {
+                self.w.bit(0);
+                run -= 1u64 << k;
+                self.kp = (self.kp + 4).min(80);
+            } else {
+                self.w.bit(1);
+                self.w.bits(k, u32::try_from(run).unwrap_or(0));
+                self.kp = self.kp.saturating_sub(6);
+                break;
+            }
+        }
+        self.w.bit(u32::from(v < 0));
+        let max = (1u64 << n_bits) - 1;
+        let m = v.unsigned_abs();
+        for _ in 1..m {
+            self.w.bit(0);
+        }
+        if m < max {
+            self.w.bit(1);
+        }
+    }
+}
+
+/// Encode an upgrade pass (3.3.8.2.1.2) of one tile component from the bit positions `prev` to
+/// `target_bp`, for the full-precision coefficients `target`: returns `(srl, raw)`, the two
+/// streams [`Coeffs::upgrade_pass`] reads.
+///
+/// An element is raw when it is LL or when its sign is already known, which is when its value
+/// shifted by the previous bit position is nonzero (the decoder learns a sign in the first pass or
+/// when an SRL element is nonzero); every other element goes through the SRL stream.
+///
+/// # Errors
+///
+/// [`Error::Invalid`] for a layout that does not match `target`, a bit position above 15 or a
+/// `target_bp` above its `prev`.
+pub fn encode_upgrade_pass(
+    layout: &[Segment],
+    prev: &[u8],
+    target_bp: &[u8],
+    target: &[i32],
+) -> Result<(Vec<u8>, Vec<u8>), Error> {
+    check_layout(layout, target.len(), prev)?;
+    check_layout(layout, target.len(), target_bp)?;
+    if prev.iter().zip(target_bp).any(|(p, t)| t > p) {
+        return Err(Error::Invalid("progressive upgrade raises a bit position"));
+    }
+    let mut srl = SrlWriter::new();
+    let mut raw = rfx::BitWriter::new();
+    let mut at = 0;
+    for ((seg, &p), &t) in layout.iter().zip(prev).zip(target_bp) {
+        let n_bits = u32::from(p - t);
+        if n_bits > 0 {
+            for &v in &target[at..at + seg.len] {
+                let v = i64::from(v);
+                if seg.ll {
+                    raw.bits(n_bits, low_bits(v >> t, n_bits));
+                } else {
+                    let m = v.abs();
+                    if m >> p != 0 {
+                        raw.bits(n_bits, low_bits(m >> t, n_bits));
+                    } else {
+                        let s = m >> t;
+                        srl.element(if v < 0 { -s } else { s }, n_bits);
+                    }
+                }
+            }
+        }
+        at += seg.len;
+    }
+    Ok((srl.w.out, raw.out))
+}
+
+/// Quantise the sub-bands of a plane (11.5 fixed point, the layout of [`rfx::Band::offset`], as
+/// [`rfx::forward_dwt`] gives) into the regular quantised domain of a region's `quantVals`: each
+/// value is divided by `2^(factor - 1)` rounding to nearest, the inverse of the shift in
+/// [`TileState::pixels`]. The result is the `target` of the passes above (LL not differenced).
+///
+/// # Errors
+///
+/// [`Error::Invalid`] for a `bands` that is not 4096 long or a factor of zero.
+pub fn quantize_bands(bands: &[i32], quant: &ComponentQuant) -> Result<Vec<i32>, Error> {
+    if bands.len() != TILE_COEFFS {
+        return Err(Error::Invalid("progressive bands are not 4096 values"));
+    }
+    let mut out = bands.to_vec();
+    for band in Band::ALL {
+        let f = quant.get(band);
+        if f == 0 {
+            return Err(Error::Invalid("progressive quantization factor of zero"));
+        }
+        let shift = u32::from(f) - 1;
+        if shift == 0 {
+            continue;
+        }
+        for v in &mut out[band.offset()..band.offset() + band.side() * band.side()] {
+            *v = sat32((i64::from(*v) + (1i64 << (shift - 1))) >> shift);
+        }
+    }
+    Ok(out)
+}
+
+/// The three quantised coefficient arrays of a 64 x 64 tile of `0x00RRGGBB` pixels (colour
+/// conversion, forward DWT of [`rfx`], [`quantize_bands`]), without Reduce-Extrapolate.
+///
+/// # Errors
+///
+/// [`Error::Invalid`] for a pixel slice that is not 4096 long or a factor of zero.
+pub fn tile_to_coefficients(
+    pixels: &[u32],
+    quants: &[ComponentQuant; 3],
+) -> Result<[Vec<i32>; 3], Error> {
+    let planes = rfx::tile_to_planes(pixels)?;
+    let mut out: [Vec<i32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for c in 0..3 {
+        out[c] = quantize_bands(&rfx::forward_dwt(&planes[c])?, &quants[c])?;
+    }
+    Ok(out)
+}
+
+// --- block builders ---
+
+fn put_block(o: &mut Vec<u8>, block_type: u16, len: usize) -> Result<(), Error> {
+    let len = u32::try_from(len).map_err(|_| Error::Invalid("block length"))?;
+    o.extend_from_slice(&block_type.to_le_bytes());
+    o.extend_from_slice(&len.to_le_bytes());
+    Ok(())
+}
+
+/// A block length constant as its four little-endian octets.
+fn fixed_len(n: usize) -> [u8; 4] {
+    u32::try_from(n).unwrap_or(0).to_le_bytes()
+}
+
+/// The low `n` bits of `v` (two's complement for a negative `v`).
+fn low_bits(v: i64, n: u32) -> u32 {
+    u32::try_from(v & ((1i64 << n) - 1)).unwrap_or(0)
+}
+
+fn len16(n: usize) -> Result<u16, Error> {
+    u16::try_from(n).map_err(|_| Error::Invalid("progressive tile component longer than 65535"))
+}
+
+/// `RFX_PROGRESSIVE_SYNC` (2.2.4.2.1.1).
+#[must_use]
+pub fn build_sync() -> Vec<u8> {
+    let mut o = Vec::with_capacity(SYNC_LEN);
+    o.extend_from_slice(&WBT_SYNC.to_le_bytes());
+    o.extend_from_slice(&fixed_len(SYNC_LEN));
+    o.extend_from_slice(&rfx::WF_MAGIC.to_le_bytes());
+    o.extend_from_slice(&rfx::WF_VERSION_1_0.to_le_bytes());
+    o
+}
+
+/// `RFX_PROGRESSIVE_CONTEXT` (2.2.4.2.1.3), tile size 0x40.
+#[must_use]
+pub fn build_context(ctx_id: u8, flags: u8) -> Vec<u8> {
+    let mut o = Vec::with_capacity(CONTEXT_LEN);
+    o.extend_from_slice(&WBT_CONTEXT.to_le_bytes());
+    o.extend_from_slice(&fixed_len(CONTEXT_LEN));
+    o.push(ctx_id);
+    o.extend_from_slice(&TILE_SIZE_FIELD.to_le_bytes());
+    o.push(flags);
+    o
+}
+
+/// `RFX_PROGRESSIVE_FRAME_BEGIN` (2.2.4.2.1.2).
+#[must_use]
+pub fn build_frame_begin(frame_index: u32, region_count: u16) -> Vec<u8> {
+    let mut o = Vec::with_capacity(FRAME_BEGIN_LEN);
+    o.extend_from_slice(&WBT_FRAME_BEGIN.to_le_bytes());
+    o.extend_from_slice(&fixed_len(FRAME_BEGIN_LEN));
+    o.extend_from_slice(&frame_index.to_le_bytes());
+    o.extend_from_slice(&region_count.to_le_bytes());
+    o
+}
+
+/// `RFX_PROGRESSIVE_FRAME_END` (2.2.4.2.1.4).
+#[must_use]
+pub fn build_frame_end() -> Vec<u8> {
+    let mut o = Vec::with_capacity(FRAME_END_LEN);
+    o.extend_from_slice(&WBT_FRAME_END.to_le_bytes());
+    o.extend_from_slice(&fixed_len(FRAME_END_LEN));
+    o
+}
+
+fn put_component_quant(o: &mut Vec<u8>, q: &ComponentQuant, max: u8) -> Result<(), Error> {
+    let n = [
+        q.ll3, q.hl3, q.lh3, q.hh3, q.hl2, q.lh2, q.hh2, q.hl1, q.lh1, q.hh1,
+    ];
+    if n.iter().any(|&v| v > max) {
+        return Err(Error::Invalid(
+            "progressive quantisation value out of range",
+        ));
+    }
+    for pair in n.chunks(2) {
+        o.push(pair[0] | pair[1] << 4);
+    }
+    Ok(())
+}
+
+/// One tile block (2.2.4.2.1.5.3 to 2.2.4.2.1.5.5).
+///
+/// # Errors
+///
+/// [`Error::Invalid`] when a component is longer than 65535 octets.
+pub fn build_tile(t: &Tile<'_>) -> Result<Vec<u8>, Error> {
+    let mut o = Vec::new();
+    match t {
+        Tile::Simple(t) => {
+            let lens = [
+                t.data[0].len(),
+                t.data[1].len(),
+                t.data[2].len(),
+                t.tail.len(),
+            ];
+            put_block(
+                &mut o,
+                WBT_TILE_SIMPLE,
+                SIMPLE_HEADER + lens.iter().sum::<usize>(),
+            )?;
+            o.extend_from_slice(&t.quant_idx);
+            o.extend_from_slice(&t.x_idx.to_le_bytes());
+            o.extend_from_slice(&t.y_idx.to_le_bytes());
+            o.push(t.flags);
+            for l in lens {
+                o.extend_from_slice(&len16(l)?.to_le_bytes());
+            }
+            for d in t.data {
+                o.extend_from_slice(d);
+            }
+            o.extend_from_slice(t.tail);
+        }
+        Tile::First(t) => {
+            let lens = [
+                t.data[0].len(),
+                t.data[1].len(),
+                t.data[2].len(),
+                t.tail.len(),
+            ];
+            put_block(
+                &mut o,
+                WBT_TILE_FIRST,
+                FIRST_HEADER + lens.iter().sum::<usize>(),
+            )?;
+            o.extend_from_slice(&t.quant_idx);
+            o.extend_from_slice(&t.x_idx.to_le_bytes());
+            o.extend_from_slice(&t.y_idx.to_le_bytes());
+            o.push(t.flags);
+            o.push(t.progressive_quality);
+            for l in lens {
+                o.extend_from_slice(&len16(l)?.to_le_bytes());
+            }
+            for d in t.data {
+                o.extend_from_slice(d);
+            }
+            o.extend_from_slice(t.tail);
+        }
+        Tile::Upgrade(t) => {
+            let parts = [t.srl[0], t.raw[0], t.srl[1], t.raw[1], t.srl[2], t.raw[2]];
+            let total: usize = parts.iter().map(|p| p.len()).sum();
+            put_block(&mut o, WBT_TILE_UPGRADE, UPGRADE_HEADER + total)?;
+            o.extend_from_slice(&t.quant_idx);
+            o.extend_from_slice(&t.x_idx.to_le_bytes());
+            o.extend_from_slice(&t.y_idx.to_le_bytes());
+            o.push(t.progressive_quality);
+            for p in parts {
+                o.extend_from_slice(&len16(p.len())?.to_le_bytes());
+            }
+            for p in parts {
+                o.extend_from_slice(p);
+            }
+        }
+    }
+    Ok(o)
+}
+
+/// `RFX_PROGRESSIVE_REGION` (2.2.4.2.1.5) with its tile blocks; `numTiles` and `tileDataSize`
+/// come from `r.tiles`.
+///
+/// # Errors
+///
+/// [`Error::Invalid`] for no rectangle, more than seven `quantVals`, a regular quantisation value
+/// above 15 or a progressive one above 8, a tile index or quality index that is not in the tables,
+/// more than 255 progressive tables, more than 65535 rectangles or tiles, or a tile component
+/// longer than 65535 octets.
+pub fn build_region(r: &Region<'_>) -> Result<Vec<u8>, Error> {
+    if r.rects.is_empty() {
+        return Err(Error::Invalid("progressive region without rectangles"));
+    }
+    if r.quant_vals.len() > usize::from(MAX_QUANT_TABLES) {
+        return Err(Error::Invalid("progressive region numQuant above 7"));
+    }
+    let num_rects =
+        u16::try_from(r.rects.len()).map_err(|_| Error::Invalid("too many rectangles"))?;
+    let num_prog = u8::try_from(r.quant_prog_vals.len())
+        .map_err(|_| Error::Invalid("too many progressive quantisation tables"))?;
+    let num_tiles = u16::try_from(r.tiles.len()).map_err(|_| Error::Invalid("too many tiles"))?;
+    let mut tiles = Vec::new();
+    for t in &r.tiles {
+        if t.quant_idx()
+            .iter()
+            .any(|&q| usize::from(q) >= r.quant_vals.len())
+        {
+            return Err(Error::Invalid("progressive tile quantization index"));
+        }
+        if let Some(q) = t.progressive_quality() {
+            if q != FULL_QUALITY && usize::from(q) >= r.quant_prog_vals.len() {
+                return Err(Error::Invalid("progressive tile quality index"));
+            }
+        }
+        tiles.extend(build_tile(t)?);
+    }
+    let tile_bytes = u32::try_from(tiles.len()).map_err(|_| Error::Invalid("tileDataSize"))?;
+    let len = REGION_FIXED
+        + r.rects.len() * RECT_LEN
+        + r.quant_vals.len() * QUANT_LEN
+        + r.quant_prog_vals.len() * PROG_QUANT_LEN
+        + tiles.len();
+    let mut o = Vec::with_capacity(len);
+    put_block(&mut o, WBT_REGION, len)?;
+    o.push(0x40);
+    o.extend_from_slice(&num_rects.to_le_bytes());
+    o.push(u8::try_from(r.quant_vals.len()).unwrap_or(0));
+    o.push(num_prog);
+    o.push(r.flags);
+    o.extend_from_slice(&num_tiles.to_le_bytes());
+    o.extend_from_slice(&tile_bytes.to_le_bytes());
+    for q in &r.rects {
+        for v in [q.x, q.y, q.width, q.height] {
+            o.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    for q in &r.quant_vals {
+        put_component_quant(&mut o, q, 15)?;
+    }
+    for p in &r.quant_prog_vals {
+        o.push(p.quality);
+        for c in &p.components {
+            put_component_quant(&mut o, c, 8)?;
+        }
+    }
+    o.extend_from_slice(&tiles);
+    Ok(o)
 }

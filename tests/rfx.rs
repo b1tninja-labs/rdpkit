@@ -2432,3 +2432,855 @@ fn re_all_dc_tile_is_flat_and_uses_the_9_by_9_ll3_derived() {
     assert_ne!(out[63 * 64 + 63], 0);
     assert_eq!(out[0], 0);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Encoder (rows `rdp.rfx` encoder): the inverse of the decoder above. No specification vector
+// exists for an encoder's output except the examples of 4.2 (parsed above, re-built here); the
+// property tests use a deterministic xorshift generator.
+
+mod encoder {
+    #![allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        clippy::cast_sign_loss,
+        clippy::items_after_statements,
+        clippy::needless_lifetimes,
+        clippy::many_single_char_names,
+        clippy::assert_is_empty,
+        clippy::similar_names
+    )]
+    use super::*;
+    use rdpkit::rfx::{
+        Channel, Context, EncodedTile, MAX_RLGR_INPUT, Rect, Region, TileSet, build_channels,
+        build_codec_versions, build_context, build_frame, build_frame_begin, build_frame_end,
+        build_header_messages, build_region, build_sync, build_tileset, decode_tile,
+        encode_subbands, encode_tile, forward_dwt, inverse_dwt, quantize_subbands, rlgr_encode,
+        tile_to_planes, xrgb_to_ycbcr, ycbcr_to_xrgb,
+    };
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    fn roundtrip(mode: Rlgr, c: &[i16]) {
+        let enc = rlgr_encode(mode, c).unwrap();
+        let mut back = vec![0i16; c.len()];
+        rlgr_decode(mode, &enc, &mut back).unwrap();
+        assert_eq!(back, c, "{mode:?} len {}", c.len());
+    }
+
+    #[test]
+    fn rlgr_encode_then_decode_is_the_identity_for_random_streams() {
+        let mut r = Rng(0x9E37_79B9_7F4A_7C15);
+        for round in 0..400 {
+            // A density from nearly all zeros to nearly all nonzero, and a magnitude from 1 to
+            // 16 bits, so every mode switch and every parameter clamp is reached.
+            let n = if round % 10 == 0 {
+                4096
+            } else {
+                r.below(300) as usize
+            };
+            let density = 1 + r.below(100);
+            let bits = 1 + r.below(16) as u32;
+            let c: Vec<i16> = (0..n)
+                .map(|_| {
+                    if r.below(100) >= density {
+                        0
+                    } else {
+                        let m = (r.next() as u32 & ((1u32 << bits) - 1)) as i32;
+                        let v = if r.below(2) == 0 { m } else { -m };
+                        v.clamp(-32768, 32767) as i16
+                    }
+                })
+                .collect();
+            roundtrip(Rlgr::Rlgr1, &c);
+            roundtrip(Rlgr::Rlgr3, &c);
+        }
+    }
+
+    #[test]
+    fn rlgr_encode_handles_the_extremes_and_the_ends() {
+        for mode in [Rlgr::Rlgr1, Rlgr::Rlgr3] {
+            roundtrip(mode, &[]);
+            roundtrip(mode, &[0]);
+            roundtrip(mode, &[0; 4096]);
+            roundtrip(mode, &[1]);
+            roundtrip(mode, &[i16::MIN]);
+            roundtrip(mode, &[i16::MAX, i16::MIN, i16::MIN, i16::MAX, 0, 0, 0, 5]);
+            roundtrip(
+                mode,
+                &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7],
+            );
+            roundtrip(mode, &[7, 0, 0, 0]);
+            // An odd count in Golomb-Rice mode (RLGR3 pads the pair).
+            roundtrip(mode, &[5, -5, 5, -5, 5, -5, 5, -5, 5]);
+            roundtrip(mode, &[-1; 4095]);
+        }
+    }
+
+    #[test]
+    fn rlgr_encode_reproduces_the_spec_y_component_octets() {
+        // The tile of 4.2.4.1 was coded by a real encoder: decoding its Y data and encoding the
+        // coefficients again must give the same octets (up to the zero padding after the last
+        // value), which pins the adaptation rules, the run and pair coding and the bit order.
+        let buf = tileset_4241();
+        let t = tileset_message(&buf);
+        for data in [t.tiles[0].y_data, t.tiles[0].cb_data, t.tiles[0].cr_data] {
+            let mut c = vec![0i16; TILE_COEFFS];
+            rlgr_decode(Rlgr::Rlgr3, data, &mut c).unwrap();
+            let enc = rlgr_encode(Rlgr::Rlgr3, &c).unwrap();
+            // Everything but the last octets: the real encoder ends its stream differently (the
+            // final zero run), the decoder reads both to the same coefficients.
+            let keep = data.len() - 4;
+            assert_eq!(enc[..keep], data[..keep]);
+            let mut back = vec![0i16; TILE_COEFFS];
+            rlgr_decode(Rlgr::Rlgr3, &enc, &mut back).unwrap();
+            assert_eq!(back, c);
+        }
+    }
+
+    #[test]
+    fn rlgr_encode_refuses_an_unbounded_input() {
+        let big = vec![0i16; MAX_RLGR_INPUT + 1];
+        assert!(matches!(
+            rlgr_encode(Rlgr::Rlgr1, &big),
+            Err(Error::Invalid(_))
+        ));
+        assert!(rlgr_encode(Rlgr::Rlgr1, &big[..MAX_RLGR_INPUT]).is_ok());
+    }
+
+    /// The quantisation reference, written separately from the encoder: divide with rounding to
+    /// nearest, difference LL3, then (what the decoder does) sum and multiply.
+    fn reference_requantised(bands: &[i32], q: &Quant) -> Vec<i32> {
+        let mut out = vec![0i32; TILE_COEFFS];
+        for band in Band::ALL {
+            let shift = u32::from(q.factor(band)) - 1;
+            for i in band.offset()..band.offset() + band.side() * band.side() {
+                let half = 1i64 << (shift - 1);
+                let v = ((i64::from(bands[i]) + half) >> shift).clamp(-32768, 32767);
+                out[i] = (v << shift) as i32;
+            }
+        }
+        out
+    }
+
+    fn random_quant(r: &mut Rng) -> Quant {
+        let mut f = || 6 + r.below(10) as u8;
+        Quant {
+            ll3: f(),
+            lh3: f(),
+            hl3: f(),
+            hh3: f(),
+            lh2: f(),
+            hl2: f(),
+            hh2: f(),
+            lh1: f(),
+            hl1: f(),
+            hh1: f(),
+        }
+    }
+
+    #[test]
+    fn encoded_subbands_decode_to_exactly_the_quantised_coefficients() {
+        let mut r = Rng(0xDEAD_BEEF_1234_5678);
+        for round in 0..40 {
+            let q = random_quant(&mut r);
+            let range = 1 + r.below(1 << 20) as i64;
+            let bands: Vec<i32> = (0..TILE_COEFFS)
+                .map(|_| {
+                    if r.below(3) == 0 {
+                        0
+                    } else {
+                        (r.below(2 * range as u64) as i64 - range) as i32
+                    }
+                })
+                .collect();
+            // Keep the LL3 steps inside the 16 bits the entropy coder carries.
+            let mut bands = bands;
+            for v in &mut bands[Band::Ll3.offset()..] {
+                *v /= 64;
+            }
+            let mode = if round % 2 == 0 {
+                Rlgr::Rlgr1
+            } else {
+                Rlgr::Rlgr3
+            };
+            match encode_subbands(mode, &bands, &q) {
+                Ok(data) => {
+                    let got = decode_subbands(mode, &data, &q).unwrap();
+                    assert_eq!(got, reference_requantised(&bands, &q), "round {round}");
+                }
+                Err(Error::Invalid(_)) => {} // a value or LL3 step beyond 16 bits, by design
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn quantisation_rounds_to_nearest_and_ll3_is_differenced() {
+        let q = example_quant(); // LL3 factor 6: shift 5
+        let mut bands = vec![0i32; TILE_COEFFS];
+        let ll = Band::Ll3.offset();
+        // 16 / 32 is 0.5 and rounds up, 15 / 32 rounds down, -16 / 32 is -0.5 and rounds up to
+        // 0, -17 / 32 rounds to -1: the quantised values are 1, 0, 0, -1, 0 and the LL3 band
+        // is stored as the differences 1, -1, 0, -1, 1.
+        bands[ll] = 16;
+        bands[ll + 1] = 15;
+        bands[ll + 2] = -16;
+        bands[ll + 3] = -17;
+        let c = quantize_subbands(&bands, &q).unwrap();
+        assert_eq!(&c[ll..ll + 5], &[1, -1, 0, -1, 1]);
+        assert!(c[..ll].iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn quantisation_errors_are_errors() {
+        let mut q = example_quant();
+        let bands = vec![0i32; TILE_COEFFS];
+        assert!(quantize_subbands(&bands[..4095], &q).is_err());
+        q.hh1 = 5;
+        assert!(quantize_subbands(&bands, &q).is_err());
+        q.hh1 = 16;
+        assert!(quantize_subbands(&bands, &q).is_err());
+        let q = example_quant();
+        // LL3 steps beyond 16 bits: +32767 then -32768 is a difference of 65535.
+        let mut b = vec![0i32; TILE_COEFFS];
+        let ll = Band::Ll3.offset();
+        b[ll] = 32767 << 5;
+        b[ll + 1] = -32768 << 5;
+        assert!(matches!(quantize_subbands(&b, &q), Err(Error::Invalid(_))));
+        // Saturation of the rest, with no panic at the 32-bit extremes.
+        let b = vec![i32::MAX; TILE_COEFFS];
+        let _ = quantize_subbands(&b, &q);
+        let b = vec![i32::MIN; TILE_COEFFS];
+        let _ = quantize_subbands(&b, &q);
+    }
+
+    #[test]
+    fn colour_conversion_round_trips_within_one_per_channel() {
+        let mut r = Rng(0x1357_9BDF_0246_8ACE);
+        let mut worst = 0i32;
+        let mut px = vec![
+            0u32,
+            0x00FF_FFFF,
+            0x00FF_0000,
+            0x0000_FF00,
+            0x0000_00FF,
+            0x0080_8080,
+        ];
+        for _ in 0..20000 {
+            px.push(r.next() as u32 & 0x00FF_FFFF);
+        }
+        for p in px {
+            let (y, cb, cr) = xrgb_to_ycbcr(p);
+            let back = ycbcr_to_xrgb(y, cb, cr);
+            for sh in [16, 8, 0] {
+                let d = (((p >> sh) & 255) as i32 - ((back >> sh) & 255) as i32).abs();
+                worst = worst.max(d);
+            }
+        }
+        assert!(worst <= 1, "worst channel error {worst}");
+    }
+
+    #[test]
+    fn grey_ramp_maps_to_the_luma_axis() {
+        // R = G = B = v has no chroma and Y = v - 128 (11.5), within the rounding of the matrix.
+        for v in [0u32, 1, 64, 127, 128, 200, 255] {
+            let (y, cb, cr) = xrgb_to_ycbcr(v << 16 | v << 8 | v);
+            assert!((y - (v as i32 - 128) * 32).abs() <= 1, "y of {v}: {y}");
+            assert!(cb.abs() <= 1 && cr.abs() <= 1, "chroma of {v}: {cb} {cr}");
+        }
+    }
+
+    #[test]
+    fn forward_dwt_is_close_to_the_inverse_in_the_pixel_domain() {
+        let mut r = Rng(0xA5A5_5A5A_1234_4321);
+        let mut worst = 0i32;
+        for round in 0..30 {
+            let plane: Vec<i32> = (0..TILE_COEFFS)
+                .map(|i| {
+                    let (x, y) = ((i % 64) as i32, (i / 64) as i32);
+                    match round % 3 {
+                        0 => (r.below(8192) as i32) - 4096,
+                        1 => (x * 40 + y * 20) % 8192 - 4096,
+                        _ => ((x - 32) * (y - 32)) % 4096,
+                    }
+                })
+                .collect();
+            let bands = forward_dwt(&plane).unwrap();
+            let back = inverse_dwt(&bands);
+            for (a, b) in plane.iter().zip(&back) {
+                worst = worst.max((a - b).abs());
+            }
+        }
+        // Dividing the odd residue by two loses at most a unit per level and the units add across
+        // the two directions of three levels; the bound is measured, then pinned.
+        assert!(worst <= WORST_DWT, "worst plane error {worst}");
+    }
+
+    const WORST_DWT: i32 = 12;
+
+    #[test]
+    fn forward_dwt_of_a_flat_plane_has_only_ll3() {
+        // Even values: the column pass halves each even neighbour separately (the fit to the
+        // dumps), so an odd constant leaves a residue of one in the high band.
+        for c in [-4096i32, -34, 0, 6, 1024] {
+            let b = forward_dwt(&vec![c; TILE_COEFFS]).unwrap();
+            assert!(b[..Band::Ll3.offset()].iter().all(|&v| v == 0), "DC {c}");
+            assert!(b[Band::Ll3.offset()..].iter().all(|&v| v == c), "DC {c}");
+        }
+        assert!(forward_dwt(&[0; 4095]).is_err());
+    }
+
+    #[test]
+    fn forward_dwt_puts_a_horizontal_edge_in_the_band_the_decoder_expects() {
+        // A vertical stripe pattern varies along x: horizontal high pass, vertical low pass: HL.
+        let plane: Vec<i32> = (0..TILE_COEFFS)
+            .map(|i| if (i % 64) % 2 == 1 { 1000 } else { -1000 })
+            .collect();
+        let b = forward_dwt(&plane).unwrap();
+        assert!(
+            b[Band::Hl1.offset()..Band::Hl1.offset() + 1024]
+                .iter()
+                .any(|&v| v != 0)
+        );
+        assert!(
+            b[Band::Lh1.offset()..Band::Lh1.offset() + 1024]
+                .iter()
+                .all(|&v| v == 0)
+        );
+        assert!(
+            b[Band::Hh1.offset()..Band::Hh1.offset() + 1024]
+                .iter()
+                .all(|&v| v == 0)
+        );
+        // And the other way round for horizontal stripes.
+        let plane: Vec<i32> = (0..TILE_COEFFS)
+            .map(|i| if (i / 64) % 2 == 1 { 1000 } else { -1000 })
+            .collect();
+        let b = forward_dwt(&plane).unwrap();
+        assert!(
+            b[Band::Lh1.offset()..Band::Lh1.offset() + 1024]
+                .iter()
+                .any(|&v| v != 0)
+        );
+        assert!(
+            b[Band::Hl1.offset()..Band::Hl1.offset() + 1024]
+                .iter()
+                .all(|&v| v == 0)
+        );
+    }
+
+    #[test]
+    fn the_column_pass_halves_each_neighbour_separately_derived() {
+        // A plane that is constant along x, with the column -3, 0, 4, 0, ...: the first high
+        // sample is (0 - (trunc(-3 / 2) + trunc(4 / 2))) >> 1 = (0 - (-1 + 2)) >> 1 = -1; halving
+        // the sum instead gives trunc(1 / 2) = 0 and a high sample of 0. The decoder's column pass
+        // is the first rule (`inverse_dwt` fit to the dumps), so the encoder's must be the same.
+        let col = |y: usize| match y {
+            0 => -3,
+            2 => 4,
+            _ => 0,
+        };
+        let plane: Vec<i32> = (0..TILE_COEFFS).map(|i| col(i / 64)).collect();
+        let b = forward_dwt(&plane).unwrap();
+        assert_eq!(b[Band::Lh1.offset()], -1);
+        assert_eq!(b[Band::Hl1.offset()], 0);
+        assert_eq!(b[Band::Hh1.offset()], 0);
+    }
+
+    /// An independent statement of the forward lifting, written from the decoder's two steps
+    /// (`X[2k] = L[k] - ((H[k-1] + H[k] + 1) >> 1)`, `X[2k+1] = 2 H[k] + half`), solved for `H` and `L`.
+    fn reference_1d(x: &[i64], vertical: bool) -> (Vec<i64>, Vec<i64>) {
+        let n = x.len() / 2;
+        let half = |a: i64, b: i64| {
+            if vertical { a / 2 + b / 2 } else { (a + b) / 2 }
+        };
+        let h: Vec<i64> = (0..n)
+            .map(|k| {
+                let next = if k + 1 < n { x[2 * k + 2] } else { x[2 * k] };
+                (x[2 * k + 1] - half(x[2 * k], next)) >> 1
+            })
+            .collect();
+        let l = (0..n)
+            .map(|k| {
+                let prev = if k == 0 { h[0] } else { h[k - 1] };
+                x[2 * k] + ((prev + h[k] + 1) >> 1)
+            })
+            .collect();
+        (l, h)
+    }
+
+    /// One 2-D level of the reference: columns, then rows; the four bands row-major.
+    fn reference_level(x: &[i64], w: usize) -> [Vec<i64>; 4] {
+        let n = w / 2;
+        let mut lo = vec![vec![0i64; w]; n]; // n rows of w
+        let mut hi = vec![vec![0i64; w]; n];
+        for c in 0..w {
+            let col: Vec<i64> = (0..w).map(|r| x[r * w + c]).collect();
+            let (l, h) = reference_1d(&col, true);
+            for r in 0..n {
+                lo[r][c] = l[r];
+                hi[r][c] = h[r];
+            }
+        }
+        let mut out = [vec![], vec![], vec![], vec![]];
+        for r in 0..n {
+            let (ll, hl) = reference_1d(&lo[r], false);
+            let (lh, hh) = reference_1d(&hi[r], false);
+            out[0].extend(ll);
+            out[1].extend(hl);
+            out[2].extend(lh);
+            out[3].extend(hh);
+        }
+        out
+    }
+
+    #[test]
+    fn forward_dwt_equals_an_independent_reference_exactly() {
+        let mut r = Rng(0x7777_1111_9999_3333);
+        for round in 0..20 {
+            let range = if round < 10 { 4096 } else { 33 };
+            let plane: Vec<i32> = (0..TILE_COEFFS)
+                .map(|_| r.below(2 * range) as i32 - range as i32)
+                .collect();
+            let got = forward_dwt(&plane).unwrap();
+            let p64: Vec<i64> = plane.iter().map(|&v| i64::from(v)).collect();
+            let [ll1, hl1, lh1, hh1] = reference_level(&p64, 64);
+            let [ll2, hl2, lh2, hh2] = reference_level(&ll1, 32);
+            let [ll3, hl3, lh3, hh3] = reference_level(&ll2, 16);
+            for (band, want) in [
+                (Band::Hl1, hl1),
+                (Band::Lh1, lh1),
+                (Band::Hh1, hh1),
+                (Band::Hl2, hl2),
+                (Band::Lh2, lh2),
+                (Band::Hh2, hh2),
+                (Band::Hl3, hl3),
+                (Band::Lh3, lh3),
+                (Band::Hh3, hh3),
+                (Band::Ll3, ll3),
+            ] {
+                let o = band.offset();
+                let g: Vec<i64> = got[o..o + want.len()]
+                    .iter()
+                    .map(|&v| i64::from(v))
+                    .collect();
+                assert_eq!(g, want, "round {round} {band:?}");
+            }
+        }
+    }
+
+    fn test_tile(r: &mut Rng, kind: u64) -> Vec<u32> {
+        (0..TILE_COEFFS)
+            .map(|i| {
+                let (x, y) = ((i % 64) as u32, (i / 64) as u32);
+                match kind % 4 {
+                    0 => r.next() as u32 & 0x00FF_FFFF,
+                    1 => ((x * 4) << 16) | ((y * 4) << 8) | (255 - x * 2),
+                    2 => 0x0040_80C0,
+                    _ => {
+                        let n = r.below(8) as u32;
+                        (((x * 3 + n).min(255)) << 16) | (((y * 3 + n).min(255)) << 8) | 0x64
+                    }
+                }
+            })
+            .collect()
+    }
+
+    fn all_quants() -> Vec<Quant> {
+        let flat = |v| Quant {
+            ll3: v,
+            lh3: v,
+            hl3: v,
+            hh3: v,
+            lh2: v,
+            hl2: v,
+            hh2: v,
+            lh1: v,
+            hl1: v,
+            hh1: v,
+        };
+        vec![flat(6), flat(7), example_quant()]
+    }
+
+    #[test]
+    fn an_encoded_tile_decodes_to_the_quantised_coefficients_and_to_close_pixels() {
+        let mut r = Rng(0x0F0F_F0F0_1111_2222);
+        let quants = all_quants();
+        for round in 0..16u64 {
+            let px = test_tile(&mut r, round);
+            let mode = if round % 2 == 0 {
+                Rlgr::Rlgr3
+            } else {
+                Rlgr::Rlgr1
+            };
+            let idx = [0u8, (round % 3) as u8, 2];
+            let t = encode_tile(mode, &quants, idx, 3, 5, &px).unwrap();
+            let ts = TileSet {
+                last: true,
+                entropy: mode,
+                quants: quants.clone(),
+                tiles_data_size: 0,
+                tiles: vec![t.as_tile()],
+            };
+            let sb = decode_tile_subbands(&ts, &t.as_tile()).unwrap();
+            assert_eq!((sb.x, sb.y), (3 * 64, 5 * 64));
+            // Coefficient level: exact, against the independent reference.
+            let planes = tile_to_planes(&px).unwrap();
+            for c in 0..3 {
+                let bands = forward_dwt(&planes[c]).unwrap();
+                let q = &quants[usize::from(idx[c])];
+                assert_eq!(
+                    sb.planes[c],
+                    reference_requantised(&bands, q),
+                    "round {round} c {c}"
+                );
+            }
+            // Pixel level: within the quantiser's step for the coarsest table.
+            let dec = decode_tile(&ts, &t.as_tile()).unwrap();
+            let mut worst = 0i32;
+            for (a, b) in px.iter().zip(&dec.pixels) {
+                for sh in [16, 8, 0] {
+                    worst = worst.max((((a >> sh) & 255) as i32 - ((b >> sh) & 255) as i32).abs());
+                }
+            }
+            let bound = match round % 4 {
+                0 => 32, // noise: every coefficient is large and the coarse tables bite
+                _ => 16,
+            };
+            assert!(worst <= bound, "round {round}: worst pixel error {worst}");
+        }
+    }
+
+    #[test]
+    fn a_flat_tile_is_lossless_at_the_pixel_level() {
+        let quants = all_quants();
+        let px = vec![0x0040_80C0u32; TILE_COEFFS];
+        let t = encode_tile(Rlgr::Rlgr3, &quants, [0, 0, 0], 0, 0, &px).unwrap();
+        let ts = TileSet {
+            last: true,
+            entropy: Rlgr::Rlgr3,
+            quants,
+            tiles_data_size: 0,
+            tiles: vec![t.as_tile()],
+        };
+        let dec = decode_tile(&ts, &t.as_tile()).unwrap();
+        for p in &dec.pixels {
+            for sh in [16, 8, 0] {
+                let d = (((px[0] >> sh) & 255) as i32 - ((p >> sh) & 255) as i32).abs();
+                assert!(d <= 1, "flat tile pixel {p:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn encode_tile_refuses_bad_input() {
+        let quants = all_quants();
+        let px = vec![0u32; TILE_COEFFS];
+        assert!(encode_tile(Rlgr::Rlgr1, &quants, [0; 3], 0, 0, &px[..4095]).is_err());
+        assert!(encode_tile(Rlgr::Rlgr1, &quants, [0, 3, 0], 0, 0, &px).is_err());
+        assert!(encode_tile(Rlgr::Rlgr1, &[], [0; 3], 0, 0, &px).is_err());
+        let mut bad = quants.clone();
+        bad[0].ll3 = 5;
+        assert!(encode_tile(Rlgr::Rlgr1, &bad, [0; 3], 0, 0, &px).is_err());
+        assert!(tile_to_planes(&px[..1]).is_err());
+    }
+
+    // --- message builders ---
+
+    #[test]
+    fn builders_reproduce_the_spec_header_messages_byte_for_byte() {
+        // 4.2.2: sync, context, codec versions, channels.
+        let h = header_422();
+        assert_eq!(build_sync(), h[0..12]);
+        let (ctx, used) = parse_message(&h[12..]).unwrap();
+        let Message::Context(c) = ctx else { panic!() };
+        // The example's properties word is 0xA828: bit 15 is set, and no field of the diagram owns it.
+        let mut want = h[12..12 + used].to_vec();
+        want[12] &= 0x7F;
+        assert_eq!(build_context(&c).unwrap(), want);
+        let at = 12 + used;
+        assert_eq!(
+            build_codec_versions(&[(1, 0x0100)]).unwrap(),
+            h[at..at + 10]
+        );
+        let at = at + 10;
+        let channels = [Channel {
+            channel_id: 0,
+            width: 64,
+            height: 64,
+        }];
+        assert_eq!(build_channels(&channels).unwrap(), h[at..]);
+    }
+
+    #[test]
+    fn builders_reproduce_the_spec_data_messages_byte_for_byte() {
+        // 4.2.3: frame begin, region, tileset (with its tile), frame end.
+        let d = unhex(DATA_423);
+        let msgs = parse_messages(&d).unwrap();
+        let mut at = 0;
+        for m in &msgs {
+            let (_, used) = parse_message(&d[at..]).unwrap();
+            let rebuilt = match m {
+                Message::FrameBegin {
+                    frame_idx,
+                    num_regions,
+                } => build_frame_begin(*frame_idx, *num_regions).unwrap(),
+                Message::Region(r) => build_region(r).unwrap(),
+                Message::TileSet(t) => build_tileset(t, 0).unwrap(),
+                Message::FrameEnd => build_frame_end(),
+                other => panic!("unexpected {other:?}"),
+            };
+            assert_eq!(rebuilt, d[at..at + used], "message at {at}");
+            at += used;
+        }
+        assert_eq!(at, d.len());
+        assert!(msgs.len() >= 4);
+    }
+
+    #[test]
+    fn tileset_properties_pack_every_field_derived() {
+        // lt, flags (bits 1 to 3), cct (4 to 5), xft (6 to 9), et (10 to 13), qt (14 to 15):
+        // not last, image mode, ICT, DWT 5/3, RLGR1, scalar: 0x4000 | 0x400 | 0x40 | 0x10 | 0x4.
+        let ts = TileSet {
+            last: false,
+            entropy: Rlgr::Rlgr1,
+            quants: vec![],
+            tiles_data_size: 0,
+            tiles: vec![],
+        };
+        let b = build_tileset(&ts, 2).unwrap();
+        assert_eq!(u16::from_le_bytes([b[12], b[13]]), 0x4454);
+        let ts = TileSet {
+            last: true,
+            entropy: Rlgr::Rlgr3,
+            ..ts
+        };
+        let b = build_tileset(&ts, 0).unwrap();
+        assert_eq!(u16::from_le_bytes([b[12], b[13]]), 0x5051);
+        // The header messages carry the entropy mode in the context.
+        for (mode, et) in [(Rlgr::Rlgr1, 1u8), (Rlgr::Rlgr3, 4)] {
+            let h = build_header_messages(mode, 64, 64).unwrap();
+            let msgs = parse_messages(&h).unwrap();
+            let Message::Context(c) = &msgs[3] else {
+                panic!()
+            };
+            assert_eq!((c.et, c.flags), (et, 2));
+        }
+    }
+
+    #[test]
+    fn values_beyond_16_bits_saturate_and_never_wrap() {
+        let q = example_quant();
+        for sign in [1i32, -1] {
+            let mut bands = vec![0i32; TILE_COEFFS];
+            bands[Band::Hl1.offset() + 3] = sign * i32::MAX;
+            let data = encode_subbands(Rlgr::Rlgr3, &bands, &q).unwrap();
+            let got = decode_subbands(Rlgr::Rlgr3, &data, &q).unwrap();
+            let shift = u32::from(q.hl1) - 1;
+            let want = if sign > 0 { 32767 } else { -32768 } << shift;
+            assert_eq!(got[Band::Hl1.offset() + 3], want);
+        }
+    }
+
+    #[test]
+    fn the_4_2_4_1_tileset_is_rebuilt_exactly() {
+        let buf = tileset_4241();
+        let t = tileset_message(&buf);
+        assert_eq!(build_tileset(&t, 0).unwrap(), buf);
+    }
+
+    #[test]
+    fn a_built_stream_parses_back_to_what_was_built() {
+        let quants = all_quants();
+        let mut r = Rng(77);
+        let mut tiles: Vec<EncodedTile> = Vec::new();
+        for i in 0..3u16 {
+            let px = test_tile(&mut r, u64::from(i));
+            tiles.push(encode_tile(Rlgr::Rlgr3, &quants, [0, 1, 2], i, 7, &px).unwrap());
+        }
+        let rects = [
+            Rect {
+                x: 0,
+                y: 448,
+                width: 192,
+                height: 64,
+            },
+            Rect {
+                x: 5,
+                y: 6,
+                width: 7,
+                height: 8,
+            },
+        ];
+        let mut stream = build_header_messages(Rlgr::Rlgr3, 1920, 1080).unwrap();
+        stream.extend(build_frame(9, Rlgr::Rlgr3, &rects, &quants, &tiles).unwrap());
+        let msgs = parse_messages(&stream).unwrap();
+        assert_eq!(msgs.len(), 4 + 4);
+        assert_eq!(msgs[0], Message::Sync);
+        assert_eq!(msgs[1], Message::CodecVersions(vec![(1, 0x0100)]));
+        assert_eq!(
+            msgs[2],
+            Message::Channels(vec![Channel {
+                channel_id: 0,
+                width: 1920,
+                height: 1080
+            }])
+        );
+        let Message::Context(c) = &msgs[3] else {
+            panic!()
+        };
+        assert_eq!(
+            *c,
+            Context {
+                ctx_id: 0,
+                tile_size: 0x40,
+                flags: 2,
+                cct: 1,
+                xft: 1,
+                et: 4,
+                qt: 1
+            }
+        );
+        assert_eq!(
+            msgs[4],
+            Message::FrameBegin {
+                frame_idx: 9,
+                num_regions: 1
+            }
+        );
+        let Message::Region(reg) = &msgs[5] else {
+            panic!()
+        };
+        assert_eq!(reg.rects, rects);
+        let Message::TileSet(ts) = &msgs[6] else {
+            panic!()
+        };
+        assert_eq!(ts.quants, quants);
+        assert_eq!(ts.entropy, Rlgr::Rlgr3);
+        assert!(ts.last);
+        assert_eq!(ts.tiles.len(), 3);
+        for (a, b) in ts.tiles.iter().zip(&tiles) {
+            assert_eq!(*a, b.as_tile());
+        }
+        assert_eq!(msgs[7], Message::FrameEnd);
+        // And the decoder of tiles accepts every one.
+        assert_eq!(rdpkit::rfx::decode_tileset(ts).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn builders_refuse_what_the_parser_would() {
+        let quants = all_quants();
+        let t = EncodedTile {
+            quant_idx: [0, 0, 3],
+            x_idx: 0,
+            y_idx: 0,
+            data: [vec![], vec![], vec![]],
+        };
+        fn mk(tile: &EncodedTile, q: Vec<Quant>) -> TileSet<'_> {
+            TileSet {
+                last: true,
+                entropy: Rlgr::Rlgr1,
+                quants: q,
+                tiles_data_size: 0,
+                tiles: vec![tile.as_tile()],
+            }
+        }
+        assert!(
+            build_tileset(&mk(&t, quants.clone()), 0).is_err(),
+            "index past the tables"
+        );
+        let ok = EncodedTile {
+            quant_idx: [0, 1, 2],
+            ..t.clone()
+        };
+        assert!(build_tileset(&mk(&ok, quants.clone()), 0).is_ok());
+        assert!(
+            build_tileset(&mk(&ok, quants.clone()), 8).is_err(),
+            "flags above 3 bits"
+        );
+        let long = EncodedTile {
+            data: [vec![0; 65536], vec![], vec![]],
+            ..ok.clone()
+        };
+        assert!(build_tileset(&mk(&long, quants.clone()), 0).is_err());
+        let mut bad = quants.clone();
+        bad[1].ll3 = 16;
+        assert!(build_tileset(&mk(&ok, bad), 0).is_err());
+        assert!(
+            build_context(&Context {
+                ctx_id: 0,
+                tile_size: 0x80,
+                flags: 0,
+                cct: 0,
+                xft: 0,
+                et: 0,
+                qt: 0
+            })
+            .is_err()
+        );
+        assert!(
+            build_context(&Context {
+                ctx_id: 0,
+                tile_size: 0x40,
+                flags: 8,
+                cct: 0,
+                xft: 0,
+                et: 0,
+                qt: 0
+            })
+            .is_err()
+        );
+        assert!(
+            build_region(&Region {
+                region_flags: 1,
+                rects: vec![],
+                num_tilesets: 2
+            })
+            .is_err()
+        );
+        assert!(build_header_messages(Rlgr::Rlgr1, 0, 10).is_err());
+        assert!(build_header_messages(Rlgr::Rlgr1, 40000, 10).is_err());
+        assert!(build_codec_versions(&[(1, 1); 256]).is_err());
+        assert!(
+            build_channels(
+                &[Channel {
+                    channel_id: 0,
+                    width: 1,
+                    height: 1
+                }; 256]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn encoders_never_panic_on_hostile_values() {
+        let mut r = Rng(0xFEED_FACE_CAFE_BEEF);
+        let q = example_quant();
+        for _ in 0..50 {
+            let bands: Vec<i32> = (0..TILE_COEFFS).map(|_| r.next() as i32).collect();
+            let _ = encode_subbands(Rlgr::Rlgr3, &bands, &q);
+            let _ = forward_dwt(&bands);
+        }
+        let px: Vec<u32> = (0..TILE_COEFFS).map(|_| r.next() as u32).collect();
+        let _ = encode_tile(Rlgr::Rlgr1, &[q], [0; 3], u16::MAX, u16::MAX, &px);
+    }
+
+    #[test]
+    #[ignore = "not implemented: needs a capture of a known image from a live peer; the encoder's lifting roundings, colour constants and 11.5 scale are the decoder's own reading (docs/notes/rfx.md)"]
+    fn encoder_output_decodes_to_the_source_image_on_a_live_peer() {}
+}
