@@ -24,7 +24,7 @@ The list grows with the matrix; the crate documentation in `src/lib.rs` is the m
 | Session driver | `session`, `server_session` |
 | Updates | `fastpath`, `update`, `orders`, `display`, `input`, `touch` |
 | Codecs | `nscodec`, `planar`, `rfx`, `progressive`, `clearcodec`, `bulk`, `egfx` |
-| Channels | `channel`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `egfx_server`, `clip`, `clip_session`, `disp`, `webauthn`, `usb`, `rdpsnd`, `rdpdr`, `rail`, `camera`, `rdpeai`, `rdpegt`, `rdpedc`, `rdpev`, `rdpevor`, `scard`, `rdpepc`, `rdpesp`, `rdpepnp`, `rdpexps`, `channel_host`, `rdpdr_server`, `rail_server`, `dvc_server` |
+| Channels | `channel`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `egfx_server`, `clip`, `clip_session`, `disp`, `webauthn`, `usb`, `rdpsnd`, `rdpdr`, `rail`, `camera`, `rdpeai`, `rdpegt`, `rdpedc`, `rdpev`, `rdpevor`, `scard`, `rdpepc`, `rdpesp`, `rdpepnp`, `rdpexps`, `channel_host`, `rdpdr_server`, `rail_server`, `dvc_server`, `server_channel_host` |
 | Datagram transport | `udp`, `udp2` |
 | Authentication | `credssp`, `credssp_server`, `spnego`, `kerberos`, `rdstls`, `rdsaad`, `licensing_server` |
 | Gateway | `tsgu`, `tsgu_rpc`, `rpce`, `ndr`, `rdgudp` |
@@ -33,7 +33,7 @@ The list grows with the matrix; the crate documentation in `src/lib.rs` is the m
 ## Tests
 
 `tests/<module>.rs` for each module (same name), plus `tests/transport.rs`, `tests/session_flow.rs` and
-`tests/session_lifecycle.rs` for the session over split streams and whole flows, `tests/server_session.rs` for the server driver against the client `Session`, `tests/session_channels.rs` for static channels and the channel host through the session, `tests/gcc_blocks.rs`,
+`tests/session_lifecycle.rs` for the session over split streams and whole flows, `tests/server_session.rs` for the server driver against the client `Session`, `tests/session_channels.rs` for static channels and the channel host through the session, `tests/server_channel_host.rs` for the server channel host against the client's, `tests/gcc_blocks.rs`,
 `tests/input_extra.rs` and `tests/kerberos_credssp.rs` for parts of a module that outgrew its file,
 `tests/second_reader.rs` and `tests/second_reader_2.rs` to `tests/second_reader_11.rs` (`docs/notes/second-reader.md`), `tests/roadmap_rows.rs`
 (`docs/notes/roadmap-rows.md`) and `tests/robustness.rs`, a sweep over every public decoder, and `tests/robustness_2.rs`, the same for the stateful modules.
@@ -121,6 +121,7 @@ notes file is added):
 - `screen.md`: screen assembly from session events: canvas, pointer store, dirty rectangle and the unsupported count (`screen`).
 - `second-reader.md`: the second independent reading of derived vectors and constants (`tests/second_reader*.rs`).
 - `security.md`: Standard RDP Security: certificates, RSA, RC4, MACs, DES and Triple DES, the FIPS packet path (`security`).
+- `server-channel-host.md`: the `ServerChannelHost` that attaches the server drivers to the static channels of a `ServerSession`, its adapters and the follow-ups it records (`server_channel_host`).
 - `server-session.md`: the sans-I/O server `ServerSession`: the connection sequence from the server side, the readings chosen and what stays unverified (`server_session`).
 - `session.md`: the sans-I/O client `Session` and its stream handling (`session`).
 - `share.md`: share headers, Demand and Confirm Active and finalization (`share`).

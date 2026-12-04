@@ -1,0 +1,111 @@
+# Notes: the server channel host (`src/server_channel_host.rs`, `tests/server_channel_host.rs`)
+
+Written 2026-12-04 on the owner's direction of the same day: native first-party libraries, no third-party dependency.
+`ServerChannelHost` is the server-side counterpart of `ChannelHost` (`docs/notes/channel-host.md`): it routes the
+static channel messages a `ServerSession` reassembles to attached server drivers and sends what they produce back
+through `ServerSession::send_channel`. No specification text is held here.
+
+## What was read
+
+Nothing new. This change is behaviour over drivers that were each built against their own pages, and over the
+`ServerSession` API; every protocol fact it relies on is cited where the driver was built:
+
+| Driver | Where its readings are recorded |
+| --- | --- |
+| `clip_session::ClipSession` (server role) | `docs/notes/clip-session.md` (MS-RDPECLIP 3.3.5.1) |
+| `rdpsnd::SndServer` | `docs/notes/rdpsnd.md` (MS-RDPEA 3.1.5, 3.3) |
+| `rdpdr_server::Server` | `docs/notes/rdpdr.md` (MS-RDPEFS 3.1.3, 3.3) |
+| `rail_server::RailServer` | `docs/notes/rail.md` ("The server": MS-RDPERP 3.3) |
+| `dvc_server::DvcServerManager` | `docs/notes/dvc-server.md` (MS-RDPEDYC 3.3) |
+| `egfx_server::EgfxServer` | `docs/notes/egfx-server.md` (MS-RDPEGFX 3.2) |
+| `ServerSession` | `docs/notes/server-session.md` |
+
+No `openspecs_*` page was read for this change.
+
+## What the host does
+
+- **Attach.** `attach(name, endpoint)` takes the same names the client host takes (one to seven printable ASCII
+  characters, no repeat, at most 31). The names are the ones the client requests: `CLIPRDR`, `RDPSND`, `RDPDR`, `RAIL`,
+  `drdynvc` (the constants of the adapters). The host does not choose channels: the client's Network Data does, and the
+  session grants what it asked.
+- **Granted or not.** An attached channel the session did not grant (the client did not request it) is never started and
+  nothing is sent on it. `ungranted(&session)` lists them. Reading: this is a client choice, not an error.
+- **Start.** An endpoint is started when `ServerEvent::ChannelsConnected` and `ServerEvent::Active` have both been
+  seen, and its channel is granted. The client host starts at the join because a client may send on a joined channel;
+  `ServerSession::send_static_channel` refuses before `Active`, so a server end that started at the join would have its
+  first messages refused. Whether Windows servers wait for the same point is **unverified**; the two events arrive in
+  that order in every connection the tests run, and the host does not depend on the order.
+- **Observing the session.** `ServerEvent::ClientInfo` and `ServerEvent::ClientCapabilities` are offered to every
+  endpoint (`observe`) before it is started. Only the RAIL adapter uses them: `INFO_HIDEF_RAIL_SUPPORTED` from the Client
+  Info flags and the two RAIL capability sets from the Confirm Active, which it hands to `RailServer::confirm_active`
+  (MS-RDPERP 3.3.5.1.3 to 3.3.5.1.5 as `rail.md` records them). No endpoint stores a credential; the Client Info event is
+  read for one flag.
+- **Routing.** `ServerEvent::ChannelData` of an attached channel is handed to its driver and consumed (`handle_event`
+  returns `true`); of any other channel it is left to the caller (`false`). A driver error is returned as
+  `HostError::Endpoint { channel, error }` (the type of the client host) and the message is dropped; everything else
+  stays queued and the other channels keep working.
+- **Pumping.** `pump` collects what the drivers queued by direct calls (`drain`) and sends everything, in order, through
+  `send_channel`; while the session is not `Active` the messages stay queued and nothing fails. `poll(now_ms)` runs the
+  timers of the started drivers (`SndServer::poll`, `Server::poll_timeouts`, `RailServer::poll`) and pumps.
+- **No clock, no RNG.** `now_ms` is the caller's.
+
+## The adapters
+
+| Adapter | Starts with | Notes |
+| --- | --- | --- |
+| `ClipServerChannel` | the server's Capabilities and Monitor Ready (`ClipSession::start`) | events kept for `take_events` |
+| `SndServerChannel` | the Server Audio Formats and Version PDU | `send_sample` queues the `WaveInfo` and Wave messages in order; UDP datagrams are kept for `take_udp` (the caller owns that transport) |
+| `DriveServerChannel` | the Server Announce Request, then `user_logged_on()` | see below; `send_request` queues a Device I/O Request and returns its `CompletionId` |
+| `RailServerChannel` | the Handshake or HandshakeEx | fails to start when the client did not send both RAIL sets |
+| `DvcServerChannel` | the Capabilities Request | `create_channel`, `send`, `close` queue; handlers' `outgoing` is collected by `DvcServerManager::poll` at every pump; tunnel-routed PDUs are kept for `take_tunnel_outbound` |
+| `EgfxServerHandler` | (a `DvcServerHandler`, not an endpoint) | wraps `EgfxServer`; `open` opens the driver, `message` feeds it and returns its output, `outgoing` returns what the caller drew since the last pump, `close_requested` is `should_close` |
+
+## Readings chosen (each unverified unless said otherwise)
+
+- **User logged on at start.** `DriveServerChannel` calls `Server::user_logged_on()` when the channel starts, so the
+  Server User Logged On PDU follows the client's capabilities (MS-RDPEFS 3.3.5.1.5 says the PDU is sent when the user has
+  logged on). A session that is `Active` has had its Client Info and licensing; this crate reads that as the user having
+  logged on. `with_logged_on(false)` leaves the call to the caller (`server_mut().user_logged_on()` and `queue`).
+- **RAIL needs the client's sets.** The server's own Remote Programs and Window List sets go into
+  `ServerConfig::capabilities` (the caller builds them from `RailServer::demand_active_caps` as `CapabilitySet::Unknown`);
+  the host cannot do it because the Demand Active is built inside `ServerSession::new`'s configuration. A client that
+  sent no sets (it did not call `Session::set_remote_programs`) makes `start` fail with an error that says so, rather
+  than letting `RailServer::start` report an unrelated state error.
+- **Handler output goes out at the pump.** `DvcServerManager::poll` is called from `drain`, so a handler's `outgoing` (and
+  the drawing a caller does through `EgfxServerHandler::server_mut`) is sent by the next `pump` or `handle_event`, not
+  at the moment of the call.
+- **Ordering.** Messages go out in the order the host collected them: start output, then received-message answers, then
+  `drain` output of each endpoint in attach order. Two endpoints' messages are not ordered against each other beyond that.
+
+## Follow-ups (nothing here edits `server_session.rs`)
+
+1. **`VCChunkSize`.** `ServerSession::send_channel` cuts at 1600 octets and the session does not read the client's
+   `VCChunkSize` back (`server-session.md`, "Not built"). The host has no way to ask for a larger chunk. Hook wanted:
+   `ServerSession::set_chunk_size` or a `send_channel` that follows the negotiated value. `#[ignore]` stub:
+   `server_channel_host::server_output_uses_the_clients_chunk_size`.
+2. **Session end.** `ServerEvent::Disconnected` is ignored by the host. The drivers have an end of their own
+   (`rdpdr_server::Server::terminate`, `SndServer::close`, `DvcServerManager` being dead after an error) that an adapter
+   could call; the choice of which to call, and whether a failed session should send anything, is not made. `#[ignore]`
+   stub: `server_channel_host::drivers_are_terminated_when_the_session_ends`.
+3. **Static channel compression and the Channel PDU Header on the server side** are the session's (`server-session.md`).
+4. **Reactivation.** `ServerSession` does not reactivate, so the host never restarts an endpoint; when it does, a second
+   `Active` must restart the drivers (or leave them), which is a decision for that change.
+5. **Multitransport.** `DvcServerChannel` keeps tunnel-routed PDUs; nothing reads a tunnel on the server side yet.
+
+## Tests
+
+`tests/server_channel_host.rs`: a `ServerSession` with a `ServerChannelHost` (audio server, clipboard server, drive server,
+a dynamic channel "echo" created before the channel even starts) against the crate's client `Session` with a `ChannelHost`
+(`SndClient`, clipboard client, the `rdpdr` client over an in-memory backend, a `DvcManager` echo handler), through the whole
+connection sequence over a byte pipe with the TLS step stubbed, in both directions: an audio sample longer than a chunk is
+played and confirmed and audio is closed, a clipboard copy and a 4000-octet data transfer each way, an announced drive is
+opened and 5000 octets read through three chunks, a dynamic channel carries a 9000-octet message and a handler's
+spontaneous output; the graphics server is created on `drdynvc` and its fill reaches the client's surface and is
+acknowledged; RAIL handshakes and executes (and the HIDEF flag reaches the server). Hand-built tests cover the start
+gating (the log of when `RDPSND` is started per event), an ungranted channel, an unattached channel, a driver error with
+its channel named, output held before `Active`, name validation and the timers. Each behaviour was broken once and the
+test that names it failed (20 mutations; the two that first survived, the RAIL start message and the HIDEF flag, got the
+two assertions that now kill them).
+
+Both ends share this crate's primitives and readings, so a misreading shared by both would pass; nothing here ran against a
+Windows client.
