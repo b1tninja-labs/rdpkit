@@ -1,0 +1,108 @@
+//! `rdpconnect`: connect to an RDP server with TLS and `CredSSP`, and write a redacted trace and a screen to a
+//! directory outside the repository. See `README.md` and `docs/`.
+//!
+//! The account comes from the environment (`RDP_USER`, `RDP_DOMAIN`, `RDP_PASSWORD`) or from standard input, never
+//! from an argument. The server's certificate is refused unless `--trust-fingerprint` or `--insecure-trust-any` says
+//! otherwise; a refused run prints the fingerprint it saw.
+
+use std::net::{TcpStream, ToSocketAddrs};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use rdpconnect::cli::{self, CredentialSource};
+use rdpconnect::{
+    Credentials, Entropy, Options, SharedRng, TrustPolicy, fingerprint_report, inside_git_repo,
+    monotonic_ms, run, write_outputs,
+};
+
+fn main() -> ExitCode {
+    match real_main() {
+        Ok(code) => code,
+        Err(msg) => {
+            eprintln!("rdpconnect: {msg}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn real_main() -> Result<ExitCode, String> {
+    let cli = cli::parse(std::env::args().skip(1))?;
+    let credentials = match cli.credentials {
+        CredentialSource::Env => Credentials::from_env(&cli.password_env)?,
+        CredentialSource::Prompt => {
+            let stdin = std::io::stdin();
+            Credentials::from_prompt(&mut stdin.lock(), &mut std::io::stderr())
+                .map_err(|e| format!("reading the account: {}", e.kind()))?
+        }
+    };
+    std::fs::create_dir_all(&cli.out).map_err(|e| format!("output directory: {}", e.kind()))?;
+    if !cli.allow_inside_repo && inside_git_repo(&cli.out) {
+        return Err(
+            "the output directory is inside a git repository; choose one outside it \
+                    (or pass --allow-inside-repo for a throwaway)"
+                .into(),
+        );
+    }
+    if cli.trust == TrustPolicy::InsecureAny {
+        eprintln!("rdpconnect: --insecure-trust-any: the server's identity is NOT checked");
+    }
+
+    let target = if cli.host.contains(':') {
+        cli.host.clone()
+    } else {
+        format!("{}:3389", cli.host)
+    };
+    let addr = target
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve: {}", e.kind()))?
+        .next()
+        .ok_or("the host did not resolve")?;
+    let stream =
+        TcpStream::connect_timeout(&addr, cli.connect_timeout.min(Duration::from_secs(30)))
+            .map_err(|e| format!("connect: {}", e.kind()))?;
+
+    let entropy = if cli.allow_weak_random {
+        Entropy::weak_lab_only()
+    } else {
+        Entropy::os()
+    };
+    let rng = SharedRng::new(entropy);
+
+    let mut opts = Options::new(credentials);
+    opts.width = cli.width;
+    opts.height = cli.height;
+    opts.connect_timeout = cli.connect_timeout;
+    opts.hold = cli.hold;
+    opts.protocols = cli.protocols;
+    opts.trust = cli.trust;
+    opts.server_name = cli.server_name;
+    opts.credssp_version = cli.credssp_version;
+    opts.spnego = cli.spnego;
+    opts.strict_ntlm = cli.strict_ntlm;
+    opts.allow_no_extended_main_secret = cli.allow_no_ems;
+
+    let mut now = monotonic_ms();
+    let outcome = run(stream, &opts, &rng, &mut now);
+    let files = write_outputs(&outcome, &cli.out, cli.screen)
+        .map_err(|e| format!("writing output: {}", e.kind()))?;
+    for f in &files {
+        println!("wrote {}", f.display());
+    }
+    if let Some(report) = fingerprint_report(&outcome.observed) {
+        println!("{report}");
+    }
+    println!(
+        "final state {:?}, active {}",
+        outcome.final_state, outcome.reached_active
+    );
+    if let Some(e) = &outcome.error {
+        println!("stopped early: {e}");
+        if matches!(opts.trust, TrustPolicy::Refuse) && outcome.observed.leaf().is_some() {
+            println!(
+                "to trust this server, check the fingerprint above and run again with --trust-fingerprint HEX"
+            );
+        }
+        return Ok(ExitCode::from(1));
+    }
+    Ok(ExitCode::SUCCESS)
+}

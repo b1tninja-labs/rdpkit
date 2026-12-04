@@ -2,3 +2,4 @@
 *.log
 *.out
 /tools/labrun/target
+/tools/rdpconnect/target

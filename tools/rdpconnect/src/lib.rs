@@ -1,0 +1,39 @@
+//! `rdpconnect`: connect [`rdpkit`] to a real RDP server over TCP.
+//!
+//! The path it drives is the one a Windows server expects of a current client:
+//!
+//! 1. an X.224 Connection Request asking for TLS and `CredSSP` (`PROTOCOL_SSL | PROTOCOL_HYBRID`; `HYBRID_EX` on
+//!    request), answered by the server's selection;
+//! 2. a TLS handshake done by `tlskit` (a native, sans-I/O TLS 1.2 and 1.3 client) over `std::net::TcpStream`, with
+//!    the server's certificate judged by this tool's [`trust::PinAuthenticator`]: refused unless a fingerprint is
+//!    pinned or `--insecure-trust-any` is given, and its handshake signature verified either way;
+//! 3. `CredSSP` with NTLM over the TLS stream ([`nla`]), credentials from the environment or a prompt;
+//! 4. the basic settings exchange up to `State::Active` by [`rdpkit::session::Session`], then a hold so the first
+//!    screens arrive;
+//! 5. a redacted [`rdpkit::trace::Trace`] and, on request, the [`rdpkit::screen::Screen`] as a PNG or PPM written by
+//!    [`png`] (no image crate).
+//!
+//! Std only apart from the two path dependencies, `rdpkit` and `tlskit`; `unsafe` is forbidden. The library stays
+//! sans-I/O and never depends on this crate. **Nothing here has talked to a real Windows server**; the loopback tests
+//! run the whole path against an in-process server built from tlskit's server test peers and rdpkit's own
+//! `CredSSP` server (`docs/unverified.md`, `docs/tlskit-gaps.md`).
+//!
+//! Secrets: [`nla::Credentials`] is redacted in `Debug`, comes from the environment or a prompt (never the command
+//! line), and is passed to nothing but the `CredSSP` client and the Client Info builder. The trace stores no payload
+//! octet, the `CredSSP` messages and TLS records are not traced, and every error string is built from static text
+//! and `io::ErrorKind`.
+
+pub mod cli;
+pub mod driver;
+pub mod nla;
+pub mod output;
+pub mod png;
+pub mod rng;
+pub mod tlschan;
+pub mod trust;
+
+pub use driver::{Options, Outcome, fingerprint_report, monotonic_ms, run};
+pub use nla::Credentials;
+pub use output::{ScreenFormat, inside_git_repo, summary, write_outputs};
+pub use rng::{Entropy, SharedRng};
+pub use trust::{Fingerprint, TrustPolicy};

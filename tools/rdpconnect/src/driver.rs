@@ -1,0 +1,573 @@
+//! The connection driver: X.224 negotiation, the TLS upgrade, `CredSSP`, then the session to the active state.
+//!
+//! One function, [`run`], owns the socket and the order of the phases, and hands the library what it documents
+//! (`Session::feed`, `poll_transmit`, `security_upgrade_done`, `set_time_ms`). It never returns `Err`: a failure is
+//! in [`Outcome::error`] beside whatever trace, screen and fingerprint there are, because a failed run is still
+//! evidence (and the fingerprint of a refused certificate is the thing the person came for).
+
+use std::fmt::Write as _;
+use std::io::{self, Read, Write};
+use std::net::TcpStream;
+use std::time::Duration;
+
+use rdpkit::gcc::{
+    ClientBlock, ClientCoreData, ClientCoreOptional, ClientSecurityData, ConferenceCreateRequest,
+};
+use rdpkit::info::Password;
+use rdpkit::mcs::{ConnectInitial, DomainParameters};
+use rdpkit::screen::Screen;
+use rdpkit::session::{Config, Event, SecurityPolicy, Session, State, client_info};
+use rdpkit::trace::{Trace, TraceConfig};
+use rdpkit::x224::{ConnectionRequest, NegReq};
+use tlskit::tls::{ConfigBuilder, ExtendedMainSecret, ProtocolVersion};
+
+use crate::nla::{Credentials, NlaParams, run_credssp};
+use crate::rng::SharedRng;
+use crate::tlschan::{Step, TlsChannel, TlsInfo};
+use crate::trust::{Fingerprint, Observed, PinAuthenticator, TrustPolicy};
+
+/// `PROTOCOL_SSL` (MS-RDPBCGR 2.2.1.1.1).
+pub const PROTOCOL_SSL: u32 = 0x0000_0001;
+/// `PROTOCOL_HYBRID` (MS-RDPBCGR 2.2.1.1.1).
+pub const PROTOCOL_HYBRID: u32 = 0x0000_0002;
+/// `PROTOCOL_HYBRID_EX` (MS-RDPBCGR 2.2.1.1.1).
+pub const PROTOCOL_HYBRID_EX: u32 = 0x0000_0008;
+
+/// What the caller decides.
+#[derive(Clone)]
+pub struct Options {
+    /// The account. Its `Debug` is redacted.
+    pub credentials: Credentials,
+    /// Requested desktop width.
+    pub width: u16,
+    /// Requested desktop height.
+    pub height: u16,
+    /// The longest the connection may take to reach `State::Active`.
+    pub connect_timeout: Duration,
+    /// How long to keep reading after `State::Active`, so that the first screens arrive.
+    pub hold: Duration,
+    /// The `requestedProtocols` of the Connection Request: any of [`PROTOCOL_SSL`], [`PROTOCOL_HYBRID`],
+    /// [`PROTOCOL_HYBRID_EX`]. `PROTOCOL_RDP` (Standard RDP Security) is not offered and a server that selects it is
+    /// refused: that is `labrun`'s job.
+    pub protocols: u32,
+    /// How the server's certificate is judged.
+    pub trust: TrustPolicy,
+    /// The name given to TLS as `server_name` (SNI), if any. tlskit sends none for an IP literal.
+    pub server_name: Option<String>,
+    /// The `CredSSP` version to offer (2 to 6).
+    pub credssp_version: u32,
+    /// Carry NTLM in SPNEGO.
+    pub spnego: bool,
+    /// Refuse an NTLM server that clears sealing, 128-bit keys, key exchange or extended session security.
+    pub strict_ntlm: bool,
+    /// Accept a TLS 1.2 server that does not do the extended main secret (RFC 7627). Off by default.
+    pub allow_no_extended_main_secret: bool,
+}
+
+impl Options {
+    /// Defaults: 1024x768, 30 seconds to connect, 5 seconds of hold, TLS and `CredSSP` requested, trust refused,
+    /// `CredSSP` version 6 over SPNEGO, strict NTLM.
+    #[must_use]
+    pub fn new(credentials: Credentials) -> Self {
+        Self {
+            credentials,
+            width: 1024,
+            height: 768,
+            connect_timeout: Duration::from_secs(30),
+            hold: Duration::from_secs(5),
+            protocols: PROTOCOL_SSL | PROTOCOL_HYBRID,
+            trust: TrustPolicy::Refuse,
+            server_name: None,
+            credssp_version: 6,
+            spnego: true,
+            strict_ntlm: true,
+            allow_no_extended_main_secret: false,
+        }
+    }
+}
+
+impl std::fmt::Debug for Options {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Options")
+            .field("credentials", &self.credentials)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("hold", &self.hold)
+            .field("protocols", &self.protocols)
+            .field("trust", &self.trust)
+            .field("credssp_version", &self.credssp_version)
+            .field("spnego", &self.spnego)
+            .field("strict_ntlm", &self.strict_ntlm)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The Connect Initial: the domain parameters, selectors and core and security block values of the MS-RDPBCGR 4.1.3
+/// dump with the desktop size changed and no static channel (copied from `labrun`, which reads them through
+/// `tests/session_flow.rs`; this tool has no dependency on it).
+///
+/// # Panics
+/// Never: the GCC encoding of these fixed blocks does not fail.
+#[must_use]
+pub fn connect_initial(width: u16, height: u16) -> ConnectInitial {
+    let mut client_name = [0u8; 32];
+    for (i, u) in "RDPCONNECT".encode_utf16().enumerate() {
+        client_name[i * 2..i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+    }
+    let core = ClientCoreData {
+        version: 0x0008_0004,
+        desktop_width: width,
+        desktop_height: height,
+        color_depth: 0xCA01,
+        sas_sequence: 0xAA03,
+        keyboard_layout: 0x0409,
+        client_build: 3790,
+        client_name,
+        keyboard_type: 4,
+        keyboard_sub_type: 0,
+        keyboard_function_key: 12,
+        ime_file_name: [0; 64],
+        optional: ClientCoreOptional {
+            post_beta2_color_depth: Some(0xCA01),
+            client_product_id: Some(1),
+            serial_number: Some(0),
+            high_color_depth: Some(24),
+            supported_color_depths: Some(7),
+            early_capability_flags: Some(1),
+            client_dig_product_id: Some([0; 64]),
+            // The session writes the selected protocol into the last of these (the block must carry the fields
+            // up to it); the connection type is not flagged valid, so its value is ignored.
+            connection_type: Some(0),
+            pad1octet: Some(0),
+            server_selected_protocol: Some(0),
+            ..ClientCoreOptional::default()
+        },
+    };
+    let request = ConferenceCreateRequest {
+        blocks: vec![
+            ClientBlock::Core(core),
+            ClientBlock::Security(ClientSecurityData {
+                encryption_methods: 0x1b,
+                ext_encryption_methods: 0,
+            }),
+        ],
+    };
+    let params = |ch, us, tok, thr, pdu| DomainParameters {
+        max_channel_ids: ch,
+        max_user_ids: us,
+        max_token_ids: tok,
+        num_priorities: 1,
+        min_throughput: thr,
+        max_height: 1,
+        max_mcs_pdu_size: pdu,
+        protocol_version: 2,
+    };
+    ConnectInitial {
+        calling_domain_selector: vec![1],
+        called_domain_selector: vec![1],
+        upward_flag: true,
+        target_parameters: params(34, 2, 0, 0, 0xffff),
+        minimum_parameters: params(1, 1, 1, 0, 0x420),
+        maximum_parameters: params(0xffff, 0xfc17, 0xffff, 0, 0xffff),
+        user_data: request.encode().expect("fixed GCC blocks encode"),
+    }
+}
+
+/// The session `Config`: a Connection Request for `opts.protocols` and no cookie (the cookie would hold the user
+/// name in the clear, before TLS).
+#[must_use]
+pub fn config(opts: &Options) -> Config {
+    Config {
+        connection_request: ConnectionRequest {
+            src_ref: 0,
+            routing: Vec::new(),
+            neg_req: Some(NegReq {
+                flags: 0,
+                requested_protocols: opts.protocols,
+            }),
+            correlation_id: None,
+        },
+        connect_initial: connect_initial(opts.width, opts.height),
+        capabilities: Vec::new(),
+        source_descriptor: b"RDPCONNECT\0".to_vec(),
+    }
+}
+
+/// What a run produced.
+pub struct Outcome {
+    /// The redacted trace of the session's own PDUs (the TLS records and the `CredSSP` messages are not in it).
+    pub trace: Trace,
+    /// The rendered screen.
+    pub screen: Screen,
+    /// The session state when the run ended.
+    pub final_state: State,
+    /// Whether the session reached `State::Active`.
+    pub reached_active: bool,
+    /// Whether the peer closed the connection before the run ended by itself.
+    pub closed_by_peer: bool,
+    /// Why the run stopped early, in words that hold no credential and no address. `None` for a clean end.
+    pub error: Option<String>,
+    /// Screen events that the screen refused.
+    pub screen_errors: u64,
+    /// Whether the server sent a licensing PDU that the session leaves to the caller.
+    pub license_pdu_seen: bool,
+    /// The protocol the server selected, once it has.
+    pub selected_protocol: Option<u32>,
+    /// TLS version and suite, once negotiated.
+    pub tls: Option<TlsInfo>,
+    /// What the trust step saw (fingerprints, verdict); empty when TLS never started.
+    pub observed: Observed,
+    /// The `CredSSP` version in force, when `CredSSP` ran to the end.
+    pub credssp_version: Option<u32>,
+}
+
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The transport under the session.
+enum Link {
+    Plain(TcpStream),
+    Tls(Box<TlsChannel<TcpStream>>),
+    Gone,
+}
+
+enum Read1 {
+    Data(Vec<u8>),
+    Idle,
+    Closed,
+}
+
+impl Link {
+    fn write_all(&mut self, bytes: &[u8]) -> Result<(), String> {
+        match self {
+            Self::Plain(s) => s
+                .write_all(bytes)
+                .and_then(|()| s.flush())
+                .map_err(|e| format!("write failed: {}", e.kind())),
+            Self::Tls(c) => c.send(bytes),
+            Self::Gone => Err("no connection".into()),
+        }
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> Result<Read1, String> {
+        match self {
+            Self::Plain(s) => match s.read(buf) {
+                Ok(0) => Ok(Read1::Closed),
+                Ok(n) => Ok(Read1::Data(buf[..n].to_vec())),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    Ok(Read1::Idle)
+                }
+                Err(e) => Err(format!("read failed: {}", e.kind())),
+            },
+            Self::Tls(c) => {
+                let step = c.step()?;
+                let plain = c.take_plain();
+                if !plain.is_empty() {
+                    return Ok(Read1::Data(plain));
+                }
+                Ok(match step {
+                    Step::Ended => Read1::Closed,
+                    Step::Progress | Step::Idle => Read1::Idle,
+                })
+            }
+            Self::Gone => Err("no connection".into()),
+        }
+    }
+}
+
+fn tls_config(opts: &Options) -> Result<tlskit::tls::Config, String> {
+    let mut b = ConfigBuilder::default();
+    b.server_name.clone_from(&opts.server_name);
+    b.floor = ProtocolVersion::Tls12;
+    if opts.allow_no_extended_main_secret {
+        b.extended_main_secret = ExtendedMainSecret::OfferedAndTolerated;
+    }
+    b.build().map_err(|e| format!("TLS configuration: {e:?}"))
+}
+
+/// Everything the upgrade needs, so that the function reads top to bottom.
+struct Upgrade<'a> {
+    opts: &'a Options,
+    rng: &'a SharedRng,
+    selected: u32,
+    expired: &'a mut dyn FnMut() -> bool,
+}
+
+/// TLS, then `CredSSP` when the server selected it. Returns the channel; fills `out`.
+fn upgrade(
+    stream: TcpStream,
+    u: &mut Upgrade<'_>,
+    out: &mut Outcome,
+) -> Result<Box<TlsChannel<TcpStream>>, String> {
+    let (auth, observed) = PinAuthenticator::new(u.opts.trust.clone());
+    let cfg = tls_config(u.opts)?;
+    let mut chan = TlsChannel::start(stream, cfg, Box::new(u.rng.clone()), auth)?;
+    let r = chan.establish(u.expired);
+    out.observed = observed.borrow().clone();
+    out.tls = Some(chan.info());
+    if let Err(e) = r {
+        // A refused certificate is the interesting case: say why, with the fingerprint left to the caller.
+        return Err(match out.observed.refusal {
+            Some(why) => format!("the server certificate was refused: {why}"),
+            None => e,
+        });
+    }
+    if u.selected & (PROTOCOL_HYBRID | PROTOCOL_HYBRID_EX) != 0 {
+        let params = NlaParams {
+            credentials: &u.opts.credentials,
+            version: u.opts.credssp_version,
+            spnego: u.opts.spnego,
+            strict_ntlm: u.opts.strict_ntlm,
+            server_public_key: out.observed.leaf_public_key.clone(),
+            workstation: "RDPCONNECT",
+        };
+        out.credssp_version = Some(run_credssp(&mut chan, &params, u.rng, u.expired)?);
+    }
+    Ok(Box::new(chan))
+}
+
+fn new_session(opts: &Options) -> Result<Session, rdpkit::Error> {
+    let mut session = Session::new(config(opts))?;
+    session.set_security_policy(SecurityPolicy {
+        require_encryption: true,
+        allow_weak_keys: false,
+        require_requested_protocol: true,
+    })?;
+    let c = &opts.credentials;
+    session.set_client_info(client_info(
+        c.domain(),
+        c.user(),
+        Password::new(c.expose_password().to_string()),
+    ))?;
+    Ok(session)
+}
+
+fn flush(
+    session: &mut Session,
+    link: &mut Link,
+    out: &mut Outcome,
+    now_ms: &mut dyn FnMut() -> u64,
+) -> Result<(), String> {
+    while let Some(p) = session.poll_transmit() {
+        out.trace.set_tick(now_ms());
+        out.trace.record_tx(&p);
+        link.write_all(&p)?;
+    }
+    Ok(())
+}
+
+fn drain_events(session: &mut Session, out: &mut Outcome, now_ms: &mut dyn FnMut() -> u64) {
+    while let Some(ev) = session.poll_event() {
+        out.trace.set_tick(now_ms());
+        out.trace.record_event(&ev);
+        if let Event::ConnectionConfirmed { selected_protocol } = &ev {
+            out.selected_protocol = Some(*selected_protocol);
+        }
+        if matches!(ev, Event::License(_)) {
+            out.license_pdu_seen = true;
+        }
+        if let Err(e) = out.screen.on_event(&ev) {
+            out.screen_errors += 1;
+            out.trace.record_error(&e);
+        }
+    }
+}
+
+/// Run one connection on `stream` to `State::Active`, then keep reading for `opts.hold`.
+///
+/// `now_ms` is the caller's monotonic clock in milliseconds; it is the trace's tick and the session's clock. The
+/// stream's read timeout is set by this function.
+#[must_use]
+// One loop that reads top to bottom as the connection does; splitting it would scatter the exit conditions.
+#[allow(clippy::too_many_lines)]
+pub fn run(
+    stream: TcpStream,
+    opts: &Options,
+    rng: &SharedRng,
+    now_ms: &mut dyn FnMut() -> u64,
+) -> Outcome {
+    let mut out = Outcome {
+        trace: Trace::with_config(TraceConfig::new()),
+        screen: Screen::new(),
+        final_state: State::AwaitConnectionConfirm,
+        reached_active: false,
+        closed_by_peer: false,
+        error: None,
+        screen_errors: 0,
+        license_pdu_seen: false,
+        selected_protocol: None,
+        tls: None,
+        observed: Observed::default(),
+        credssp_version: None,
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+    let _ = stream.set_nodelay(true);
+    let mut session = match new_session(opts) {
+        Ok(s) => s,
+        Err(e) => {
+            out.trace.record_error(&e);
+            out.error = Some(format!("session start: {e}"));
+            return out;
+        }
+    };
+
+    let start = now_ms();
+    let deadline = start.saturating_add(millis(opts.connect_timeout));
+    let mut link = Link::Plain(stream);
+    let mut last_state: Option<State> = None;
+    let mut active_at: Option<u64> = None;
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        session.set_time_ms(now_ms());
+        drain_events(&mut session, &mut out, now_ms);
+        // Checked before anything more is sent: the Connect Initial and, later, the Client Info must not go out in
+        // the clear because the server chose Standard RDP Security.
+        if out.selected_protocol == Some(0) {
+            out.error = Some(
+                "the server selected Standard RDP Security (no TLS); this tool does not speak it, use labrun".into(),
+            );
+            break;
+        }
+        if let Err(e) = flush(&mut session, &mut link, &mut out, now_ms) {
+            out.error = Some(e);
+            break;
+        }
+        let state = session.state();
+        if last_state != Some(state) {
+            out.trace.set_tick(now_ms());
+            out.trace.record_state(state);
+            last_state = Some(state);
+        }
+        if state == State::Active && active_at.is_none() {
+            active_at = Some(now_ms());
+            out.reached_active = true;
+        }
+        match state {
+            State::Failed => {
+                out.error.get_or_insert_with(|| "session failed".into());
+                break;
+            }
+            State::AwaitSecurityUpgrade => {
+                let selected = out.selected_protocol.unwrap_or(0);
+                let Link::Plain(stream) = std::mem::replace(&mut link, Link::Gone) else {
+                    out.error = Some("security upgrade requested twice".into());
+                    break;
+                };
+                if selected & (PROTOCOL_SSL | PROTOCOL_HYBRID | PROTOCOL_HYBRID_EX) == 0 {
+                    out.error = Some(format!(
+                        "the server selected protocol {selected:#x}, which this tool does not speak"
+                    ));
+                    break;
+                }
+                let mut expired = || now_ms() >= deadline;
+                let mut up = Upgrade {
+                    opts,
+                    rng,
+                    selected,
+                    expired: &mut expired,
+                };
+                match upgrade(stream, &mut up, &mut out) {
+                    Ok(mut chan) => {
+                        if let Err(e) = session.security_upgrade_done() {
+                            out.trace.record_error(&e);
+                            out.error = Some(format!("security upgrade: {e}"));
+                            break;
+                        }
+                        // The server may already have sent the first octets after CredSSP.
+                        let early = chan.take_plain();
+                        link = Link::Tls(chan);
+                        if !early.is_empty() {
+                            out.trace.set_tick(now_ms());
+                            out.trace.record_rx(&early);
+                            if let Err(e) = session.feed(&early) {
+                                out.trace.record_error(&e);
+                                drain_events(&mut session, &mut out, now_ms);
+                                out.error = Some(format!("session error: {e}"));
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        out.error = Some(e);
+                        break;
+                    }
+                }
+                continue;
+            }
+            _ => {}
+        }
+        let now = now_ms();
+        let over = match active_at {
+            Some(t) => now.saturating_sub(t) >= millis(opts.hold),
+            None => now >= deadline,
+        };
+        if over {
+            if active_at.is_none() {
+                out.error = Some("timed out before the session was active".into());
+            }
+            break;
+        }
+        match link.read(&mut buf) {
+            Ok(Read1::Closed) => {
+                out.closed_by_peer = true;
+                if !out.reached_active {
+                    out.error = Some("the server closed the connection".into());
+                }
+                break;
+            }
+            Ok(Read1::Data(bytes)) => {
+                out.trace.set_tick(now_ms());
+                out.trace.record_rx(&bytes);
+                if let Err(e) = session.feed(&bytes) {
+                    out.trace.record_error(&e);
+                    drain_events(&mut session, &mut out, now_ms);
+                    out.error = Some(format!("session error: {e}"));
+                    break;
+                }
+            }
+            Ok(Read1::Idle) => {}
+            Err(e) => {
+                out.closed_by_peer = true;
+                if !out.reached_active {
+                    out.error = Some(e);
+                }
+                break;
+            }
+        }
+    }
+    if let Link::Tls(c) = &mut link {
+        c.close();
+    }
+    out.final_state = session.state();
+    out.trace.set_tick(now_ms());
+    out.trace.record_state(out.final_state);
+    let unsupported = out.screen.unsupported();
+    out.trace.record_unsupported(&unsupported);
+    out
+}
+
+/// The fingerprint line a person needs to decide, or `None` when the server never presented a certificate.
+#[must_use]
+pub fn fingerprint_report(observed: &Observed) -> Option<String> {
+    let leaf: Fingerprint = observed.leaf()?;
+    let mut s = format!("server certificate SHA-256: {}", leaf.colon_hex());
+    for (i, extra) in observed.chain.iter().enumerate().skip(1) {
+        let _ = write!(s, "\n  chain[{i}] SHA-256: {}", extra.colon_hex());
+    }
+    Some(s)
+}
+
+/// A clock for tests and the binary: milliseconds since creation.
+pub fn monotonic_ms() -> impl FnMut() -> u64 {
+    let t0 = std::time::Instant::now();
+    move || u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX)
+}

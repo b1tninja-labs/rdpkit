@@ -1,0 +1,266 @@
+//! The command line. There is deliberately no option that takes a credential: the account comes from the
+//! environment or a prompt (`--credentials env|prompt`), so it never lands in a process listing or a shell history.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use crate::driver::{PROTOCOL_HYBRID, PROTOCOL_HYBRID_EX, PROTOCOL_SSL};
+use crate::output::ScreenFormat;
+use crate::trust::{Fingerprint, TrustPolicy};
+
+/// The usage text.
+pub const USAGE: &str = "\
+usage: rdpconnect --host HOST[:PORT] --out DIR [options]
+
+trust (one is needed to get past the certificate; with neither, the run prints the fingerprint and stops):
+  --trust-fingerprint HEX   accept a leaf certificate with this SHA-256 fingerprint (repeatable)
+  --insecure-trust-any      accept any certificate (lab hosts only; the signature is still verified)
+
+credentials (never on the command line):
+  --credentials env         RDP_USER, RDP_DOMAIN (optional) and the password variable (default)
+  --credentials prompt      read user, domain and password as three lines from standard input
+  --password-env NAME       the environment variable holding the password (default RDP_PASSWORD)
+
+options:
+  --protocols LIST          comma list of ssl, hybrid, hybrid-ex (default ssl,hybrid)
+  --server-name NAME        TLS server_name (SNI) to send (none for an IP literal)
+  --credssp-version N       CredSSP version to offer, 2 to 6 (default 6)
+  --no-spnego               send NTLM bare in negoTokens instead of inside SPNEGO
+  --lenient-ntlm            do not require sealing, 128-bit keys, key exchange and extended session security
+  --allow-no-ems            accept a TLS 1.2 server without the extended main secret
+  --allow-weak-random       on a host where the OS generator is unavailable, use std's keyed hasher (lab only)
+  --screen FORMAT           none, png, ppm or both (default none)
+  --width N --height N      desktop size (default 1024x768)
+  --connect-timeout-s N     time to reach the active state (default 30)
+  --hold-s N                time to keep reading once active (default 5)
+  --allow-inside-repo       permit an output directory inside a git repository";
+
+/// Where the account comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CredentialSource {
+    /// Environment variables.
+    Env,
+    /// Standard input.
+    Prompt,
+}
+
+/// A parsed command line.
+#[allow(clippy::struct_excessive_bools)] // independent command line switches
+#[derive(Debug, Clone)]
+pub struct Cli {
+    /// `HOST` or `HOST:PORT`.
+    pub host: String,
+    /// The output directory.
+    pub out: PathBuf,
+    /// The certificate policy.
+    pub trust: TrustPolicy,
+    /// Where the account comes from.
+    pub credentials: CredentialSource,
+    /// The name of the password variable.
+    pub password_env: String,
+    /// The `requestedProtocols`.
+    pub protocols: u32,
+    /// The TLS server name.
+    pub server_name: Option<String>,
+    /// The `CredSSP` version.
+    pub credssp_version: u32,
+    /// SPNEGO on or off.
+    pub spnego: bool,
+    /// Strict NTLM on or off.
+    pub strict_ntlm: bool,
+    /// Tolerate a missing extended main secret.
+    pub allow_no_ems: bool,
+    /// Use the weak lab-only random source if the OS one fails.
+    pub allow_weak_random: bool,
+    /// The picture to write.
+    pub screen: ScreenFormat,
+    /// Desktop width.
+    pub width: u16,
+    /// Desktop height.
+    pub height: u16,
+    /// Connect timeout.
+    pub connect_timeout: Duration,
+    /// Hold time.
+    pub hold: Duration,
+    /// Permit an output directory inside a repository.
+    pub allow_inside_repo: bool,
+}
+
+fn parse_protocols(list: &str) -> Result<u32, String> {
+    let mut bits = 0;
+    for item in list.split(',') {
+        bits |= match item.trim() {
+            "ssl" | "tls" => PROTOCOL_SSL,
+            "hybrid" => PROTOCOL_HYBRID,
+            "hybrid-ex" => PROTOCOL_HYBRID_EX,
+            _ => return Err("--protocols takes ssl, hybrid and hybrid-ex".into()),
+        };
+    }
+    if bits == 0 {
+        return Err("--protocols needs at least one protocol".into());
+    }
+    Ok(bits)
+}
+
+/// Parses `args` (without the program name).
+///
+/// # Errors
+/// A message naming the problem, followed by the usage text for a missing or unknown option.
+pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
+    let mut args = args.into_iter();
+    let mut host = None;
+    let mut out = None;
+    let mut pins: Vec<Fingerprint> = Vec::new();
+    let mut insecure = false;
+    let mut cli = Cli {
+        host: String::new(),
+        out: PathBuf::new(),
+        trust: TrustPolicy::Refuse,
+        credentials: CredentialSource::Env,
+        password_env: "RDP_PASSWORD".into(),
+        protocols: PROTOCOL_SSL | PROTOCOL_HYBRID,
+        server_name: None,
+        credssp_version: 6,
+        spnego: true,
+        strict_ntlm: true,
+        allow_no_ems: false,
+        allow_weak_random: false,
+        screen: ScreenFormat::None,
+        width: 1024,
+        height: 768,
+        connect_timeout: Duration::from_secs(30),
+        hold: Duration::from_secs(5),
+        allow_inside_repo: false,
+    };
+    while let Some(a) = args.next() {
+        let mut value = |name: &str| {
+            args.next()
+                .ok_or_else(|| format!("{name} needs a value\n{USAGE}"))
+        };
+        match a.as_str() {
+            "--host" => host = Some(value("--host")?),
+            "--out" => out = Some(PathBuf::from(value("--out")?)),
+            "--trust-fingerprint" => pins.push(Fingerprint::parse(&value("--trust-fingerprint")?)?),
+            "--insecure-trust-any" => insecure = true,
+            "--credentials" => {
+                cli.credentials = match value("--credentials")?.as_str() {
+                    "env" => CredentialSource::Env,
+                    "prompt" => CredentialSource::Prompt,
+                    _ => return Err("--credentials takes env or prompt".into()),
+                };
+            }
+            "--password-env" => cli.password_env = value("--password-env")?,
+            "--protocols" => cli.protocols = parse_protocols(&value("--protocols")?)?,
+            "--server-name" => cli.server_name = Some(value("--server-name")?),
+            "--credssp-version" => {
+                cli.credssp_version = value("--credssp-version")?
+                    .parse()
+                    .ok()
+                    .filter(|v| (2..=6).contains(v))
+                    .ok_or("--credssp-version takes 2 to 6")?;
+            }
+            "--no-spnego" => cli.spnego = false,
+            "--lenient-ntlm" => cli.strict_ntlm = false,
+            "--allow-no-ems" => cli.allow_no_ems = true,
+            "--allow-weak-random" => cli.allow_weak_random = true,
+            "--screen" => cli.screen = ScreenFormat::parse(&value("--screen")?)?,
+            "--width" => cli.width = value("--width")?.parse().map_err(|_| "bad --width")?,
+            "--height" => cli.height = value("--height")?.parse().map_err(|_| "bad --height")?,
+            "--connect-timeout-s" => {
+                cli.connect_timeout = Duration::from_secs(
+                    value("--connect-timeout-s")?
+                        .parse()
+                        .map_err(|_| "bad --connect-timeout-s")?,
+                );
+            }
+            "--hold-s" => {
+                cli.hold =
+                    Duration::from_secs(value("--hold-s")?.parse().map_err(|_| "bad --hold-s")?);
+            }
+            "--allow-inside-repo" => cli.allow_inside_repo = true,
+            _ => return Err(format!("unknown argument\n{USAGE}")),
+        }
+    }
+    cli.host = host.ok_or_else(|| format!("--host is required\n{USAGE}"))?;
+    cli.out = out.ok_or_else(|| format!("--out is required\n{USAGE}"))?;
+    if insecure && !pins.is_empty() {
+        return Err("--insecure-trust-any and --trust-fingerprint exclude each other".into());
+    }
+    cli.trust = if insecure {
+        TrustPolicy::InsecureAny
+    } else if pins.is_empty() {
+        TrustPolicy::Refuse
+    } else {
+        TrustPolicy::Pin(pins)
+    };
+    Ok(cli)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(args: &[&str]) -> Result<Cli, String> {
+        parse(args.iter().map(|s| (*s).to_string()))
+    }
+
+    const FP: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    #[test]
+    fn the_default_trusts_nothing() {
+        let c = p(&["--host", "h", "--out", "o"]).unwrap();
+        assert_eq!(c.trust, TrustPolicy::Refuse);
+        assert_eq!(c.protocols, PROTOCOL_SSL | PROTOCOL_HYBRID);
+        assert!(c.strict_ntlm && c.spnego);
+    }
+
+    #[test]
+    fn a_pin_and_the_insecure_flag_exclude_each_other() {
+        assert!(
+            p(&[
+                "--host",
+                "h",
+                "--out",
+                "o",
+                "--trust-fingerprint",
+                FP,
+                "--insecure-trust-any"
+            ])
+            .is_err()
+        );
+        let c = p(&["--host", "h", "--out", "o", "--trust-fingerprint", FP]).unwrap();
+        assert!(matches!(c.trust, TrustPolicy::Pin(ref v) if v.len() == 1));
+        let c = p(&["--host", "h", "--out", "o", "--insecure-trust-any"]).unwrap();
+        assert_eq!(c.trust, TrustPolicy::InsecureAny);
+    }
+
+    #[test]
+    fn a_bad_fingerprint_is_refused_at_parse_time() {
+        assert!(p(&["--host", "h", "--out", "o", "--trust-fingerprint", "abcd"]).is_err());
+    }
+
+    #[test]
+    fn no_option_takes_a_credential() {
+        for flag in ["--password", "--user", "--domain", "--pass"] {
+            assert!(
+                p(&["--host", "h", "--out", "o", flag, "x"]).is_err(),
+                "{flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn protocols_and_versions_are_checked() {
+        let c = p(&["--host", "h", "--out", "o", "--protocols", "ssl,hybrid-ex"]).unwrap();
+        assert_eq!(c.protocols, PROTOCOL_SSL | PROTOCOL_HYBRID_EX);
+        assert!(p(&["--host", "h", "--out", "o", "--protocols", "rdp"]).is_err());
+        assert!(p(&["--host", "h", "--out", "o", "--credssp-version", "7"]).is_err());
+        assert!(p(&["--host", "h", "--out", "o", "--credssp-version", "1"]).is_err());
+    }
+
+    #[test]
+    fn host_and_out_are_required() {
+        assert!(p(&["--out", "o"]).is_err());
+        assert!(p(&["--host", "h"]).is_err());
+    }
+}

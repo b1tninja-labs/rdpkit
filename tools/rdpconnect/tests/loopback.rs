@@ -1,0 +1,1027 @@
+//! The whole path against an in-process server on a loopback socket: TCP, X.224, TLS (tlskit's own client against
+//! tlskit's server test peers), `CredSSP` with NTLM (rdpkit's client against rdpkit's own `CredSspServer`), then the
+//! session up to the active state and a rendered screen.
+//!
+//! What this proves: the tool's wiring and its trust decisions work end to end, and nothing secret goes on the wire
+//! in the clear or into an output file. What it does not prove: interoperability with a real Windows server. Both
+//! ends of every protocol here are written in this portfolio from the same specifications, so a shared
+//! misreading would pass (`docs/unverified.md`). The server's TLS signing key is ECDSA P-256 because tlskit
+//! signs nothing with RSA; a real Windows certificate is nearly always RSA, so that leg is covered only by
+//! the key-extraction unit test in `src/trust.rs`.
+//!
+//! The RDP part after `CredSSP` is a script: one write of pre-assembled server PDUs, built the way labrun's loopback
+//! and the library's `tests/session_flow.rs` build theirs (MS-RDPBCGR 4.1.2, 4.1.4 with the security block set to
+//! none, 4.1.7, 4.1.8.x, 4.1.11, 4.1.12 and 4.1.19 to 4.1.22 vectors).
+
+// A test server is a long script, and its names mirror the protocol's.
+#![allow(
+    clippy::too_many_lines,
+    clippy::similar_names,
+    clippy::needless_pass_by_value,
+    clippy::assert_is_empty
+)]
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rdpconnect::nla::der_sequence_len;
+use rdpconnect::trust::{Fingerprint, Refusal};
+use rdpconnect::{
+    Credentials, Entropy, Options, ScreenFormat, SharedRng, TrustPolicy, monotonic_ms, run,
+    write_outputs,
+};
+use rdpkit::credssp::{
+    Credentials as NtlmCredentials, SecretKey, TsCredentials, TsPasswordCreds, ntowf_v2,
+    subject_public_key,
+};
+use rdpkit::credssp_server::{
+    CredSspServer, CredSspServerConfig, CredentialLookup, NtlmServerConfig,
+};
+use rdpkit::gcc::{ConferenceCreateResponse, ServerBlock, ServerSecurityData};
+use rdpkit::info::{SEC_LICENSE_PKT, SecurityHeader};
+use rdpkit::mcs::ConnectResponse;
+use rdpkit::session::{EarlyUserAuthorization, McsPdu, State};
+use rdpkit::share::{DataBody, DataPdu, SERVER_CHANNEL_ID};
+use rdpkit::update::PDUTYPE2_UPDATE;
+use rdpkit::x224::{ConnectionConfirm, ConnectionRequest, NegData};
+use rdpkit::x509::Certificate;
+use tlskit::auth::SignatureScheme;
+use tlskit::hash::Hash;
+use tlskit::sha2::Sha256;
+use tlskit::{ecdsa, p256, tls12, tls12_server, tls13};
+
+const PASSWORD: &str = "rdpconnect-test-password-not-real";
+const USER: &str = "rdpconnect-test-user";
+const DOMAIN: &str = "LABDOM";
+
+// ---------------------------------------------------------------------------------------------------------------
+// DER and the certificate
+// ---------------------------------------------------------------------------------------------------------------
+
+fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut v = vec![tag];
+    match content.len() {
+        n if n < 0x80 => v.push(u8::try_from(n).unwrap()),
+        n if n < 0x100 => v.extend([0x81, u8::try_from(n).unwrap()]),
+        n => v.extend([
+            0x82,
+            u8::try_from(n >> 8).unwrap(),
+            u8::try_from(n & 0xff).unwrap(),
+        ]),
+    }
+    v.extend_from_slice(content);
+    v
+}
+
+fn name(cn: &str) -> Vec<u8> {
+    let atv = tlv(
+        0x30,
+        &[tlv(0x06, &[0x55, 0x04, 0x03]), tlv(0x0c, cn.as_bytes())].concat(),
+    );
+    tlv(0x30, &tlv(0x31, &atv))
+}
+
+fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut a = [0u8; 32];
+    a.copy_from_slice(Sha256::digest(data).as_bytes());
+    a
+}
+
+fn der_sign(key: &p256::SecretKey, content: &[u8], nonce: &[u8; 32]) -> Vec<u8> {
+    let sig = ecdsa::p256::sign_with_nonce(key, &sha256(content), nonce).unwrap();
+    ecdsa::p256::encode_der(&sig).unwrap()
+}
+
+/// A self-signed X.509 v3 certificate for `key`, by hand: this crate has no certificate writer.
+fn self_signed(key: &p256::SecretKey, cn: &str, nonce: &[u8; 32]) -> Vec<u8> {
+    let ecdsa_sha256 = tlv(
+        0x30,
+        &tlv(0x06, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]),
+    );
+    let spki_alg = tlv(
+        0x30,
+        &[
+            tlv(0x06, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]),
+            tlv(0x06, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]),
+        ]
+        .concat(),
+    );
+    let mut bits = vec![0u8];
+    bits.extend_from_slice(&key.public_key().to_sec1_uncompressed());
+    let spki = tlv(0x30, &[spki_alg, tlv(0x03, &bits)].concat());
+    let validity = tlv(
+        0x30,
+        &[tlv(0x17, b"260101000000Z"), tlv(0x17, b"360101000000Z")].concat(),
+    );
+    let tbs = tlv(
+        0x30,
+        &[
+            tlv(0xa0, &tlv(0x02, &[2])),
+            tlv(0x02, &[0x01, 0x23]),
+            ecdsa_sha256.clone(),
+            name(cn),
+            validity,
+            name(cn),
+            spki,
+        ]
+        .concat(),
+    );
+    let mut sig_bits = vec![0u8];
+    sig_bits.extend(der_sign(key, &tbs, nonce));
+    tlv(0x30, &[tbs, ecdsa_sha256, tlv(0x03, &sig_bits)].concat())
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The scripted RDP part (from labrun's loopback and tests/session_flow.rs)
+// ---------------------------------------------------------------------------------------------------------------
+
+fn hex(s: &str) -> Vec<u8> {
+    let digits: Vec<u8> = s
+        .bytes()
+        .filter(u8::is_ascii_hexdigit)
+        .map(|c| u8::try_from((c as char).to_digit(16).unwrap()).unwrap())
+        .collect();
+    digits.chunks(2).map(|p| (p[0] << 4) | p[1]).collect()
+}
+
+/// MS-RDPBCGR 4.1.4, 337 octets.
+fn response_dump() -> Vec<u8> {
+    hex("03 00 01 51 02 f0 80 7f 66 82 01 45 0a 01 00 02
+         01 00 30 1a 02 01 22 02 01 03 02 01 00 02 01 01
+         02 01 00 02 01 01 02 03 00 ff f8 02 01 02 04 82
+         01 1f 00 05 00 14 7c 00 01 2a 14 76 0a 01 01 00
+         01 c0 00 4d 63 44 6e 81 08 01 0c 0c 00 04 00 08
+         00 00 00 00 00 03 0c 10 00 eb 03 03 00 ec 03 ed
+         03 ee 03 00 00 02 0c ec 00 02 00 00 00 02 00 00
+         00 20 00 00 00 b8 00 00 00 10 11 77 20 30 61 0a
+         12 e4 34 a1 1e f2 c3 9f 31 7d a4 5f 01 89 34 96
+         e0 ff 11 08 69 7f 1a c3 d2 01 00 00 00 01 00 00
+         00 01 00 00 00 06 00 5c 00 52 53 41 31 48 00 00
+         00 00 02 00 00 3f 00 00 00 01 00 01 00 cb 81 fe
+         ba 6d 61 c3 55 05 d5 5f 2e 87 f8 71 94 d6 f1 a5
+         cb f1 5f 0c 3d f8 70 02 96 c4 fb 9b c8 3c 2d 55
+         ae e8 ff 32 75 ea 68 79 e5 a2 01 fd 31 a0 b1 1f
+         55 a6 1f c1 f6 d1 83 88 63 26 56 12 bc 00 00 00
+         00 00 00 00 00 08 00 48 00 e9 e1 d6 28 46 8b 4e
+         f5 0a df fd ee 21 99 ac b4 e1 8f 5f 81 57 82 ef
+         9d 96 52 63 27 18 29 db b3 4a fd 9a da 42 ad b5
+         69 21 89 0e 1d c0 4c 1a a8 aa 71 3e 0f 54 b9 9a
+         e4 99 68 3f 6c d6 76 84 61 00 00 00 00 00 00 00
+         00")
+}
+
+const SERVER_SYNC: &str = "16 00 17 00 ea 03 ea 03 01 00 14 00 16 00 1f 00 00 00 01 00 63 44";
+const SERVER_COOPERATE: &str =
+    "1a 00 17 00 ea 03 ea 03 01 00 b5 02 1a 00 14 00 00 00 04 00 00 00 00 00 00 00";
+const SERVER_GRANTED: &str =
+    "1a 00 17 00 ea 03 ea 03 01 00 12 02 1a 00 14 00 00 00 02 00 ef 03 ea 03 00 00";
+const SERVER_FONTMAP: &str =
+    "1a 00 17 00 ea 03 ea 03 01 00 45 02 1a 00 28 00 00 00 00 00 00 00 03 00 04 00";
+
+const DEMAND_ACTIVE: &str = "
+67 01 11 00 ea 03 ea 03 01 00 04 00 51 01 52 44 50 00 0d 00 00 00 09 00 08 00 ea 03 dc e2 01 00
+18 00 01 00 03 00 00 02 00 00 00 00 1d 04 00 00 00 00 00 00 01 01 14 00 08 00 02 00 00 00 16 00
+28 00 00 00 00 00 70 f6 13 f3 01 00 00 00 01 00 00 00 18 00 00 00 9c f6 13 f3 61 a6 82 80 00 00
+00 00 00 50 91 bf 0e 00 04 00 02 00 1c 00 18 00 01 00 01 00 01 00 00 05 00 04 00 00 01 00 01 00
+00 00 01 00 00 00 03 00 58 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 40 42 0f 00 01 00
+14 00 00 00 01 00 00 00 22 00 01 01 01 01 01 00 00 01 01 01 01 01 00 00 00 01 01 01 01 01 01 01
+01 00 01 01 01 01 00 00 00 00 a1 06 00 00 40 42 0f 00 40 42 0f 00 01 00 00 00 00 00 00 00 0a 00
+08 00 06 00 00 00 12 00 08 00 01 00 00 00 08 00 0a 00 01 00 19 00 19 00 0d 00 58 00 35 00 00 00
+a1 06 00 00 40 42 0f 00 0c f6 13 f3 93 5a 37 f3 00 90 30 e1 34 1c 38 f3 40 f6 13 f3 04 00 00 00
+4c 54 dc e2 08 50 dc e2 01 00 00 00 08 50 dc e2 00 00 00 00 38 f6 13 f3 2e 05 38 f3 08 50 dc e2
+2c f6 13 f3 00 00 00 00 08 00 0a 00 01 00 19 00 17 00 08 00 00 00 00 00 18 00 0b 00 00 00 00 00
+00 00 00 00 00 00 00";
+
+const ATTACH_CONFIRM: [u8; 11] = [
+    0x03, 0x00, 0x00, 0x0b, 0x02, 0xf0, 0x80, 0x2e, 0x00, 0x00, 0x06,
+];
+const JOIN_CONF_1007: [u8; 15] = [
+    0x03, 0x00, 0x00, 0x0f, 0x02, 0xf0, 0x80, 0x3e, 0x00, 0x00, 0x06, 0x03, 0xef, 0x03, 0xef,
+];
+const JOIN_CONF_1003: [u8; 15] = [
+    0x03, 0x00, 0x00, 0x0f, 0x02, 0xf0, 0x80, 0x3e, 0x00, 0x00, 0x06, 0x03, 0xeb, 0x03, 0xeb,
+];
+const SERVER: u16 = 1002;
+const IO: u16 = 1003;
+const SHARE_ID: u32 = 0x0001_03ea;
+const LICENSE_DECRYPTED: &str = "ff 03 10 00 07 00 00 00 02 00 00 00 04 00 00 00";
+
+fn indication(channel_id: u16, data: &[u8]) -> Vec<u8> {
+    McsPdu::SendData {
+        indication: true,
+        initiator: SERVER,
+        channel_id,
+        data_priority: 1,
+        segmentation: 3,
+        user_data: data.to_vec(),
+    }
+    .to_packet()
+    .unwrap()
+}
+
+/// The 4.1.4 response with security none and no static channels, echoing `requested` as the server core data's
+/// `clientRequestedProtocols` (3.2.5.3.4: the client checks that nothing rewrote the negotiation).
+fn connect_response(requested: u32) -> Vec<u8> {
+    let rsp = ConnectResponse::decode(&response_dump()).unwrap();
+    let mut gcc = ConferenceCreateResponse::decode(&rsp.user_data).unwrap();
+    for b in &mut gcc.blocks {
+        match b {
+            ServerBlock::Security(_) => {
+                *b = ServerBlock::Security(ServerSecurityData {
+                    encryption_method: 0,
+                    encryption_level: 0,
+                    server_random: Vec::new(),
+                    server_certificate: Vec::new(),
+                });
+            }
+            ServerBlock::Network(n) => n.channel_ids.clear(),
+            ServerBlock::Core(c) => c.client_requested_protocols = Some(requested),
+            _ => {}
+        }
+    }
+    ConnectResponse {
+        user_data: gcc.encode().unwrap(),
+        ..rsp
+    }
+    .encode()
+    .unwrap()
+}
+
+/// A Bitmap Update with one 2x1, 16-bit rectangle at the origin (derived, as in labrun's loopback).
+fn bitmap_update() -> Vec<u8> {
+    let mut b = Vec::new();
+    for w in [1u16, 1, 0, 0, 1, 0, 2, 1, 16, 0x0400, 4] {
+        b.extend(w.to_le_bytes());
+    }
+    b.extend([0xAA, 0xBB, 0xCC, 0xDD]);
+    b
+}
+
+fn data_pdu(pdu_type2: u8, body: Vec<u8>) -> Vec<u8> {
+    DataPdu {
+        pdu_source: SERVER_CHANNEL_ID,
+        share_id: SHARE_ID,
+        pad1: 0,
+        stream_id: 1,
+        uncompressed_length: None,
+        body: DataBody::Other {
+            pdu_type2,
+            data: body,
+        },
+    }
+    .encode()
+    .unwrap()
+}
+
+/// Everything the server says after the security upgrade.
+fn rdp_script(requested: u32) -> Vec<u8> {
+    let mut licence = Vec::new();
+    SecurityHeader::basic(SEC_LICENSE_PKT).encode_into(&mut licence);
+    licence.extend(hex(LICENSE_DECRYPTED));
+    [
+        connect_response(requested),
+        ATTACH_CONFIRM.to_vec(),
+        JOIN_CONF_1007.to_vec(),
+        JOIN_CONF_1003.to_vec(),
+        indication(IO, &licence),
+        indication(IO, &hex(DEMAND_ACTIVE)),
+        indication(IO, &hex(SERVER_SYNC)),
+        indication(IO, &hex(SERVER_COOPERATE)),
+        indication(IO, &hex(SERVER_GRANTED)),
+        indication(IO, &hex(SERVER_FONTMAP)),
+        indication(IO, &data_pdu(PDUTYPE2_UPDATE, bitmap_update())),
+    ]
+    .concat()
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The server: tlskit's test peers and rdpkit's CredSspServer
+// ---------------------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TlsVersion {
+    V13,
+    V12,
+}
+
+struct Ec13(p256::SecretKey, SharedRng);
+
+impl tls13::Signer for Ec13 {
+    fn scheme(&self) -> SignatureScheme {
+        SignatureScheme::ECDSA_SECP256R1_SHA256
+    }
+    fn sign(&mut self, content: &[u8]) -> tlskit::Result<Vec<u8>> {
+        Ok(der_sign(&self.0, content, &self.1.array::<32>().unwrap()))
+    }
+}
+
+struct Ec12(p256::SecretKey, SharedRng);
+
+impl tls12_server::Signer for Ec12 {
+    fn kind(&self) -> tls12_server::SignerKind {
+        tls12_server::SignerKind::Ecdsa
+    }
+    fn schemes(&self) -> &[SignatureScheme] {
+        &[SignatureScheme::ECDSA_SECP256R1_SHA256]
+    }
+    fn sign(&mut self, _scheme: SignatureScheme, content: &[u8]) -> tlskit::Result<Vec<u8>> {
+        Ok(der_sign(&self.0, content, &self.1.array::<32>().unwrap()))
+    }
+}
+
+struct Rng12(SharedRng);
+
+impl tls12::Random for Rng12 {
+    fn fill(&mut self, out: &mut [u8]) {
+        tlskit::tls::Random::fill(&mut self.0, out).expect("test randomness");
+    }
+}
+
+enum Tls {
+    V13(Box<tls13::Server<Ec13>>),
+    V12(Box<tls12_server::Server>),
+}
+
+impl Tls {
+    fn new(
+        version: TlsVersion,
+        chain: Vec<u8>,
+        signing_key: p256::SecretKey,
+        rng: &SharedRng,
+    ) -> Self {
+        match version {
+            TlsVersion::V13 => {
+                let cfg = tls13::ServerConfig {
+                    certificate_chain: vec![chain],
+                    ..tls13::ServerConfig::default()
+                };
+                let inputs = tls13::ServerInputs {
+                    random: rng.array().unwrap(),
+                    x25519_secret: Some(rng.array().unwrap()),
+                    p256_secret: Some(rng.array().unwrap()),
+                    p384_secret: Some(rng.array().unwrap()),
+                };
+                Self::V13(Box::new(
+                    tls13::Server::new(cfg, inputs, Ec13(signing_key, rng.clone())).unwrap(),
+                ))
+            }
+            TlsVersion::V12 => {
+                let credential = tls12_server::Credential::ecdhe(
+                    vec![chain],
+                    Box::new(Ec12(signing_key, rng.clone())),
+                );
+                let cfg = tls12_server::ServerConfig::new(vec![credential]);
+                Self::V12(Box::new(
+                    tls12_server::Server::new(cfg, Box::new(Rng12(rng.clone()))).unwrap(),
+                ))
+            }
+        }
+    }
+
+    fn feed(&mut self, data: &[u8]) -> Result<(), String> {
+        match self {
+            Self::V13(s) => s.handle_input(data),
+            Self::V12(s) => s.handle_input(data),
+        }
+        .map_err(|e| e.to_string())
+    }
+
+    fn take_output(&mut self) -> Vec<u8> {
+        match self {
+            Self::V13(s) => s.take_output(),
+            Self::V12(s) => s.take_output(),
+        }
+    }
+
+    /// Moves events into the buffers: application data, whether the handshake is complete, whether the peer closed.
+    fn events(&mut self, plain: &mut Vec<u8>, established: &mut bool, closed: &mut bool) {
+        match self {
+            Self::V13(s) => {
+                while let Some(e) = s.poll_event() {
+                    match e {
+                        tls13::Event::HandshakeComplete => *established = true,
+                        tls13::Event::ApplicationData(d) => plain.extend(d),
+                        tls13::Event::PeerClosed | tls13::Event::TruncatedClose => *closed = true,
+                        _ => {}
+                    }
+                }
+            }
+            Self::V12(s) => {
+                while let Some(e) = s.poll_event() {
+                    match e {
+                        tls12::Event::HandshakeComplete => *established = true,
+                        tls12::Event::ApplicationData(d) => plain.extend(d),
+                        tls12::Event::Closed | tls12::Event::TruncatedClose => *closed = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn send(&mut self, data: &[u8]) {
+        match self {
+            Self::V13(s) => s.send_application_data(data),
+            Self::V12(s) => s.send_application_data(data),
+        }
+        .unwrap();
+    }
+}
+
+struct Accounts(Vec<NtlmCredentials>);
+
+impl CredentialLookup for Accounts {
+    fn ntowf_v2(&self, user: &str, domain: &str) -> Option<SecretKey> {
+        self.0
+            .iter()
+            .find(|c| c.user() == user && c.domain() == domain)
+            .map(ntowf_v2)
+    }
+}
+
+/// What the server is to do.
+#[derive(Clone)]
+struct Plan {
+    version: TlsVersion,
+    /// The protocol put in the Connection Confirm.
+    selected: u32,
+    /// For `HYBRID_EX`: the Early User Authorization Result to send after `CredSSP`.
+    early_auth: Option<EarlyUserAuthorization>,
+    /// Sign the handshake with a key that is not the certificate's.
+    sign_with_other_key: bool,
+}
+
+impl Plan {
+    fn new(version: TlsVersion, selected: u32) -> Self {
+        Self {
+            version,
+            selected,
+            early_auth: None,
+            sign_with_other_key: false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Report {
+    /// Every octet the server read from the TCP socket.
+    raw_in: Vec<u8>,
+    /// Application data decrypted by the server.
+    plain_in: Vec<u8>,
+    tls_established: bool,
+    tls_error: Option<String>,
+    credssp_done: bool,
+    credssp_error: Option<String>,
+    /// The `TSPasswordCreds` the client delegated: (domain, user, password) as UTF-16LE.
+    delegated: Option<(Vec<u8>, Vec<u8>, Vec<u8>)>,
+}
+
+struct Server {
+    addr: std::net::SocketAddr,
+    cert_fingerprint: Fingerprint,
+    handle: thread::JoinHandle<Report>,
+}
+
+fn utf16le(s: &str) -> Vec<u8> {
+    s.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+fn read_some(conn: &mut TcpStream, report: &mut Report) -> Option<Vec<u8>> {
+    let mut buf = vec![0u8; 16 * 1024];
+    match conn.read(&mut buf) {
+        Ok(0) => None,
+        Ok(n) => {
+            report.raw_in.extend_from_slice(&buf[..n]);
+            Some(buf[..n].to_vec())
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            Some(Vec::new())
+        }
+        Err(_) => None,
+    }
+}
+
+fn spawn_server(plan: Plan) -> Server {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let rng = SharedRng::new(Entropy::os());
+    let cert_key = p256::SecretKey::from_random_octets(&rng.array::<32>().unwrap()).unwrap();
+    let cert = self_signed(
+        &cert_key,
+        "rdpconnect loopback",
+        &rng.array::<32>().unwrap(),
+    );
+    let cert_fingerprint = Fingerprint::of(&cert);
+    // The tool must be able to parse what the test server presents; fail here, not as a puzzling refusal.
+    Certificate::parse(&cert).expect("the hand-built certificate parses");
+    // The pool is not Send (it is shared by Rc); the server thread draws from its own.
+    let handle = thread::spawn(move || {
+        let rng = SharedRng::new(Entropy::os());
+        serve(listener, &plan, &rng, cert_key, cert)
+    });
+    Server {
+        addr,
+        cert_fingerprint,
+        handle,
+    }
+}
+
+fn serve(
+    listener: TcpListener,
+    plan: &Plan,
+    rng: &SharedRng,
+    cert_key: p256::SecretKey,
+    cert: Vec<u8>,
+) -> Report {
+    let mut report = Report::default();
+    let (mut conn, _) = listener.accept().unwrap();
+    conn.set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let started = Instant::now();
+    let overdue = || started.elapsed() > Duration::from_secs(40);
+
+    // The Connection Request: one TPKT.
+    let mut request = Vec::new();
+    while request.len() < 4
+        || request.len() < usize::from(u16::from_be_bytes([request[2], request[3]]))
+    {
+        match read_some(&mut conn, &mut report) {
+            Some(d) => request.extend(d),
+            None => return report,
+        }
+        if overdue() {
+            return report;
+        }
+    }
+    let requested = ConnectionRequest::decode(&request)
+        .ok()
+        .and_then(|r| r.neg_req)
+        .map_or(0, |n| n.requested_protocols);
+    let confirm = ConnectionConfirm::with_neg_data(
+        0,
+        0x1234,
+        NegData::Response {
+            flags: 0,
+            selected_protocol: plan.selected,
+        },
+    )
+    .encode()
+    .unwrap();
+    conn.write_all(&confirm).unwrap();
+    if plan.selected == 0 {
+        // Standard RDP Security: the client must refuse before sending anything more.
+        while read_some(&mut conn, &mut report).is_some() && !overdue() {}
+        return report;
+    }
+
+    // TLS. The signing key is the certificate's unless the plan says otherwise.
+    let signing_key = if plan.sign_with_other_key {
+        p256::SecretKey::from_random_octets(&rng.array::<32>().unwrap()).unwrap()
+    } else {
+        cert_key
+    };
+    let spki_key = {
+        let c = Certificate::parse(&cert).unwrap();
+        subject_public_key(c.spki).unwrap().to_vec()
+    };
+    let mut tls = Tls::new(plan.version, cert, signing_key, rng);
+    let mut plain = Vec::new();
+    let mut closed = false;
+    while !report.tls_established {
+        let Some(d) = read_some(&mut conn, &mut report) else {
+            return report;
+        };
+        if let Err(e) = tls.feed(&d) {
+            let _ = conn.write_all(&tls.take_output());
+            report.tls_error = Some(e);
+            return report;
+        }
+        let _ = conn.write_all(&tls.take_output());
+        tls.events(&mut plain, &mut report.tls_established, &mut closed);
+        if overdue() {
+            return report;
+        }
+    }
+
+    // CredSSP, when the protocol selected has it.
+    if plan.selected & 0x0a != 0 {
+        let mut cs = CredSspServer::new(CredSspServerConfig {
+            version: 6,
+            public_key: spki_key,
+            ntlm: Some(NtlmServerConfig {
+                lookup: Box::new(Accounts(vec![NtlmCredentials::new(DOMAIN, USER, PASSWORD)])),
+                server_challenge: rng.array().unwrap(),
+                timestamp: Some(filetime()),
+                nb_computer_name: "SRV".into(),
+                nb_domain_name: DOMAIN.into(),
+                version: None,
+                require_128bit: true,
+            }),
+            kerberos: None,
+        })
+        .unwrap();
+        loop {
+            let Some(n) = der_sequence_len(&plain).ok().flatten() else {
+                let Some(d) = read_some(&mut conn, &mut report) else {
+                    report.credssp_error = Some("the client went away".into());
+                    return report;
+                };
+                if let Err(e) = tls.feed(&d) {
+                    report.tls_error = Some(e);
+                    return report;
+                }
+                let _ = conn.write_all(&tls.take_output());
+                tls.events(&mut plain, &mut report.tls_established, &mut closed);
+                if closed || overdue() {
+                    report.credssp_error = Some("closed or overdue".into());
+                    return report;
+                }
+                continue;
+            };
+            let request: Vec<u8> = plain.drain(..n).collect();
+            match cs.receive(&request) {
+                Ok(Some(reply)) => {
+                    tls.send(&reply);
+                    let _ = conn.write_all(&tls.take_output());
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    report.credssp_error = Some(e.to_string());
+                    if let Some(rsp) = cs.error_response() {
+                        tls.send(&rsp);
+                        let _ = conn.write_all(&tls.take_output());
+                    }
+                    // Let the client read the error before the socket goes.
+                    thread::sleep(Duration::from_millis(300));
+                    return report;
+                }
+            }
+        }
+        report.credssp_done = true;
+        let delegated = cs.credentials().expect("authInfo delegated");
+        let pw = TsPasswordCreds::decode(&delegated.credentials).unwrap();
+        report.delegated = Some((
+            pw.domain_name.clone(),
+            pw.user_name.clone(),
+            pw.password.clone(),
+        ));
+        let _: &TsCredentials = delegated;
+    }
+
+    if let Some(result) = plan.early_auth {
+        tls.send(&result.encode());
+    }
+    tls.send(&rdp_script(requested));
+    let _ = conn.write_all(&tls.take_output());
+
+    // Read until the client goes.
+    while !closed && !overdue() {
+        let Some(d) = read_some(&mut conn, &mut report) else {
+            break;
+        };
+        if tls.feed(&d).is_err() {
+            break;
+        }
+        let _ = conn.write_all(&tls.take_output());
+        tls.events(&mut plain, &mut report.tls_established, &mut closed);
+    }
+    report.plain_in = plain;
+    report
+}
+
+fn filetime() -> u64 {
+    rdpconnect::nla::filetime_now()
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The client side of each test
+// ---------------------------------------------------------------------------------------------------------------
+
+fn options(trust: TrustPolicy, protocols: u32) -> Options {
+    let mut o = Options::new(Credentials::new(DOMAIN, USER, PASSWORD));
+    o.hold = Duration::from_millis(300);
+    o.connect_timeout = Duration::from_secs(40);
+    o.trust = trust;
+    o.protocols = protocols;
+    o
+}
+
+fn go(server: &Server, opts: &Options) -> rdpconnect::Outcome {
+    let stream = TcpStream::connect(server.addr).unwrap();
+    let rng = SharedRng::new(Entropy::os());
+    let mut now = monotonic_ms();
+    run(stream, opts, &rng, &mut now)
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("rdpconnect-test-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+const HYBRID_PROTOCOLS: u32 = 0x1 | 0x2;
+
+/// The shared body of the success tests.
+fn assert_active_over(version: TlsVersion, expect_name: &str) {
+    let server = spawn_server(Plan::new(version, 2));
+    let pin = server.cert_fingerprint;
+    let opts = options(TrustPolicy::Pin(vec![pin]), HYBRID_PROTOCOLS);
+    let out = go(&server, &opts);
+    let report = server.handle.join().unwrap();
+
+    assert_eq!(out.error, None, "{}", out.trace.render());
+    assert!(out.reached_active);
+    assert_eq!(out.final_state, State::Active);
+    assert_eq!(out.selected_protocol, Some(2));
+    assert_eq!(out.credssp_version, Some(6));
+    assert_eq!(out.screen_errors, 0);
+    assert_eq!(out.observed.leaf(), Some(pin));
+    assert!(out.observed.accepted);
+    assert_eq!(out.observed.refusal, None);
+    let tls = out.tls.expect("TLS ran");
+    assert_eq!(format!("{:?}", tls.version.unwrap()), expect_name);
+    assert!(tls.cipher_suite.is_some());
+
+    // The server saw the same fingerprint, finished the handshake and CredSSP, and was handed the account.
+    assert!(
+        report.tls_established && report.credssp_done,
+        "{:?}",
+        report.credssp_error
+    );
+    let (d, u, p) = report.delegated.clone().expect("credentials delegated");
+    assert_eq!(
+        (d, u, p),
+        (utf16le(DOMAIN), utf16le(USER), utf16le(PASSWORD))
+    );
+    // The Connect Initial came through TLS as the first TPKT.
+    assert_eq!(report.plain_in.first(), Some(&3));
+
+    // The desktop size is the one in the Demand Active vector, and the bitmap landed at the origin.
+    assert_eq!(out.screen.size(), Some((1280, 1024)));
+    let ck = out.trace.checkpoint();
+    assert_eq!(
+        (ck.entries_dropped, ck.unframed_octets, ck.errors),
+        (0, 0, 0)
+    );
+
+    // No secret was ever on the wire in the clear.
+    for secret in [PASSWORD, USER, DOMAIN] {
+        for form in [secret.as_bytes().to_vec(), utf16le(secret)] {
+            assert!(!contains(&report.raw_in, &form), "{secret} on the wire");
+        }
+    }
+
+    // Output files: written once, a PNG that reads back, no credential anywhere in them.
+    let dir = temp_dir(expect_name);
+    let files = write_outputs(&out, &dir, ScreenFormat::Both).unwrap();
+    assert_eq!(files.len(), 5);
+    assert!(write_outputs(&out, &dir, ScreenFormat::Both).is_err());
+    let png = std::fs::read(dir.join("screen.png")).unwrap();
+    assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+    assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 1280);
+    assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 1024);
+    let ppm = std::fs::read(dir.join("screen.ppm")).unwrap();
+    let header = b"P6\n1280 1024\n255\n";
+    assert_eq!(&ppm[..header.len()], header);
+    assert!(ppm[header.len()..header.len() + 3].iter().any(|&b| b != 0));
+    let mut text = String::new();
+    for f in &files {
+        if f.extension().is_some_and(|e| e == "txt" || e == "json") {
+            text.push_str(&std::fs::read_to_string(f).unwrap());
+        }
+    }
+    for secret in [PASSWORD, USER, DOMAIN] {
+        assert!(
+            !text.contains(secret),
+            "{secret} leaked into an output file"
+        );
+        assert!(!format!("{opts:?}").contains(secret));
+    }
+    assert!(text.contains("final_state: Active"));
+    assert!(text.contains(&format!("certificate_sha256[0]: {pin}")));
+    assert!(text.contains("credssp_version: 6"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tls13_credssp_session_reaches_active_and_renders() {
+    assert_active_over(TlsVersion::V13, "Tls13");
+}
+
+#[test]
+fn tls12_credssp_session_reaches_active_and_renders() {
+    assert_active_over(TlsVersion::V12, "Tls12");
+}
+
+#[test]
+fn tls_without_credssp_reaches_active() {
+    let server = spawn_server(Plan::new(TlsVersion::V13, 1));
+    let opts = options(
+        TrustPolicy::Pin(vec![server.cert_fingerprint]),
+        HYBRID_PROTOCOLS,
+    );
+    let out = go(&server, &opts);
+    let report = server.handle.join().unwrap();
+    assert_eq!(out.error, None, "{}", out.trace.render());
+    assert!(out.reached_active);
+    assert_eq!(out.selected_protocol, Some(1));
+    assert_eq!(out.credssp_version, None);
+    assert!(report.delegated.is_none());
+}
+
+#[test]
+fn hybrid_ex_waits_for_the_early_user_authorization_result() {
+    let mut plan = Plan::new(TlsVersion::V13, 8);
+    plan.early_auth = Some(EarlyUserAuthorization::Success);
+    let server = spawn_server(plan);
+    let opts = options(
+        TrustPolicy::Pin(vec![server.cert_fingerprint]),
+        0x1 | 0x2 | 0x8,
+    );
+    let out = go(&server, &opts);
+    let _ = server.handle.join().unwrap();
+    assert_eq!(out.error, None, "{}", out.trace.render());
+    assert!(out.reached_active);
+    assert_eq!(out.selected_protocol, Some(8));
+}
+
+#[test]
+fn a_denied_early_user_authorization_fails_the_run() {
+    let mut plan = Plan::new(TlsVersion::V13, 8);
+    plan.early_auth = Some(EarlyUserAuthorization::AccessDenied);
+    let server = spawn_server(plan);
+    let opts = options(
+        TrustPolicy::Pin(vec![server.cert_fingerprint]),
+        0x1 | 0x2 | 0x8,
+    );
+    let out = go(&server, &opts);
+    let _ = server.handle.join().unwrap();
+    assert!(!out.reached_active);
+    assert!(out.error.as_deref().unwrap_or("").contains("session error"));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The trust logic
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn a_wrong_fingerprint_is_refused_and_the_real_one_is_reported() {
+    for version in [TlsVersion::V13, TlsVersion::V12] {
+        let server = spawn_server(Plan::new(version, 2));
+        let wrong = Fingerprint([0x5a; 32]);
+        let opts = options(TrustPolicy::Pin(vec![wrong]), HYBRID_PROTOCOLS);
+        let out = go(&server, &opts);
+        let report = server.handle.join().unwrap();
+        assert!(!out.reached_active);
+        assert!(!out.observed.accepted);
+        assert_eq!(out.observed.refusal, Some(Refusal::FingerprintMismatch));
+        assert_eq!(out.observed.leaf(), Some(server.cert_fingerprint));
+        assert!(out.observed.leaf_public_key.is_empty());
+        let err = out.error.as_deref().unwrap();
+        assert!(err.contains("refused"), "{err}");
+        // The server never got past the handshake, so no credential was sent, in any form.
+        assert!(!report.credssp_done && report.delegated.is_none());
+        for secret in [PASSWORD, USER] {
+            assert!(!contains(&report.raw_in, secret.as_bytes()));
+            assert!(!contains(&report.raw_in, &utf16le(secret)));
+        }
+        assert!(
+            !report.plain_in.contains(&3),
+            "no RDP octet reached the server"
+        );
+    }
+}
+
+#[test]
+fn the_default_policy_refuses_and_says_which_fingerprint_it_saw() {
+    let server = spawn_server(Plan::new(TlsVersion::V13, 2));
+    let opts = options(TrustPolicy::default(), HYBRID_PROTOCOLS);
+    let out = go(&server, &opts);
+    let _ = server.handle.join().unwrap();
+    assert!(!out.reached_active);
+    assert_eq!(out.observed.refusal, Some(Refusal::NoPolicy));
+    let report = rdpconnect::fingerprint_report(&out.observed).unwrap();
+    assert!(
+        report.contains(&server.cert_fingerprint.colon_hex()),
+        "{report}"
+    );
+}
+
+#[test]
+fn insecure_trust_any_accepts_a_certificate_nobody_pinned() {
+    let server = spawn_server(Plan::new(TlsVersion::V13, 2));
+    let opts = options(TrustPolicy::InsecureAny, HYBRID_PROTOCOLS);
+    let out = go(&server, &opts);
+    let _ = server.handle.join().unwrap();
+    assert_eq!(out.error, None, "{}", out.trace.render());
+    assert!(out.reached_active);
+}
+
+#[test]
+fn a_handshake_signed_by_another_key_is_refused_even_under_trust_any_and_a_matching_pin() {
+    for version in [TlsVersion::V13, TlsVersion::V12] {
+        for pinned in [false, true] {
+            let mut plan = Plan::new(version, 2);
+            plan.sign_with_other_key = true;
+            let server = spawn_server(plan);
+            let trust = if pinned {
+                TrustPolicy::Pin(vec![server.cert_fingerprint])
+            } else {
+                TrustPolicy::InsecureAny
+            };
+            let out = go(&server, &options(trust, HYBRID_PROTOCOLS));
+            let report = server.handle.join().unwrap();
+            assert!(!out.reached_active);
+            assert_eq!(out.observed.refusal, Some(Refusal::BadSignature));
+            assert!(!out.observed.accepted);
+            assert!(!report.credssp_done);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Other refusals
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn standard_rdp_security_is_refused_before_anything_is_sent() {
+    let server = spawn_server(Plan::new(TlsVersion::V13, 0));
+    let out = go(
+        &server,
+        &options(TrustPolicy::InsecureAny, HYBRID_PROTOCOLS),
+    );
+    let report = server.handle.join().unwrap();
+    assert!(!out.reached_active);
+    assert!(
+        out.error
+            .as_deref()
+            .unwrap()
+            .contains("Standard RDP Security")
+    );
+    // The server read the Connection Request and nothing after it.
+    assert_eq!(report.raw_in[0], 3);
+    let tpkt_len = usize::from(u16::from_be_bytes([report.raw_in[2], report.raw_in[3]]));
+    assert_eq!(
+        report.raw_in.len(),
+        tpkt_len,
+        "the client sent more than the Connection Request"
+    );
+}
+
+#[test]
+fn a_wrong_password_fails_credssp_and_leaks_nothing() {
+    let server = spawn_server(Plan::new(TlsVersion::V13, 2));
+    let mut opts = options(
+        TrustPolicy::Pin(vec![server.cert_fingerprint]),
+        HYBRID_PROTOCOLS,
+    );
+    opts.credentials = Credentials::new(DOMAIN, USER, "a-different-password-not-real");
+    let out = go(&server, &opts);
+    let report = server.handle.join().unwrap();
+    assert!(!out.reached_active);
+    let err = out.error.as_deref().unwrap();
+    assert!(err.contains("CredSSP failed"), "{err}");
+    assert!(report.credssp_error.is_some() && !report.credssp_done);
+    for secret in ["a-different-password-not-real", PASSWORD, USER] {
+        assert!(!err.contains(secret));
+        assert!(!contains(&report.raw_in, secret.as_bytes()));
+        assert!(!contains(&report.raw_in, &utf16le(secret)));
+    }
+    let text = format!("{}{}", out.trace.render(), rdpconnect::summary(&out));
+    assert!(!text.contains("a-different-password-not-real"));
+}
+
+#[test]
+fn a_server_that_closes_at_once_is_a_recorded_failure() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let t = thread::spawn(move || {
+        let (conn, _) = listener.accept().unwrap();
+        drop(conn);
+    });
+    let stream = TcpStream::connect(addr).unwrap();
+    let rng = SharedRng::new(Entropy::os());
+    let mut now = monotonic_ms();
+    let out = run(
+        stream,
+        &options(TrustPolicy::InsecureAny, HYBRID_PROTOCOLS),
+        &rng,
+        &mut now,
+    );
+    t.join().unwrap();
+    assert!(!out.reached_active);
+    assert!(out.error.is_some());
+    assert_eq!(out.final_state, State::AwaitConnectionConfirm);
+}

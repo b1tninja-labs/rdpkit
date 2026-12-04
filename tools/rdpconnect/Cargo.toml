@@ -1,0 +1,33 @@
+[package]
+name = "rdpconnect"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Connect rdpkit to a real RDP server over TCP: X.224 negotiation, TLS by tlskit, CredSSP with NTLM, a redacted trace and a rendered screen. Not part of the library."
+license = "Apache-2.0"
+publish = false
+
+# Standalone: not a member of any workspace, so `cargo test` in the repository root never builds it and the
+# library's dependency graph (none) is unchanged.
+[workspace]
+
+[dependencies]
+# The library under test, by path.
+rdpkit = { path = "../.." }
+# The portfolio's native TLS library, by path only (owner direction 2026-12-04: no third-party dependency, ever).
+# The path is right from the main checkout (D:\code\rdpkit\tools\rdpconnect -> D:\code\tlskit). Another checkout depth
+# needs the link described in README.md ("Where tlskit is found").
+tlskit = { path = "../../../tlskit" }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+
+# The tests run a TLS handshake and an NTLM exchange per case; unoptimised big-number code makes each take many
+# seconds. The tool's own code stays at the default level; the two path dependencies are optimised.
+[profile.dev.package."*"]
+opt-level = 2
