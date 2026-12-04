@@ -85,4 +85,4 @@ exchange to the layer above. A section is cited in an Anchor only after it was r
 - A server. This is a client.
 - A graphical window. The screen is a framebuffer a caller reads.
 - Windows-only behaviour. The client runs wherever the host runs; the host that holds Hyper-V rights is Windows.
-- Audio, printer, drive, smart-card and camera redirection, until a consumer needs one.
+- Smart-card (MS-RDPESC) and printer device data (MS-RDPEPC) redirection stay open rows in `ROADMAP.md`. Audio output, drive redirection, camera and Remote Programs were non-goals until the owner's direction of 2026-12-04 (build the complete set natively); they are built as `rdpsnd`, `rdpdr`, `camera` and `rail`.
