@@ -74,10 +74,45 @@ read; the order below is the numbered list of the text. This replaces "Session w
   and the Connect Initial is sent, so the Basic Settings Exchange follows RDSTLS as 5.4.5.3.1 orders it; octets that followed the
   response in the same read go to the ordinary receive path. A non-zero `ResultCode` queues `Event::RdstlsRejected(code)` and
   fails the session (the text says the client SHOULD drop the connection); a PDU that does not decode fails it too.
-- The secure channel stays the caller's. **Not done here:** the comparison of the presented certificate with the
-  `TargetCertificate` of the Server Redirection Packet (the session never sees the certificate); the row
-  `RDSTLS certificate check` is open.
+- The secure channel stays the caller's. The certificate comparison is the next section.
 
 Tests: `tests/session_auth.rs` (the crate's own PDU encoders play the server), `tests/x224.rs` (the bits in the negotiation).
 Mutation checks: sending the Connect Initial at `security_upgrade_done` instead of entering `AwaitRdstls` fails four of them;
 dropping the bit from the re-encoded request fails the RDS AAD ones and the selection one.
+
+## The certificate check (2026-12-04)
+
+Read through `openspecs_read` on 2026-12-04: MS-RDPBCGR 5.4.5.3.1 ("the X.509 certificate extracted from the
+`TargetCertificate` field of the Server Redirection Packet MUST be identical to the certificate that the server presents
+for authentication. If there is a mismatch, then the client SHOULD NOT continue the TLS handshake"), 2.2.13.1 (the
+`TargetCertificate` field: "a Base64-encoded Target Certificate Container ... in Unicode format that encapsulates the X.509
+certificate of the target server") and 2.2.13.1.2 (the container: an array of Certificate Meta Elements; "all elements
+SHOULD be ignored, except for the element of type ELEMENT_TYPE_CERTIFICATE (32) and encoding ENCODING_TYPE_ASN1_DER (1)").
+RFC 4648 section 4 was read for the Base64 alphabet and padding (Table 1; a full quantum is always completed with `=`).
+Figure 16 is an image and was not read.
+
+- `Session::set_rdstls_target_certificate(&[u8])` takes the `ServerRedirectionPacket::target_certificate` octets as they
+  arrived (UTF-16LE text, the terminator optional), decodes the Base64 (private `base64_decode` in `session.rs`: whole
+  quanta, the Table 1 alphabet, at most two `=` at the end, no whitespace, non-zero bits in the unused tail not refused),
+  takes the container apart with `redirect::decode_certificate_container` and `redirect::certificate_der`, and keeps the
+  DER. A text that is not that, a container with no DER certificate element, or a certificate that is empty or above
+  `MAX_CERTIFICATE_DER` (64 KiB, not from a specification) is `Error::Invalid`; nothing is kept then.
+- `Session::set_peer_certificate(&[u8])` takes the DER the caller's TLS layer saw (the session never sees the handshake).
+  Both setters are allowed only before the security step is over (`AwaitConnectionConfirm` or `AwaitSecurityUpgrade`).
+- `security_upgrade_done` with RDSTLS selected compares the two octet strings before entering `AwaitRdstls`. A difference is
+  `Error::Invalid(session::RDSTLS_CERTIFICATE_MISMATCH)`; a target with no peer certificate is
+  `Error::Invalid(session::RDSTLS_PEER_CERTIFICATE_MISSING)`, because a check that cannot run must not pass. Either queues
+  `Event::RdstlsCertificateMismatch` and fails the session (the RDSTLS client never runs, nothing is sent, the caller drops
+  the connection). With no target certificate set nothing is compared: a redirection packet without `TargetCertificate`
+  gives the client nothing to compare, and the caller's own TLS validation then decides. `abort` drops both certificates.
+- The comparison is of the DER octets. "Identical" is read as byte equality of the certificate; two encodings of one
+  certificate are not equated, which errs on the side of refusing. UNVERIFIED: that a Windows server's TLS certificate is
+  byte-identical to the container's element (no live peer); the `SHOULD NOT continue the TLS handshake` is honoured at the
+  last point the session can act, `security_upgrade_done`, because the handshake itself is the caller's.
+
+Tests (`tests/session_auth.rs`, containers built by hand from the field tables, "certificates" are short octet strings): same
+certificate runs RDSTLS; no terminator and a two-character padding parse; a one-octet difference, a missing peer certificate
+fail typed, with the event, the failed state and no RDSTLS request; no target compares nothing; the text checks (odd octets,
+length, alphabet, three paddings, no DER element, truncated container, empty and oversize peer certificate, late calls).
+Mutations, each caught: comparison reduced to length, a missing peer certificate passing, the whole check off, the element
+encoding ignored, the padding not trimmed, the failure not entering `Failed`.

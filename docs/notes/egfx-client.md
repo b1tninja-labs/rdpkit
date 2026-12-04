@@ -102,3 +102,7 @@ contexts too, and a deleted surface cannot receive a stream, so the two are indi
 - `egfx.rs`: nothing needed changing.
 - Still open: Progressive tile pixels (another owner), AVC and alpha, a live-peer check of the planar row order and the
   persistent bitmap format.
+- 2026-12-04: `progressive_clip`, `TileMask`, `tile_mask` (fields `pub(crate)`) and the new `tile_bgra` are `pub(crate)` so
+  that the screen's own graphics pipeline route clips and converts a progressive tile exactly as this driver does
+  (`docs/notes/screen.md`, "Progressive on the own route"). Refactor only: the driver's behaviour and every public item
+  are unchanged, and the driver's tests pass as they were.

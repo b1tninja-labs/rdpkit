@@ -20,7 +20,10 @@ use rdpkit::rdsaad::{
 use rdpkit::rdstls::{
     self, AuthRequest, AuthResponse, Capabilities, Credential, PasswordCreds, result,
 };
-use rdpkit::session::{Config, Event, PROTOCOL_RDSAAD, PROTOCOL_RDSTLS, Session, State};
+use rdpkit::session::{
+    Config, Event, PROTOCOL_RDSAAD, PROTOCOL_RDSTLS, RDSTLS_CERTIFICATE_MISMATCH,
+    RDSTLS_PEER_CERTIFICATE_MISSING, Session, State,
+};
 use rdpkit::x224::{ConnectionConfirm, ConnectionRequest, NegData, NegReq};
 
 fn hex(s: &str) -> Vec<u8> {
@@ -458,6 +461,138 @@ fn octets_before_the_security_upgrade_still_fail_and_other_states_are_unaffected
     let _ = (rdstls::RDSTLS_VERSION_1, rdsaad::MAX_MESSAGE);
 }
 
+// ---------------------------------------------------------------------------------------------
+// The certificate check of MS-RDPBCGR 5.4.5.3.1 (the redirection packet's TargetCertificate against the
+// certificate the server presents). The containers are built by hand from 2.2.13.1.2 and 2.2.13.1.2.1
+// (type, encoding, length, data; each 32 bits little-endian) and carried as the Base64 (RFC 4648 section 4)
+// text in Unicode that 2.2.13.1 describes. The "certificates" are short DER-looking octet strings: the
+// session compares octets and parses no X.509.
+
+/// A stand-in DER certificate.
+const CERT: [u8; 5] = [0x30, 0x03, 0x02, 0x01, 0x05];
+/// A different one, of the same length.
+const OTHER: [u8; 5] = [0x30, 0x03, 0x02, 0x01, 0x06];
+/// Elements: type 1 encoding 2 `ignored`, then type 32 encoding 1 `CERT`.
+const TARGET_B64: &str = "AQAAAAIAAAAHAAAAaWdub3JlZCAAAAABAAAABQAAADADAgEF";
+/// One element: type 32 encoding 1 `OTHER` (one padding character).
+const OTHER_B64: &str = "IAAAAAEAAAAFAAAAMAMCAQY=";
+/// One element: type 32 encoding 2 `CERT`: not DER, so no certificate in the container.
+const NOT_DER_B64: &str = "IAAAAAIAAAAFAAAAMAMCAQU=";
+/// One element: type 32 encoding 1 and the four octets 30 02 05 00 (two padding characters).
+const FOUR_B64: &str = "IAAAAAEAAAAEAAAAMAIFAA==";
+
+/// The text as the redirection packet carries it: UTF-16LE with a terminator.
+fn field(b64: &str) -> Vec<u8> {
+    let mut v: Vec<u8> = b64.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    v.extend_from_slice(&[0, 0]);
+    v
+}
+
+/// A session with RDSTLS selected, waiting for the caller's TLS step, and the given certificates set.
+fn rdstls_after_tls(target: Option<&[u8]>, peer: Option<&[u8]>) -> Session {
+    let mut s = session(TLS);
+    s.enable_rdstls(Credential::Password(creds())).unwrap();
+    drain(&mut s);
+    s.feed(&confirm(PROTOCOL_RDSTLS)).unwrap();
+    events(&mut s);
+    if let Some(t) = target {
+        s.set_rdstls_target_certificate(t).unwrap();
+    }
+    if let Some(p) = peer {
+        s.set_peer_certificate(p).unwrap();
+    }
+    s
+}
+
 #[test]
-#[ignore = "not implemented: the session never sees the certificate the TLS layer presents, so the comparison with the TargetCertificate belongs to the layer that owns TLS"]
-fn rdstls_certificate_comparison_with_the_target_certificate() {}
+fn rdstls_certificate_comparison_with_the_target_certificate() {
+    // The same certificate: RDSTLS runs, and the Connect Initial still waits for its result.
+    let mut s = rdstls_after_tls(Some(&field(TARGET_B64)), Some(&CERT));
+    s.security_upgrade_done().unwrap();
+    assert_eq!(s.state(), State::AwaitRdstls);
+    s.feed(&Capabilities::version_1().encode()).unwrap();
+    assert_eq!(
+        drain(&mut s),
+        vec![AuthRequest::Password(creds()).encode().unwrap()]
+    );
+
+    // The text may lack the terminator, and a different Base64 padding length parses too.
+    let mut no_nul = field(TARGET_B64);
+    no_nul.truncate(no_nul.len() - 2);
+    let mut s = rdstls_after_tls(Some(&no_nul), Some(&CERT));
+    s.security_upgrade_done().unwrap();
+    let mut s = rdstls_after_tls(Some(&field(FOUR_B64)), Some(&[0x30, 0x02, 0x05, 0x00]));
+    s.security_upgrade_done().unwrap();
+    assert_eq!(s.state(), State::AwaitRdstls);
+
+    // A different certificate: a typed failure before the RDSTLS client runs, nothing is sent and
+    // the server's Capabilities PDU is not read.
+    let mut s = rdstls_after_tls(Some(&field(OTHER_B64)), Some(&CERT));
+    assert_eq!(
+        s.security_upgrade_done(),
+        Err(Error::Invalid(RDSTLS_CERTIFICATE_MISMATCH))
+    );
+    assert_eq!(s.state(), State::Failed);
+    assert_eq!(events(&mut s), vec![Event::RdstlsCertificateMismatch]);
+    assert!(drain(&mut s).is_empty());
+    assert!(s.feed(&Capabilities::version_1().encode()).is_err());
+    assert!(
+        drain(&mut s).is_empty(),
+        "no RDSTLS request after a mismatch"
+    );
+
+    // A target certificate and no peer certificate: the comparison could not be made, which is a
+    // failure and not a pass.
+    let mut s = rdstls_after_tls(Some(&field(TARGET_B64)), None);
+    assert_eq!(
+        s.security_upgrade_done(),
+        Err(Error::Invalid(RDSTLS_PEER_CERTIFICATE_MISSING))
+    );
+    assert_eq!(s.state(), State::Failed);
+
+    // No target certificate (the redirection packet had none): nothing to compare.
+    let mut s = rdstls_after_tls(None, Some(&OTHER));
+    s.security_upgrade_done().unwrap();
+    assert_eq!(s.state(), State::AwaitRdstls);
+    let mut s = rdstls_after_tls(None, None);
+    s.security_upgrade_done().unwrap();
+}
+
+#[test]
+fn rdstls_target_certificate_text_is_checked_when_it_is_set() {
+    let mut s = session(TLS);
+    s.enable_rdstls(Credential::Password(creds())).unwrap();
+    let bad: [(&[u8], &str); 5] = [
+        (b"x", "odd octet count"),
+        (&field("AQAAAA"), "length not a multiple of four"),
+        (&field("AQA*AAAA"), "character outside the alphabet"),
+        (&field("AQAAA==="), "three padding characters"),
+        (&field(NOT_DER_B64), "no element of type 32 and encoding 1"),
+    ];
+    for (text, why) in bad {
+        assert!(
+            matches!(
+                s.set_rdstls_target_certificate(text),
+                Err(Error::Invalid(_))
+            ),
+            "{why}"
+        );
+    }
+    // A truncated container (the element length overruns).
+    assert!(
+        s.set_rdstls_target_certificate(&field("IAAAAAEAAAAFAAAA"))
+            .is_err()
+    );
+    assert!(s.set_peer_certificate(&[]).is_err());
+    assert!(
+        s.set_peer_certificate(&vec![0u8; 64 * 1024 + 1].into_boxed_slice())
+            .is_err()
+    );
+    // Nothing was kept from the refusals: the check stays off.
+    s.feed(&confirm(PROTOCOL_RDSTLS)).unwrap();
+    s.security_upgrade_done().unwrap();
+    assert_eq!(s.state(), State::AwaitRdstls);
+    // After the security step is over the certificates are refused.
+    assert!(s.set_peer_certificate(&CERT).is_err());
+    assert!(s.set_rdstls_target_certificate(&field(TARGET_B64)).is_err());
+}

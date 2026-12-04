@@ -13103,7 +13103,9 @@ mod third {
         let got: std::collections::BTreeMap<_, _> = s.unsupported().into_iter().collect();
         assert_eq!(got.get(&Unsupported::EgfxAvc), Some(&2));
         assert_eq!(got.get(&Unsupported::EgfxPlanarOrAlpha), Some(&2));
-        assert_eq!(got.get(&Unsupported::EgfxProgressive), Some(&1));
+        // An empty progressive stream has no tile: the own route decodes Wire To Surface 2 now,
+        // so it no longer counts it (`tests/screen.rs`, `own_progressive`).
+        assert_eq!(got.get(&Unsupported::EgfxProgressive), None);
         assert_eq!(got.get(&Unsupported::EgfxMapWindowOrScaled), Some(&1));
         assert_eq!(got.get(&Unsupported::EgfxUnknownTarget), Some(&1));
         let cap = s

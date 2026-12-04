@@ -642,3 +642,10 @@ step and the Connect Initial. What was read and decided is in `docs/notes/channe
   constants `PROTOCOL_RDSTLS`, `PROTOCOL_RDSAAD`, `VCCAPS_COMPR_SC`, `VCCAPS_COMPR_CS_8K`; `CapabilityProfile::with_virtual_channel_compression`.
 - `abort` drops the two clients (and so the RDSTLS credential).
 - `CHANNEL_OPTION_COMPRESS` is no longer refused by `set_static_channels`.
+
+## RDSTLS certificate check (2026-12-04)
+
+- New calls `set_rdstls_target_certificate` and `set_peer_certificate`; new event `RdstlsCertificateMismatch`; new constants
+  `RDSTLS_CERTIFICATE_MISMATCH`, `RDSTLS_PEER_CERTIFICATE_MISSING` (the `Error::Invalid` texts, so a caller can match them)
+  and `MAX_CERTIFICATE_DER`. `security_upgrade_done` compares the certificates before `AwaitRdstls`; `abort` drops them.
+  Details, sources and the unverified readings are in `docs/notes/rdstls.md`.

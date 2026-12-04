@@ -62,11 +62,42 @@ state, and copies the mapped surfaces to its output buffer at each end-frame. Th
   progressive content the driver paints is not counted, so a `Capture` of such a session is complete. The caller passes
   the events it took from the driver; the screen does not take them itself, so the caller's own use of them is not
   disturbed.
-- **The own route is unchanged.** `apply_egfx_message` and `on_event` still decode the channel with the screen's own
-  surfaces and still count Wire To Surface 2, planar and alpha as unsupported; `tests/screen.rs` keeps those assertions
-  (`egfx_wire_to_surface_uncompressed_and_unsupported_codecs` and the robustness sweep). Use one route per session: a screen fed by
-  both has two surface stores. The row for decoding progressive on the own route stays open (`ROADMAP.md`, "RemoteFX
-  Progressive through the pipeline").
+- **The own route** (`apply_egfx_message`, `on_event`) decodes the channel with the screen's own surfaces. Planar and alpha
+  stay counted as unsupported there (`egfx_wire_to_surface_uncompressed_and_unsupported_codecs` and the robustness sweep); Wire
+  To Surface 2 is decoded since 2026-12-04, below. Use one route per session: a screen fed by both has two surface stores.
+
+## Progressive on the own route (2026-12-04)
+
+`Pdu::WireToSurface2` is no longer counted `Unsupported::EgfxProgressive` by `Screen::apply_egfx`. It keeps a
+`progressive::Decoder` per `(surface id, codec context id)` (the driver's key), created on first use with the driver's
+default limits (`EgfxLimits::default()`: 8 contexts, 512 tile contexts each; a ninth context is `Error::TooLong`), and
+paints each tile the decoder applied.
+
+- **One implementation of the clipping.** `egfx_client::progressive_clip` (the regions between a frame begin and end),
+  `egfx_client::tile_mask` (which pixels of a tile lie inside them, and what finding out costs) and
+  `egfx_client::tile_bgra` (a tile's pixels as B, G, R, 0xFF) are `pub(crate)` and used by both routes, so the two paint
+  the same pixels. `rfx.rs` and `progressive.rs` and the tile-to-pixel arithmetic are untouched. Only the write differs
+  because the stores differ: `Surface::blit_masked` writes the kept pixels of a tile and returns the clipped tile cut
+  down to the kept pixels' bounding box, which is the dirty rectangle the driver reports (`tile_mask`'s `bounds`).
+- **State lifetime**, as in the driver: `DeleteEncodingContext` drops that context, `DeleteSurface` and a `CreateSurface`
+  over an existing id drop the surface's contexts. `ResetGraphics` keeps them (the driver does too; only a new capability
+  confirmation clears them there, and the screen has no such moment).
+- **Work.** The cost of a stream is the sum over its applied tiles of 4096 pixels plus one unit per row of every region
+  rectangle that touches the tile (the driver's formula), charged to the message budget *before the first tile is written*:
+  a stream that does not fit is `Error::TooLong` and draws nothing. The decoder has already advanced its tile state by then
+  (the driver does the same when it drops a stream for the budget). The driver drops the stream with an event; the own route
+  returns the error, as it does for a fill.
+- **Counts.** An unknown surface counts `EgfxUnknownTarget`; a tile with a zero quantisation factor draws nothing and counts
+  `EgfxProgressive` (the driver reports it as `Unsupported`); a stream the decoder refuses is the decoder's `Error`.
+  `CAPROGRESSIVE` inside Wire To Surface 1 is still counted `EgfxProgressive` (the driver also treats it as unsupported).
+- **Verification.** No new specification text: the rules are those the driver already cites (MS-RDPEGFX 2.2.2.2, 2.2.2.3,
+  2.2.4.2.1.5, 3.3.5.2, 3.3.5.3). Tests: `client_route::own_progressive::*` in `tests/screen.rs` (a first pass and an upgrade
+  of one tile, clipped to a sub-rectangle, give the driver route's canvas and dirty rectangle at each step; the dirty
+  rectangle; context isolation, `DeleteEncodingContext`, re-creation and deletion of the surface; unknown surface and a tile
+  beyond the surface; the budget) and `tests/progressive.rs::wire_to_surface_2_renders_through_the_screen` (a full-quality tile
+  through `apply_egfx`). Mutations, each caught by the test that names it: context not dropped on `DeleteEncodingContext`,
+  on `DeleteSurface`, on re-creation; no budget charge; no region clip (three tests); dirty rectangle not cut to the kept
+  pixels (two); Wire To Surface 2 ignored (`wire_to_surface_2_renders_through_the_screen`).
 - **Verification.** Nothing new from the specification: the copy is plain. Tests: `client_route::*` in `tests/screen.rs`
   (same canvas and same dirty rectangle as the own route for a fill, a surface copy and two mappings; shared canvas with a
   Bitmap Update; resize; progressive clipped on the canvas and not counted; AVC and alpha counted). Mutations caught: no
@@ -84,7 +115,8 @@ state, and copies the mapped surfaces to its output buffer at each end-frame. Th
   The default capabilities advertise no order support, so a default session should not see them.
 - Surface Bits with an unknown `codecID` (`SurfaceBitsUnknownCodec`) or `codecID` 0 (`SurfaceBitsUnencoded`:
   MS-RDPBCGR 2.2.9.2.1.1 says the data "can be used without decoding" but does not state its row order or stride).
-- EGFX: Wire To Surface 2 and `CAPROGRESSIVE` (`EgfxProgressive`), AVC420/444/444v2 (`EgfxAvc`), planar and alpha
+- EGFX: `CAPROGRESSIVE` in Wire To Surface 1 and, on the own route, a progressive tile with a zero quantisation factor
+  (`EgfxProgressive`; Wire To Surface 2 itself is decoded, see above), AVC420/444/444v2 (`EgfxAvc`), planar and alpha
   (`EgfxPlanarOrAlpha`), map to window and scaled output (`EgfxMapWindowOrScaled`), and a command naming a surface or
   cache slot that does not exist (`EgfxUnknownTarget`). NSCodec is not an EGFX codec id (only a ClearCodec subcodec).
 - `PaletteAfterDraw`: a palette is global, so a Palette Update should recolour pixels already drawn at 8 bpp; the

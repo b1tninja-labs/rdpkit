@@ -987,8 +987,42 @@ fn reduce_extrapolate_layout_is_figure_3() {
 }
 
 #[test]
-#[ignore = "not implemented: Screen counts WIRE_TO_SURFACE_PDU_2 as unrendered; per-surface Decoder, region clipping and delete-encoding-context handling are not wired"]
-fn wire_to_surface_2_renders_through_the_screen() {}
+fn wire_to_surface_2_renders_through_the_screen() {
+    // The screen's own graphics pipeline route decodes the tile into the mapped surface; the same
+    // stream through the driver, the clipping, the per-context state and the deletion of a context
+    // are compared in `tests/screen.rs::client_route::own_progressive`.
+    use rdpkit::egfx::{Pdu, PixelFormat};
+    use rdpkit::screen::Screen;
+    let mut s = Screen::new();
+    s.set_desktop_size(64, 64).unwrap();
+    s.apply_egfx(&Pdu::CreateSurface {
+        surface_id: 1,
+        width: 64,
+        height: 64,
+        pixel_format: PixelFormat::Xrgb8888,
+    })
+    .unwrap();
+    s.apply_egfx(&Pdu::MapSurfaceToOutput {
+        surface_id: 1,
+        output_origin_x: 0,
+        output_origin_y: 0,
+    })
+    .unwrap();
+    let tile = tile_first([0; 3], 0, 0, 0, FULL_QUALITY, [&ZEROS, &ZEROS, &ZEROS]);
+    s.apply_egfx(&Pdu::WireToSurface2 {
+        surface_id: 1,
+        codec_context_id: 7,
+        pixel_format: PixelFormat::Xrgb8888,
+        bitmap_data: one_region_stream(0, &[tile], &[]),
+    })
+    .unwrap();
+    // An all-zero full-quality tile is the neutral grey (`tile_pixels_derived`), and nothing is
+    // reported as unrendered.
+    let px = s.bgra().unwrap();
+    assert_eq!(&px[..4], &[0x80, 0x80, 0x80, 0xFF]);
+    assert_eq!(&px[(63 * 64 + 63) * 4..][..4], &[0x80, 0x80, 0x80, 0xFF]);
+    assert_eq!(s.unsupported(), vec![]);
+}
 
 #[test]
 fn an_original_first_pass_discards_the_old_tile_and_a_difference_one_adds_to_it() {

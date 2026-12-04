@@ -1733,11 +1733,7 @@ impl EgfxDriver {
                 skipped = true;
                 continue;
             };
-            let mut px = Vec::with_capacity(pixels.len() * 4);
-            for v in &pixels {
-                let [_, r, g, b] = v.to_be_bytes();
-                px.extend_from_slice(&[b, g, r, 0xFF]);
-            }
+            let px = tile_bgra(&pixels);
             if let Some(s) = self.surfaces.get_mut(&id) {
                 let drawn = blit_masked(s, x, y, rfx::TILE_SIZE, &px, &keep.mask);
                 dirty = merge(dirty, drawn.and_then(|a| keep.within(a, x, y)));
@@ -1971,7 +1967,7 @@ fn blit_scaled(
 /// stream (2.2.4.2.1.5: a region outside them is ignored). Regions of one frame share tiles, so the
 /// clip of a tile is the union over the whole stream, not its own region's rectangles. A stream that
 /// does not parse has none (the decoder refused it before this runs).
-fn progressive_clip(data: &[u8]) -> Vec<rfx::Rect> {
+pub(crate) fn progressive_clip(data: &[u8]) -> Vec<rfx::Rect> {
     let Ok(blocks) = progressive::parse_blocks(data) else {
         return Vec::new();
     };
@@ -1988,15 +1984,28 @@ fn progressive_clip(data: &[u8]) -> Vec<rfx::Rect> {
     rects
 }
 
+/// A decoded progressive tile as B, G, R, 0xFF octets (the order of the surfaces).
+pub(crate) fn tile_bgra(pixels: &[u32]) -> Vec<u8> {
+    let mut px = Vec::with_capacity(pixels.len() * 4);
+    for v in pixels {
+        let [_, r, g, b] = v.to_be_bytes();
+        px.extend_from_slice(&[b, g, r, 0xFF]);
+    }
+    px
+}
+
 /// Which pixels of the tile at `(x, y)` lie inside `clip`, row-major, and what finding out cost.
-struct TileMask {
-    mask: Vec<bool>,
+///
+/// Shared with the screen's own graphics pipeline route ([`crate::screen`]), so both routes clip
+/// a progressive tile identically.
+pub(crate) struct TileMask {
+    pub(crate) mask: Vec<bool>,
     /// Whether any pixel is kept.
-    any: bool,
+    pub(crate) any: bool,
     /// Rows written, for the work budget: a rectangle costs one unit per row it covers in the tile.
-    rows: usize,
+    pub(crate) rows: usize,
     /// The bounding box of the kept pixels, tile-relative, right and bottom exclusive.
-    bounds: Option<(usize, usize, usize, usize)>,
+    pub(crate) bounds: Option<(usize, usize, usize, usize)>,
 }
 
 impl TileMask {
@@ -2014,7 +2023,7 @@ impl TileMask {
     }
 }
 
-fn tile_mask(x: i64, y: i64, clip: &[rfx::Rect]) -> TileMask {
+pub(crate) fn tile_mask(x: i64, y: i64, clip: &[rfx::Rect]) -> TileMask {
     let side = rfx::TILE_SIZE;
     let mut m = TileMask {
         mask: vec![false; side * side],

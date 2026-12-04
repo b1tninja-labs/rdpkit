@@ -198,6 +198,18 @@ pub const PROTOCOL_RDSTLS: u32 = 0x0000_0004;
 /// `PROTOCOL_RDSAAD` (MS-RDPBCGR 2.2.1.1.1, 5.4.5.4.1): TLS, then the RDS AAD Auth exchange of
 /// [`crate::rdsaad`], then the Connect Initial.
 pub const PROTOCOL_RDSAAD: u32 = 0x0000_0010;
+/// The [`Error::Invalid`] text of [`Session::security_upgrade_done`] when the certificate the
+/// server presented ([`Session::set_peer_certificate`]) is not the `TargetCertificate` of the
+/// Server Redirection Packet ([`Session::set_rdstls_target_certificate`]), MS-RDPBCGR 5.4.5.3.1.
+pub const RDSTLS_CERTIFICATE_MISMATCH: &str =
+    "RDSTLS server certificate differs from the TargetCertificate";
+/// The [`Error::Invalid`] text of [`Session::security_upgrade_done`] when a `TargetCertificate` was
+/// set and no peer certificate was supplied: the comparison could not be made.
+pub const RDSTLS_PEER_CERTIFICATE_MISSING: &str =
+    "RDSTLS peer certificate not supplied for the TargetCertificate check";
+/// The most octets a certificate given to [`Session::set_peer_certificate`] or found in a
+/// `TargetCertificate` may have. Not from a specification: a bound on what the session keeps.
+pub const MAX_CERTIFICATE_DER: usize = 64 * 1024;
 /// `VCCAPS_COMPR_SC` of the Virtual Channel capability set `flags` (MS-RDPBCGR 2.2.7.1.10): the
 /// client supports compression of server-to-client virtual channel traffic.
 pub const VCCAPS_COMPR_SC: u32 = 0x0000_0001;
@@ -1595,6 +1607,10 @@ pub enum Event {
     /// The server refused the RDSTLS credential with this `ResultCode`. The session fails after
     /// this event is queued and the caller drops the connection (5.4.5.3.1).
     RdstlsRejected(u32),
+    /// The certificate the server presented in the TLS handshake is not the `TargetCertificate`
+    /// of the Server Redirection Packet, so RDSTLS did not run (5.4.5.3.1: the client SHOULD NOT
+    /// continue). The session fails after this event is queued; the caller drops the connection.
+    RdstlsCertificateMismatch,
     /// The Server Nonce PDU of RDS AAD Auth arrived (`PROTOCOL_RDSAAD`). Build and sign the
     /// RDP Assertion over it ([`crate::rdsaad::AssertionInputs`]) and pass it to
     /// [`Session::provide_rds_aad_assertion`].
@@ -1878,6 +1894,11 @@ pub struct Session {
     chan_bulk: ChannelBulk,
     /// The RDSTLS client, from [`Session::enable_rdstls`] until it ends.
     rdstls: Option<crate::rdstls::Client>,
+    /// The DER certificate of the redirection packet's `TargetCertificate`
+    /// ([`Session::set_rdstls_target_certificate`]).
+    rdstls_target_cert: Option<Vec<u8>>,
+    /// The DER certificate the caller's TLS layer saw ([`Session::set_peer_certificate`]).
+    peer_cert: Option<Vec<u8>>,
     /// The RDS AAD Auth client, from [`Session::enable_rds_aad`] until it ends.
     rdsaad: Option<crate::rdsaad::Client>,
 }
@@ -2026,6 +2047,8 @@ impl Session {
             channels_suspended: false,
             chan_bulk: ChannelBulk::default(),
             rdstls: None,
+            rdstls_target_cert: None,
+            peer_cert: None,
             rdsaad: None,
         })
     }
@@ -2223,6 +2246,19 @@ impl Session {
             if self.rdstls.is_none() {
                 return Err(Error::Invalid("RDSTLS credential not set"));
             }
+            // 5.4.5.3.1: the certificate the server presents MUST be the TargetCertificate of the
+            // redirection packet, else the client SHOULD NOT continue. Nothing is sent first.
+            if let Some(target) = &self.rdstls_target_cert {
+                let why = match &self.peer_cert {
+                    None => Some(RDSTLS_PEER_CERTIFICATE_MISSING),
+                    Some(peer) if peer != target => Some(RDSTLS_CERTIFICATE_MISMATCH),
+                    Some(_) => None,
+                };
+                if let Some(why) = why {
+                    self.events.push_back(Event::RdstlsCertificateMismatch);
+                    return self.fail(Error::Invalid(why));
+                }
+            }
             self.state = State::AwaitRdstls;
             return Ok(());
         }
@@ -2242,9 +2278,10 @@ impl Session {
     /// and the request is encoded again; after that the protocol must already have been requested.
     ///
     /// When the server selects it, the flow is the one of `CredSSP`: the caller runs the TLS
-    /// handshake (and compares the certificate the server presents with the
-    /// `TargetCertificate` of the Server Redirection Packet, 5.4.5.3.1: the session has no
-    /// certificate to compare), then calls [`Self::security_upgrade_done`]. The session then
+    /// handshake and hands the certificate the server presented to
+    /// [`Self::set_peer_certificate`] (with the redirection packet's `TargetCertificate` in
+    /// [`Self::set_rdstls_target_certificate`], 5.4.5.3.1 compares the two), then calls
+    /// [`Self::security_upgrade_done`]. The session then
     /// runs the [`crate::rdstls::Client`] ([`State::AwaitRdstls`]): the octets of
     /// [`Self::poll_transmit`] go into the TLS stream as they are (no TPKT) and the decrypted
     /// octets the server sends go to [`Self::feed`]. [`Event::RdstlsAuthenticated`] and the
@@ -2258,6 +2295,66 @@ impl Session {
         self.request_protocol(PROTOCOL_RDSTLS)?;
         self.rdstls = Some(crate::rdstls::Client::new(credential));
         Ok(())
+    }
+
+    /// Give the session the `TargetCertificate` field of the Server Redirection Packet
+    /// ([`ServerRedirectionPacket::target_certificate`]): the octets as they arrived, Unicode
+    /// text of a Base64 Target Certificate Container (MS-RDPBCGR 2.2.13.1, 2.2.13.1.2). The X.509
+    /// certificate in it (the element of type 32 and encoding 1, other elements ignored) is kept
+    /// and, with [`Self::enable_rdstls`], compared in [`Self::security_upgrade_done`] with the
+    /// certificate [`Self::set_peer_certificate`] supplied: a mismatch, or no peer certificate,
+    /// fails the session with [`Event::RdstlsCertificateMismatch`] before the RDSTLS client runs
+    /// (5.4.5.3.1). Without a target certificate nothing is compared (the redirection packet
+    /// had none); the caller's TLS layer then validates the certificate on its own terms.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] for text that is not Unicode Base64 of a container with a DER
+    /// certificate, or one above [`MAX_CERTIFICATE_DER`]; in a state after
+    /// [`State::AwaitSecurityUpgrade`].
+    pub fn set_rdstls_target_certificate(
+        &mut self,
+        target_certificate: &[u8],
+    ) -> Result<(), Error> {
+        self.certificate_state()?;
+        let text = crate::redirect::decode_unicode_string(target_certificate)?;
+        let container = base64_decode(&text)?;
+        let elements = crate::redirect::decode_certificate_container(&container)?;
+        let der = crate::redirect::certificate_der(&elements).ok_or(Error::Invalid(
+            "TargetCertificate container without a DER certificate",
+        ))?;
+        if der.is_empty() || der.len() > MAX_CERTIFICATE_DER {
+            return Err(Error::Invalid("TargetCertificate size"));
+        }
+        self.rdstls_target_cert = Some(der.to_vec());
+        Ok(())
+    }
+
+    /// Give the session the DER of the certificate the server presented in the TLS handshake,
+    /// which the caller's TLS layer saw and the session never does. Call it before
+    /// [`Self::security_upgrade_done`]; it is only used by the RDSTLS comparison
+    /// ([`Self::set_rdstls_target_certificate`]).
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] for an empty certificate or one above [`MAX_CERTIFICATE_DER`], or in a
+    /// state after [`State::AwaitSecurityUpgrade`].
+    pub fn set_peer_certificate(&mut self, der: &[u8]) -> Result<(), Error> {
+        self.certificate_state()?;
+        if der.is_empty() || der.len() > MAX_CERTIFICATE_DER {
+            return Err(Error::Invalid("peer certificate size"));
+        }
+        self.peer_cert = Some(der.to_vec());
+        Ok(())
+    }
+
+    fn certificate_state(&self) -> Result<(), Error> {
+        if matches!(
+            self.state,
+            State::AwaitConnectionConfirm | State::AwaitSecurityUpgrade
+        ) {
+            Ok(())
+        } else {
+            Err(Error::Invalid("security protocol selection is over"))
+        }
     }
 
     /// Select `PROTOCOL_RDSAAD` (MS-RDPBCGR 5.4.5.4.1, [`crate::rdsaad`]); the request is edited
@@ -3322,6 +3419,8 @@ impl Session {
         self.client_info = None;
         self.rdstls = None;
         self.rdsaad = None;
+        self.rdstls_target_cert = None;
+        self.peer_cert = None;
     }
 
     fn on_frame(&mut self, frame: &[u8]) -> Result<(), Error> {
@@ -4931,4 +5030,47 @@ impl Session {
         self.tx.push_back(pdu.to_packet()?);
         Ok(())
     }
+}
+
+/// Decode Base64 text (RFC 4648 section 4: the alphabet of its Table 1, padded to whole quanta of
+/// four characters; no whitespace). Non-zero bits in the unused tail of the final quantum are
+/// not refused. The size is bounded by [`MAX_CERTIFICATE_DER`] plus the container framing.
+fn base64_decode(text: &str) -> Result<Vec<u8>, Error> {
+    let chars = text.as_bytes();
+    if chars.len() % 4 != 0 || chars.is_empty() {
+        return Err(Error::Invalid("Base64 length"));
+    }
+    if chars.len() / 4 * 3 > MAX_CERTIFICATE_DER + 64 {
+        return Err(Error::TooLong("Base64 text"));
+    }
+    let value = |c: u8| -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some(u32::from(c - b'A')),
+            b'a'..=b'z' => Some(u32::from(c - b'a') + 26),
+            b'0'..=b'9' => Some(u32::from(c - b'0') + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(chars.len() / 4 * 3);
+    let last = chars.len() / 4 - 1;
+    for (i, q) in chars.chunks_exact(4).enumerate() {
+        let pad = if i == last {
+            q.iter().rev().take_while(|&&c| c == b'=').count()
+        } else {
+            0
+        };
+        if pad > 2 {
+            return Err(Error::Invalid("Base64 padding"));
+        }
+        let mut acc = 0u32;
+        for &c in &q[..4 - pad] {
+            acc = (acc << 6) | value(c).ok_or(Error::Invalid("Base64 character"))?;
+        }
+        acc <<= 6 * u32::try_from(pad).unwrap_or(0);
+        let [_, o1, o2, o3] = acc.to_be_bytes();
+        out.extend_from_slice(&[o1, o2, o3][..3 - pad]);
+    }
+    Ok(out)
 }

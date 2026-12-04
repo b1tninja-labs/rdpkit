@@ -843,6 +843,7 @@ fn egfx_wire_to_surface_uncompressed_and_unsupported_codecs() {
     ] {
         s.apply_egfx(&wire(c, vec![0; 8])).unwrap();
     }
+    // An empty progressive stream has no tile to draw: nothing is counted.
     s.apply_egfx(&egfx::Pdu::WireToSurface2 {
         surface_id: 2,
         codec_context_id: 1,
@@ -853,7 +854,6 @@ fn egfx_wire_to_surface_uncompressed_and_unsupported_codecs() {
     assert_eq!(
         s.unsupported(),
         vec![
-            (Unsupported::EgfxProgressive, 1),
             (Unsupported::EgfxAvc, 2),
             (Unsupported::EgfxPlanarOrAlpha, 2)
         ]
@@ -1529,11 +1529,15 @@ mod client_route {
         assert_eq!(s.unsupported(), vec![]);
         assert!(s.snapshot(Provenance::new("p", 1)).unwrap().is_complete());
 
-        // The screen's own route still does not decode Wire To Surface 2 and says so.
+        // The screen's own route decodes Wire To Surface 2 too, to the same pixels (`own_progressive`).
         let mut own = Screen::new();
-        own.apply_egfx_message(&egfx_msg(&[reset(64, 64), create(1, 64, 64), wire]))
+        own.apply_egfx_message(&egfx_msg(&[reset(64, 64), create(1, 64, 64), map(1, 0, 0)]))
             .unwrap();
-        assert_eq!(own.unsupported(), vec![(Unsupported::EgfxProgressive, 1)]);
+        own.apply_egfx_message(&egfx_msg(&[fill(1, 255, 0, 0, vec![r16(0, 0, 64, 64)])]))
+            .unwrap();
+        own.apply_egfx_message(&egfx_msg(&[wire])).unwrap();
+        assert_eq!(own.bgra(), s.bgra());
+        assert_eq!(own.unsupported(), vec![]);
     }
 
     #[test]
@@ -1573,5 +1577,251 @@ mod client_route {
         );
         let cap = s.snapshot(Provenance::new("p", 1)).unwrap();
         assert!(!cap.is_complete());
+    }
+    // Progressive on the screen's own route (hand-built streams, as `tests/progressive.rs` builds them).
+    mod own_progressive {
+        use super::{create, frame, map, px, reset, session};
+        use super::{egfx_msg, r16};
+        use rdpkit::Error;
+        use rdpkit::egfx::{Pdu, PixelFormat};
+        use rdpkit::screen::{Rect, Screen, Unsupported};
+
+        const ZEROS: [u8; 64] = [0; 64];
+
+        fn block(ty: u16, body: &[u8]) -> Vec<u8> {
+            let mut v = ty.to_le_bytes().to_vec();
+            v.extend_from_slice(&u32::try_from(body.len() + 6).unwrap().to_le_bytes());
+            v.extend_from_slice(body);
+            v
+        }
+
+        fn head(x: u16, y: u16) -> Vec<u8> {
+            let mut v = vec![0, 0, 0];
+            v.extend_from_slice(&x.to_le_bytes());
+            v.extend_from_slice(&y.to_le_bytes());
+            v
+        }
+
+        /// A first-pass tile at `(x, y)` using progressive table `quality`, all components zero.
+        fn tile_first(x: u16, y: u16, quality: u8) -> Vec<u8> {
+            let mut b = head(x, y);
+            b.extend_from_slice(&[0, quality]);
+            for _ in 0..3 {
+                b.extend_from_slice(&64u16.to_le_bytes());
+            }
+            b.extend_from_slice(&[0, 0]);
+            for _ in 0..3 {
+                b.extend_from_slice(&ZEROS);
+            }
+            block(0xCCC6, &b)
+        }
+
+        /// An upgrade tile: zero SRL data, and 64 raw LL elements of 0b101 (24 octets) per component.
+        fn tile_upgrade(x: u16, y: u16, quality: u8) -> Vec<u8> {
+            let raw: Vec<u8> = "101"
+                .repeat(64)
+                .as_bytes()
+                .chunks(8)
+                .map(|c| c.iter().fold(0u8, |a, &d| (a << 1) | (d - b'0')))
+                .collect();
+            assert_eq!(raw.len(), 24);
+            let mut b = head(x, y);
+            b.push(quality);
+            for _ in 0..3 {
+                b.extend_from_slice(&64u16.to_le_bytes());
+                b.extend_from_slice(&24u16.to_le_bytes());
+            }
+            for _ in 0..3 {
+                b.extend_from_slice(&ZEROS);
+                b.extend_from_slice(&raw);
+            }
+            block(0xCCC7, &b)
+        }
+
+        /// One frame with one region (`rect` is x, y, width, height), one quantisation table and
+        /// the two progressive tables: quality 10 at bit position 3, quality 100 at 0.
+        fn stream(rect: [u16; 4], tiles: &[Vec<u8>]) -> Vec<u8> {
+            let tile_bytes = tiles.concat();
+            let mut region = vec![0x40, 1, 0, 1, 2, 0];
+            region.extend_from_slice(&u16::try_from(tiles.len()).unwrap().to_le_bytes());
+            region.extend_from_slice(&u32::try_from(tile_bytes.len()).unwrap().to_le_bytes());
+            for v in rect {
+                region.extend_from_slice(&v.to_le_bytes());
+            }
+            region.extend_from_slice(&[0x66; 5]);
+            for (quality, n) in [(10u8, 3u8), (100, 0)] {
+                region.push(quality);
+                region.extend_from_slice(&[n | (n << 4); 15]);
+            }
+            region.extend_from_slice(&tile_bytes);
+            let mut begin = 0u32.to_le_bytes().to_vec();
+            begin.extend_from_slice(&1u16.to_le_bytes());
+            let mut s = block(0xCCC1, &begin);
+            s.extend(block(0xCCC4, &region));
+            s.extend(block(0xCCC2, &[]));
+            s
+        }
+
+        fn wire(ctx: u32, data: Vec<u8>) -> Pdu {
+            Pdu::WireToSurface2 {
+                surface_id: 1,
+                codec_context_id: ctx,
+                pixel_format: PixelFormat::Xrgb8888,
+                bitmap_data: data,
+            }
+        }
+
+        fn setup() -> Vec<Pdu> {
+            vec![reset(64, 64), create(1, 64, 64), map(1, 0, 0)]
+        }
+
+        /// Each group is one graphics pipeline message, so each has its own work budget.
+        fn own(groups: &[Vec<Pdu>]) -> (Screen, Result<(), Error>) {
+            let mut s = Screen::new();
+            for g in groups {
+                if let Err(e) = s.apply_egfx_message(&egfx_msg(g)) {
+                    return (s, Err(e));
+                }
+            }
+            (s, Ok(()))
+        }
+
+        #[test]
+        fn the_own_route_keeps_tile_state_and_paints_what_the_driver_route_paints() {
+            let (client, mut handler) = session();
+            let mut driver = Screen::new();
+            let mut mine = Screen::new();
+            let steps = [
+                // A first pass at a coarse bit position, clipped to a rectangle inside the tile ...
+                wire(1, stream([8, 8, 16, 16], &[tile_first(0, 0, 0)])),
+                // ... then an upgrade of the same tile, which needs the state the first pass left.
+                wire(1, stream([8, 8, 16, 16], &[tile_upgrade(0, 0, 1)])),
+            ];
+            let mut canvases = Vec::new();
+            for (i, step) in steps.iter().enumerate() {
+                let pdus = if i == 0 {
+                    let mut v = setup();
+                    v.push(step.clone());
+                    v
+                } else {
+                    vec![step.clone()]
+                };
+                let _ = handler.message(5, &egfx_msg(&frame(i as u32 + 1, pdus.clone())));
+                driver.apply_egfx_client(&client).unwrap();
+                mine.apply_egfx_message(&egfx_msg(&pdus)).unwrap();
+                assert_eq!(mine.bgra(), driver.bgra(), "step {i}: same pixels");
+                assert_eq!(
+                    mine.dirty(),
+                    driver.dirty(),
+                    "step {i}: same dirty rectangle"
+                );
+                canvases.push(px(&mine, 8, 8));
+                mine.take_dirty();
+                driver.take_dirty();
+            }
+            assert_ne!(canvases[0], canvases[1], "the upgrade changed the tile");
+            assert_eq!(px(&mine, 7, 8), [0, 0, 0, 255], "outside the region");
+            assert_eq!(px(&mine, 24, 8), [0, 0, 0, 255], "outside the region");
+            assert_eq!(mine.unsupported(), vec![]);
+        }
+
+        #[test]
+        fn the_dirty_rectangle_is_the_region_inside_the_tile() {
+            let pdus = vec![wire(1, stream([8, 8, 16, 16], &[tile_first(0, 0, 0)]))];
+            let (mut s, r) = own(&[setup(), pdus]);
+            r.unwrap();
+            s.take_dirty();
+            s.apply_egfx_message(&egfx_msg(&[wire(
+                1,
+                stream([8, 8, 16, 16], &[tile_upgrade(0, 0, 1)]),
+            )]))
+            .unwrap();
+            assert_eq!(
+                s.dirty(),
+                Some(Rect {
+                    left: 8,
+                    top: 8,
+                    right: 24,
+                    bottom: 24
+                })
+            );
+        }
+
+        #[test]
+        fn state_is_per_surface_and_codec_context_and_ends_with_the_context_surface_or_delete() {
+            let first = wire(1, stream([0, 0, 64, 64], &[tile_first(0, 0, 0)]));
+            let upgrade = |ctx| wire(ctx, stream([0, 0, 64, 64], &[tile_upgrade(0, 0, 1)]));
+            let with = |extra: Vec<Pdu>| own(&[setup(), vec![first.clone()], extra]).1;
+            assert_eq!(with(vec![upgrade(1)]), Ok(()), "the same context upgrades");
+            assert!(
+                matches!(with(vec![upgrade(2)]), Err(Error::Invalid(_))),
+                "another context has no tile"
+            );
+            let delete = Pdu::DeleteEncodingContext {
+                surface_id: 1,
+                codec_context_id: 1,
+            };
+            assert!(matches!(
+                with(vec![delete, upgrade(1)]),
+                Err(Error::Invalid(_))
+            ));
+            assert!(
+                matches!(
+                    with(vec![create(1, 64, 64), upgrade(1)]),
+                    Err(Error::Invalid(_))
+                ),
+                "creating a surface again starts it afresh"
+            );
+            // Deleting a surface frees its contexts: ten surfaces in turn never reach the limit of
+            // eight contexts the driver also has.
+            let mut groups = vec![setup()];
+            for id in 2u16..12 {
+                groups.push(vec![
+                    create(id, 64, 64),
+                    Pdu::WireToSurface2 {
+                        surface_id: id,
+                        codec_context_id: 1,
+                        pixel_format: PixelFormat::Xrgb8888,
+                        bitmap_data: stream([0, 0, 64, 64], &[tile_first(0, 0, 0)]),
+                    },
+                    Pdu::DeleteSurface { surface_id: id },
+                ]);
+            }
+            assert_eq!(own(&groups).1, Ok(()));
+        }
+
+        #[test]
+        fn an_unknown_surface_is_counted_and_a_tile_beyond_the_surface_draws_nothing() {
+            let (mut s, r) = own(&[vec![reset(64, 64)]]);
+            r.unwrap();
+            s.apply_egfx(&wire(1, stream([0, 0, 64, 64], &[tile_first(0, 0, 0)])))
+                .unwrap();
+            assert_eq!(s.unsupported(), vec![(Unsupported::EgfxUnknownTarget, 1)]);
+            let beyond = vec![wire(1, stream([0, 0, 512, 64], &[tile_first(5, 0, 0)]))];
+            let (s, r) = own(&[setup(), beyond]);
+            r.unwrap();
+            assert_eq!(px(&s, 0, 0), [0, 0, 0, 255]);
+            assert_eq!(s.unsupported(), vec![]);
+        }
+
+        #[test]
+        fn the_work_of_a_stream_is_budgeted_and_refused_before_any_tile_is_written() {
+            // 64 x 64 surface and canvas: the budget is 4 * 4096 pixels; a tile costs 4096 plus a
+            // row per rectangle row it covers (64).
+            let tiles = |n: u16| (0..n).map(|x| tile_first(x, 0, 0)).collect::<Vec<_>>();
+            let ok = vec![wire(1, stream([0, 0, 512, 64], &tiles(3)))];
+            let (s, r) = own(&[setup(), ok]);
+            r.unwrap();
+            assert_eq!(px(&s, 0, 0), [0x80, 0x80, 0x80, 255]);
+            let many = vec![wire(1, stream([0, 0, 512, 64], &tiles(5)))];
+            let (s, r) = own(&[setup(), many]);
+            assert!(matches!(r, Err(Error::TooLong(_))));
+            assert_eq!(
+                px(&s, 0, 0),
+                [0, 0, 0, 255],
+                "nothing of the stream was written"
+            );
+            let _ = r16(0, 0, 0, 0);
+        }
     }
 }

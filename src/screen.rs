@@ -60,7 +60,7 @@ use crate::clearcodec::ClearCodec;
 use crate::display::{BitmapRect, Framebuffer, parse_bitmap_update};
 use crate::dvc::DvcPdu;
 use crate::egfx::{self, CodecId, Pdu};
-use crate::egfx_client::{self, EgfxClient};
+use crate::egfx_client::{self, EgfxClient, EgfxLimits};
 use crate::orders::Order;
 use crate::provenance::{Pixels, Provenance, Screenshot};
 use crate::rdpedc::CompositionClient;
@@ -69,7 +69,7 @@ use crate::update::{
     ColorPointer, LargePointer, MAX_LARGE_POINTER_DIM, MAX_POINTER_DIM, PointerUpdate, SurfaceBits,
     SurfaceCommand, and_mask_stride, xor_mask_stride,
 };
-use crate::{Error, nscodec, rfx};
+use crate::{Error, nscodec, progressive, rfx};
 
 /// Largest desktop or surface edge accepted, in pixels: the 32766 that MS-RDPEGFX 2.2.2.14 gives as
 /// the maximum width and height of the graphics output buffer. The byte caps below, not this edge,
@@ -128,7 +128,8 @@ pub enum Unsupported {
     SurfaceBitsUnknownCodec,
     /// Set or Stream Surface Bits with `codecID` 0: the layout of unencoded data is not stated.
     SurfaceBitsUnencoded,
-    /// An EGFX Wire To Surface 2 (`RemoteFX` Progressive).
+    /// `RemoteFX` Progressive the screen did not draw: `CAPROGRESSIVE` in Wire To Surface 1, or a
+    /// Wire To Surface 2 tile with a zero quantisation factor (Wire To Surface 2 is decoded).
     EgfxProgressive,
     /// An EGFX AVC codec payload.
     EgfxAvc,
@@ -291,6 +292,39 @@ impl Surface {
         Some(Self::rect_of(x0, y0, x1, y1))
     }
 
+    /// As [`Self::blit`] for a `side` by `side` tile of B, G, R, A octets, writing only the pixels
+    /// whose `keep` flag is set (the progressive region clip). The returned rectangle is the
+    /// clipped tile cut down to `bounds`, the tile-relative bounding box of the kept pixels.
+    fn blit_masked(
+        &mut self,
+        left: i64,
+        top: i64,
+        side: usize,
+        src: &[u8],
+        keep: &[bool],
+        bounds: (usize, usize, usize, usize),
+    ) -> Option<Rect> {
+        let (x0, y0, x1, y1) = self.clip(left, top, side, side)?;
+        for y in y0..y1 {
+            let sy = usize::try_from(y - top).unwrap_or(0);
+            for x in x0..x1 {
+                let sx = usize::try_from(x - left).unwrap_or(0);
+                let i = sy * side + sx;
+                if !keep.get(i).copied().unwrap_or(false) {
+                    continue;
+                }
+                let d = self.at(x, y);
+                self.data[d..d + 3].copy_from_slice(src.get(i * 4..i * 4 + 3)?);
+                self.data[d + 3] = 0xFF;
+            }
+        }
+        let (bl, bt, br, bb) = bounds;
+        let (bl, bt, br, bb) = (to_i64(bl), to_i64(bt), to_i64(br), to_i64(bb));
+        let (rx0, ry0) = (x0.max(left + bl), y0.max(top + bt));
+        let (rx1, ry1) = (x1.min(left + br), y1.min(top + bb));
+        (rx0 < rx1 && ry0 < ry1).then(|| Self::rect_of(rx0, ry0, rx1, ry1))
+    }
+
     fn fill(&mut self, left: i64, top: i64, w: usize, h: usize, bgr: [u8; 3]) -> Option<Rect> {
         let (x0, y0, x1, y1) = self.clip(left, top, w, h)?;
         for y in y0..y1 {
@@ -412,6 +446,8 @@ pub struct Screen {
     egfx_channel: Option<u32>,
     rdp8: Rdp8Decompressor,
     clear: ClearCodec,
+    /// Progressive decoders per `(surface id, codec context id)`, as in the driver.
+    contexts: BTreeMap<(u16, u32), progressive::Decoder>,
     work: Work,
     composition: CompositionClient,
 }
@@ -482,6 +518,7 @@ impl Screen {
             egfx_channel: None,
             rdp8: Rdp8Decompressor::new(),
             clear: ClearCodec::new(),
+            contexts: BTreeMap::new(),
             work: Work::default(),
             composition: CompositionClient::new(),
         }
@@ -1293,10 +1330,13 @@ impl Screen {
                 }
                 self.charge_create(w * h)?;
                 self.surfaces.insert(*surface_id, Surface::new(w, h)?);
+                // A new surface starts with no progressive state, as in the driver.
+                self.contexts.retain(|&(s, _), _| s != *surface_id);
             }
             Pdu::DeleteSurface { surface_id } => {
                 self.surfaces.remove(surface_id);
                 self.mapped.remove(surface_id);
+                self.contexts.retain(|&(s, _), _| s != *surface_id);
             }
             Pdu::MapSurfaceToOutput {
                 surface_id,
@@ -1475,11 +1515,21 @@ impl Screen {
                 self.cache.remove(cache_slot);
             }
             Pdu::WireToSurface1(w) => self.egfx_wire_to_surface(w)?,
-            Pdu::WireToSurface2 { .. } => self.count(Unsupported::EgfxProgressive),
-            // No pixel effect: frame bracketing, capability negotiation, cache import,
-            // encoding-context deletion and the client-to-server PDUs.
-            Pdu::DeleteEncodingContext { .. }
-            | Pdu::StartFrame { .. }
+            Pdu::WireToSurface2 {
+                surface_id,
+                codec_context_id,
+                bitmap_data,
+                ..
+            } => self.egfx_progressive(*surface_id, *codec_context_id, bitmap_data)?,
+            Pdu::DeleteEncodingContext {
+                surface_id,
+                codec_context_id,
+            } => {
+                self.contexts.remove(&(*surface_id, *codec_context_id));
+            }
+            // No pixel effect: frame bracketing, capability negotiation, cache import and the
+            // client-to-server PDUs.
+            Pdu::StartFrame { .. }
             | Pdu::EndFrame { .. }
             | Pdu::FrameAcknowledge { .. }
             | Pdu::CacheImportOffer { .. }
@@ -1487,6 +1537,75 @@ impl Screen {
             | Pdu::CapsAdvertise { .. }
             | Pdu::CapsConfirm { .. }
             | Pdu::QoeFrameAcknowledge { .. } => {}
+        }
+        Ok(())
+    }
+
+    /// `RDPGFX_WIRE_TO_SURFACE_PDU_2` (`RemoteFX` Progressive): the decoder of the surface's codec
+    /// context keeps the tile state, and each tile it applied is written clipped to the regions
+    /// of the stream. The decoding and clipping are the driver's own
+    /// ([`crate::egfx_client::progressive_clip`], [`crate::egfx_client::tile_mask`]), so both
+    /// routes paint the same pixels. The work of all tiles is charged before the first is
+    /// written; a stream the budget refuses has still advanced the decoder's tile state (as in
+    /// the driver). A tile with a zero quantisation factor draws nothing and counts
+    /// [`Unsupported::EgfxProgressive`].
+    fn egfx_progressive(&mut self, id: u16, ctx: u32, data: &[u8]) -> Result<(), Error> {
+        if !self.surfaces.contains_key(&id) {
+            self.unknown();
+            return Ok(());
+        }
+        let key = (id, ctx);
+        if !self.contexts.contains_key(&key) {
+            let limits = EgfxLimits::default();
+            if self.contexts.len() >= limits.max_codec_contexts {
+                return Err(Error::TooLong("progressive codec contexts"));
+            }
+            let dec = progressive::Decoder::with_limits(
+                progressive::DEFAULT_MAX_TILES_PER_CALL,
+                limits.max_progressive_tiles,
+            );
+            self.contexts.insert(key, dec);
+        }
+        let Some(dec) = self.contexts.get_mut(&key) else {
+            return Ok(());
+        };
+        let applied = dec.process(data)?.applied;
+        let clip = egfx_client::progressive_clip(data);
+        let tile_px = to_u64(rfx::TILE_COEFFS);
+        let mut plan = Vec::with_capacity(applied.len());
+        let mut cost = 0u64;
+        for t in &applied {
+            let x = i64::from(t.x_idx) * to_i64(rfx::TILE_SIZE);
+            let y = i64::from(t.y_idx) * to_i64(rfx::TILE_SIZE);
+            let keep = egfx_client::tile_mask(x, y, &clip);
+            cost = cost
+                .saturating_add(tile_px)
+                .saturating_add(to_u64(keep.rows));
+            plan.push((t.x_idx, t.y_idx, x, y, keep));
+        }
+        self.charge(cost)?;
+        let mut dirty = None;
+        let mut skipped = false;
+        for (xi, yi, x, y, keep) in &plan {
+            let (Some(bounds), true) = (keep.bounds, keep.any) else {
+                continue;
+            };
+            let Some(state) = self.contexts.get(&key).and_then(|d| d.tile(*xi, *yi)) else {
+                continue;
+            };
+            let Ok(pixels) = state.pixels() else {
+                skipped = true;
+                continue;
+            };
+            let px = egfx_client::tile_bgra(&pixels);
+            if let Some(s) = self.surfaces.get_mut(&id) {
+                let drawn = s.blit_masked(*x, *y, rfx::TILE_SIZE, &px, &keep.mask, bounds);
+                dirty = merge(dirty, drawn);
+            }
+        }
+        self.touch(id, dirty);
+        if skipped {
+            self.count(Unsupported::EgfxProgressive);
         }
         Ok(())
     }
