@@ -82,7 +82,7 @@ exchange to the layer above. A section is cited in an Anchor only after it was r
 
 ## Non-goals
 
-- A server. This is a client.
+- A production server. The crate is a client first; sans-I/O server drivers (`server_session`, `egfx_server`, `dvc_server`, `licensing_server`, `rdpdr_server`, `rail_server`, `update_server` and the codec encoders) exist as test peers and for lab tools, and owner direction of 2026-12-04 makes them wanted. They are checked against this crate's own client, never against Windows.
 - A graphical window. The screen is a framebuffer a caller reads.
 - Windows-only behaviour. The client runs wherever the host runs; the host that holds Hyper-V rights is Windows.
 - Smart-card (MS-RDPESC) and printer device data (MS-RDPEPC) redirection stay open rows in `ROADMAP.md`. Audio output, drive redirection, camera and Remote Programs were non-goals until the owner's direction of 2026-12-04 (build the complete set natively); they are built as `rdpsnd`, `rdpdr`, `camera` and `rail`.
