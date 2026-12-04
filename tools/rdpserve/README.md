@@ -1,0 +1,76 @@
+# rdpserve
+
+A **lab RDP server**. It listens on TCP and serves a synthetic desktop (a moving test pattern) to a real client: mstsc,
+FreeRDP or `tools/rdpconnect`. It is built from `rdpkit`'s sans-I/O server drivers and `tlskit`'s TLS server roles, with
+nothing else: no third-party crate, no `unsafe` in this crate. Standalone, empty `[workspace]`, `publish = false`, never a
+dependency of the library.
+
+**Read this first.**
+
+- It is a lab tool. `tlskit`'s server roles are documented by tlskit as test peers, not hardened for a network; this
+  server handles one client at a time, has no rate limit and no lockout. Do not expose it to a network you do not control.
+- **Nothing here has been tried against a real Windows client or FreeRDP.** The only peer in the tests is this repository's
+  own client (`rdpconnect` and the library's `Session`), so a misreading shared by both ends passes every test
+  (`docs/unverified.md`).
+- Unauthenticated modes are explicit opt-ins. Without an account the server refuses to start unless you pass
+  `--allow-unauthenticated`; `--no-tls` (no encryption at all, for loopback tests) needs both flags.
+
+## Run
+
+From `tools/rdpserve`:
+
+    $env:RDPSERVE_USER = "alice"; $env:RDPSERVE_PASSWORD = "..."; $env:RDPSERVE_DOMAIN = "LAB"   # PowerShell; domain optional
+    cargo run --release -- --generate-cert --listen 127.0.0.1:3389
+
+The certificate's SHA-256 fingerprint is printed at start; a client that pins fingerprints (`rdpconnect --trust-fingerprint`)
+takes it from there. With files: `--cert chain.pem --key key.pem` (leaf first; the key may be RSA, P-256 or P-384, PKCS#8,
+PKCS#1 or SEC1, not encrypted; a key that does not belong to the certificate is refused at start). `--generate-cert` makes a
+self-signed ECDSA P-256 certificate, built by hand-written DER (no X.509 library); `--save-cert F --save-key F` keep it
+(existing files are never overwritten); `--cert-name a,b` sets the common name and the DNS names.
+
+The account is read from the environment when the server starts: `RDPSERVE_USER`, `RDPSERVE_DOMAIN` (optional),
+`RDPSERVE_PASSWORD`, or the variables named by `--user-env`, `--domain-env`, `--password-env`. **No option takes a
+password.** `--user NAME` gives the user name itself (not a secret, but visible in the process list). Without a configured
+domain any domain the client sends is accepted; with one, the domain must match (case-insensitively). With an account the
+server offers only `CredSSP` (`PROTOCOL_HYBRID`, `PROTOCOL_HYBRID_EX`): a client that asks for TLS alone is answered with a
+negotiation failure.
+
+Other options: `--tls-min/--tls-max 1.2|1.3`, `--size WxH`, `--depth 16|24` (Bitmap Update depth), `--fps N`,
+`--frames N` (stop after N frames and disconnect; 0 is until the client leaves), `--no-egfx`, `--egfx-codec
+uncompressed|clear`, `--no-clipboard`, `--computer-name`, `--once`, `--quiet`. `--help` prints them all.
+
+## What it serves
+
+- X.224 negotiation and the whole connection sequence, by `rdpkit::server_session::ServerSession` (licensing: the
+  valid-client message; capabilities; finalization).
+- TLS 1.3 or 1.2 by what the client offers (a `ClientHello` peek chooses between tlskit's two server types).
+- `CredSSP` version 6 with NTLM under SPNEGO (`rdpkit::credssp_server`), one account, the public-key binding of the leaf.
+- Frames of `src/pattern.rs`: bars, a ramp, a strip whose cells are the bits of the frame number and a bouncing square.
+  Bitmap Updates (RLE where smaller, tiles of 64x64, fast path when the client advertises it) or, when the client opens
+  `drdynvc` and the graphics pipeline, EGFX frames (one surface, uncompressed or `ClearCodec` wire-to-surface payloads,
+  acknowledgements accounted, at most 8 frames in flight). The pipeline gets 2.5 s to be confirmed, then Bitmap Updates.
+- Input is counted by kind and never logged. Clipboard text the client copies is requested and announced back
+  (echo), contents never logged. Refresh Rect repaints, Suppress Output pauses and resumes frames, a Shutdown Request is
+  answered with a disconnect.
+
+## Where tlskit is found
+
+`Cargo.toml` names `tlskit`, `tlskit-io` and `tlskit-der` by path (`../../../tlskit...`): from the main checkout
+`D:\code\rdpkit\tools\rdpserve` that is `D:\code\tlskit`. `tlskit-der` in turn needs `berkit` and `x509read` at
+`../../berkit` relative to `tlskit` (`D:\code\berkit`). From a checkout at another depth (a worktree under
+`.claude\worktrees\NAME`) link both next to the worktrees, outside any repository, as `README.md` of `tools/rdpconnect`
+describes for tlskit:
+
+    New-Item -ItemType Junction -Path D:\code\rdpkit\.claude\worktrees\tlskit -Target D:\code\tlskit
+    New-Item -ItemType Junction -Path D:\code\rdpkit\.claude\worktrees\berkit -Target D:\code\berkit
+
+The loopback tests also read three PEM pairs from `tlskit/tlskit-der/tests/data` (RSA and P-384 certificates), so tlskit
+must be a sibling checkout. tlskit moves: pin the commit you tested.
+
+## Gates
+
+From this directory: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (about 15 seconds),
+`RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`, `cargo build`, `cargo +1.85 build`. `tests/roadmap_rows.rs` in the
+repository root does not cover this crate.
+
+See `docs/tlskit-gaps.md`, `docs/unverified.md` and `../../docs/notes/rdpserve.md`.

@@ -1,0 +1,40 @@
+[package]
+name = "rdpserve"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "A lab RDP server: serves a synthetic desktop to a real client over TCP with TLS (tlskit), CredSSP/NTLM and rdpkit's server drivers. Not part of the library, not for exposure to a network."
+license = "Apache-2.0"
+publish = false
+
+# Standalone: not a member of any workspace, so `cargo test` in the repository root never builds it and the
+# library's dependency graph (none) is unchanged.
+[workspace]
+
+[dependencies]
+# The library under test, by path.
+rdpkit = { path = "../.." }
+# The portfolio's native TLS library and its two first-party members, by path only (owner direction 2026-12-04: no
+# third-party dependency, ever). `tlskit-io` is the operating-system entropy source and the blocking TCP driver (the
+# only `unsafe` is inside it, not in this crate); `tlskit-der` is PEM and private-key loading. `tlskit-der` itself needs
+# the sibling checkout `../berkit` of tlskit (see README.md, "Where tlskit is found").
+tlskit = { path = "../../../tlskit" }
+tlskit-io = { path = "../../../tlskit/tlskit-io" }
+tlskit-der = { path = "../../../tlskit/tlskit-der" }
+
+[dev-dependencies]
+# The client tool, by path, for the loopback tests: its TLS channel, trust policy and CredSSP step.
+rdpconnect = { path = "../rdpconnect" }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+
+# The tests run TLS handshakes and NTLM exchanges; unoptimised big-number code makes each take many seconds. The tool's
+# own code stays at the default level; the path dependencies are optimised.
+[profile.dev.package."*"]
+opt-level = 2

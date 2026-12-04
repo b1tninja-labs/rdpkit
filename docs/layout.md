@@ -54,7 +54,7 @@ never links it. Do not put other helpers there without the same reason.
 `docs/notes/` is the per-module reading record (what was read, what was not, decisions, open points). Most files are
 named after a module; some cover several modules, a row or a research question. `tools/provenance/` holds the scripts
 that reproduce tables and vectors the crate embeds (not part of the crate or CI; see its `README.md`); `tools/labrun/` is
-a separate std-only crate, outside any workspace, that runs the library against a lab VM (`docs/notes/lab-runner.md`). `tools/rdpconnect/` is the sibling for a real server: TLS by `tlskit` (a path dependency), CredSSP and NTLM, a PNG or PPM of the screen (`docs/notes/rdpconnect.md`).
+a separate std-only crate, outside any workspace, that runs the library against a lab VM (`docs/notes/lab-runner.md`). `tools/rdpconnect/` is the sibling for a real server: TLS by `tlskit` (a path dependency), CredSSP and NTLM, a PNG or PPM of the screen (`docs/notes/rdpconnect.md`). `tools/rdpserve/` is its mirror, a lab RDP server: TCP, `ServerSession`, TLS by `tlskit`'s server roles, CredSSP with NTLM, a moving test pattern by Bitmap Updates or EGFX, clipboard echo (`docs/notes/rdpserve.md`).
 
 Every file in `docs/notes/`, one line each (checked against the directory on 2026-12-04; keep it in step when a
 notes file is added):
@@ -133,6 +133,7 @@ notes file is added):
 - `x224.md`: TPKT, X.224 Connection Request and Confirm and the Data TPDU header (`x224`).
 - `lab-runner.md`: the standalone lab runner `tools/labrun` (plain TCP, Standard RDP Security), how the owner runs it against a lab VM and what becomes a test vector.
 - `rdpconnect.md`: the standalone connection tool `tools/rdpconnect` (X.224 negotiation, TLS by tlskit, CredSSP with NTLM, trust by fingerprint, trace and PNG), what its loopback proves and what no real server has confirmed.
+- `rdpserve.md`: the standalone lab server `tools/rdpserve` (TLS 1.3 and 1.2 by tlskit's server roles, a generated or loaded certificate, CredSSP with NTLM, a test pattern by Bitmap Updates or EGFX, clipboard echo), what its loopback proves, the tlskit gaps found and what no real client has confirmed.
 - `trace.md`: the redacted trace recorder for lab captures, its redaction rules and the lab procedure (`trace`).
 - `tsgu.md`: the Remote Desktop Gateway HTTP transport packets and client (MS-TSGU, `tsgu`).
 - `rpce.md`: connection-oriented RPC PDUs and client (MS-RPCE, `rpce`) and the NDR primitives (`ndr`); C706 is not in the store.
