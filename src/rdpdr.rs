@@ -54,6 +54,9 @@ use core::fmt;
 use crate::Error;
 use crate::channel;
 
+pub use fsctl::{AllocatedRange, FileObjectIdBuffer, FsctlReply, FsctlRequest};
+pub use notify::{FileAction, FileNotifyInformation};
+
 /// The static virtual channel name (2.1).
 pub const CHANNEL_NAME: &str = "RDPDR";
 
@@ -1401,6 +1404,700 @@ impl DirectoryEntry {
 }
 
 // ---------------------------------------------------------------------------------------------
+// MS-FSCC 2.3: typed FSCTL bodies for the drive device control.
+// ---------------------------------------------------------------------------------------------
+
+/// Typed bodies for the FSCTLs MS-RDPEFS 2.2.3.3.5 lets a server send on a redirected file system
+/// device (MS-FSCC 2.3). The `IoControlCode` and the `InputBuffer` of a device control request stay
+/// available as opaque octets ([`RequestBody::DeviceControl`]); [`FsctlRequest::decode`] reads them
+/// and [`FsctlReply::encode`] writes the `OutputBuffer`.
+///
+/// Only the FSCTLs whose structures are small and fixed are typed. Every other code, whether or not
+/// MS-RDPEFS lists it, is [`FsctlRequest::Other`] with the octets untouched.
+pub mod fsctl {
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
+    use super::{Reader, p16, p32, pi64, utf16_units};
+    use crate::Error;
+
+    /// FSCTL function numbers, MS-FSCC 2.3. The names are the specification's own.
+    ///
+    /// `FSCTL_LMR_GET_LINK_TRACKING_INFORMATION` and `FSCTL_SET_SHORT_NAME_BEHAVIOR` are named by
+    /// MS-RDPEFS 2.2.3.3.5 but are not in the MS-FSCC 2.3 table as read; they have no constant here.
+    #[allow(missing_docs)]
+    pub mod code {
+        pub const FSCTL_CREATE_OR_GET_OBJECT_ID: u32 = 0x0009_00C0;
+        pub const FSCTL_DELETE_OBJECT_ID: u32 = 0x0009_00A0;
+        pub const FSCTL_DELETE_REPARSE_POINT: u32 = 0x0009_00AC;
+        pub const FSCTL_FILESYSTEM_GET_STATISTICS: u32 = 0x0009_0060;
+        pub const FSCTL_FIND_FILES_BY_SID: u32 = 0x0009_008F;
+        pub const FSCTL_GET_COMPRESSION: u32 = 0x0009_003C;
+        pub const FSCTL_GET_NTFS_VOLUME_DATA: u32 = 0x0009_0064;
+        pub const FSCTL_GET_OBJECT_ID: u32 = 0x0009_009C;
+        pub const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
+        pub const FSCTL_GET_RETRIEVAL_POINTERS: u32 = 0x0009_0073;
+        pub const FSCTL_IS_PATHNAME_VALID: u32 = 0x0009_002C;
+        pub const FSCTL_LMR_SET_LINK_TRACKING_INFORMATION: u32 = 0x0014_00EC;
+        pub const FSCTL_PIPE_TRANSCEIVE: u32 = 0x0011_C017;
+        pub const FSCTL_PIPE_WAIT: u32 = 0x0011_0018;
+        pub const FSCTL_QUERY_ALLOCATED_RANGES: u32 = 0x0009_40CF;
+        pub const FSCTL_READ_FILE_USN_DATA: u32 = 0x0009_00EB;
+        pub const FSCTL_RECALL_FILE: u32 = 0x0009_0117;
+        pub const FSCTL_SET_COMPRESSION: u32 = 0x0009_C040;
+        pub const FSCTL_SET_ENCRYPTION: u32 = 0x0009_00D7;
+        pub const FSCTL_SET_OBJECT_ID: u32 = 0x0009_0098;
+        pub const FSCTL_SET_OBJECT_ID_EXTENDED: u32 = 0x0009_00BC;
+        pub const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+        pub const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+        pub const FSCTL_SET_ZERO_DATA: u32 = 0x0009_80C8;
+        pub const FSCTL_SET_ZERO_ON_DEALLOCATION: u32 = 0x0009_0194;
+        pub const FSCTL_SIS_COPYFILE: u32 = 0x0009_0100;
+        pub const FSCTL_WRITE_USN_CLOSE_RECORD: u32 = 0x0009_00EF;
+
+        // MS-FSCC 2.3.18 and 2.3.67.
+        pub const COMPRESSION_FORMAT_NONE: u16 = 0;
+        pub const COMPRESSION_FORMAT_DEFAULT: u16 = 1;
+        pub const COMPRESSION_FORMAT_LZNT1: u16 = 2;
+    }
+
+    /// The FSCTLs MS-RDPEFS 2.2.3.3.5 lists whose numbers MS-FSCC 2.3 gives.
+    pub const LISTED_BY_RDPEFS: [u32; 27] = [
+        code::FSCTL_CREATE_OR_GET_OBJECT_ID,
+        code::FSCTL_DELETE_OBJECT_ID,
+        code::FSCTL_DELETE_REPARSE_POINT,
+        code::FSCTL_FILESYSTEM_GET_STATISTICS,
+        code::FSCTL_FIND_FILES_BY_SID,
+        code::FSCTL_GET_COMPRESSION,
+        code::FSCTL_GET_NTFS_VOLUME_DATA,
+        code::FSCTL_GET_OBJECT_ID,
+        code::FSCTL_GET_REPARSE_POINT,
+        code::FSCTL_GET_RETRIEVAL_POINTERS,
+        code::FSCTL_IS_PATHNAME_VALID,
+        code::FSCTL_LMR_SET_LINK_TRACKING_INFORMATION,
+        code::FSCTL_PIPE_TRANSCEIVE,
+        code::FSCTL_PIPE_WAIT,
+        code::FSCTL_QUERY_ALLOCATED_RANGES,
+        code::FSCTL_READ_FILE_USN_DATA,
+        code::FSCTL_RECALL_FILE,
+        code::FSCTL_SET_COMPRESSION,
+        code::FSCTL_SET_ENCRYPTION,
+        code::FSCTL_SET_OBJECT_ID,
+        code::FSCTL_SET_OBJECT_ID_EXTENDED,
+        code::FSCTL_SET_REPARSE_POINT,
+        code::FSCTL_SET_SPARSE,
+        code::FSCTL_SET_ZERO_DATA,
+        code::FSCTL_SET_ZERO_ON_DEALLOCATION,
+        code::FSCTL_SIS_COPYFILE,
+        code::FSCTL_WRITE_USN_CLOSE_RECORD,
+    ];
+
+    /// `FILE_OBJECTID_BUFFER` (MS-FSCC 2.1.3). The Type 1 and Type 2 layouts are both 64 octets and
+    /// nothing on the wire tells them apart ("there is no way for the issuer to determine the returned
+    /// buffer type", 2.3.2), so the 48 octets after the object id are kept whole; read them as Type 1
+    /// with [`Self::birth_volume_id`], [`Self::birth_object_id`] and [`Self::domain_id`], or as the
+    /// Type 2 `ExtendedInfo` with `extended_info`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct FileObjectIdBuffer {
+        /// `ObjectId`.
+        pub object_id: [u8; 16],
+        /// Type 1 `BirthVolumeId`, `BirthObjectId` and `DomainId` in order, or Type 2 `ExtendedInfo`.
+        pub extended_info: [u8; 48],
+    }
+
+    impl FileObjectIdBuffer {
+        /// The encoded size of both types.
+        pub const LEN: usize = 64;
+
+        /// A Type 1 buffer.
+        #[must_use]
+        pub fn type1(
+            object_id: [u8; 16],
+            birth_volume_id: [u8; 16],
+            birth_object_id: [u8; 16],
+            domain_id: [u8; 16],
+        ) -> Self {
+            let mut extended_info = [0u8; 48];
+            extended_info[..16].copy_from_slice(&birth_volume_id);
+            extended_info[16..32].copy_from_slice(&birth_object_id);
+            extended_info[32..].copy_from_slice(&domain_id);
+            Self {
+                object_id,
+                extended_info,
+            }
+        }
+
+        fn part(&self, i: usize) -> [u8; 16] {
+            let mut a = [0u8; 16];
+            a.copy_from_slice(&self.extended_info[i * 16..i * 16 + 16]);
+            a
+        }
+
+        /// Read as Type 1: `BirthVolumeId`.
+        #[must_use]
+        pub fn birth_volume_id(&self) -> [u8; 16] {
+            self.part(0)
+        }
+
+        /// Read as Type 1: `BirthObjectId`.
+        #[must_use]
+        pub fn birth_object_id(&self) -> [u8; 16] {
+            self.part(1)
+        }
+
+        /// Read as Type 1: `DomainId` (unused, SHOULD be zero, MUST be ignored).
+        #[must_use]
+        pub fn domain_id(&self) -> [u8; 16] {
+            self.part(2)
+        }
+
+        /// The 64 octets.
+        #[must_use]
+        pub fn encode(&self) -> Vec<u8> {
+            let mut v = Vec::with_capacity(Self::LEN);
+            v.extend_from_slice(&self.object_id);
+            v.extend_from_slice(&self.extended_info);
+            v
+        }
+
+        /// Decode the first 64 octets.
+        ///
+        /// # Errors
+        /// [`Error::Truncated`].
+        pub fn decode(b: &[u8]) -> Result<Self, Error> {
+            let mut r = Reader::new(b);
+            let mut object_id = [0u8; 16];
+            object_id.copy_from_slice(r.take(16)?);
+            let mut extended_info = [0u8; 48];
+            extended_info.copy_from_slice(r.take(48)?);
+            Ok(Self {
+                object_id,
+                extended_info,
+            })
+        }
+    }
+
+    /// One `FILE_ALLOCATED_RANGE_BUFFER` (MS-FSCC 2.3.51, 2.3.52).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct AllocatedRange {
+        /// `FileOffset`, at least 0.
+        pub file_offset: i64,
+        /// `Length`: at least 0 in a request, above 0 in a reply.
+        pub length: i64,
+    }
+
+    impl AllocatedRange {
+        /// The encoded size.
+        pub const LEN: usize = 16;
+    }
+
+    /// A device control request the drive client understands, read from an `IoControlCode` and an
+    /// `InputBuffer`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum FsctlRequest {
+        /// `FSCTL_CREATE_OR_GET_OBJECT_ID`: no input (2.3.1).
+        CreateOrGetObjectId,
+        /// `FSCTL_DELETE_OBJECT_ID`: no input (2.3.3).
+        DeleteObjectId,
+        /// `FSCTL_GET_OBJECT_ID`: no input (2.3.25).
+        GetObjectId,
+        /// `FSCTL_SET_OBJECT_ID` with a `FILE_OBJECTID_BUFFER` of either type (2.3.77).
+        SetObjectId(FileObjectIdBuffer),
+        /// `FSCTL_SET_OBJECT_ID_EXTENDED` with the 48 octets of `ExtendedInfo` (2.3.79).
+        SetObjectIdExtended([u8; 48]),
+        /// `FSCTL_GET_COMPRESSION`: no input (2.3.17).
+        GetCompression,
+        /// `FSCTL_SET_COMPRESSION`: `COMPRESSION_FORMAT_*` (2.3.67).
+        SetCompression(u16),
+        /// `FSCTL_SET_SPARSE`: no input means TRUE, else a `FILE_SET_SPARSE_BUFFER` (2.3.83).
+        SetSparse(bool),
+        /// `FSCTL_SET_ZERO_DATA`: `FILE_ZERO_DATA_INFORMATION` (2.3.85).
+        SetZeroData {
+            /// `FileOffset`, at least 0.
+            file_offset: i64,
+            /// `BeyondFinalZero`, at least 0.
+            beyond_final_zero: i64,
+        },
+        /// `FSCTL_SET_ZERO_ON_DEALLOCATION`: no input (2.3.87).
+        SetZeroOnDeallocation,
+        /// `FSCTL_RECALL_FILE`: no input (2.3.63).
+        RecallFile,
+        /// `FSCTL_QUERY_ALLOCATED_RANGES`: one `FILE_ALLOCATED_RANGE_BUFFER` (2.3.51).
+        QueryAllocatedRanges(AllocatedRange),
+        /// `FSCTL_IS_PATHNAME_VALID`: the path (2.3.35).
+        IsPathnameValid(String),
+        /// `FSCTL_PIPE_WAIT` (2.3.49).
+        PipeWait {
+            /// `Timeout`, in units of 100 milliseconds; ignored unless `timeout_specified`.
+            timeout: i64,
+            /// `TimeoutSpecified`: otherwise wait forever.
+            timeout_specified: bool,
+            /// The pipe name, without `\pipe\`.
+            name: String,
+        },
+        /// Any other code: the octets as sent.
+        Other {
+            /// `IoControlCode`.
+            code: u32,
+            /// `InputBuffer`.
+            input: Vec<u8>,
+        },
+    }
+
+    fn text(units: &[u8], what: &'static str) -> Result<String, Error> {
+        let u = utf16_units(units)?;
+        char::decode_utf16(u.iter().copied())
+            .collect::<Result<String, _>>()
+            .map_err(|_| Error::Invalid(what))
+    }
+
+    fn utf16_bytes(s: &str, v: &mut Vec<u8>) {
+        for u in s.encode_utf16() {
+            p16(v, u);
+        }
+    }
+
+    impl FsctlRequest {
+        /// Read the request from its code and input.
+        ///
+        /// # Errors
+        /// [`Error::Truncated`] or [`Error::Invalid`] when the input of a typed code does not hold
+        /// what the structure requires (a negative offset, a compression state that is not 0, 1 or
+        /// 2, an odd-length name). The session answers such a request `STATUS_INVALID_PARAMETER`.
+        pub fn decode(io_control_code: u32, input: &[u8]) -> Result<Self, Error> {
+            let mut r = Reader::new(input);
+            Ok(match io_control_code {
+                code::FSCTL_CREATE_OR_GET_OBJECT_ID => Self::CreateOrGetObjectId,
+                code::FSCTL_DELETE_OBJECT_ID => Self::DeleteObjectId,
+                code::FSCTL_GET_OBJECT_ID => Self::GetObjectId,
+                code::FSCTL_GET_COMPRESSION => Self::GetCompression,
+                code::FSCTL_SET_ZERO_ON_DEALLOCATION => Self::SetZeroOnDeallocation,
+                code::FSCTL_RECALL_FILE => Self::RecallFile,
+                code::FSCTL_SET_OBJECT_ID => Self::SetObjectId(FileObjectIdBuffer::decode(input)?),
+                code::FSCTL_SET_OBJECT_ID_EXTENDED => {
+                    let mut a = [0u8; 48];
+                    a.copy_from_slice(r.take(48)?);
+                    Self::SetObjectIdExtended(a)
+                }
+                code::FSCTL_SET_COMPRESSION => {
+                    let state = r.u16()?;
+                    if state > code::COMPRESSION_FORMAT_LZNT1 {
+                        return Err(Error::Invalid("compression state"));
+                    }
+                    Self::SetCompression(state)
+                }
+                code::FSCTL_SET_SPARSE => {
+                    // No data element at all is the same as SetSparse TRUE (2.3.83).
+                    Self::SetSparse(if input.is_empty() { true } else { r.u8()? != 0 })
+                }
+                code::FSCTL_SET_ZERO_DATA => {
+                    let file_offset = r.i64()?;
+                    let beyond_final_zero = r.i64()?;
+                    if file_offset < 0 || beyond_final_zero < 0 {
+                        return Err(Error::Invalid("zero data range"));
+                    }
+                    Self::SetZeroData {
+                        file_offset,
+                        beyond_final_zero,
+                    }
+                }
+                code::FSCTL_QUERY_ALLOCATED_RANGES => {
+                    let file_offset = r.i64()?;
+                    let length = r.i64()?;
+                    if file_offset < 0 || length < 0 || file_offset.checked_add(length).is_none() {
+                        return Err(Error::Invalid("allocated range"));
+                    }
+                    Self::QueryAllocatedRanges(AllocatedRange {
+                        file_offset,
+                        length,
+                    })
+                }
+                code::FSCTL_IS_PATHNAME_VALID => {
+                    let n = r.u32()? as usize;
+                    Self::IsPathnameValid(text(r.take(n)?, "path name")?)
+                }
+                code::FSCTL_PIPE_WAIT => {
+                    let timeout = r.i64()?;
+                    let n = r.u32()? as usize;
+                    let timeout_specified = r.u8()? != 0;
+                    r.skip(1)?;
+                    Self::PipeWait {
+                        timeout,
+                        timeout_specified,
+                        name: text(r.take(n)?, "pipe name")?,
+                    }
+                }
+                _ => Self::Other {
+                    code: io_control_code,
+                    input: input.to_vec(),
+                },
+            })
+        }
+
+        /// The `IoControlCode` this request carries.
+        #[must_use]
+        pub fn control_code(&self) -> u32 {
+            match self {
+                Self::CreateOrGetObjectId => code::FSCTL_CREATE_OR_GET_OBJECT_ID,
+                Self::DeleteObjectId => code::FSCTL_DELETE_OBJECT_ID,
+                Self::GetObjectId => code::FSCTL_GET_OBJECT_ID,
+                Self::SetObjectId(_) => code::FSCTL_SET_OBJECT_ID,
+                Self::SetObjectIdExtended(_) => code::FSCTL_SET_OBJECT_ID_EXTENDED,
+                Self::GetCompression => code::FSCTL_GET_COMPRESSION,
+                Self::SetCompression(_) => code::FSCTL_SET_COMPRESSION,
+                Self::SetSparse(_) => code::FSCTL_SET_SPARSE,
+                Self::SetZeroData { .. } => code::FSCTL_SET_ZERO_DATA,
+                Self::SetZeroOnDeallocation => code::FSCTL_SET_ZERO_ON_DEALLOCATION,
+                Self::RecallFile => code::FSCTL_RECALL_FILE,
+                Self::QueryAllocatedRanges(_) => code::FSCTL_QUERY_ALLOCATED_RANGES,
+                Self::IsPathnameValid(_) => code::FSCTL_IS_PATHNAME_VALID,
+                Self::PipeWait { .. } => code::FSCTL_PIPE_WAIT,
+                Self::Other { code, .. } => *code,
+            }
+        }
+
+        /// The `InputBuffer` octets. `SetSparse(true)` is written as an explicit one-octet buffer.
+        ///
+        /// # Errors
+        /// [`Error::TooLong`] for a name that does not fit its length field.
+        pub fn encode_input(&self) -> Result<Vec<u8>, Error> {
+            let mut v = Vec::new();
+            match self {
+                Self::CreateOrGetObjectId
+                | Self::DeleteObjectId
+                | Self::GetObjectId
+                | Self::GetCompression
+                | Self::SetZeroOnDeallocation
+                | Self::RecallFile => {}
+                Self::SetObjectId(b) => v = b.encode(),
+                Self::SetObjectIdExtended(a) => v.extend_from_slice(a),
+                Self::SetCompression(s) => p16(&mut v, *s),
+                Self::SetSparse(b) => v.push(u8::from(*b)),
+                Self::SetZeroData {
+                    file_offset,
+                    beyond_final_zero,
+                } => {
+                    pi64(&mut v, *file_offset);
+                    pi64(&mut v, *beyond_final_zero);
+                }
+                Self::QueryAllocatedRanges(r) => {
+                    pi64(&mut v, r.file_offset);
+                    pi64(&mut v, r.length);
+                }
+                Self::IsPathnameValid(s) => {
+                    let mut name = Vec::new();
+                    utf16_bytes(s, &mut name);
+                    p32(&mut v, super::len32(name.len(), "path name")?);
+                    v.extend_from_slice(&name);
+                }
+                Self::PipeWait {
+                    timeout,
+                    timeout_specified,
+                    name,
+                } => {
+                    let mut n = Vec::new();
+                    utf16_bytes(name, &mut n);
+                    pi64(&mut v, *timeout);
+                    p32(&mut v, super::len32(n.len(), "pipe name")?);
+                    v.push(u8::from(*timeout_specified));
+                    v.push(0);
+                    v.extend_from_slice(&n);
+                }
+                Self::Other { input, .. } => v.extend_from_slice(input),
+            }
+            Ok(v)
+        }
+
+        /// Whether the request cannot change the file, so that a read-only drive may serve it.
+        /// Creating an object id changes the file; the compression, sparse, zero, recall and
+        /// reparse requests change it; the rest are queries. An unknown code is not safe.
+        #[must_use]
+        pub fn is_read_only_safe(&self) -> bool {
+            matches!(
+                self,
+                Self::GetObjectId
+                    | Self::GetCompression
+                    | Self::QueryAllocatedRanges(_)
+                    | Self::IsPathnameValid(_)
+            )
+        }
+    }
+
+    /// The `OutputBuffer` a drive backend answers a device control request with.
+    #[derive(Clone, PartialEq, Eq)]
+    pub enum FsctlReply {
+        /// A `FILE_OBJECTID_BUFFER`: the answer of `FSCTL_CREATE_OR_GET_OBJECT_ID` (2.3.2) and
+        /// `FSCTL_GET_OBJECT_ID` (2.3.26).
+        ObjectId(FileObjectIdBuffer),
+        /// `CompressionState` (2.3.18).
+        Compression(u16),
+        /// Zero or more `FILE_ALLOCATED_RANGE_BUFFER`s (2.3.52).
+        AllocatedRanges(Vec<AllocatedRange>),
+        /// No output: the answer of the requests that have none, and of a valid path name.
+        Empty,
+        /// Octets as they go on the wire, for the codes that are not typed.
+        Raw(Vec<u8>),
+    }
+
+    impl core::fmt::Debug for FsctlReply {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            match self {
+                Self::ObjectId(_) => f.write_str("ObjectId"),
+                Self::Compression(s) => f.debug_tuple("Compression").field(s).finish(),
+                Self::AllocatedRanges(r) => f
+                    .debug_struct("AllocatedRanges")
+                    .field("count", &r.len())
+                    .finish(),
+                Self::Empty => f.write_str("Empty"),
+                Self::Raw(b) => f.debug_struct("Raw").field("len", &b.len()).finish(),
+            }
+        }
+    }
+
+    impl FsctlReply {
+        /// The `OutputBuffer` octets.
+        #[must_use]
+        pub fn encode(&self) -> Vec<u8> {
+            match self {
+                Self::ObjectId(b) => b.encode(),
+                Self::Compression(s) => s.to_le_bytes().to_vec(),
+                Self::AllocatedRanges(rs) => {
+                    let mut v = Vec::with_capacity(rs.len() * AllocatedRange::LEN);
+                    for r in rs {
+                        pi64(&mut v, r.file_offset);
+                        pi64(&mut v, r.length);
+                    }
+                    v
+                }
+                Self::Empty => Vec::new(),
+                Self::Raw(b) => b.clone(),
+            }
+        }
+
+        /// Read the output of a request with code `io_control_code`.
+        ///
+        /// # Errors
+        /// [`Error::Truncated`] or [`Error::Invalid`] for an output that is not what the structure
+        /// allows: a range with a length of 0 or a negative offset, a compression state other than
+        /// 0 or 2, a size that is not a whole number of ranges.
+        pub fn decode(io_control_code: u32, output: &[u8]) -> Result<Self, Error> {
+            Ok(match io_control_code {
+                code::FSCTL_CREATE_OR_GET_OBJECT_ID | code::FSCTL_GET_OBJECT_ID => {
+                    Self::ObjectId(FileObjectIdBuffer::decode(output)?)
+                }
+                code::FSCTL_GET_COMPRESSION => {
+                    let s = Reader::new(output).u16()?;
+                    if s != code::COMPRESSION_FORMAT_NONE && s != code::COMPRESSION_FORMAT_LZNT1 {
+                        return Err(Error::Invalid("compression state"));
+                    }
+                    Self::Compression(s)
+                }
+                code::FSCTL_QUERY_ALLOCATED_RANGES => {
+                    if output.len() % AllocatedRange::LEN != 0 {
+                        return Err(Error::Invalid("allocated range list length"));
+                    }
+                    let mut r = Reader::new(output);
+                    let mut v = Vec::with_capacity(output.len() / AllocatedRange::LEN);
+                    while r.remaining() > 0 {
+                        let file_offset = r.i64()?;
+                        let length = r.i64()?;
+                        if file_offset < 0 || length <= 0 {
+                            return Err(Error::Invalid("allocated range"));
+                        }
+                        v.push(AllocatedRange {
+                            file_offset,
+                            length,
+                        });
+                    }
+                    Self::AllocatedRanges(v)
+                }
+                _ if output.is_empty() => Self::Empty,
+                _ => Self::Raw(output.to_vec()),
+            })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// MS-FSCC 2.7.1 and MS-SMB2 2.2.35: directory change notifications.
+// ---------------------------------------------------------------------------------------------
+
+/// The completion filter of a notify change directory request and the buffer that completes it.
+///
+/// `CompletionFilter` "has the same meaning as" the field of the SMB2 `CHANGE_NOTIFY` Request
+/// (MS-RDPEFS 2.2.3.3.11, MS-SMB2 2.2.35) and the response `Buffer` "has the same meaning as" the
+/// SMB2 `CHANGE_NOTIFY` Response buffer (2.2.3.4.11, MS-SMB2 2.2.36): an array of
+/// `FILE_NOTIFY_INFORMATION` (MS-FSCC 2.7.1).
+pub mod notify {
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
+    use super::{Reader, p32, utf16_units};
+    use crate::Error;
+
+    /// MS-SMB2 2.2.35 `CompletionFilter` bits. The names are the specification's own.
+    #[allow(missing_docs)]
+    pub mod filter {
+        pub const FILE_NOTIFY_CHANGE_FILE_NAME: u32 = 0x0000_0001;
+        pub const FILE_NOTIFY_CHANGE_DIR_NAME: u32 = 0x0000_0002;
+        pub const FILE_NOTIFY_CHANGE_ATTRIBUTES: u32 = 0x0000_0004;
+        pub const FILE_NOTIFY_CHANGE_SIZE: u32 = 0x0000_0008;
+        pub const FILE_NOTIFY_CHANGE_LAST_WRITE: u32 = 0x0000_0010;
+        pub const FILE_NOTIFY_CHANGE_LAST_ACCESS: u32 = 0x0000_0020;
+        pub const FILE_NOTIFY_CHANGE_CREATION: u32 = 0x0000_0040;
+        pub const FILE_NOTIFY_CHANGE_EA: u32 = 0x0000_0080;
+        pub const FILE_NOTIFY_CHANGE_SECURITY: u32 = 0x0000_0100;
+        pub const FILE_NOTIFY_CHANGE_STREAM_NAME: u32 = 0x0000_0200;
+        pub const FILE_NOTIFY_CHANGE_STREAM_SIZE: u32 = 0x0000_0400;
+        pub const FILE_NOTIFY_CHANGE_STREAM_WRITE: u32 = 0x0000_0800;
+        /// Every bit above.
+        pub const ALL: u32 = 0x0000_0FFF;
+    }
+
+    /// Whether `completion_filter` is "constructed" from the MS-SMB2 2.2.35 values: at least one
+    /// bit and no bit outside the twelve defined. A request with any other value is answered
+    /// `STATUS_INVALID_PARAMETER` by the session (this crate's reading of "MUST be constructed
+    /// using the following values"; the text does not say what a peer does with a bad value).
+    #[must_use]
+    pub fn filter_is_valid(completion_filter: u32) -> bool {
+        completion_filter != 0 && completion_filter & !filter::ALL == 0
+    }
+
+    /// `Action` of a `FILE_NOTIFY_INFORMATION` (MS-FSCC 2.7.1).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[allow(missing_docs)] // the names are the specification's own
+    pub enum FileAction {
+        Added = 1,
+        Removed = 2,
+        Modified = 3,
+        RenamedOldName = 4,
+        RenamedNewName = 5,
+        AddedStream = 6,
+        RemovedStream = 7,
+        ModifiedStream = 8,
+        RemovedByDelete = 9,
+        IdNotTunnelled = 10,
+        TunnelledIdCollision = 11,
+    }
+
+    impl FileAction {
+        /// The wire value.
+        #[must_use]
+        pub fn value(self) -> u32 {
+            self as u32
+        }
+
+        /// The action for a wire value; `None` for a value MS-FSCC 2.7.1 does not list.
+        #[must_use]
+        pub fn from_value(v: u32) -> Option<Self> {
+            Some(match v {
+                1 => Self::Added,
+                2 => Self::Removed,
+                3 => Self::Modified,
+                4 => Self::RenamedOldName,
+                5 => Self::RenamedNewName,
+                6 => Self::AddedStream,
+                7 => Self::RemovedStream,
+                8 => Self::ModifiedStream,
+                9 => Self::RemovedByDelete,
+                10 => Self::IdNotTunnelled,
+                11 => Self::TunnelledIdCollision,
+                _ => return None,
+            })
+        }
+    }
+
+    /// One `FILE_NOTIFY_INFORMATION` record.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct FileNotifyInformation {
+        /// `Action`.
+        pub action: FileAction,
+        /// `FileName`, a Unicode string with no terminator (`FileNameLength` counts its octets).
+        pub file_name: String,
+    }
+
+    impl FileNotifyInformation {
+        /// The fixed part: `NextEntryOffset`, `Action`, `FileNameLength`.
+        pub const HEADER_LEN: usize = 12;
+
+        /// Encode records into one buffer: each `NextEntryOffset` is the record's padded size
+        /// (a multiple of 4), the last is 0, and every `FileName` is padded to the next 4-octet
+        /// boundary counted from the start of its record.
+        ///
+        /// # Errors
+        /// [`Error::TooLong`] when a name or the buffer does not fit a 32-bit length.
+        pub fn encode_buffer(records: &[Self]) -> Result<Vec<u8>, Error> {
+            let mut v = Vec::new();
+            for (i, rec) in records.iter().enumerate() {
+                let name: Vec<u8> = rec
+                    .file_name
+                    .encode_utf16()
+                    .flat_map(u16::to_le_bytes)
+                    .collect();
+                let size = (Self::HEADER_LEN + name.len() + 3) & !3;
+                let next = if i + 1 == records.len() { 0 } else { size };
+                p32(
+                    &mut v,
+                    u32::try_from(next).map_err(|_| Error::TooLong("notify record"))?,
+                );
+                p32(&mut v, rec.action.value());
+                p32(
+                    &mut v,
+                    u32::try_from(name.len()).map_err(|_| Error::TooLong("file name"))?,
+                );
+                v.extend_from_slice(&name);
+                v.resize(v.len() + (size - Self::HEADER_LEN - name.len()), 0);
+                if u32::try_from(v.len()).is_err() {
+                    return Err(Error::TooLong("notify buffer"));
+                }
+            }
+            Ok(v)
+        }
+
+        /// Decode a buffer of records. An empty buffer is no records. `max` bounds the count.
+        ///
+        /// # Errors
+        /// [`Error::Truncated`] when a record or its name runs past the buffer; [`Error::Invalid`]
+        /// for an `Action` MS-FSCC 2.7.1 does not list, an odd `FileNameLength`, a
+        /// `NextEntryOffset` that is not a multiple of 4 or does not cover its own record, or a
+        /// chain that does not end; [`Error::TooLong`] above `max` records.
+        pub fn decode_buffer(b: &[u8], max: usize) -> Result<Vec<Self>, Error> {
+            let mut out = Vec::new();
+            if b.is_empty() {
+                return Ok(out);
+            }
+            let mut at = 0usize;
+            loop {
+                if out.len() >= max {
+                    return Err(Error::TooLong("notify records"));
+                }
+                let mut r = Reader::new(b.get(at..).ok_or(Error::Truncated)?);
+                let next = r.u32()? as usize;
+                let action =
+                    FileAction::from_value(r.u32()?).ok_or(Error::Invalid("file notify action"))?;
+                let n = r.u32()? as usize;
+                let name = r.take(n)?;
+                let units = utf16_units(name)?;
+                let file_name = char::decode_utf16(units.iter().copied())
+                    .collect::<Result<String, _>>()
+                    .map_err(|_| Error::Invalid("unpaired UTF-16 surrogate"))?;
+                out.push(Self { action, file_name });
+                if next == 0 {
+                    return Ok(out);
+                }
+                if next % 4 != 0 || next < Self::HEADER_LEN + n {
+                    return Err(Error::Invalid("NextEntryOffset"));
+                }
+                at = at.checked_add(next).ok_or(Error::Truncated)?;
+                if at >= b.len() {
+                    return Err(Error::Truncated);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Device I/O request.
 // ---------------------------------------------------------------------------------------------
 
@@ -2050,6 +2747,18 @@ impl fmt::Debug for CompletionBody {
 }
 
 impl CompletionBody {
+    /// The records of a notify change directory completion, at most `max` of them.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] when this is not a notify completion; otherwise as
+    /// [`FileNotifyInformation::decode_buffer`].
+    pub fn notify_changes(&self, max: usize) -> Result<Vec<FileNotifyInformation>, Error> {
+        match self {
+            Self::NotifyChangeDirectory(b) => FileNotifyInformation::decode_buffer(b, max),
+            _ => Err(Error::Invalid("not a notify change directory completion")),
+        }
+    }
+
     fn encode_into(&self, v: &mut Vec<u8>) -> Result<(), Error> {
         let sized = |v: &mut Vec<u8>, b: &[u8], pad_if_empty: bool| -> Result<(), Error> {
             p32(v, len32(b.len(), "completion buffer")?);
@@ -2714,6 +3423,9 @@ pub enum NotifyResult {
     Pending,
     /// A change is already known; the buffer is the `Buffer` of the response (MS-SMB2 2.2.36).
     Ready(Vec<u8>),
+    /// A change is already known, as records; the session encodes the buffer
+    /// ([`FileNotifyInformation::encode_buffer`]).
+    Changes(Vec<FileNotifyInformation>),
 }
 
 /// The caller's side of drive redirection: how files are actually served. The crate calls it from
@@ -2777,6 +3489,27 @@ pub trait DriveBackend {
         max_output: u32,
     ) -> Result<Vec<u8>, NtStatus> {
         Err(NtStatus::NOT_SUPPORTED)
+    }
+
+    /// A device control request read as a typed FSCTL (MS-FSCC 2.3). `raw_input` is the
+    /// `InputBuffer` as sent and `max_output` is `OutputBufferLength`.
+    ///
+    /// The default hands the octets to [`device_control`](Self::device_control) and returns its
+    /// answer as [`FsctlReply::Raw`], so a backend that only implements `device_control` sees the
+    /// request exactly as before. Override this to answer the typed requests without parsing
+    /// octets.
+    ///
+    /// # Errors
+    /// The status for the control response.
+    fn fsctl(
+        &mut self,
+        handle: &mut Self::Handle,
+        request: &FsctlRequest,
+        raw_input: &[u8],
+        max_output: u32,
+    ) -> Result<FsctlReply, NtStatus> {
+        self.device_control(handle, request.control_code(), raw_input, max_output)
+            .map(FsctlReply::Raw)
     }
 
     /// `FileBasicInformation`.
@@ -3680,6 +4413,23 @@ impl<B: DriveBackend> Session<B> {
         Ok(out)
     }
 
+    /// Complete a pending change notification with records: they are encoded as the
+    /// `FILE_NOTIFY_INFORMATION` array of MS-FSCC 2.7.1 and the request is answered
+    /// `STATUS_SUCCESS`. See [`complete_notify`](Self::complete_notify) for opaque buffers.
+    ///
+    /// # Errors
+    /// [`SessionError::Codec`] when the records cannot be encoded (the request stays pending);
+    /// [`SessionError::NotAvailable`] when no such request is pending.
+    pub fn complete_notify_changes(
+        &mut self,
+        device_id: u32,
+        completion_id: u32,
+        changes: &[FileNotifyInformation],
+    ) -> Result<Output, SessionError> {
+        let buf = FileNotifyInformation::encode_buffer(changes)?;
+        self.complete_notify(device_id, completion_id, Ok(buf))
+    }
+
     fn push_completion(
         out: &mut Output,
         device_id: u32,
@@ -4114,23 +4864,30 @@ impl<B: DriveBackend> Session<B> {
                 io_control_code,
                 input,
             } => {
-                if read_only {
+                // A typed code with a body that does not hold its structure never reaches the
+                // backend. Other codes pass through whole.
+                let Ok(typed) = FsctlRequest::decode(*io_control_code, input) else {
+                    return Ok(fail(NtStatus::INVALID_PARAMETER));
+                };
+                if read_only && !typed.is_read_only_safe() {
                     return Ok(fail(NtStatus::ACCESS_DENIED));
                 }
                 let Some(f) = file_mut(&mut self.files, req) else {
                     return Ok(fail(NtStatus::UNSUCCESSFUL));
                 };
                 Some(
-                    match self.backend.device_control(
-                        &mut f.handle,
-                        *io_control_code,
-                        input,
-                        *output_buffer_length,
-                    ) {
-                        Ok(o) if o.len() <= *output_buffer_length as usize => {
-                            (NtStatus::SUCCESS, CompletionBody::DeviceControl(o))
+                    match self
+                        .backend
+                        .fsctl(&mut f.handle, &typed, input, *output_buffer_length)
+                    {
+                        Ok(o) => {
+                            let o = o.encode();
+                            if o.len() <= *output_buffer_length as usize {
+                                (NtStatus::SUCCESS, CompletionBody::DeviceControl(o))
+                            } else {
+                                (NtStatus::BUFFER_TOO_SMALL, failure(&req.body))
+                            }
                         }
-                        Ok(_) => (NtStatus::BUFFER_TOO_SMALL, failure(&req.body)),
                         Err(s) => (s, failure(&req.body)),
                     },
                 )
@@ -4479,6 +5236,9 @@ impl<B: DriveBackend> Session<B> {
         out: &mut Output,
     ) -> Option<Reply> {
         let bad = |s: NtStatus| Some((s, CompletionBody::NotifyChangeDirectory(Vec::new())));
+        if !notify::filter_is_valid(filter) {
+            return bad(NtStatus::INVALID_PARAMETER);
+        }
         if self.pending.len() >= self.policy.max_pending {
             return bad(NtStatus::INSUFFICIENT_RESOURCES);
         }
@@ -4492,6 +5252,10 @@ impl<B: DriveBackend> Session<B> {
             Ok(NotifyResult::Ready(b)) => {
                 Some((NtStatus::SUCCESS, CompletionBody::NotifyChangeDirectory(b)))
             }
+            Ok(NotifyResult::Changes(c)) => match FileNotifyInformation::encode_buffer(&c) {
+                Ok(b) => Some((NtStatus::SUCCESS, CompletionBody::NotifyChangeDirectory(b))),
+                Err(_) => bad(NtStatus::UNSUCCESSFUL),
+            },
             Ok(NotifyResult::Pending) => {
                 self.pending.push(Pending {
                     device_id: req.device_id,

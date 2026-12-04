@@ -22,7 +22,8 @@ a sans-I/O drive client, `Session`, that calls a caller-supplied `DriveBackend`.
 | MS-ERREF 2.3.1 | searched | The values of `STATUS_NO_MORE_FILES`, `STATUS_OBJECT_NAME_NOT_FOUND`, `STATUS_INSUFFICIENT_RESOURCES`, `STATUS_END_OF_FILE`; other values come from the MS-RDPEFS and MS-FSCC pages above |
 | MS-RDPEPC 2.2.1.1, 2.2.2.2 to 2.2.2.6 | read | XPS mode and the four printer cache data PDUs |
 | MS-RDPEPC 2.2.2.1, 2.2.2.7 to 2.2.2.12, 3.x | not read | Printer device data and printer I/O |
-| MS-RDPESP, MS-RDPESC, MS-FSCC 2.3 (FSCTLs), 2.7.1, MS-SMB2 2.2.35 and 2.2.36 | not read | Port, smart card, FSCTL and notification buffer layouts |
+| MS-RDPESP, MS-RDPESC | not read here | Port and smart card layouts (their own notes) |
+| MS-FSCC 2.3 structures other than those listed under "Typed FSCTLs" below, MS-FSA 2.1.5.11 | not read | The FSCTLs left untyped; the notification algorithm MS-FSCC 2.7 names |
 
 ## What the text states and what it leaves unclear
 
@@ -47,7 +48,7 @@ a sans-I/O drive client, `Session`, that calls a caller-supplied `DriveBackend`.
 - **Requests for a device before its reply** are served; requests for an unknown, removed or refused device are ignored (3.1.5.2) and reported as `Event::IgnoredRequest`.
 - **Path rules** (the traversal refusal is this crate's; 3.2.5.2.3 states only the reserved names). A path is parsed into components on backslashes, empty components dropped. `.`, `..`, `/`, `:` and NUL are refused with `STATUS_OBJECT_NAME_INVALID`, so drive letters and alternate stream names never reach the backend. The reserved names are compared against the whole path with or without its leading backslash, case-insensitively, as 3.2.5.2.3 states it; a reserved name as the last component of a longer path is not refused. Query directory patterns may hold wildcards but pass the same checks on the directory part.
 - **Create** answers `Information` from the disposition table of 2.2.1.5.1 (the table maps most dispositions to `FILE_SUPERSEDED`, `FILE_OPEN_IF` to `FILE_OPENED` and `FILE_OVERWRITE_IF` to `FILE_OVERWRITTEN`). A disposition above 5 is `STATUS_INVALID_PARAMETER`.
-- **Read-only drives.** Refused with `STATUS_ACCESS_DENIED`: creates whose disposition is not `FILE_OPEN`, whose access carries any of the write-intent bits (`FILE_WRITE_DATA`, `FILE_APPEND_DATA`, `FILE_WRITE_EA`, `FILE_DELETE_CHILD`, `FILE_WRITE_ATTRIBUTES`, `DELETE`, `WRITE_DAC`, `WRITE_OWNER`, `GENERIC_ALL`, `GENERIC_WRITE`) or that set delete-on-close; writes, set information, set volume information and every device control (the FSCTL numbers are not in the text, so none can be proved harmless).
+- **Read-only drives.** Refused with `STATUS_ACCESS_DENIED`: creates whose disposition is not `FILE_OPEN`, whose access carries any of the write-intent bits (`FILE_WRITE_DATA`, `FILE_APPEND_DATA`, `FILE_WRITE_EA`, `FILE_DELETE_CHILD`, `FILE_WRITE_ATTRIBUTES`, `DELETE`, `WRITE_DAC`, `WRITE_OWNER`, `GENERIC_ALL`, `GENERIC_WRITE`) or that set delete-on-close; writes, set information, set volume information and every device control except the four query FSCTLs of "Typed FSCTLs" below (an unknown code cannot be proved harmless).
 - **Read answers** are cut to `Policy::max_read`; an empty answer is success with length 0 (the text says 1 to `Length`; a backend that wants end-of-file reported returns `STATUS_END_OF_FILE`). **Unverified** against a Windows server.
 - **Writes**: offset `0xFFFF_FFFF_FFFF_FFFF` is an append only when the client advertised minor 13; otherwise `STATUS_INVALID_PARAMETER`.
 - **Delete.** `FileDispositionInformation` with an empty buffer marks the file (2.2.3.3.9); a non-empty buffer is read as one octet. The flag is passed to `DriveBackend::close`, together with `FILE_DELETE_ON_CLOSE`.
@@ -113,5 +114,111 @@ Read through `openspecs_read` on 2026-12-04 for this wiring (the modules' own pa
 
 ## Not modelled (rows in `ROADMAP.md`, `#[ignore]` stubs)
 
-- Typed FSCTL bodies, `FILE_NOTIFY_INFORMATION`, and the server role. Smart card, printer and port devices are attached now (below).
+- Smart card, printer and port devices are attached (above); typed FSCTLs, notifications and the server role are in the sections below. What stays open is listed at the end of "The server role".
 - Not checked against a live Windows server: every behaviour marked unverified above.
+
+## Typed FSCTLs and change notifications
+
+Written 2026-12-04. Everything below was read through `openspecs_read`; no specification text is held here.
+
+| Source | Status | Facts taken |
+| --- | --- | --- |
+| MS-RDPEFS 2.2.3.3.5 | read | The device control request names 29 FSCTLs "a subset" of MS-FSCC 2.3, input as defined there |
+| MS-FSCC 2.3 (table) | read | Function numbers of 27 of those 29; `FSCTL_LMR_GET_LINK_TRACKING_INFORMATION` and `FSCTL_SET_SHORT_NAME_BEHAVIOR` are not in the table |
+| MS-FSCC 2.1.3, 2.1.3.1, 2.1.3.2 | read | `FILE_OBJECTID_BUFFER`, Type 1 (four GUIDs) and Type 2 (GUID plus 48 octets): both 64 octets |
+| MS-FSCC 2.3.1 to 2.3.3, 2.3.17, 2.3.18, 2.3.25, 2.3.26, 2.3.63, 2.3.67, 2.3.77, 2.3.79, 2.3.83, 2.3.85, 2.3.87 | read | Object id, compression, sparse, zero data, zero on deallocation, recall |
+| MS-FSCC 2.3.35, 2.3.36, 2.3.49, 2.3.51, 2.3.52 | read | Path name validity, pipe wait, allocated ranges |
+| MS-FSCC 2.7, 2.7.1 | read | `FILE_NOTIFY_INFORMATION`; 2.7 only names MS-FSA 2.1.5.11 (not read) |
+| MS-SMB2 2.2.35, 2.2.36 | read | The twelve `CompletionFilter` bits and `WATCH_TREE`; the response is an array of `FILE_NOTIFY_INFORMATION` |
+| MS-RDPEFS 2.2.3.3.11, 2.2.3.4.11 | read | `WatchTree`, `CompletionFilter` "same meaning" as SMB2; the response `Buffer` MUST be empty after a close with no events |
+
+- **The module.** `rdpdr::fsctl` (codes, `FsctlRequest`, `FsctlReply`, `FileObjectIdBuffer`, `AllocatedRange`) and
+  `rdpdr::notify` (`filter`, `FileAction`, `FileNotifyInformation`), also re-exported from `rdpdr`. Typed: create or get, delete,
+  get and set object id, set object id extended, get and set compression, set sparse, set zero data, set zero on
+  deallocation, recall file, query allocated ranges, is pathname valid, pipe wait. Every other code, listed by MS-RDPEFS or
+  not, is `FsctlRequest::Other` with the octets as sent.
+- **Opaque octets stay.** `RequestBody::DeviceControl` is unchanged. `DriveBackend::fsctl` is a new method whose default hands
+  the request's code and raw input to `device_control` and returns the answer as `FsctlReply::Raw`, so an existing backend
+  sees what it saw before (an empty `FSCTL_SET_SPARSE` input is not rewritten to one octet).
+- **Object id types cannot be told apart.** Both are 64 octets and 2.3.2 says the issuer cannot know the type, so
+  `FileObjectIdBuffer` keeps the 48 octets after the object id whole and reads them as Type 1 or Type 2 on request.
+- **Refusals (this crate's reading, unverified against a server).** A typed code whose input does not hold its structure
+  (a compression state above 2, a negative offset, an odd-length name, a range whose end passes `i64::MAX`) is answered
+  `STATUS_INVALID_PARAMETER` by the session before the backend runs; the text gives that status for some of these in the
+  per-FSCTL error tables only. The reply decoder is stricter than the request decoder where the text is: a compression
+  state is 0 or 2 (the request may also be 1), and a reply range has a length above 0.
+- **Read-only drives** now serve `FSCTL_GET_OBJECT_ID`, `FSCTL_GET_COMPRESSION`, `FSCTL_QUERY_ALLOCATED_RANGES` and
+  `FSCTL_IS_PATHNAME_VALID` and refuse every other code, typed or not, with `STATUS_ACCESS_DENIED` (this crate's
+  classification of which codes cannot change the file; `FSCTL_CREATE_OR_GET_OBJECT_ID` can, because it creates the id).
+- **Output size.** A reply longer than `OutputBufferLength` is `STATUS_BUFFER_TOO_SMALL` with an empty buffer, as before.
+  2.3.52 describes `STATUS_BUFFER_OVERFLOW` with a partial list for allocated ranges; that is not modelled.
+- **Notification filter.** `notify::filter_is_valid`: at least one of the twelve MS-SMB2 2.2.35 bits and none other. A notify
+  request that fails it is answered `STATUS_INVALID_PARAMETER` without calling the backend (the text says the field "MUST be
+  constructed using" those values and does not say what a peer does with another; **unverified**). The RDPEFS request has no
+  `OutputBufferLength`, so none is applied.
+- **Records.** `FileNotifyInformation::encode_buffer` writes `NextEntryOffset` as the padded record size (a multiple of 4), 0
+  on the last, and pads every name, the last too ("MUST be padded to the next 4-byte boundary"). Names carry no terminator.
+  `decode_buffer` requires an `Action` from the list (the text says it MUST be one of them), an even name length, a
+  `NextEntryOffset` that is a multiple of 4 and covers its own record, a next record that exists, and at most `max` records;
+  an unpadded last record is accepted. An empty buffer is no records (the close-cancel case).
+- **Completing a notification.** `NotifyResult::Changes(records)` from the backend, and
+  `Session::complete_notify_changes(device, completion, &records)`, encode the buffer; `complete_notify` still takes opaque
+  octets and does not validate them. `CompletionBody::notify_changes(max)` reads a completion back.
+- **Not done.** The 13 numbered FSCTLs MS-RDPEFS lists that are not typed (reparse points, USN, retrieval pointers,
+  statistics, NTFS volume data, SIS copy, find files by SID, encryption, link tracking, pipe transceive) and the two it
+  lists without a number pass through as `Other`; MS-FSA 2.1.5.11 (which
+  changes occur) is the backend's business.
+
+## The server role
+
+`rdpdr_server::Server` (sans-I/O; `src/rdpdr_server.rs`), written 2026-12-04 from MS-RDPEFS 3.1.1, 3.1.3, 3.1.4, 3.1.5.1,
+3.1.5.2, 3.3.1 to 3.3.4, 3.3.5.1.1 to 3.3.5.1.9, 3.3.5.2.1, 3.3.5.2.2, 3.3.5.2.3, 3.3.5.2.6, 3.3.5.2.8, 3.3.5.2.9 and 2.2.2.2,
+2.2.2.5, 2.2.2.6, 2.2.2.7.1 (the pages 3.3 and 3.3.5 have no text; 3.3.5.2.4 and the other request pages say only "processed
+according to 3.1.5.1" and were not each read). The PDUs are the existing `rdpdr` ones; this adds the order and the data model.
+
+- **State.** `Created`, then `start()` sends the Server Announce Request (`ServerPolicy::minor`, `client_id`), `AnnounceSent`,
+  the Client Announce Reply, `AwaitName`, the Client Name Request, `AwaitCapabilities` (the capability request and the confirm
+  are sent), the Client Core Capability Response, `Ready`. Any other PDU in a state is an `Err` and changes nothing.
+- **Matching.** Outstanding requests are keyed by `(DeviceId, CompletionId)`, the pair 3.1.1 names. A completion that matches
+  nothing is `Err(Invalid)` (3.1.5.2 "SHOULD terminate"); its body is read as the kind of request it answers.
+- **What is checked on a completion** (this crate's reading of "malformed"; **unverified**): a read longer than asked, a control
+  output longer than `OutputBufferLength`, a write count above the data sent, a set-information or set-volume length that
+  differs from the request's (the client rule of 2.2.3.4.9 and 2.2.3.4.7 applied from the other side).
+- **What is checked on a request.** A device that was announced and accepted; a `FileId` returned by a create (the server
+  records it from the create completion, forgets it at the close completion whatever its status); the client's `ioCode1` bit
+  for the function (2.2.2.7.1 calls the field "the supported I/O requests" and says the request is allowed if the bit is set);
+  file system functions (volume, information, directory control, locks) only to file system devices (the text describes them
+  "on a redirected file system device"; the choice is this crate's); no `RequestBody::Other`; no second read or second write on
+  one file without the client's `ENABLE_ASYNCIO` (3.3.5.2.8, 3.3.5.2.9; the flag is read from the Client Core Capability
+  Response, where 2.2.2.7.1 says it is present).
+- **Ordering, unverified.** 3.1.3 sends the capability request and then the confirm after the Client Name Request; 3.3.5.1.6
+  says the capability request goes out "immediately after" the Client Announce Reply. The two differ only if a client sends
+  the reply alone first. This server follows 3.1.3. The capability exchange is started for a client with major version 1 and
+  minor at least 5 (3.1.5.2); any other client gets the confirm only. The text says nothing for a client major below 1.
+- **User Logged On, unverified.** 3.3.5.1.5 says it is sent only if the client set `RDPDR_USER_LOGGEDON_PDU` and right after
+  the capability response; 3.3.5.1.7 says the bit must be not set and speaks of clients below minor 5. The server follows
+  3.3.5.1.5: sent once, when the user has logged on and the exchange is complete, if the client allowed it. A client without
+  the capability exchange is never sent it. `ServerPolicy::user_logged_on` says whether the user is already logged on;
+  `Server::user_logged_on()` reports the event.
+- **Devices.** One Server Device Announce Response per device (3.3.5.1.1, 3.3.5.1.9). A type outside the five of 2.2.1.3 gets
+  `STATUS_NOT_SUPPORTED` (3.1.5.2); a type the policy does not accept the same (this crate's choice); a `PreferredDosName` that
+  2.2.1.3 does not allow gets `STATUS_INVALID_PARAMETER` (this crate's choice). A `DeviceId` announced twice without a remove is
+  `Err(Duplicate)` for the whole list, with nothing applied (3.3.5.2.1 says the protocol MUST be terminated, for file system
+  devices; applied to every type here). A remove for an unknown id is ignored (3.3.5.2.2); a known one aborts its outstanding
+  requests (`ServerEvent::Aborted`) and forgets its files. A remove is accepted without checking that the client set
+  `RDPDR_DEVICE_REMOVE_PDUS`.
+- **Capability request.** `ServerPolicy::capabilities`, by default the example of MS-RDPEFS 4.8 (the test checks the bytes against
+  the dump). The confirm carries the server's minor version (2.2.2.6 lists the same five values as the announce) and the
+  client's own id (3.3.5.1.3).
+- **Time.** No clock. `send_request(now, ...)` stores the caller's tick; `poll_timeouts(now)` abandons requests older than
+  `ServerPolicy::request_timeout` (default none: 3.1.5.2 says there are no timeouts) and remembers up to `max_abandoned` so a
+  late completion is reported as `LateCompletion` (a late create still records the file, so the caller can close it) instead of
+  an error. A clock that goes backwards expires nothing; the arithmetic saturates.
+- **Bounds.** `ServerPolicy`: PDU size (both directions), devices, open files, outstanding requests, abandoned memory.
+  Completion ids are drawn from a counter that skips ids in use or abandoned. Errors, not panics, for all peer input.
+- **Printer PDUs.** `send_xps_mode` sends the Server Printer Set XPS Mode; cache PDUs arrive as `ServerEvent::PrinterCache`.
+  No attempt is made to check that a printer was announced.
+- **Not done.** Server-side builders for the smart card, printer and port device requests (the servers of MS-RDPESC, MS-RDPEPC
+  and MS-RDPESP are other rows); the security requests (`IRP_MJ_QUERY_SECURITY`, `IRP_MJ_SET_SECURITY`) and the cleanup, flush
+  and shutdown majors, which `RequestBody` does not model; a restart of the exchange on the same `Server` (make a new one);
+  checking a client's `ClientId` for uniqueness (the caller supplies the server's); a live Windows client.

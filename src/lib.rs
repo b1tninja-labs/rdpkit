@@ -212,6 +212,7 @@ pub mod progressive;
 pub mod provenance;
 pub mod rail;
 pub mod rdpdr;
+pub mod rdpdr_server;
 pub mod rdpeai;
 pub mod rdpedc;
 pub mod rdpegt;

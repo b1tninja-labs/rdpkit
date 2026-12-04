@@ -2549,26 +2549,9 @@ fn hostile_input_never_panics() {
 }
 
 // ----------------------------------------------------------------------------------------------
-// Rows not built.
+// Rows not built: none left in this file (the FSCTL, notification and server rows are in
+// tests/rdpdr_fsctl.rs and tests/rdpdr_server.rs).
 // ----------------------------------------------------------------------------------------------
-
-#[test]
-#[ignore = "not implemented: typed FSCTL request and reply bodies (MS-FSCC 2.3) for the drive device control"]
-fn typed_fsctl_bodies() {
-    unimplemented!("device control buffers stay opaque; the FSCTL numbers are not in MS-RDPEFS");
-}
-
-#[test]
-#[ignore = "not implemented: FILE_NOTIFY_INFORMATION (MS-FSCC 2.7.1) and the notify completion filter bits"]
-fn notify_change_buffers_are_typed() {
-    unimplemented!("the notification buffer stays opaque octets");
-}
-
-#[test]
-#[ignore = "not implemented: the server role of the channel (announce, capability request, I/O requests)"]
-fn server_role_state_machine() {
-    unimplemented!("only the PDUs of the server side are encoded and decoded");
-}
 
 #[test]
 fn spec_dumps_have_the_stated_lengths() {
