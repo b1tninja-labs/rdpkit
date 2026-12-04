@@ -35,6 +35,8 @@ The list grows with the matrix; the crate documentation in `src/lib.rs` is the m
 `tests/input_extra.rs` and `tests/kerberos_credssp.rs` for parts of a module that outgrew its file,
 `tests/second_reader.rs` and `tests/second_reader_2.rs` to `tests/second_reader_9.rs` (`docs/notes/second-reader.md`), `tests/roadmap_rows.rs`
 (`docs/notes/roadmap-rows.md`) and `tests/robustness.rs`, a sweep over every public decoder, and `tests/robustness_2.rs`, the same for the stateful modules.
+`tests/second_reader.rs` and `tests/second_reader_2.rs` to `tests/second_reader_7.rs` (`docs/notes/second-reader.md`), `tests/roadmap_rows.rs`
+(`docs/notes/roadmap-rows.md`) and `tests/robustness.rs`, a sweep over every public decoder, and `tests/robustness_2.rs`, the same for the stateful modules, and `tests/robustness_3.rs`, the same for the channel drivers, transports and gateway clients added after it.
 
 ## The test-only helper crate
 
@@ -104,6 +106,9 @@ notes file is added):
 - `robustness.md`: the robustness sweep (`tests/robustness.rs`) over every public decoder and its allocation bounds.
 - `robustness-2.md`: the stateful sweep (`tests/robustness_2.rs`) over the clipboard session, EGFX driver, `CredSSP` server,
   DVC manager and tunnel, with its knobs.
+- `robustness-3.md`: the sweep of the later modules (`tests/robustness_3.rs`): drive redirection and its extensions, `rdpsnd`, RAIL,
+  camera, the UDP transports, smart card, the DVC drivers, RDSTLS, RDS AAD, the gateway and static channel traffic, with its knobs and
+  the one finding.
 - `screen.md`: screen assembly from session events: canvas, pointer store, dirty rectangle and the unsupported count (`screen`).
 - `second-reader.md`: the second independent reading of derived vectors and constants (`tests/second_reader*.rs`).
 - `security.md`: Standard RDP Security: certificates, RSA, RC4, MACs, DES and Triple DES, the FIPS packet path (`security`).
