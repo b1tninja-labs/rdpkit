@@ -5075,8 +5075,7 @@ fn sweep_tsgu_client() {
 /// 24 s in a debug build (measured 2026-12-04). The work is bounded by `MAX_MESSAGE`, but a peer
 /// that trickles octets pins a core for that long.
 #[test]
-#[ignore = "bug: rdsaad::Client::feed re-parses the whole buffer per call, quadratic for a trickled 64 KiB message (src/rdsaad.rs, Client::feed)"]
-fn bug_rdsaad_bytewise_feed_is_quadratic() {
+fn rdsaad_bytewise_feed_is_linear() {
     let mut near = b"{\"ts_nonce\":\"".to_vec();
     near.extend(std::iter::repeat_n(b'y', 64 * 1024 - 20));
     near.extend_from_slice(b"\"}");

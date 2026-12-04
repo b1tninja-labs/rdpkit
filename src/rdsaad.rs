@@ -702,6 +702,66 @@ pub enum Event {
 pub struct Client {
     state: State,
     buf: Vec<u8>,
+    scan: Scan,
+}
+
+/// Incremental framing of one JSON object in the receive buffer: it finds where the object closes
+/// without parsing, so a peer that trickles octets costs linear work and the real parse runs once.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum StrState {
+    #[default]
+    Outside,
+    Inside,
+    Escaped,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Scan {
+    /// Octets of the buffer already looked at.
+    done: usize,
+    depth: usize,
+    started: bool,
+    string: StrState,
+    /// The object closed, or the first octet cannot start one (the parser will say which).
+    ready: bool,
+}
+
+impl Scan {
+    fn advance(&mut self, buf: &[u8]) {
+        while !self.ready && self.done < buf.len() {
+            let b = buf[self.done];
+            self.done += 1;
+            if !self.started {
+                match b {
+                    b' ' | b'\t' | b'\r' | b'\n' => {}
+                    b'{' => {
+                        self.started = true;
+                        self.depth = 1;
+                    }
+                    _ => self.ready = true,
+                }
+            } else if self.string != StrState::Outside {
+                self.string = match (self.string, b) {
+                    (StrState::Escaped, _) => StrState::Inside,
+                    (_, b'\\') => StrState::Escaped,
+                    (_, b'"') => StrState::Outside,
+                    (state, _) => state,
+                };
+            } else {
+                match b {
+                    b'"' => self.string = StrState::Inside,
+                    b'{' | b'[' => self.depth += 1,
+                    b'}' | b']' => {
+                        self.depth = self.depth.saturating_sub(1);
+                        if self.depth == 0 {
+                            self.ready = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
 }
 
 impl Default for Client {
@@ -717,6 +777,13 @@ impl Client {
         Self {
             state: State::AwaitServerNonce,
             buf: Vec::new(),
+            scan: Scan {
+                done: 0,
+                depth: 0,
+                started: false,
+                string: StrState::Outside,
+                ready: false,
+            },
         }
     }
 
@@ -760,10 +827,15 @@ impl Client {
             return Err(Error::TooLong("RDS AAD message"));
         }
         self.buf.extend_from_slice(data);
+        self.scan.advance(&self.buf);
+        if !self.scan.ready {
+            return Ok(None);
+        }
         if self.state == State::AwaitServerNonce {
             match ServerNonce::decode_prefix(&self.buf) {
                 Ok((nonce, used)) => {
                     self.buf.drain(..used);
+                    self.scan = Scan::default();
                     self.state = State::AwaitAssertion;
                     Ok(Some(Event::ServerNonce(nonce)))
                 }
@@ -777,6 +849,7 @@ impl Client {
             match AuthResult::decode_prefix(&self.buf) {
                 Ok((r, used)) => {
                     self.buf.drain(..used);
+                    self.scan = Scan::default();
                     if r.is_success() {
                         self.state = State::Authenticated;
                         Ok(Some(Event::Authenticated))
