@@ -1,16 +1,19 @@
 # rdpkit: a Remote Desktop Protocol client, built from the specifications
 
 Status: **unsequenced (tier 0, wave 0); a Rust codec crate scaffolded 2026-12-02** at the owner's request, which
-overrides the earlier plan-only rule (`AGENTS.md`). The crate is a sans-I/O codec of 41 public modules (the `pub mod` lines of
-`src/lib.rs`), with `ROADMAP.md` as the authority on which rows are built and which are open. Built: the connection
+overrides the earlier plan-only rule (`AGENTS.md`). The crate is a sans-I/O codec of 72 public modules (the `pub mod` lines of
+`src/lib.rs`, measured 2026-12-04), with `ROADMAP.md` as the authority on which rows are built and which are open. Built: the connection
 sequence PDUs through a sans-I/O `Session` with an optional pre-connection PDU, Standard RDP Security including Triple
 DES and the FIPS packet path, an X.509 chain library, input including touch and pen (with an opt-in contact tracker),
 static and dynamic channels with a DVC client manager and the MS-RDPEMT tunnel PDUs, clipboard (messages and a session state machine), display control, WebAuthn and USB messages, an EGFX client driver, CredSSP with NTLM (optionally
 SPNEGO-wrapped), a Kerberos client wired into it, and a CredSSP server side (NTLM, SPNEGO with fallback, Kerberos AP-REQ acceptance), fast-path and update framing, drawing orders (decoder and
 primary-order encoder), decoders for bitmaps, planar, NSCodec, ClearCodec, RemoteFX and RemoteFX Progressive blocks, MPPC, NCRUSH, RDP 6.1 and RDP 8.0 bulk
 compression (with MPPC and NCRUSH compressors; the RemoteFX three-level inverse DWT is exact and the colour step is within one), a `Screen` that
-assembles session events into a canvas, a redacted `trace` recorder, and `tools/labrun`, a separate std-only lab runner. Open: the Hyper-V socket transport, exact
-RemoteFX colour pixels, Progressive tile pixels and AVC payloads, a live-peer check of the CredSSP server side and Kerberos, a live multitransport session, and a capture of
+assembles session events into a canvas, a redacted `trace` recorder, and the standalone tools `tools/labrun`, `tools/rdpconnect` and `tools/rdpserve` (std only apart from path dependencies, `tlskit` among them; `docs/guide.md`, section 9).
+Built since: sans-I/O server drivers (`server_session`, `egfx_server`, `dvc_server`, `licensing_server`, `rdpdr_server`, `rail_server`) and encoders (`update_server`, and the codec encoders), all tested against this
+crate's own client and decoders; client drivers for audio output and input, drive redirection, Remote Programs, video capture, video redirection, geometry tracking, desktop composition, smart cards, printers, serial ports, Plug and Play and XPS printing; the RDP-UDP and RDP-UDP2 datagram state machines; the Remote Desktop Gateway transports; RDSTLS and RDS AAD Auth.
+Open (the `[open]` rows of `ROADMAP.md` are the list): the Hyper-V socket transport, exact
+RemoteFX colour pixels, Progressive tile pixels and AVC payloads, a live-peer check of the CredSSP server side, Kerberos and every driver that talks to a peer (the server drivers, the later redirections, the RDP-UDP and gateway transports), a live multitransport session, and a capture of
 a real server. No vector was captured from a real guest: the crate agrees with the specifications, and no rung of the
 ladder below has been run against a guest. The five independent review rounds are recorded in
 `docs/notes/review-2026-12-02.md` (a second reading of derived vectors is in `docs/notes/second-reader.md`); the scripts that reproduce embedded tables and vectors are in `tools/provenance/`.
@@ -56,7 +59,8 @@ Detail, status and where each was read: `docs/sources.md`. In dependency order:
 | Core protocol | MS-RDPBCGR (connection sequence, capabilities, input, fast-path output) |
 | Graphics | MS-RDPBCGR bitmaps, MS-RDPNSC, MS-RDPRFX, MS-RDPEGDI, MS-RDPEGFX |
 | Dynamic channels | MS-RDPEDYC, MS-RDPEMT and MS-RDPEUDP (multitransport) |
-| Redirection | MS-RDPEWA (WebAuthn), MS-RDPEUSB, MS-RDPECLIP |
+| Redirection | MS-RDPEWA (WebAuthn), MS-RDPEUSB, MS-RDPECLIP, MS-RDPEFS (drives), MS-RDPEA and MS-RDPEAI (audio), MS-RDPERP (Remote Programs), MS-RDPECAM (cameras), MS-RDPESC (smart cards), MS-RDPEPC, MS-RDPESP, MS-RDPEPNP and MS-RDPEXPS (printers, ports, Plug and Play, XPS), MS-RDPEV and MS-RDPEVOR (video), MS-RDPEGT and MS-RDPEDC (geometry, composition) |
+| Gateway and session selection | MS-TSGU, MS-RPCE (Remote Desktop Gateway); MS-RDPEPS (pre-connection PDU); RDSTLS and RDS AAD Auth in MS-RDPBCGR; MS-RDPELE (licensing) |
 | Input and display extensions | MS-RDPEI, MS-RDPEDISP |
 
 ## Ladder

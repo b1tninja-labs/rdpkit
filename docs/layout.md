@@ -8,7 +8,8 @@ A single crate: `Cargo.toml`, `src/lib.rs`, `tests/`, `docs/`, plus the test-onl
   tests sit beside the code in `#[cfg(test)]` modules.
 - Lints are configured in the manifest (`[lints]`), not with `#![...]` attributes scattered in files.
 - `ROADMAP.md` is the obligation matrix, `docs/sources.md` the specification spine, `docs/notes/<module>.md` the
-  per-module reading record.
+  per-module reading record, `docs/guide.md` how to use the crate and the tools, `docs/index.md` every public module with its
+  specification, role, status and notes file (keep the table in step when a module is added).
 
 ## Modules
 
