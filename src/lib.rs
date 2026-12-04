@@ -37,8 +37,10 @@
 //!   [`webauthn`], [`usb`], [`rdpsnd`] (audio output, MS-RDPEA, with its client state machine),
 //!   [`rdpdr`] (device redirection on the `RDPDR` static channel, MS-RDPEFS, with a drive client that
 //!   serves files through a caller-supplied trait), [`rail`] (Remote Programs: the channel PDUs, the
-//!   windowing orders and a client state machine for the handshake and execute exchange) and [`camera`]
-//!   (video capture device redirection, with its client driver).
+//!   windowing orders and a client state machine for the handshake and execute exchange), [`camera`]
+//!   (video capture device redirection, with its client driver), [`rdpeai`] (audio input redirection, MS-RDPEAI, with
+//!   its client driver), [`rdpegt`] (geometry tracking, MS-RDPEGT, with a client mapping store) and [`rdpedc`]
+//!   (desktop composition remoting, MS-RDPEDC: the alternate secondary orders and a client model of them).
 //! * **Datagram transport:** [`udp`] (MS-RDPEUDP: datagram layouts, FEC, the handshake and the version 1 and 2 data
 //!   transfer) and [`udp2`] (MS-RDPEUDP2, the version 3 data transfer), sans-I/O state machines whose octets are the
 //!   (D)TLS stream of a [`tunnel`]; the secure channel itself is not in the crate.
@@ -65,7 +67,7 @@
 //! | Session driver | [`session`] |
 //! | Updates | [`fastpath`], [`update`], [`orders`], [`display`], [`input`], [`touch`] |
 //! | Codecs | [`nscodec`], [`planar`], [`rfx`], [`progressive`], [`clearcodec`], [`bulk`], [`egfx`] |
-//! | Channels | [`channel`], [`dvc`], [`dvc_manager`], [`tunnel`], [`egfx_client`], [`clip`], [`clip_session`], [`disp`], [`webauthn`], [`usb`], [`rdpsnd`], [`rdpdr`], [`rail`], [`camera`] |
+//! | Channels | [`channel`], [`dvc`], [`dvc_manager`], [`tunnel`], [`egfx_client`], [`clip`], [`clip_session`], [`disp`], [`webauthn`], [`usb`], [`rdpsnd`], [`rdpdr`], [`rail`], [`camera`], [`rdpeai`], [`rdpegt`], [`rdpedc`] |
 //! | Channels | [`channel`], [`dvc`], [`dvc_manager`], [`tunnel`], [`egfx_client`], [`clip`], [`clip_session`], [`disp`], [`webauthn`], [`usb`] |
 //! | Datagram transport | [`udp`], [`udp2`] |
 //! | Authentication | [`credssp`], [`credssp_server`], [`spnego`], [`kerberos`] |
@@ -205,6 +207,9 @@ pub mod progressive;
 pub mod provenance;
 pub mod rail;
 pub mod rdpdr;
+pub mod rdpeai;
+pub mod rdpedc;
+pub mod rdpegt;
 pub mod rdpsnd;
 pub mod redirect;
 pub mod rfx;

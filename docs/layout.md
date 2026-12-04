@@ -22,7 +22,7 @@ The list grows with the matrix; the crate documentation in `src/lib.rs` is the m
 | Session driver | `session` |
 | Updates | `fastpath`, `update`, `orders`, `display`, `input`, `touch` |
 | Codecs | `nscodec`, `planar`, `rfx`, `progressive`, `clearcodec`, `bulk`, `egfx` |
-| Channels | `channel`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `clip`, `clip_session`, `disp`, `webauthn`, `usb`, `rdpsnd`, `rdpdr`, `rail`, `camera` |
+| Channels | `channel`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `clip`, `clip_session`, `disp`, `webauthn`, `usb`, `rdpsnd`, `rdpdr`, `rail`, `camera`, `rdpeai`, `rdpegt`, `rdpedc` |
 | Channels | `channel`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `clip`, `clip_session`, `disp`, `webauthn`, `usb` |
 | Datagram transport | `udp`, `udp2` |
 | Authentication | `credssp`, `credssp_server`, `spnego`, `kerberos` |
@@ -83,6 +83,9 @@ notes file is added):
 - `rdpsnd.md`: the audio output channel (MS-RDPEA) PDUs and client state machine, what was read and the unverified readings (`rdpsnd`).
 - `rdpdr.md`: the device redirection channel (MS-RDPEFS, `RDPDR`): PDUs, the MS-FSCC information classes it names, and the drive client (`rdpdr`).
 - `rail.md`: Remote Programs (MS-RDPERP): the channel PDUs, the windowing orders, the two capability sets and the client handshake and execute machine (`rail`).
+- `rdpeai.md`: audio input redirection, the MS-RDPEAI PDUs and the client driver (`rdpeai`).
+- `rdpedc.md`: desktop composition remoting, the MS-RDPEDC alternate secondary orders and the client surface model (`rdpedc`).
+- `rdpegt.md`: geometry tracking, the MS-RDPEGT PDU and the client mapping store (`rdpegt`).
 - `redirect.md`: redirection, auto-detect, multitransport and heartbeat PDUs (`redirect`).
 - `review-2026-12-02.md`: the independent review rounds, with each finding and what was done about it.
 - `rfx.md`: RemoteFX framing, RLGR, the inverse DWT and the colour step (`rfx`).
