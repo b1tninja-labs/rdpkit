@@ -20,7 +20,7 @@ The list grows with the matrix; the crate documentation in `src/lib.rs` is the m
 | Connection PDUs | `share`, `info`, `caps`, `redirect` |
 | Standard RDP Security | `security`, `x509` |
 | Session driver | `session` |
-| Updates | `fastpath`, `update`, `orders`, `display`, `input`, `touch` |
+| Updates | `fastpath`, `update`, `orders`, `display`, `input`, `touch`, `update_server` |
 | Codecs | `nscodec`, `planar`, `rfx`, `progressive`, `clearcodec`, `bulk`, `egfx` |
 | Channels | `channel`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `clip`, `clip_session`, `disp`, `webauthn`, `usb`, `rdpsnd`, `rdpdr`, `rail`, `camera`, `rdpeai`, `rdpegt`, `rdpedc`, `rdpev`, `rdpevor`, `scard`, `rdpepc`, `rdpesp`, `rdpepnp`, `rdpexps`, `channel_host`, `rdpdr_server`, `rail_server` |
 | Datagram transport | `udp`, `udp2` |

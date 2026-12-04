@@ -11,7 +11,12 @@
 //! plus 32 bpp uncompressed. It does not show interoperability with a real server.
 
 // Test vectors are a few octets long; the casts from small lengths cannot truncate.
-#![allow(clippy::cast_possible_truncation)]
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_lossless,
+    clippy::unreadable_literal
+)]
 
 use rdpkit::Error;
 use rdpkit::display::{
@@ -1037,4 +1042,544 @@ fn rle_plane_beyond_the_pixel_cap_is_refused() {
         decode_rle_plane(&[0x1F], MAX_FRAMEBUFFER_PIXELS + 1, 1).unwrap_err(),
         Error::Truncated
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Server side: the Bitmap Update serialiser and the Interleaved RLE compressor
+// ---------------------------------------------------------------------------------------------
+//
+// The compressor is the inverse of the decoder above, so the tests are round trips through
+// `Framebuffer::apply_rect` (which is checked against the specification's own vectors earlier in
+// this file) plus exact octets for the orders whose bytes follow from 2.2.9.1.1.3.1.2.4 and the
+// MS-RDPEGDI 4.2.1 dump.
+
+use rdpkit::display::{
+    UPDATETYPE_BITMAP, compressed_data_header, encode_bitmap_update, encode_palette_update,
+    rle_compress,
+};
+
+/// A deterministic generator for test images (no clock, no RNG).
+struct Lcg(u64);
+impl Lcg {
+    fn next(&mut self) -> u32 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 33) as u32
+    }
+}
+
+fn mask_for(bpp: u16) -> u32 {
+    match bpp {
+        8 => 0xFF,
+        15 => 0x7FFF,
+        16 => 0xFFFF,
+        _ => 0xFF_FFFF,
+    }
+}
+
+fn pixel_bytes(bpp: u16) -> usize {
+    match bpp {
+        8 => 1,
+        15 | 16 => 2,
+        _ => 3,
+    }
+}
+
+fn stream_from(px: &[u32], bpp: u16) -> Vec<u8> {
+    let n = pixel_bytes(bpp);
+    px.iter()
+        .flat_map(|p| p.to_le_bytes()[..n].to_vec())
+        .collect()
+}
+
+/// Compress `stream`, decode it through the framebuffer and require the same octets back.
+fn rle_round_trip(stream: &[u8], w: usize, h: usize, bpp: u16) -> Vec<u8> {
+    let rle = rle_compress(stream, w, h, bpp).unwrap();
+    let mut fb = Framebuffer::new(w as u16, h as u16, bpp).unwrap();
+    fb.apply_rect(&headerless_rect(w as u16, h as u16, bpp, &rle))
+        .unwrap_or_else(|e| panic!("{w}x{h} at {bpp}: {e:?}"));
+    // The framebuffer is top-down; the stream is bottom-up.
+    let row = w * pixel_bytes(bpp);
+    let got = fb.as_bytes();
+    for y in 0..h {
+        let s = h - 1 - y;
+        assert_eq!(
+            &got[y * row..(y + 1) * row],
+            &stream[s * row..(s + 1) * row],
+            "{w}x{h} at {bpp}: framebuffer row {y}"
+        );
+    }
+    rle
+}
+
+/// The code identifiers of the orders in `s`, in order. A walker written from 2.2.9.1.1.3.1.2.4,
+/// not shared with the crate.
+fn orders(s: &[u8], px: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < s.len() {
+        let head = s[at];
+        at += 1;
+        let id = if head >= 0xF0 {
+            head
+        } else if head >= 0xC0 {
+            head >> 4
+        } else {
+            head >> 5
+        };
+        out.push(id);
+        let ext = |at: &mut usize, mask: u8, add: usize| -> usize {
+            let low = usize::from(head & mask);
+            if low == 0 {
+                *at += 1;
+                usize::from(s[*at - 1]) + add
+            } else {
+                low
+            }
+        };
+        let mega = |at: &mut usize| -> usize {
+            *at += 2;
+            usize::from(s[*at - 2]) | usize::from(s[*at - 1]) << 8
+        };
+        match id {
+            0 | 1 => {
+                ext(&mut at, 0x1F, 32);
+            }
+            2 => {
+                let low = usize::from(head & 0x1F);
+                let n = if low == 0 {
+                    at += 1;
+                    usize::from(s[at - 1]) + 1
+                } else {
+                    low * 8
+                };
+                at += n.div_ceil(8);
+            }
+            3 => {
+                ext(&mut at, 0x1F, 32);
+                at += px;
+            }
+            4 => {
+                let n = ext(&mut at, 0x1F, 32);
+                at += n * px;
+            }
+            0xC => {
+                ext(&mut at, 0x0F, 16);
+                at += px;
+            }
+            0xD => {
+                let low = usize::from(head & 0x0F);
+                let n = if low == 0 {
+                    at += 1;
+                    usize::from(s[at - 1]) + 1
+                } else {
+                    low * 8
+                };
+                at += px + n.div_ceil(8);
+            }
+            0xE => {
+                ext(&mut at, 0x0F, 16);
+                at += 2 * px;
+            }
+            0xF0 | 0xF1 => {
+                mega(&mut at);
+            }
+            0xF2 => {
+                let n = mega(&mut at);
+                at += n.div_ceil(8);
+            }
+            0xF3 | 0xF6 => {
+                mega(&mut at);
+                at += px;
+            }
+            0xF4 => {
+                let n = mega(&mut at);
+                at += n * px;
+            }
+            0xF7 => {
+                let n = mega(&mut at);
+                at += px + n.div_ceil(8);
+            }
+            0xF8 => {
+                mega(&mut at);
+                at += 2 * px;
+            }
+            0xF9 | 0xFA | 0xFD | 0xFE => {}
+            other => panic!("order {other:#x}"),
+        }
+    }
+    assert_eq!(at, s.len(), "walker ended on an order boundary");
+    out
+}
+
+#[test]
+fn rle_compressor_reproduces_the_spec_4_2_1_stream() {
+    // MS-RDPEGDI 4.2.1: sixteen black 8 bpp pixels on the first line are the single octet 0x10.
+    assert_eq!(rle_compress(&[0u8; 16], 16, 1, 8).unwrap(), vec![0x10]);
+}
+
+#[test]
+fn rle_compressor_round_trips_the_spec_4_2_2_bitmap() {
+    let want = hex_bytes(SPEC_4_2_2_DECOMPRESSED);
+    let rle = rle_round_trip(&want, 32, 32, 16);
+    // The specification's own stream is 220 octets; any valid stream is acceptable, but a
+    // compressor that does not compress this image is not one.
+    assert!(rle.len() < 400, "{} octets", rle.len());
+    // And the specification's stream decodes to the same image through the same path.
+    let spec = hex_bytes(SPEC_4_2_2_COMPRESSED);
+    let mut a = Framebuffer::new(32, 32, 16).unwrap();
+    a.apply_rect(&headerless_rect(32, 32, 16, &spec)).unwrap();
+    let mut b = Framebuffer::new(32, 32, 16).unwrap();
+    b.apply_rect(&headerless_rect(32, 32, 16, &rle)).unwrap();
+    assert_eq!(a.as_bytes(), b.as_bytes());
+}
+
+#[test]
+fn rle_orders_have_the_exact_octets_the_layout_gives() {
+    // Each vector is the single order the layout calls for; none comes from running the decoder.
+    // Colour run of 40 (regular form with the extension octet, 40 - 32 = 8), then the pixel.
+    assert_eq!(
+        rle_compress(&[0x55; 40], 40, 1, 8).unwrap(),
+        vec![0x60, 8, 0x55]
+    );
+    // Colour run of 400 is the MEGA_MEGA form, length little-endian.
+    assert_eq!(
+        rle_compress(&[0x55; 400], 400, 1, 8).unwrap(),
+        vec![0xF3, 0x90, 0x01, 0x55]
+    );
+    // Black first line of 400: MEGA_MEGA background run.
+    assert_eq!(
+        rle_compress(&[0; 400], 400, 1, 8).unwrap(),
+        vec![0xF0, 0x90, 0x01]
+    );
+    // Ten white pixels on the first line: a foreground run under the initial (white) colour.
+    assert_eq!(rle_compress(&[0xFF; 10], 10, 1, 8).unwrap(), vec![0x2A]);
+    // Eight pairs of two colours: a lite dithered run counted in pairs.
+    let dith: Vec<u8> = (0..8).flat_map(|_| [1u8, 2]).collect();
+    assert_eq!(rle_compress(&dith, 16, 1, 8).unwrap(), vec![0xE8, 1, 2]);
+    // Sixteen pixels, white where the mask bit is set (low bit first): a regular FGBG image of
+    // two mask octets.
+    let masks = [0xB2u8, 0x4D];
+    let img: Vec<u8> = (0..16)
+        .map(|k| {
+            if masks[k / 8] >> (k % 8) & 1 == 1 {
+                0xFF
+            } else {
+                0
+            }
+        })
+        .collect();
+    assert_eq!(
+        rle_compress(&img, 16, 1, 8).unwrap(),
+        vec![0x42, 0xB2, 0x4D]
+    );
+    // The eight-pixel masks 0x03 and 0x05 have single-octet orders.
+    let m = |bits: u8| -> Vec<u8> {
+        (0..8)
+            .map(|k| if bits >> k & 1 == 1 { 0xFF } else { 0 })
+            .collect()
+    };
+    assert_eq!(rle_compress(&m(0x03), 8, 1, 8).unwrap(), vec![0xF9]);
+    assert_eq!(rle_compress(&m(0x05), 8, 1, 8).unwrap(), vec![0xFA]);
+    // A single white 16 bpp pixel is the single-octet WHITE order.
+    assert_eq!(rle_compress(&[0xFF, 0xFF], 1, 1, 16).unwrap(), vec![0xFD]);
+    // Literal pixels: a regular colour image of three 24 bpp pixels.
+    let lit = [1u8, 2, 3, 4, 5, 6, 7, 8, 9];
+    assert_eq!(
+        rle_compress(&lit, 3, 1, 24).unwrap(),
+        [&[0x83u8][..], &lit].concat()
+    );
+}
+
+#[test]
+fn rle_second_line_orders_refer_to_the_line_above() {
+    // 8 wide, 2 high, 8 bpp. Stream row 0 is distinct literals; row 1 repeats it: a background
+    // run of 8 (each pixel matches the one above).
+    let row0 = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    let img = [row0, row0].concat();
+    let rle = rle_round_trip(&img, 8, 2, 8);
+    assert_eq!(rle, [&[0x88u8][..], &row0, &[0x08][..]].concat());
+    // Row 1 is the row above with the foreground colour XORed in everywhere: a foreground run.
+    let row1: Vec<u8> = row0.iter().map(|p| p ^ 0xFF).collect();
+    let rle = rle_round_trip(&[&row0[..], &row1].concat(), 8, 2, 8);
+    assert_eq!(rle, [&[0x88u8][..], &row0, &[0x28][..]].concat());
+}
+
+#[test]
+fn rle_never_writes_two_background_runs_in_a_row() {
+    // Two background runs back to back make the decoder insert a foreground pixel. A bitmap of
+    // zeros is longer than one run can be (65535) and must still come back unchanged.
+    let w = 400;
+    let h = 400;
+    let img = vec![0u8; w * h];
+    let rle = rle_round_trip(&img, w, h, 8);
+    let ids = orders(&rle, 1);
+    for pair in ids.windows(2) {
+        assert!(
+            !(matches!(pair[0], 0 | 0xF0) && matches!(pair[1], 0 | 0xF0)),
+            "adjacent background runs in {ids:x?}"
+        );
+    }
+    assert!(ids.contains(&0xF0));
+}
+
+#[test]
+fn rle_round_trips_every_depth_and_shape() {
+    let mut rng = Lcg(7);
+    for bpp in [8u16, 15, 16, 24] {
+        let m = mask_for(bpp);
+        for (w, h) in [
+            (1usize, 1usize),
+            (1, 9),
+            (9, 1),
+            (4, 4),
+            (13, 7),
+            (64, 64),
+            (100, 3),
+        ] {
+            let n = w * h;
+            let kinds: Vec<Vec<u32>> = vec![
+                // noise
+                (0..n).map(|_| rng.next() & m).collect(),
+                // solid colours
+                vec![0; n],
+                vec![m; n],
+                vec![0x2A & m; n],
+                // two colours with long runs
+                (0..n)
+                    .map(|i| if (i / 5) % 2 == 0 { m } else { 0 })
+                    .collect(),
+                // vertical stripes (the line above repeats)
+                (0..n).map(|i| ((i % w) as u32 * 37) & m).collect(),
+                // vertical stripes with a flipped colour per row
+                (0..n)
+                    .map(|i| (((i % w) as u32 * 37) ^ if (i / w) % 2 == 1 { m } else { 0 }) & m)
+                    .collect(),
+                // checkerboard (dithered pairs)
+                (0..n)
+                    .map(|i| if (i + i / w) % 2 == 0 { m } else { 0x11 & m })
+                    .collect(),
+                // noise over a few colours
+                (0..n)
+                    .map(|_| [0, m, 0x33 & m, 0x44 & m][(rng.next() % 4) as usize])
+                    .collect(),
+                // a gradient
+                (0..n).map(|i| (i as u32 * 3) & m).collect(),
+            ];
+            for px in &kinds {
+                rle_round_trip(&stream_from(px, bpp), w, h, bpp);
+            }
+        }
+    }
+}
+
+#[test]
+fn rle_uses_every_order_family() {
+    // The decoder accepts sixteen order kinds; the compressor must be able to write each of them
+    // (otherwise a family of the layout is dead code). Images are chosen to need each one, and
+    // every image round trips.
+    let mut seen = std::collections::BTreeSet::new();
+    let mut rng = Lcg(99);
+    let mut add = |stream: Vec<u8>, w: usize, h: usize, bpp: u16| {
+        let rle = rle_round_trip(&stream, w, h, bpp);
+        seen.extend(orders(&rle, pixel_bytes(bpp)));
+    };
+    // Regular and mega runs, dithers and literals, long ones.
+    add(vec![0; 300], 300, 1, 8);
+    add(vec![0xFF; 300], 300, 1, 8);
+    add(vec![9; 300], 300, 1, 8);
+    add(vec![9; 20], 20, 1, 8);
+    add(vec![0xFF; 20], 20, 1, 8);
+    let dith: Vec<u8> = (0..400).flat_map(|_| [1u8, 2]).collect();
+    add(dith, 800, 1, 8);
+    let dith: Vec<u8> = (0..8).flat_map(|_| [1u8, 2]).collect();
+    add(dith, 16, 1, 8);
+    add((0..40).map(|i| (i * 7 + 1) as u8).collect(), 40, 1, 8);
+    add((0..400).map(|_| rng.next() as u8 | 1).collect(), 400, 1, 8);
+    // FGBG images, regular and mega, special and set variants.
+    let bits = |n: usize, f: &dyn Fn(usize) -> bool| -> Vec<u8> {
+        (0..n).map(|k| if f(k) { 0xFF } else { 0 }).collect()
+    };
+    add(
+        bits(16, &|k| [0xB2u8, 0x4D][k / 8] >> (k % 8) & 1 == 1),
+        16,
+        1,
+        8,
+    );
+    add(bits(8, &|k| k < 2), 8, 1, 8);
+    add(bits(8, &|k| k == 0 || k == 2), 8, 1, 8);
+    add(bits(1000, &|k| (k * k / 3) % 5 < 2), 1000, 1, 8);
+    // A single white 16 bpp pixel, then literals.
+    add(stream_from(&[0xFFFF, 1, 2, 3, 4, 5], 16), 6, 1, 16);
+    // A small background run on the second line.
+    let r0: Vec<u8> = (1..=8).collect();
+    add([r0.clone(), r0].concat(), 8, 2, 8);
+    // A foreground colour other than white: set variants (stripes whose colour differs from
+    // the line above by 0x31), the "set FG run" and the "set FGBG image".
+    let row: Vec<u8> = (0..40).map(|k| (k * 5 + 3) as u8).collect();
+    let row2: Vec<u8> = row.iter().map(|p| p ^ 0x31).collect();
+    add([&row[..], &row2].concat(), 40, 2, 8);
+    let mut mixed = row.clone();
+    mixed.extend((0..40).map(|k| {
+        if (k * k) % 3 == 0 {
+            row[k] ^ 0x31
+        } else {
+            row[k]
+        }
+    }));
+    add(mixed, 40, 2, 8);
+    let mut big = vec![0u8; 3000];
+    big.extend((0..3000).map(|k| ((k * k) % 3 == 0) as u8 * 0x31));
+    add(big, 3000, 2, 8);
+    let mut longset = row.clone();
+    longset.extend(row.iter().map(|p| p ^ 0x31));
+    let r3: Vec<u8> = (0..3000).map(|k| (k % 251) as u8).collect();
+    let r3b: Vec<u8> = r3.iter().map(|p| p ^ 0x31).collect();
+    add([r3.clone(), r3b].concat(), 3000, 2, 8);
+    // A single black pixel under a run (24 bpp keeps one black pixel worth an order).
+    let mut up = vec![0x0A0B0Cu32; 8];
+    up.extend([0, 1, 2, 3, 4, 5, 6, 7]);
+    add(stream_from(&up, 24), 8, 2, 24);
+    let want: &[u8] = &[
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x0C, 0x0D, 0x0E, 0xF0, 0xF1, 0xF2, 0xF3, 0xF8, 0xF9, 0xFA,
+        0xFD, 0xFE,
+    ];
+    let missing: Vec<u8> = want.iter().copied().filter(|c| !seen.contains(c)).collect();
+    assert!(
+        missing.is_empty(),
+        "never written: {missing:x?} (seen {seen:x?})"
+    );
+}
+
+#[test]
+fn rle_compressor_refuses_what_the_decoder_cannot_read() {
+    assert_eq!(
+        rle_compress(&[0; 4], 1, 1, 32),
+        Err(Error::Unsupported("RLE at 32 bits per pixel"))
+    );
+    assert_eq!(
+        rle_compress(&[0; 4], 1, 1, 12),
+        Err(Error::Unsupported("bitmap color depth"))
+    );
+    assert_eq!(
+        rle_compress(&[], 0, 1, 8),
+        Err(Error::Invalid("bitmap size"))
+    );
+    assert_eq!(
+        rle_compress(&[0; 5], 2, 2, 8),
+        Err(Error::Invalid("RLE input length"))
+    );
+    assert!(matches!(
+        rle_compress(&[], 70_000, 70_000, 8),
+        Err(Error::TooLong(_))
+    ));
+}
+
+#[test]
+fn bitmap_update_serialiser_is_the_inverse_of_the_parser() {
+    let a = BitmapRect {
+        dest_left: 1,
+        dest_top: 2,
+        dest_right: 4,
+        dest_bottom: 3,
+        width: 4,
+        height: 2,
+        bits_per_pixel: 8,
+        flags: 0,
+        data: &[1, 2, 3, 4, 5, 6, 7, 8],
+    };
+    let b = BitmapRect {
+        flags: BITMAP_COMPRESSION | NO_BITMAP_COMPRESSION_HDR,
+        data: &[0x10],
+        ..a.clone()
+    };
+    let bytes = encode_bitmap_update(&[a.clone(), b.clone()]).unwrap();
+    // updateType 1, numberRectangles 2, then 18 octets per rectangle header (2.2.9.1.1.3.1.2.2).
+    assert_eq!(&bytes[..4], &[1, 0, 2, 0]);
+    assert_eq!(u16::from_le_bytes([bytes[4 + 16], bytes[4 + 17]]), 8);
+    assert_eq!(parse_bitmap_update(&bytes).unwrap(), vec![a, b]);
+    assert_eq!(UPDATETYPE_BITMAP, 1);
+    // An empty update is two fields and no rectangles.
+    assert_eq!(encode_bitmap_update(&[]).unwrap(), vec![1, 0, 0, 0]);
+    // bitmapLength is 16 bits.
+    let big = vec![0u8; 65_536];
+    let r = BitmapRect {
+        data: &big,
+        ..headerless_rect(1, 1, 8, &[])
+    };
+    assert_eq!(
+        encode_bitmap_update(&[r]),
+        Err(Error::TooLong("bitmapLength"))
+    );
+}
+
+#[test]
+fn compressed_data_header_is_the_ts_cd_header() {
+    // 2.2.9.1.1.3.1.2.3: cbCompFirstRowSize 0, main body size, scan width, uncompressed size.
+    let h = compressed_data_header(0x34, 8, 0x40).unwrap();
+    assert_eq!(h, [0, 0, 0x34, 0, 8, 0, 0x40, 0]);
+    assert_eq!(
+        compressed_data_header(1, 6, 1),
+        Err(Error::Invalid("cbScanWidth not divisible by 4"))
+    );
+    assert_eq!(
+        compressed_data_header(70_000, 8, 1),
+        Err(Error::TooLong("cbCompMainBodySize"))
+    );
+    assert_eq!(
+        compressed_data_header(1, 8, 70_000),
+        Err(Error::TooLong("cbUncompressedSize"))
+    );
+    // A rectangle built with the header decodes through the header-checking path.
+    let stream = [0x10u8; 1];
+    let mut data = compressed_data_header(stream.len(), 16, 16)
+        .unwrap()
+        .to_vec();
+    data.extend(stream);
+    let rect = BitmapRect {
+        flags: BITMAP_COMPRESSION,
+        data: &data,
+        ..headerless_rect(16, 1, 8, &[])
+    };
+    let mut fb = Framebuffer::new(16, 1, 8).unwrap();
+    fb.apply_rect(&rect).unwrap();
+}
+
+#[test]
+fn palette_update_serialiser_is_the_inverse_of_the_decoder() {
+    let mut pal = [[0u8; 3]; 256];
+    for (i, e) in pal.iter_mut().enumerate() {
+        *e = [i as u8, (i * 3) as u8, 255 - i as u8];
+    }
+    let bytes = encode_palette_update(&pal);
+    assert_eq!(&bytes[..8], &[2, 0, 0, 0, 0, 1, 0, 0]);
+    let mut fb = Framebuffer::new(1, 1, 8).unwrap();
+    fb.apply_palette_update(&bytes).unwrap();
+    assert_eq!(fb.palette(), &pal[..]);
+}
+
+#[test]
+fn rle_white_is_the_depth_specific_all_ones_value() {
+    // 3.1.9 GetColorWhite: 0xFF at 8 bpp, 0x7FFF at 15, 0xFFFF at 16, 0xFFFFFF at 24. Ten white
+    // pixels on the first line are one foreground run under the initial (white) colour, and a lone
+    // white pixel is the WHITE order wherever it is cheaper than a colour run.
+    assert_eq!(rle_compress(&[0xFF; 10], 10, 1, 8).unwrap(), vec![0x2A]);
+    let ten = |px: &[u8]| px.repeat(10);
+    assert_eq!(
+        rle_compress(&ten(&[0xFF, 0x7F]), 10, 1, 15).unwrap(),
+        vec![0x2A]
+    );
+    assert_eq!(
+        rle_compress(&ten(&[0xFF, 0xFF]), 10, 1, 16).unwrap(),
+        vec![0x2A]
+    );
+    assert_eq!(
+        rle_compress(&ten(&[0xFF, 0xFF, 0xFF]), 10, 1, 24).unwrap(),
+        vec![0x2A]
+    );
+    assert_eq!(rle_compress(&[0xFF, 0x7F], 1, 1, 15).unwrap(), vec![0xFD]);
+    // A 15 bpp 0xFFFF is not white: it is a literal, whatever it decodes to.
+    assert_ne!(rle_compress(&[0xFF, 0xFF], 1, 1, 15).unwrap(), vec![0xFD]);
 }

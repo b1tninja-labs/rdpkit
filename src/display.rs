@@ -707,3 +707,450 @@ fn rle_decompress(
     }
     Ok(())
 }
+
+// ---- Encoding (server side) ------------------------------------------------------------------
+
+/// Serialise `TS_UPDATE_BITMAP_DATA` (from `updateType` on): the inverse of
+/// [`parse_bitmap_update`]. The share data header or fast-path header is the caller's.
+///
+/// # Errors
+///
+/// [`Error::TooLong`] for more than 65535 rectangles or a rectangle whose `bitmapComprHdr` and
+/// `bitmapDataStream` exceed the 16-bit `bitmapLength`.
+pub fn encode_bitmap_update(rects: &[BitmapRect<'_>]) -> Result<Vec<u8>, Error> {
+    let count =
+        u16::try_from(rects.len()).map_err(|_| Error::TooLong("bitmap update rectangles"))?;
+    let mut out = Vec::with_capacity(4 + rects.iter().map(|r| 18 + r.data.len()).sum::<usize>());
+    out.extend_from_slice(&UPDATETYPE_BITMAP.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    for r in rects {
+        let len = u16::try_from(r.data.len()).map_err(|_| Error::TooLong("bitmapLength"))?;
+        for v in [
+            r.dest_left,
+            r.dest_top,
+            r.dest_right,
+            r.dest_bottom,
+            r.width,
+            r.height,
+            r.bits_per_pixel,
+            r.flags,
+            len,
+        ] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(r.data);
+    }
+    Ok(out)
+}
+
+/// Serialise `TS_UPDATE_PALETTE_DATA` (from `updateType` on) for the 256 entries the decoder
+/// requires: the inverse of [`Framebuffer::apply_palette_update`].
+#[must_use]
+pub fn encode_palette_update(palette: &[[u8; 3]; PALETTE_ENTRIES]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + PALETTE_ENTRIES * 3);
+    out.extend_from_slice(&UPDATETYPE_PALETTE.to_le_bytes());
+    out.extend_from_slice(&[0, 0]); // pad2Octets
+    out.extend_from_slice(&256u32.to_le_bytes());
+    for e in palette {
+        out.extend_from_slice(e);
+    }
+    out
+}
+
+/// The 8-octet `TS_CD_HEADER` (2.2.9.1.1.3.1.2.3) for a stream of `main_body` octets that
+/// decompresses to `uncompressed` octets at scan width `width`.
+///
+/// # Errors
+///
+/// [`Error::TooLong`] if a size does not fit 16 bits; [`Error::Invalid`] if `width` is not
+/// divisible by 4 (the specification says `cbScanWidth` MUST be).
+pub fn compressed_data_header(
+    main_body: usize,
+    width: u16,
+    uncompressed: usize,
+) -> Result<[u8; COMPRESSED_HEADER_LEN], Error> {
+    if width % 4 != 0 {
+        return Err(Error::Invalid("cbScanWidth not divisible by 4"));
+    }
+    let main = u16::try_from(main_body).map_err(|_| Error::TooLong("cbCompMainBodySize"))?;
+    let un = u16::try_from(uncompressed).map_err(|_| Error::TooLong("cbUncompressedSize"))?;
+    let mut h = [0u8; COMPRESSED_HEADER_LEN];
+    // cbCompFirstRowSize MUST be zero.
+    h[2..4].copy_from_slice(&main.to_le_bytes());
+    h[4..6].copy_from_slice(&width.to_le_bytes());
+    h[6..8].copy_from_slice(&un.to_le_bytes());
+    Ok(h)
+}
+
+/// Largest run any order can carry (the `MEGA_MEGA` forms store 16 bits).
+const MAX_RUN: usize = 0xFFFF;
+
+/// A size as `isize` (every size here is far below the limit).
+fn signed(n: usize) -> isize {
+    isize::try_from(n).unwrap_or(isize::MAX)
+}
+
+/// A run length known to fit a byte by the branch that calls this.
+fn octet(n: usize) -> u8 {
+    u8::try_from(n).unwrap_or(u8::MAX)
+}
+
+/// A run length known to fit 16 bits (runs are capped at [`MAX_RUN`]).
+fn short(n: usize) -> u16 {
+    u16::try_from(n).unwrap_or(u16::MAX)
+}
+
+/// What one order writes, as the encoder plans it.
+#[derive(Clone, Copy)]
+enum Plan {
+    Bg,
+    Fg { set: Option<u32> },
+    Color(u32),
+    Dither(u32, u32),
+    FgBg { set: Option<u32> },
+    Special(u8),
+    White,
+    Black,
+}
+
+#[derive(Clone, Copy)]
+struct Cand {
+    /// Pixels the order produces.
+    n: usize,
+    /// Octets saved against sending the pixels raw.
+    benefit: isize,
+    plan: Plan,
+}
+
+/// Octets of an order header with the optional run length for a regular form (code in the high
+/// three bits): one up to 31, two up to 287, else the three-octet `MEGA_MEGA` form.
+fn regular_len(n: usize) -> usize {
+    if n <= 31 {
+        1
+    } else if n <= 287 {
+        2
+    } else {
+        3
+    }
+}
+
+/// The same for a lite form (four-bit length, extension up to 271).
+fn lite_len(n: usize) -> usize {
+    if n <= 15 {
+        1
+    } else if n <= 271 {
+        2
+    } else {
+        3
+    }
+}
+
+/// Header octets of an FGBG image of `n` pixels (`lite` for the set variant).
+fn fgbg_head_len(n: usize, lite: bool) -> usize {
+    let max_units = if lite { 15 } else { 31 };
+    if n % 8 == 0 && n / 8 <= max_units {
+        1
+    } else if n <= 256 {
+        2
+    } else {
+        3
+    }
+}
+
+struct RleEnc<'a> {
+    pix: &'a [u32],
+    w: usize,
+    px: usize,
+    white: u32,
+    fg: u32,
+    out: Vec<u8>,
+}
+
+impl RleEnc<'_> {
+    /// The pixel a background run writes at `i`.
+    fn bg(&self, i: usize) -> u32 {
+        if i < self.w { 0 } else { self.pix[i - self.w] }
+    }
+
+    /// The pixel a foreground run of colour `fg` writes at `i`.
+    fn fgp(&self, i: usize, fg: u32) -> u32 {
+        if i < self.w {
+            fg
+        } else {
+            self.pix[i - self.w] ^ fg
+        }
+    }
+
+    /// Where an order that starts at `i` and depends on the scan line above must stop: orders
+    /// that start on the first line stay on it, so the decoder's first-line state is the same
+    /// for every pixel of the order.
+    fn limit(&self, i: usize) -> usize {
+        if i < self.w { self.w } else { self.pix.len() }
+    }
+
+    fn count(i: usize, end: usize, ok: impl Fn(usize) -> bool) -> usize {
+        let end = end.min(i + MAX_RUN);
+        let mut j = i;
+        while j < end && ok(j) {
+            j += 1;
+        }
+        j - i
+    }
+
+    /// The bit mask of `n` pixels from `i`: a bit is set where the pixel is not the background.
+    fn mask_of(&self, i: usize, n: usize) -> Vec<u8> {
+        let mut m = vec![0u8; n.div_ceil(8)];
+        for k in 0..n {
+            if self.pix[i + k] != self.bg(i + k) {
+                m[k / 8] |= 1 << (k % 8);
+            }
+        }
+        m
+    }
+
+    fn fgbg_len(&self, i: usize, fg: u32) -> usize {
+        Self::count(i, self.limit(i), |j| {
+            let p = self.pix[j];
+            p == self.bg(j) || p == self.fgp(j, fg)
+        })
+    }
+
+    /// The best order for position `i`, or `None` when nothing saves an octet. `prev_bg` says the
+    /// last order written was a background run, which forbids another one here (the decoder
+    /// would insert a foreground pixel).
+    fn best(&self, i: usize, prev_bg: bool) -> Option<Cand> {
+        let n_all = self.pix.len();
+        let px = signed(self.px);
+        let p = self.pix[i];
+        let mut best: Option<Cand> = None;
+        let mut offer = |n: usize, cost: usize, plan: Plan| {
+            let benefit = signed(n) * px - signed(cost);
+            if benefit > 0 && best.is_none_or(|b| benefit > b.benefit) {
+                best = Some(Cand { n, benefit, plan });
+            }
+        };
+        if !prev_bg {
+            let n = Self::count(i, self.limit(i), |j| self.pix[j] == self.bg(j));
+            if n > 0 {
+                offer(n, regular_len(n), Plan::Bg);
+            }
+        }
+        if p == self.white {
+            offer(1, 1, Plan::White);
+        }
+        if p == 0 {
+            offer(1, 1, Plan::Black);
+        }
+        // Special single-octet orders: eight pixels under the current foreground.
+        if i + 8 <= self.limit(i) && self.fgbg_len(i, self.fg) >= 8 {
+            let m = self.mask_of(i, 8)[0];
+            if m == MASK_SPECIAL_FGBG_1 {
+                offer(8, 1, Plan::Special(SPECIAL_FGBG_1));
+            } else if m == MASK_SPECIAL_FGBG_2 {
+                offer(8, 1, Plan::Special(SPECIAL_FGBG_2));
+            }
+        }
+        let n = Self::count(i, n_all, |j| self.pix[j] == p);
+        offer(n, regular_len(n) + self.px, Plan::Color(p));
+        if i + 1 < n_all && self.pix[i + 1] != p {
+            let q = self.pix[i + 1];
+            let mut pairs = 0;
+            while pairs < MAX_RUN
+                && i + 2 * pairs + 1 < n_all
+                && self.pix[i + 2 * pairs] == p
+                && self.pix[i + 2 * pairs + 1] == q
+            {
+                pairs += 1;
+            }
+            offer(2 * pairs, lite_len(pairs) + 2 * self.px, Plan::Dither(p, q));
+        }
+        // Foreground orders under the current colour, then under a colour taken from the
+        // first pixel that differs from the background.
+        let new_fg = (i..(i + 8).min(self.limit(i)))
+            .find(|&j| self.pix[j] != self.bg(j))
+            .map(|j| self.pix[j] ^ self.bg(j));
+        let mut try_fg = |fg: u32, set: bool| {
+            let set_opt = if set { Some(fg) } else { None };
+            let extra = if set { self.px } else { 0 };
+            let n = Self::count(i, self.limit(i), |j| self.pix[j] == self.fgp(j, fg));
+            if n > 0 {
+                let head = if set { lite_len(n) } else { regular_len(n) };
+                offer(n, head + extra, Plan::Fg { set: set_opt });
+            }
+            let n = self.fgbg_len(i, fg);
+            if n > 0 {
+                offer(
+                    n,
+                    fgbg_head_len(n, set) + extra + n.div_ceil(8),
+                    Plan::FgBg { set: set_opt },
+                );
+            }
+        };
+        try_fg(self.fg, false);
+        if let Some(nf) = new_fg {
+            if nf != self.fg && nf != 0 {
+                try_fg(nf, true);
+            }
+        }
+        best
+    }
+
+    fn pixel(&mut self, v: u32) {
+        self.out.extend_from_slice(&v.to_le_bytes()[..self.px]);
+    }
+
+    fn mega(&mut self, code: u8, n: usize) {
+        self.out.push(code);
+        self.out.extend_from_slice(&short(n).to_le_bytes());
+    }
+
+    /// A regular-form order header: code in the high three bits, mega code for long runs.
+    fn regular_head(&mut self, code: u8, mega: u8, n: usize) {
+        if n <= 31 {
+            self.out.push(code << 5 | octet(n));
+        } else if n <= 287 {
+            self.out.push(code << 5);
+            self.out.push(octet(n - 32));
+        } else {
+            self.mega(mega, n);
+        }
+    }
+
+    fn lite_head(&mut self, code: u8, mega: u8, n: usize) {
+        if n <= 15 {
+            self.out.push(code << 4 | octet(n));
+        } else if n <= 271 {
+            self.out.push(code << 4);
+            self.out.push(octet(n - 16));
+        } else {
+            self.mega(mega, n);
+        }
+    }
+
+    fn fgbg_head(&mut self, n: usize, set: bool) {
+        let (code, mega, max_units) = if set {
+            (LITE_SET_FG_FGBG_IMAGE << 4, MEGA_MEGA_SET_FGBG_IMAGE, 15)
+        } else {
+            (REGULAR_FGBG_IMAGE << 5, MEGA_MEGA_FGBG_IMAGE, 31)
+        };
+        if n % 8 == 0 && n / 8 <= max_units {
+            self.out.push(code | octet(n / 8));
+        } else if n <= 256 {
+            self.out.push(code);
+            self.out.push(octet(n - 1));
+        } else {
+            self.mega(mega, n);
+        }
+    }
+
+    /// Write the order of `c` at `i`.
+    fn emit(&mut self, i: usize, c: Cand) {
+        match c.plan {
+            Plan::Bg => self.regular_head(REGULAR_BG_RUN, MEGA_MEGA_BG_RUN, c.n),
+            Plan::Fg { set: None } => self.regular_head(REGULAR_FG_RUN, MEGA_MEGA_FG_RUN, c.n),
+            Plan::Fg { set: Some(fg) } => {
+                self.lite_head(LITE_SET_FG_FG_RUN, MEGA_MEGA_SET_FG_RUN, c.n);
+                self.pixel(fg);
+                self.fg = fg;
+            }
+            Plan::Color(p) => {
+                self.regular_head(REGULAR_COLOR_RUN, MEGA_MEGA_COLOR_RUN, c.n);
+                self.pixel(p);
+            }
+            Plan::Dither(a, b) => {
+                self.lite_head(LITE_DITHERED_RUN, MEGA_MEGA_DITHERED_RUN, c.n / 2);
+                self.pixel(a);
+                self.pixel(b);
+            }
+            Plan::FgBg { set } => {
+                self.fgbg_head(c.n, set.is_some());
+                if let Some(fg) = set {
+                    self.pixel(fg);
+                    self.fg = fg;
+                }
+                let m = self.mask_of(i, c.n);
+                self.out.extend_from_slice(&m);
+            }
+            Plan::Special(b) => self.out.push(b),
+            Plan::White => self.out.push(WHITE),
+            Plan::Black => self.out.push(BLACK),
+        }
+    }
+}
+
+/// Interleaved RLE compression (MS-RDPBCGR 2.2.9.1.1.3.1.2.4): the inverse of the decoder of
+/// 3.1.9 for 8, 15, 16 and 24 bits per pixel.
+///
+/// `stream` is the bitmap as it goes on the wire: scan lines bottom-up, each exactly
+/// `width * pixel size` octets with no padding. The result is the `rleCompressedBitmapStream`
+/// (no `TS_CD_HEADER`; see [`compressed_data_header`]). The choice of orders is this crate's
+/// (the specification says a bitmap has many valid representations): background, foreground,
+/// colour, dithered and foreground/background image orders with the special and single-pixel
+/// forms, and literal colour images between them. Orders that depend on the scan line above stop
+/// at the end of the first line when they start on it, and a background run never follows a
+/// background run, so the decoder's insert-a-foreground-pixel rule is never triggered.
+/// Deterministic; the output is at most the input plus three octets per 65535 literal pixels.
+///
+/// # Errors
+///
+/// [`Error::Unsupported`] for 32 bits per pixel (that depth uses the planar codec) or an unknown
+/// depth; [`Error::Invalid`] for a zero size or a `stream` of the wrong length;
+/// [`Error::TooLong`] above [`MAX_FRAMEBUFFER_PIXELS`] pixels.
+pub fn rle_compress(
+    stream: &[u8],
+    width: usize,
+    height: usize,
+    bits_per_pixel: u16,
+) -> Result<Vec<u8>, Error> {
+    let px = match bits_per_pixel {
+        8 | 15 | 16 | 24 => pixel_size(bits_per_pixel).unwrap_or(1),
+        32 => return Err(Error::Unsupported("RLE at 32 bits per pixel")),
+        _ => return Err(Error::Unsupported("bitmap color depth")),
+    };
+    if width == 0 || height == 0 {
+        return Err(Error::Invalid("bitmap size"));
+    }
+    let n = width
+        .checked_mul(height)
+        .filter(|&n| n <= MAX_FRAMEBUFFER_PIXELS)
+        .ok_or(Error::TooLong("RLE bitmap"))?;
+    if stream.len() != n * px {
+        return Err(Error::Invalid("RLE input length"));
+    }
+    let pix: Vec<u32> = stream.chunks_exact(px).map(|c| read_pixel(c, px)).collect();
+    let white = match bits_per_pixel {
+        8 => 0xFF,
+        15 => 0x7FFF,
+        16 => 0xFFFF,
+        _ => 0x00FF_FFFF,
+    };
+    let mut e = RleEnc {
+        pix: &pix,
+        w: width,
+        px,
+        white,
+        fg: white,
+        out: Vec::new(),
+    };
+    let mut i = 0;
+    let mut prev_bg = false;
+    while i < n {
+        if let Some(c) = e.best(i, prev_bg) {
+            e.emit(i, c);
+            prev_bg = matches!(c.plan, Plan::Bg);
+            i += c.n;
+            continue;
+        }
+        // A literal run, extended until an order that is worth the break appears.
+        let start = i;
+        i += 1;
+        while i < n && i - start < MAX_RUN && e.best(i, false).is_none_or(|c| c.benefit < 3) {
+            i += 1;
+        }
+        let run = i - start;
+        e.regular_head(REGULAR_COLOR_IMAGE, MEGA_MEGA_COLOR_IMAGE, run);
+        e.out.extend_from_slice(&stream[start * px..i * px]);
+        prev_bg = false;
+    }
+    Ok(e.out)
+}

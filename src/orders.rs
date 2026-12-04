@@ -3937,3 +3937,70 @@ impl OrderEncoder {
         Ok(())
     }
 }
+
+// ---- Orders Update framing (server side) -----------------------------------------------------
+
+/// The slow-path `TS_UPDATE_ORDERS_PDU_DATA` (MS-RDPEGDI 2.2.2.1) around `number` encoded
+/// orders: `updateType`, two pad octets, `numberOrders`, two pad octets (all written as zero),
+/// then the orders. The Share Data Header is the caller's. The inverse of
+/// [`OrderDecoder::decode_slow_path_update`].
+#[must_use]
+pub fn frame_slow_path_update(number: u16, orders: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + orders.len());
+    out.extend_from_slice(&UPDATETYPE_ORDERS.to_le_bytes());
+    out.extend_from_slice(&[0, 0]);
+    out.extend_from_slice(&number.to_le_bytes());
+    out.extend_from_slice(&[0, 0]);
+    out.extend_from_slice(orders);
+    out
+}
+
+/// The body of a fast-path `TS_FP_UPDATE_ORDERS` (MS-RDPEGDI 2.2.2.2): `numberOrders` then the
+/// orders; the update header, compression flags and size are the fast-path builder's. The inverse
+/// of [`OrderDecoder::decode_fast_path_update`].
+#[must_use]
+pub fn frame_fast_path_update(number: u16, orders: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + orders.len());
+    out.extend_from_slice(&number.to_le_bytes());
+    out.extend_from_slice(orders);
+    out
+}
+
+impl OrderEncoder {
+    /// Encode `orders` in sequence and return their count and concatenated octets. All or
+    /// nothing: on error the history is as it was before the call.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLong`] for more than 65535 orders, plus any error of [`Self::encode_order`].
+    pub fn encode_orders(&mut self, orders: &[Order]) -> Result<(u16, Vec<u8>), Error> {
+        let number = u16::try_from(orders.len()).map_err(|_| Error::TooLong("order count"))?;
+        let mut trial = self.clone();
+        let mut out = Vec::new();
+        for o in orders {
+            trial.encode_order(o, &mut out)?;
+        }
+        *self = trial;
+        Ok((number, out))
+    }
+
+    /// [`Self::encode_orders`] in the slow-path wrapper ([`frame_slow_path_update`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::encode_orders`].
+    pub fn encode_slow_path_update(&mut self, orders: &[Order]) -> Result<Vec<u8>, Error> {
+        let (n, data) = self.encode_orders(orders)?;
+        Ok(frame_slow_path_update(n, &data))
+    }
+
+    /// [`Self::encode_orders`] in the fast-path body ([`frame_fast_path_update`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::encode_orders`].
+    pub fn encode_fast_path_update(&mut self, orders: &[Order]) -> Result<Vec<u8>, Error> {
+        let (n, data) = self.encode_orders(orders)?;
+        Ok(frame_fast_path_update(n, &data))
+    }
+}
