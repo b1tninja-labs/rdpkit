@@ -38,7 +38,7 @@ The list grows with the matrix; the crate documentation in `src/lib.rs` is the m
 `tests/second_reader.rs` and `tests/second_reader_2.rs` to `tests/second_reader_9.rs` (`docs/notes/second-reader.md`), `tests/roadmap_rows.rs`
 (`docs/notes/roadmap-rows.md`) and `tests/robustness.rs`, a sweep over every public decoder, and `tests/robustness_2.rs`, the same for the stateful modules.
 `tests/second_reader.rs` and `tests/second_reader_2.rs` to `tests/second_reader_7.rs` (`docs/notes/second-reader.md`), `tests/roadmap_rows.rs`
-(`docs/notes/roadmap-rows.md`) and `tests/robustness.rs`, a sweep over every public decoder, and `tests/robustness_2.rs`, the same for the stateful modules, and `tests/robustness_3.rs`, the same for the channel drivers, transports and gateway clients added after it.
+(`docs/notes/roadmap-rows.md`) and `tests/robustness.rs`, a sweep over every public decoder, and `tests/robustness_2.rs`, the same for the stateful modules, and `tests/robustness_3.rs`, the same for the channel drivers, transports and gateway clients added after it, and `tests/robustness_4.rs`, the same for the server drivers, the encoders and the gateway RPC layers added after that (`docs/notes/robustness-4.md`).
 
 ## The test-only helper crate
 
@@ -112,6 +112,10 @@ notes file is added):
 - `robustness-3.md`: the sweep of the later modules (`tests/robustness_3.rs`): drive redirection and its extensions, `rdpsnd`, RAIL,
   camera, the UDP transports, smart card, the DVC drivers, RDSTLS, RDS AAD, the gateway and static channel traffic, with its knobs and
   the one finding.
+- `robustness-4.md`: the sweep of the server drivers, the codec encoders, the server-side encoders and the gateway RPC
+  layers (`tests/robustness_4.rs`): `server_session`, `licensing_server`, `dvc_server`, `egfx_server`, `update_server`, the
+  NSCodec, planar, ClearCodec, RemoteFX and progressive encoders, `rdpdr_server`, `rail_server`, `rdpsnd::SndServer`, `rpce`,
+  `ndr`, `tsgu_rpc`, `rdgudp`, the FSCTL and notify decoders, with its knobs and findings.
 - `screen.md`: screen assembly from session events: canvas, pointer store, dirty rectangle and the unsupported count (`screen`).
 - `second-reader.md`: the second independent reading of derived vectors and constants (`tests/second_reader*.rs`).
 - `security.md`: Standard RDP Security: certificates, RSA, RC4, MACs, DES and Triple DES, the FIPS packet path (`security`).
