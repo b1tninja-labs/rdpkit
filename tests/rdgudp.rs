@@ -517,3 +517,17 @@ fn hostile_datagrams_are_errors_not_panics() {
 #[test]
 #[ignore = "not implemented: needs an RD Gateway UDP server to settle byte order, the width of result and discReason, and the first-fragment padding"]
 fn live_gateway_wire_conventions() {}
+
+#[test]
+fn fragment_connect_refuses_a_padding_size_no_datagram_can_have() {
+    let pkt = ConnectPkt {
+        port: 3389,
+        syn: syn(),
+        authn_cookie: Opaque(vec![1, 2, 3]),
+    };
+    // The padding is allocated: a size near usize::MAX must be an error, not an abort.
+    assert!(fragment_connect(&pkt, usize::MAX).is_err());
+    assert!(fragment_connect(&pkt, rdpkit::rdgudp::MAX_PADDED_DATAGRAM + 1).is_err());
+    let ds = fragment_connect(&pkt, rdpkit::rdgudp::MAX_PADDED_DATAGRAM).unwrap();
+    assert_eq!(ds[0].len(), rdpkit::rdgudp::MAX_PADDED_DATAGRAM);
+}

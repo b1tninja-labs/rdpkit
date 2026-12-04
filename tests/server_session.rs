@@ -2493,11 +2493,11 @@ fn the_monitor_layout_pdu_is_the_octets_of_2_2_12_1() {
     let (channel, user_data) = indication(&pk);
     assert_eq!(channel, p.server.io_channel_id());
     // Share Control Header (length 42, PDUTYPE_DATAPDU with version 1, pduSource ZERO), shareID,
-    // pad1, STREAM_LOW, uncompressedLength 28, pduType2 0x37, no compression, monitorCount 1 and
+    // pad1, STREAM_LOW, uncompressedLength 42 (the whole PDU, as the server dumps show), pduType2 0x37, no compression, monitorCount 1 and
     // one TS_MONITOR_DEF (0, 0, 1023, 767, TS_MONITOR_PRIMARY).
     assert_eq!(
         user_data,
-        hex("2a 00 17 00 00 00 ea 03 01 00 00 01 1c 00 37 00 00 00
+        hex("2a 00 17 00 00 00 ea 03 01 00 00 01 2a 00 37 00 00 00
              01 00 00 00
              00 00 00 00 00 00 00 00 ff 03 00 00 ff 02 00 00 01 00 00 00")
     );
@@ -2579,11 +2579,11 @@ fn set_error_info_is_the_octets_of_2_2_5_1_1_and_needs_the_clients_flag() {
         .send_error_info(ErrorInfo::SERVER_DENIED_CONNECTION)
         .unwrap();
     let pk = p.server.poll_transmit().unwrap();
-    // Length 22, PDUTYPE_DATAPDU, pduSource ZERO, shareID, pad1, STREAM_LOW, uncompressedLength 8,
-    // PDUTYPE2_SET_ERROR_INFO_PDU 0x2F, no compression, errorInfo 7.
+    // Length 22, PDUTYPE_DATAPDU, pduSource ZERO, shareID, pad1, STREAM_LOW, uncompressedLength 22
+    // (the whole PDU), PDUTYPE2_SET_ERROR_INFO_PDU 0x2F, no compression, errorInfo 7.
     assert_eq!(
         indication(&pk).1,
-        hex("16 00 17 00 00 00 ea 03 01 00 00 01 08 00 2f 00 00 00 07 00 00 00")
+        hex("16 00 17 00 00 00 ea 03 01 00 00 01 16 00 2f 00 00 00 07 00 00 00")
     );
     p.client.feed(&pk).unwrap();
     assert!(matches!(
@@ -2622,7 +2622,7 @@ fn shutdown_denied_is_a_data_pdu_with_no_body() {
     let pk = p.server.poll_transmit().unwrap();
     assert_eq!(
         indication(&pk).1,
-        hex("12 00 17 00 ea 03 ea 03 01 00 00 01 04 00 25 00 00 00")
+        hex("12 00 17 00 ea 03 ea 03 01 00 00 01 12 00 25 00 00 00")
     );
     p.client.feed(&pk).unwrap();
     assert!(matches!(p.client.poll_event(), Some(Event::ShutdownDenied)));
@@ -3498,7 +3498,7 @@ fn compressed_slow_path_updates_carry_compressed_type_and_decompress() {
             assert_eq!(wire[14], 0x02, "PDUTYPE2_UPDATE");
             let octet = wire[15];
             let uncompressed = u16::from_le_bytes([wire[12], wire[13]]);
-            assert_eq!(usize::from(uncompressed), update.len() + 4);
+            assert_eq!(usize::from(uncompressed), update.len() + 18);
             let payload = &wire[18..];
             if octet == 0 {
                 // Did not get smaller: sent as it is, uncompressed.

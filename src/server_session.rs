@@ -2350,7 +2350,12 @@ impl ServerSession {
             uncompressed_length: None,
             body,
         };
-        self.queue_protected(self.io_channel_id, 0, &pdu.encode()?, PRIORITY_HIGH)
+        self.queue_protected(
+            self.io_channel_id,
+            0,
+            &pdu.encode_from_server()?,
+            PRIORITY_HIGH,
+        )
     }
 
     /// Queue one message on the static channel `channel_id`, chunked with the Channel PDU Header
@@ -2424,7 +2429,7 @@ impl ServerSession {
                 data: body.to_vec(),
             },
         };
-        let mut wire = pdu.encode()?;
+        let mut wire = pdu.encode_from_server()?;
         if let Some((octet, packed)) = self.bulk_compress(body)? {
             // totalLength at 0, compressedType at 15 and compressedLength at 16 of the Share
             // Control and Share Data Headers (2.2.8.1.1.1.1, 2.2.8.1.1.1.2). The crate's

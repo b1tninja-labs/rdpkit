@@ -588,7 +588,6 @@ fn server_finalization_pdus_2_2_1_19_to_2_2_1_22() {
 }
 
 #[test]
-#[ignore = "not implemented: discrepancy: the server writes uncompressedLength as the body plus four (8 for Synchronize, 12 for Control and Font Map) where the server dumps MS-RDPBCGR 4.1.19 to 4.1.22 give the whole PDU length (22, 26, 26)"]
 fn server_finalization_uncompressed_length_is_the_whole_pdu_length_in_the_server_dumps() {
     // MS-RDPBCGR 2.2.8.1.1.1.2: "The uncompressed length of the packet in bytes". The four server
     // dumps (4.1.19 Synchronize, 4.1.20 and 4.1.21 Control, 4.1.22 Font Map) all carry the

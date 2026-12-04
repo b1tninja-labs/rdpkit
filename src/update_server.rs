@@ -737,7 +737,7 @@ impl SlowPath {
                 data: body,
             },
         }
-        .encode()
+        .encode_from_server()
     }
 
     /// The Data PDU for `update`.

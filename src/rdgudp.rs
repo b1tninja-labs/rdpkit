@@ -311,17 +311,25 @@ impl Packet {
     }
 }
 
+/// The largest first-datagram size [`fragment_connect`] pads to: the most a UDP datagram can carry.
+pub const MAX_PADDED_DATAGRAM: usize = 65_507;
+
 /// Split `pkt` into the `CONNECT_PKT_FRAGMENT` datagrams of 3.8.3: pieces of at most
 /// [`MAX_CONNECT_REQ_FRAGMENT_SIZE`] octets of the encoded `CONNECT_PKT` (header included), and the
 /// first datagram padded with zeros to `max_udp_packet_size` (`uUpStreamMtu - LAYER_2_OVERHEAD`)
 /// when it is shorter. Pass 0 to not pad.
 ///
 /// # Errors
-/// As [`Packet::encode`]; [`Error::TooLong`] for more than [`MAX_FRAGMENTS`] pieces.
+/// As [`Packet::encode`]; [`Error::TooLong`] for more than [`MAX_FRAGMENTS`] pieces, or for a
+/// `max_udp_packet_size` above [`MAX_PADDED_DATAGRAM`] (a UDP datagram cannot be larger, and the
+/// padding is allocated).
 pub fn fragment_connect(
     pkt: &ConnectPkt,
     max_udp_packet_size: usize,
 ) -> Result<Vec<Vec<u8>>, Error> {
+    if max_udp_packet_size > MAX_PADDED_DATAGRAM {
+        return Err(Error::TooLong("max_udp_packet_size"));
+    }
     let whole = Packet::Connect(pkt.clone()).encode()?;
     let count = whole.len().div_ceil(MAX_CONNECT_REQ_FRAGMENT_SIZE);
     if count > MAX_FRAGMENTS {

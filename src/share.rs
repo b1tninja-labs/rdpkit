@@ -613,6 +613,25 @@ pub struct DataPdu {
 }
 
 impl DataPdu {
+    /// Encode a PDU a server sends: as [`DataPdu::encode`], but `uncompressedLength` carries the
+    /// length of the whole PDU (the `totalLength` of the Share Control Header), which is what
+    /// the server dumps of MS-RDPBCGR 4.1.19 to 4.1.22 show (the client dumps count the body
+    /// plus four; a receiver ignores the field). The `uncompressed_length` member is ignored.
+    ///
+    /// # Errors
+    /// As [`DataPdu::encode`].
+    pub fn encode_from_server(&self) -> Result<Vec<u8>, Error> {
+        let mut wire = Self {
+            uncompressed_length: Some(0),
+            ..self.clone()
+        }
+        .encode()?;
+        let total = u16::try_from(wire.len()).map_err(|_| Error::TooLong("uncompressedLength"))?;
+        wire[SHARE_CONTROL_HEADER_LEN + 6..SHARE_CONTROL_HEADER_LEN + 8]
+            .copy_from_slice(&total.to_le_bytes());
+        Ok(wire)
+    }
+
     /// Encode the PDU from the Share Control Header on, with compression fields zero.
     ///
     /// # Errors

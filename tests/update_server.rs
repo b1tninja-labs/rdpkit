@@ -580,7 +580,8 @@ fn a_slow_path_update_is_a_data_pdu_with_the_update_body() {
             0xEA, 0x03, // pduSource: the server channel
             0x34, 0x12, 0x00, 0x00, // shareID
             0x00, 0x01, // pad1, STREAM_LOW
-            0x08, 0x00, // uncompressedLength (body + 4, the value the client dumps show)
+            0x16,
+            0x00, // uncompressedLength (the whole PDU, as the server dumps 4.1.19 to 4.1.22 show)
             0x2F, 0x00, 0x00, 0x00, // PDUTYPE2_SET_ERROR_INFO, no compression
             0x07, 0x00, 0x00, 0x00, // errorInfo
         ]
