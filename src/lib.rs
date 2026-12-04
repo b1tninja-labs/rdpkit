@@ -51,7 +51,9 @@
 //!   (the server side: NTLM, SPNEGO with mechanism fallback and Kerberos AP-REQ acceptance),
 //!   [`spnego`] (the optional wrapper) and [`kerberos`] (a sans-I/O Kerberos 5 client, usable as
 //!   the `CredSSP` mechanism through [`credssp`]), [`rdstls`] (RDSTLS redirection credentials) and [`rdsaad`] (RDS Azure AD
-//!   authentication). [`tsgu`] carries the Remote Desktop Gateway packets of MS-TSGU's HTTP transport.
+//!   authentication). [`tsgu`] carries the Remote Desktop Gateway packets of MS-TSGU's HTTP transport, [`tsgu_rpc`] its RPC
+//!   transport (the `TsProxy*` calls over [`rpce`], connection-oriented RPC, with [`ndr`] for the encoding) and [`rdgudp`] its UDP
+//!   transport's packets and client over a DTLS association the caller runs.
 //! * **Support:** [`provenance`] marks captured screen data as untrusted, and [`screen`] assembles
 //!   `Session` events into a canvas, a pointer store and a dirty rectangle, and [`trace`] records a redacted
 //!   structural capture of a session.
@@ -74,7 +76,7 @@
 //! | Channels | [`channel`], [`dvc`], [`dvc_manager`], [`tunnel`], [`egfx_client`], [`clip`], [`clip_session`], [`disp`], [`webauthn`], [`usb`], [`rdpsnd`], [`rdpdr`], [`rail`], [`camera`], [`rdpeai`], [`rdpegt`], [`rdpedc`], [`rdpev`], [`rdpevor`], [`scard`], [`rdpepc`], [`rdpesp`], [`rdpepnp`], [`rdpexps`], [`channel_host`] |
 //! | Datagram transport | [`udp`], [`udp2`] |
 //! | Authentication | [`credssp`], [`credssp_server`], [`spnego`], [`kerberos`], [`rdstls`], [`rdsaad`] |
-//! | Gateway | [`tsgu`] |
+//! | Gateway | [`tsgu`], [`tsgu_rpc`], [`rpce`], [`ndr`], [`rdgudp`] |
 //! | Support | [`provenance`], [`screen`], [`trace`] |
 //!
 //! # Errors
@@ -204,6 +206,7 @@ pub mod info;
 pub mod input;
 pub mod kerberos;
 pub mod mcs;
+pub mod ndr;
 pub mod nscodec;
 pub mod orders;
 pub mod planar;
@@ -212,6 +215,7 @@ pub mod progressive;
 pub mod provenance;
 pub mod rail;
 pub mod rail_server;
+pub mod rdgudp;
 pub mod rdpdr;
 pub mod rdpdr_server;
 pub mod rdpeai;
@@ -228,6 +232,7 @@ pub mod rdsaad;
 pub mod rdstls;
 pub mod redirect;
 pub mod rfx;
+pub mod rpce;
 pub mod scard;
 pub mod screen;
 pub mod security;
@@ -237,6 +242,7 @@ pub mod spnego;
 pub mod touch;
 pub mod trace;
 pub mod tsgu;
+pub mod tsgu_rpc;
 pub mod tunnel;
 pub mod udp;
 pub mod udp2;

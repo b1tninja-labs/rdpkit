@@ -25,7 +25,7 @@ The list grows with the matrix; the crate documentation in `src/lib.rs` is the m
 | Channels | `channel`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `clip`, `clip_session`, `disp`, `webauthn`, `usb`, `rdpsnd`, `rdpdr`, `rail`, `camera`, `rdpeai`, `rdpegt`, `rdpedc`, `rdpev`, `rdpevor`, `scard`, `rdpepc`, `rdpesp`, `rdpepnp`, `rdpexps`, `channel_host` |
 | Datagram transport | `udp`, `udp2` |
 | Authentication | `credssp`, `credssp_server`, `spnego`, `kerberos`, `rdstls`, `rdsaad` |
-| Gateway | `tsgu` |
+| Gateway | `tsgu`, `tsgu_rpc`, `rpce`, `ndr`, `rdgudp` |
 | Support | `error` (private; `Error` is re-exported), `provenance`, `screen`, `trace` |
 
 ## Tests
@@ -124,7 +124,10 @@ notes file is added):
 - `lab-runner.md`: the standalone lab runner `tools/labrun` (plain TCP, Standard RDP Security), how the owner runs it against a lab VM and what becomes a test vector.
 - `rdpconnect.md`: the standalone connection tool `tools/rdpconnect` (X.224 negotiation, TLS by tlskit, CredSSP with NTLM, trust by fingerprint, trace and PNG), what its loopback proves and what no real server has confirmed.
 - `trace.md`: the redacted trace recorder for lab captures, its redaction rules and the lab procedure (`trace`).
-- `tsgu.md`: the Remote Desktop Gateway HTTP transport packets and client (MS-TSGU, `tsgu`); the RPC transport and RDGUDP are not built.
+- `tsgu.md`: the Remote Desktop Gateway HTTP transport packets and client (MS-TSGU, `tsgu`).
+- `rpce.md`: connection-oriented RPC PDUs and client (MS-RPCE, `rpce`) and the NDR primitives (`ndr`); C706 is not in the store.
+- `tsgu_rpc.md`: the Remote Desktop Gateway RPC transport, the `TSG_PACKET` family and `TsProxyClient` (MS-TSGU, `tsgu_rpc`).
+- `rdgudp.md`: the Remote Desktop Gateway UDP transport packets and client (MS-TSGU 2.2.11, `rdgudp`); DTLS is the caller's.
 - `tunnel.md`: the MS-RDPEMT tunnel PDUs and the auto-detect answers inside them, and the tunnel parts of the DVC manager (`tunnel`, `dvc_manager`).
 - `x509.md`: X.509 server certificate chains for Standard RDP Security (`x509`).
 

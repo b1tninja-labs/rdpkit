@@ -39,11 +39,10 @@ response only when negotiated; `E_PROXY_QUARANTINE_ACCESSDENIED` is reported and
 
 ## What is not built, exactly
 
-- **RPC transport** (2.2.9, 3.2, 3.6): the `TsProxy*` calls, `TSG_PACKET` and the context handles are NDR over MS-RPCE.
-  The crate has no RPC or NDR layer and MS-RPCE was not read; an `[open]` row.
-- **RDGUDP** (2.2.11, 3.4, 3.8): `AASYNDATA`, `CONNECT_PKT`, `DATA_PKT`, `DISC_PKT`, `AUTHN_COOKIE_DATA`, the DTLS
-  handshake. Not read, not built. The client surfaces the UDP port and the authentication cookie from the channel
-  response for a later implementation. An `[open]` row.
+- **RPC transport** (2.2.9, 3.2, 3.6): built in `src/tsgu_rpc.rs` over `src/rpce.rs` and `src/ndr.rs`
+  (`docs/notes/tsgu_rpc.md`, `docs/notes/rpce.md`); the layouts are unverified against a gateway, an `[open]` row.
+- **RDGUDP** (2.2.11, 3.4, 3.8): built in `src/rdgudp.rs` (`docs/notes/rdgudp.md`); DTLS is the caller's. This client still
+  surfaces the UDP port and the authentication cookie from the channel response, which the RDGUDP client takes as its cookie.
 - **HTTP layer**: the TLS connection, `RDG_OUT_DATA` and `RDG_IN_DATA`, the headers `RDG-Connection-Id`,
   `RDG-Correlation-Id`, `RDG-User-Id`, the query parameters, the 401 exchange with Negotiate, NTLM, Basic, Digest,
   `SMARTCARD` or `PAA`, the 100 octet preamble, the WebSocket variant mentioned in 3.3.5.3.1. The caller does these
@@ -80,5 +79,5 @@ response only when negotiated; `E_PROXY_QUARANTINE_ACCESSDENIED` is reported and
 
 ## Open
 
-See the `RD Gateway ...` rows with status `[open]` in `ROADMAP.md`: RPC transport, RDGUDP, live wire conventions, the
-PAA `fieldsPresent` reading.
+See the `RD Gateway ...` rows with status `[open]` in `ROADMAP.md`: RPC transport and RDGUDP against a gateway, live wire
+conventions, the PAA `fieldsPresent` reading.

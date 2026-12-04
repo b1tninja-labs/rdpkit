@@ -676,13 +676,40 @@ fn no_secret_reaches_debug_output() {
     assert!(!format!("{e}").contains("63"));
 }
 
+/// The RPC transport lives in `rdpkit::tsgu_rpc` (over `rdpkit::rpce` and `rdpkit::ndr`); the full vectors
+/// and the client are in `tests/tsgu_rpc.rs` and `tests/rpce.rs`. This is the 4.1.1 request, as the
+/// roadmap row names it from the HTTP transport's file.
 #[test]
-#[ignore = "not implemented: the RPC transport (TsProxy calls, NDR, TSG_PACKET of 2.2.9) is not built"]
-fn rpc_transport_tsg_packets() {}
+fn rpc_transport_tsg_packets() {
+    use rdpkit::tsgu_rpc::{Call, TsgPacket, VersionCaps};
+    let p = TsgPacket::VersionCaps(VersionCaps::new(1));
+    let b = Call::CreateTunnel { packet: p.clone() }.encode().unwrap();
+    assert_eq!(&b[..8], &[0x43, 0x56, 0, 0, 0x43, 0x56, 0, 0]);
+    assert_eq!(
+        Call::decode(1, &b).unwrap(),
+        Call::CreateTunnel { packet: p }
+    );
+}
 
+/// The RDGUDP packets live in `rdpkit::rdgudp`; the full vectors and the client are in
+/// `tests/rdgudp.rs`. This is the `CONNECT_PKT` of 4.3.1.
 #[test]
-#[ignore = "not implemented: the RDGUDP side channel (2.2.11, DTLS) is not built"]
-fn rdgudp_side_channel_packets() {}
+fn rdgudp_side_channel_packets() {
+    use rdpkit::rdgudp::{AasynData, ConnectPkt, Packet};
+    let c = ConnectPkt {
+        port: 3389,
+        syn: AasynData {
+            up_stream_mtu: 1500,
+            down_stream_mtu: 1500,
+            lossy: true,
+            send_isn: -1,
+        },
+        authn_cookie: Opaque(vec![1, 2]),
+    };
+    let b = Packet::Connect(c.clone()).encode().unwrap();
+    assert_eq!(&b[..4], &[1, 0, 18, 0]);
+    assert_eq!(Packet::decode(&b).unwrap(), Packet::Connect(c));
+}
 
 #[test]
 #[ignore = "not implemented: needs a Windows RD Gateway to settle byte order, packetLength and optional-field order"]
