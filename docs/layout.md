@@ -22,7 +22,7 @@ The list grows with the matrix; the crate documentation in `src/lib.rs` is the m
 | Session driver | `session` |
 | Updates | `fastpath`, `update`, `orders`, `display`, `input`, `touch`, `update_server` |
 | Codecs | `nscodec`, `planar`, `rfx`, `progressive`, `clearcodec`, `bulk`, `egfx` |
-| Channels | `channel`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `clip`, `clip_session`, `disp`, `webauthn`, `usb`, `rdpsnd`, `rdpdr`, `rail`, `camera`, `rdpeai`, `rdpegt`, `rdpedc`, `rdpev`, `rdpevor`, `scard`, `rdpepc`, `rdpesp`, `rdpepnp`, `rdpexps`, `channel_host`, `rdpdr_server`, `rail_server` |
+| Channels | `channel`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `egfx_server`, `clip`, `clip_session`, `disp`, `webauthn`, `usb`, `rdpsnd`, `rdpdr`, `rail`, `camera`, `rdpeai`, `rdpegt`, `rdpedc`, `rdpev`, `rdpevor`, `scard`, `rdpepc`, `rdpesp`, `rdpepnp`, `rdpexps`, `channel_host`, `rdpdr_server`, `rail_server` |
 | Datagram transport | `udp`, `udp2` |
 | Authentication | `credssp`, `credssp_server`, `spnego`, `kerberos`, `rdstls`, `rdsaad` |
 | Gateway | `tsgu`, `tsgu_rpc`, `rpce`, `ndr`, `rdgudp` |
@@ -70,6 +70,7 @@ notes file is added):
 - `dvc.md`: static channel framing (`channel`), the dynamic channel PDUs (`dvc`) and the manager (`dvc_manager`).
 - `egfx.md`: the graphics pipeline PDUs (`egfx`).
 - `egfx-client.md`: the graphics pipeline client driver, which acknowledgement and cache rules the text states and which are chosen (`egfx_client`).
+- `egfx-server.md`: the graphics pipeline server driver, which rules the text states and which are chosen, and the segmented-data compression reuse (`egfx_server`).
 - `fastpath.md`: fast-path input and output headers and update framing (`fastpath`).
 - `gcc.md`: GCC Conference Create and the client and server data blocks, and the later general-PER reading (`gcc`).
 - `hyperv-transport.md`: research for owner decision D4: reaching a guest over Hyper-V, with the quality of each source; nothing was run.
