@@ -24,7 +24,7 @@ The list grows with the matrix; the crate documentation in `src/lib.rs` is the m
 | Session driver | `session`, `server_session` |
 | Updates | `fastpath`, `update`, `orders`, `display`, `input`, `touch` |
 | Codecs | `nscodec`, `planar`, `rfx`, `progressive`, `clearcodec`, `bulk`, `egfx` |
-| Channels | `channel`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `egfx_server`, `clip`, `clip_session`, `disp`, `webauthn`, `usb`, `rdpsnd`, `rdpdr`, `rail`, `camera`, `rdpeai`, `rdpegt`, `rdpedc`, `rdpev`, `rdpevor`, `scard`, `rdpepc`, `rdpesp`, `rdpepnp`, `rdpexps`, `channel_host`, `rdpdr_server`, `rail_server`, `dvc_server`, `server_channel_host` |
+| Channels | `channel`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `egfx_server`, `clip`, `clip_session`, `disp`, `webauthn`, `usb`, `rdpsnd`, `rdpdr`, `rail`, `camera`, `rdpeai`, `rdpegt`, `rdpedc`, `rdpev`, `rdpevor`, `scard`, `rdpepc`, `rdpesp`, `rdpepnp`, `rdpexps`, `channel_host`, `rdpdr_server`, `rail_server`, `dvc_server`, `server_channel_host`, `camera_server`, `rdpeai_server`, `rdpegt_server`, `rdpev_server`, `rdpevor_server` |
 | Datagram transport | `udp`, `udp2` |
 | Authentication | `credssp`, `credssp_server`, `spnego`, `kerberos`, `rdstls`, `rdsaad`, `licensing_server` |
 | Gateway | `tsgu`, `tsgu_rpc`, `rpce`, `ndr`, `rdgudp` |
@@ -61,6 +61,7 @@ notes file is added):
 
 - `bulk.md`: bulk compression beyond RDP 8.0 (MPPC, NCRUSH, RDP 6.1) and the EGFX wiring.
 - `camera.md`: video capture device redirection, the MS-RDPECAM PDUs and the client driver (`camera`).
+- `camera-server.md`: the video capture server driver, the MS-RDPECAM 3.3 rules the text states and which are chosen (`camera_server`).
 - `caps.md`: capability sets (`caps`), typed and opaque.
 - `clearcodec.md`: RDP 8.0 bulk decompression and ClearCodec.
 - `channel-host.md`: static channels in the `Session` (the `CS_NET` request, chunk size, priority, RAIL capability and Client Info side) and the `ChannelHost` that attaches the channel drivers (`channel_host`).
@@ -89,7 +90,9 @@ notes file is added):
 - `preconnect.md`: the MS-RDPEPS pre-connection PDU (`preconnect`).
 - `progressive.md`: RemoteFX Progressive blocks, the first and upgrade passes and the 4.1.2 example (`progressive`).
 - `rdpev.md`: video redirection on the `TSMF` channel (MS-RDPEV): the PDUs, the client driver, what was read and the unverified readings (`rdpev`).
+- `rdpev-server.md`: the video redirection server driver, the channel setup, presentation and playback rules and the chosen readings (`rdpev_server`).
 - `rdpevor.md`: video optimized remoting (MS-RDPEVOR): the control and data channel PDUs, the client driver and its packet-loss rule, the unverified readings (`rdpevor`).
+- `rdpevor-server.md`: the video optimized remoting server driver, the start, packetising, notification and frame-rate rules and the chosen readings (`rdpevor_server`).
 - `rdpepc.md`: printer redirection (MS-RDPEPC): the printer device data, the printer cache and the print job client over the `RDPDR` PDUs (`rdpepc`).
 - `rdpepnp.md`: Plug and Play device redirection (MS-RDPEPNP): the PNPDR and FileRedirectorChannel PDUs and the client driver (`rdpepnp`).
 - `rdpesp.md`: serial and parallel port redirection (MS-RDPESP): the port announce, the IOCTL table and the port client over the `RDPDR` PDUs (`rdpesp`).
@@ -99,8 +102,10 @@ notes file is added):
 - `scard.md`: smart card redirection (MS-RDPESC): the NDR 2.0 subset, the call and return structures, the client over a PC/SC backend trait, what was read and the unverified readings (`scard`).
 - `rail.md`: Remote Programs (MS-RDPERP): the channel PDUs, the windowing orders, the two capability sets and the client handshake and execute machine (`rail`).
 - `rdpeai.md`: audio input redirection, the MS-RDPEAI PDUs and the client driver (`rdpeai`).
+- `rdpeai-server.md`: the audio input server driver, the initialization, Open, format change and violation rules (`rdpeai_server`).
 - `rdpedc.md`: desktop composition remoting, the MS-RDPEDC alternate secondary orders and the client surface model (`rdpedc`).
 - `rdpegt.md`: geometry tracking, the MS-RDPEGT PDU and the client mapping store (`rdpegt`).
+- `rdpegt-server.md`: the geometry tracking server driver and its tracked-window model, the validation rules and the chosen readings (`rdpegt_server`).
 - `rdsaad.md`: RDS AAD Auth (`PROTOCOL_RDSAAD`) JSON messages, the RDP Assertion and the client (`rdsaad`).
 - `rdstls.md`: RDSTLS PDUs and the client (`rdstls`).
 - `redirect.md`: redirection, auto-detect, multitransport and heartbeat PDUs (`redirect`).
