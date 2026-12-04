@@ -122,3 +122,45 @@ Not checked, and why:
 - The typed `TS_URB` and `TS_URB_RESULT` bodies other than the bulk transfer of the 4.1.4 dump and the result header, the `USBD_INTERFACE_INFORMATION` structures and the select-configuration layouts (MS-RDPEUSB 2.2.9.2 to 2.2.9.16, 2.2.10.2 to 2.2.10.5) were not re-read; the isochronous bodies in particular want their own reading.
 - Packed metafile and palette payloads (MS-RDPECLIP 2.2.5.2.1, 2.2.5.2.2) were not re-read.
 - The WebAuthn inner CTAP maps (2.2.1.2, 2.2.1.3, 2.2.2.1.x) are opaque in the crate and were not read.
+## Second independent reading, part 7, 2026-12-04
+
+Tests: `tests/second_reader_7.rs` (42 tests). The connection-phase layouts and constants of `x224`, `mcs` (with the PER domain PDUs of `session::McsPdu`), `gcc`, `redirect` and `security`/`info`, each asserted from hand-assembled octets whose values differ from the MS-RDPBCGR section 4 dumps. Every vector was decoded through the public API, its fields asserted, and re-encoded where the API round-trips. Specification text read in the same session: MS-RDPBCGR through `openspecs_read`; T.123 clause 8, T.125 clause 7, X.224 13.3, 13.4 and 13.7, X.680 Table 1, X.690 8.1.2.2, 8.1.2.4, 8.2, 8.3.2 and X.691 11.5.7, 11.7, 11.9 by `pdftotext -raw` of the pinned PDFs under `D:\reference\itu\corpus` (the `itu_*` tools answered "the index was built by an older itulib or primarysource" for X.680, X.690 and X.691 and did not know T.123, T.125 or X.224); RFC 2104 section 2 through `rfc_read`; SP 800-67 (2004) Appendix B from `D:\reference\nist\corpus\sp800-67.txt`.
+
+| Item | Source read | Result |
+|---|---|---|
+| TPKT: version 3, reserved octet, 16-bit length of the whole packet, minimum 7, maximum 65535 | T.123 clause 8 | match |
+| Data TPDU `02 f0 80`; CR code 1110 and CC code 1101 | X.224 13.3.3, 13.4.3, 13.7.3 | match |
+| CR: cookie or routing token ending CR LF, `RDP_NEG_REQ` (type 01, length 8), correlation info (type 06, length 0x24, 16 + 16 octets, reserved zero) with the 0x08 flag gate | MS-RDPBCGR 2.2.1.1, 2.2.1.1.1, 2.2.1.1.2 | match, including the refusals (flag without structure, structure without flag, nonzero reserved, wrong length) |
+| CC: `RDP_NEG_RSP` type 02 with selectedProtocol 0, 1, 2, 4, 8, 0x10; `RDP_NEG_FAILURE` type 03 with codes 1 to 7 | 2.2.1.2, 2.2.1.2.1, 2.2.1.2.2 | match |
+| MCS Connect-Initial and Connect-Response in BER: `7f 65` and `7f 66`, field order, INTEGER minimal form (65535 as `00 ff ff`, 128 as `00 80`), BOOLEAN `ff`, ENUMERATED `Result` 0 to 15 | T.125 clause 7, X.690 8.1.2.4, 8.2, 8.3.2, X.680 Table 1, MS-RDPBCGR 2.2.1.3, 2.2.1.4 | match for all 16 results; 16 refused |
+| `DomainMCSPDU` indices 1, 10, 11, 14, 15, 25, 26 (counted from the 43 alternatives of the T.125 clause 7 CHOICE, so a 6-bit field) | T.125 clause 7, X.691 11.5.7.1 | match |
+| Erect Domain Request (semi-constrained length plus minimal octets), Attach User Request/Confirm (4-bit `Result`, option bit), Channel Join Request/Confirm, Send Data Request/Indication (priority 2 bits, segmentation 2 bits begin first, length determinant 127, 128, 130, 300) | T.125 clause 7, X.691 11.5.7.3, 11.7, 11.9, MS-RDPBCGR 2.2.1.5 to 2.2.1.9 | match |
+| Disconnect Provider Ultimatum (index 8, 3-bit reason) | T.125 clause 7 | match |
+| GCC block types 0xC001 to 0xC00C and 0x0C01 to 0x0C08 | 2.2.1.3.1 | match |
+| Client Core Data field order and the whole optional chain, each stopping point (15 of them) | 2.2.1.3.2 | match |
+| Client Security, Network (CHANNEL_DEF and option bits), Cluster (flag and version mask), Monitor, Monitor Extended (attribute size 20), Message Channel, Unused1 | 2.2.1.3.3 to 2.2.1.3.7, 2.2.1.3.9, 2.2.1.3.10 | match |
+| Server Core (version and the two optional words), Security (with and without encryption, method and level values), Network (pad for an odd count, none for an even count, pad value ignored), Message Channel, both Multitransport blocks | 2.2.1.4.2 to 2.2.1.4.6, 2.2.1.3.8 | match |
+| Server Redirection Packet: field order of the eleven optional fields (the wire order is not the flag-bit order for TargetNetAddresses), every `LB_*` value, `Length`, `Pad`, Enhanced Security PDU (`pduType` 0x000A, version zero, `pad2Octets`, optional `pad1Octet`), certificate container | 2.2.13.1, 2.2.13.1.1, 2.2.13.1.2, 2.2.13.3.1, 2.2.8.1.1.1.1 | match |
+| Auto-detect: type ids 0 and 1, `headerLength` (6, 8, 0x0E, 0x12) and `requestType`/`responseType` values for every message of 2.2.14.1.1 to 2.2.14.1.5 and 2.2.14.2.1 to 2.2.14.2.3 | 2.2.14.1.x, 2.2.14.2.x | match |
+| Initiate Multitransport Request/Response (`requestedProtocol` 1 and 2, `hrResponse` 0 and 0x80004004), Heartbeat (reserved, period, count1, count2) | 2.2.15.1, 2.2.15.2, 2.2.16.1 | match |
+| `SEC_*` flag values (`SEC_EXCHANGE_PKT` 0x0001 to `SEC_FLAGSHI_VALID` 0x8000; both `SEC_LICENSE_ENCRYPT_*` are 0x0200) and the three header forms (Basic 4, non-FIPS 12, FIPS 16 with `length` 0x0010, `TSFIPS_VERSION1` 1) | 2.2.8.1.1.2.1 to 2.2.8.1.1.2.3 | match |
+| Security Exchange PDU data: header 0x0201, `length` counting the 8 octets of rear padding, as an MCS Send Data Request | 2.2.1.10, 2.2.1.10.1, 4.1.9 | match the dump's reading (see below) |
+| Encryption method values 1, 2, 8, 0x10 and the `KEY_UPDATE_INTERVAL` 4096 | 2.2.1.4.3, 5.3.7.1 | match |
+| Session keys of 5.3.5.1 (pre-master secret, `SaltedHash`, master secret with 0x41, 0x4242, 0x434343, session key blob with 0x58, 0x5959, 0x5A5A5A, `FinalHash`, client/server key swap, salts 0xD1269E and 0xD1 over the first 64 bits) | 5.3.5.1 | the test re-derives all keys from the text with the crate's SHA-1 and MD5 and compares for 40, 56 and 128 bits: equal |
+| `MACSignature` of 5.3.6.1 and the salted form of 5.3.6.1.1 (Pad1 0x36 x 40, Pad2 0x5C x 48, `DataLength`, `EncryptionCount`) | 5.3.6.1, 5.3.6.1.1 | the pads are crate-private, so the test re-implements the MAC from the text: equal, unsalted and salted |
+| FIPS key expansion (the worked example `D1 5E C4 7E DA` to `51 3D 10 76 26`), the four temporary keys, `HMACKey`, `MACSignature` with HMAC from RFC 2104 section 2, the initialization vector | 5.3.5.2, 5.3.6.2, RFC 2104 | equal |
+| Triple DES: the three ECB blocks of SP 800-67 Appendix B, each intermediate DEA output, the inverse cipher, and CBC from `FIPS_IV` | SP 800-67 (2004) Appendix B | equal |
+
+How the tests were checked: one change per class in `src`, each failing at least one test, then `git checkout src`: `NEG_FAILURE_TYPE` 3 to 5; `TAG_CONNECT_RESPONSE` `7f 66` to `7f 67`; `CHOICE_CHANNEL_JOIN_REQUEST` 14 to 13; the priority and segmentation bit positions of Send Data swapped; `CS_MONITOR_EX` 0xC008 to 0xC009; `colorDepth` and `SASSequence` swapped in the Client Core encoding; `REQ_BW_STOP_LOSSY` 0x0629 to 0x0628; `LB_PASSWORD_IS_PK_ENCRYPTED` 0x4000 to 0x2000; Pad1 of the MAC 0x36 to 0x37; the 40-bit salt 0x26 to 0x27; the last octet of `FIPS_IV`; the appended first octet of the FIPS temporary key; one entry of the DES key shift table.
+
+No discrepancy between the crate and the specification was found. Two observations about the sources, none of them a crate defect:
+
+- SP 800-67 (2004) Appendix B prints P1 as the hex `5468652071756663` and labels it "The quic". The ASCII of "The quic" is `54 68 65 20 71 75 69 63`; the printed hex has `66` where `69` belongs ("The qufc"). The printed intermediate and final ciphertexts (`A28E91724C4BBA31`, `5A2EA7F983A2F53F`, `A826FD8CE53B855F`) are those of the printed hex, which the test uses (an independent DES implementation, pycryptodome, gives the printed first block `A28E91724C4BBA31` and `A826FD8CE53B855F` from that hex). The crate agrees with the hex, not with the label.
+- MS-RDPBCGR 2.2.1.10.1 says `length` is "the size in bytes of the buffer containing the encrypted client random value", which read alone excludes the eight octets of zero padding. The 4.1.9 dump has `length` 0x48 for a 64-octet random, so the padding is counted; the crate follows the dump (`SECURITY_EXCHANGE_PADDING`), and the test pins that reading.
+
+Not checked, and why:
+
+- The T.124 `ConferenceCreateRequest` and `ConferenceCreateResponse` PER wrapper around the data blocks (`gcc::ConferenceCreateRequest`): T.124 clause 9 was not read in this pass, so only the data blocks are covered here.
+- The encryption levels 0 to 4 are not constants in the crate (`session.rs` keeps three private ones and the rest is carried as a raw `u32`), so the test pins only that the method and level words pass through the Server Security Data unchanged.
+- The RC4 key update of 5.3.7.1 beyond its interval, the RSA exchange and the proprietary certificate (5.3.4, 2.2.1.4.3.1), the Client Info and licensing PDUs, and the Share Control and Share Data headers beyond `pduType` of the redirection PDU.
+- A Send Data user data above 16383 octets (PER fragmentation, X.691 11.9.3.8) is refused by the crate and not tested here.
