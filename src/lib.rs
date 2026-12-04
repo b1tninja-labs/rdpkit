@@ -47,7 +47,10 @@
 //!   serves files through a caller-supplied trait), [`scard`] (smart card redirection, MS-RDPESC: the NDR call and return
 //!   structures carried in device control requests and a client that dispatches them to a caller-supplied PC/SC trait), [`rail`] (Remote Programs: the channel PDUs, the
 //!   windowing orders and a client state machine for the handshake and execute exchange) and [`camera`]
-//!   (video capture device redirection, with its client driver).
+//!   (video capture device redirection, with its client driver). The device redirection extensions are
+//!   [`rdpepc`] (printers: the device data, the printer cache and print jobs over `RDPDR`), [`rdpesp`]
+//!   (serial and parallel ports over `RDPDR`), [`rdpepnp`] (Plug and Play devices on dynamic channels) and
+//!   [`rdpexps`] (the XPS print channels), each with a client driver that calls a caller-supplied backend.
 //! * **Datagram transport:** [`udp`] (MS-RDPEUDP: datagram layouts, FEC, the handshake and the version 1 and 2 data
 //!   transfer) and [`udp2`] (MS-RDPEUDP2, the version 3 data transfer), sans-I/O state machines whose octets are the
 //!   (D)TLS stream of a [`tunnel`]; the secure channel itself is not in the crate.
@@ -74,7 +77,7 @@
 //! | Session driver | [`session`] |
 //! | Updates | [`fastpath`], [`update`], [`orders`], [`display`], [`input`], [`touch`] |
 //! | Codecs | [`nscodec`], [`planar`], [`rfx`], [`progressive`], [`clearcodec`], [`bulk`], [`egfx`] |
-//! | Channels | [`channel`], [`dvc`], [`dvc_manager`], [`tunnel`], [`egfx_client`], [`clip`], [`clip_session`], [`disp`], [`webauthn`], [`usb`], [`rdpsnd`], [`rdpdr`], [`rail`], [`camera`], [`rdpeai`], [`rdpegt`], [`rdpedc`], [`rdpev`], [`rdpevor`], [`scard`] |
+//! | Channels | [`channel`], [`dvc`], [`dvc_manager`], [`tunnel`], [`egfx_client`], [`clip`], [`clip_session`], [`disp`], [`webauthn`], [`usb`], [`rdpsnd`], [`rdpdr`], [`rail`], [`camera`], [`rdpeai`], [`rdpegt`], [`rdpedc`], [`rdpev`], [`rdpevor`], [`scard`], [`rdpepc`], [`rdpesp`], [`rdpepnp`], [`rdpexps`] |
 //! | Channels | [`channel`], [`dvc`], [`dvc_manager`], [`tunnel`], [`egfx_client`], [`clip`], [`clip_session`], [`disp`], [`webauthn`], [`usb`] |
 //! | Datagram transport | [`udp`], [`udp2`] |
 //! | Authentication | [`credssp`], [`credssp_server`], [`spnego`], [`kerberos`] |
@@ -217,8 +220,12 @@ pub mod rdpdr;
 pub mod rdpeai;
 pub mod rdpedc;
 pub mod rdpegt;
+pub mod rdpepc;
+pub mod rdpepnp;
+pub mod rdpesp;
 pub mod rdpev;
 pub mod rdpevor;
+pub mod rdpexps;
 pub mod rdpsnd;
 pub mod redirect;
 pub mod rfx;

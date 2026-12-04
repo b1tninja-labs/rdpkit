@@ -22,7 +22,7 @@ The list grows with the matrix; the crate documentation in `src/lib.rs` is the m
 | Session driver | `session` |
 | Updates | `fastpath`, `update`, `orders`, `display`, `input`, `touch` |
 | Codecs | `nscodec`, `planar`, `rfx`, `progressive`, `clearcodec`, `bulk`, `egfx` |
-| Channels | `channel`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `clip`, `clip_session`, `disp`, `webauthn`, `usb`, `rdpsnd`, `rdpdr`, `rail`, `camera`, `rdpeai`, `rdpegt`, `rdpedc`, `rdpev`, `rdpevor`, `scard` |
+| Channels | `channel`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `clip`, `clip_session`, `disp`, `webauthn`, `usb`, `rdpsnd`, `rdpdr`, `rail`, `camera`, `rdpeai`, `rdpegt`, `rdpedc`, `rdpev`, `rdpevor`, `scard`, `rdpepc`, `rdpesp`, `rdpepnp`, `rdpexps` |
 | Channels | `channel`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `clip`, `clip_session`, `disp`, `webauthn`, `usb` |
 | Datagram transport | `udp`, `udp2` |
 | Authentication | `credssp`, `credssp_server`, `spnego`, `kerberos` |
@@ -82,6 +82,10 @@ notes file is added):
 - `progressive.md`: RemoteFX Progressive blocks, the first and upgrade passes and the 4.1.2 example (`progressive`).
 - `rdpev.md`: video redirection on the `TSMF` channel (MS-RDPEV): the PDUs, the client driver, what was read and the unverified readings (`rdpev`).
 - `rdpevor.md`: video optimized remoting (MS-RDPEVOR): the control and data channel PDUs, the client driver and its packet-loss rule, the unverified readings (`rdpevor`).
+- `rdpepc.md`: printer redirection (MS-RDPEPC): the printer device data, the printer cache and the print job client over the `RDPDR` PDUs (`rdpepc`).
+- `rdpepnp.md`: Plug and Play device redirection (MS-RDPEPNP): the PNPDR and FileRedirectorChannel PDUs and the client driver (`rdpepnp`).
+- `rdpesp.md`: serial and parallel port redirection (MS-RDPESP): the port announce, the IOCTL table and the port client over the `RDPDR` PDUs (`rdpesp`).
+- `rdpexps.md`: the XPS print channels (MS-RDPEXPS): the Printer Ticket and Printer Driver interface PDUs and the client driver (`rdpexps`).
 - `rdpsnd.md`: the audio output channel (MS-RDPEA) PDUs and client state machine, what was read and the unverified readings (`rdpsnd`).
 - `rdpdr.md`: the device redirection channel (MS-RDPEFS, `RDPDR`): PDUs, the MS-FSCC information classes it names, and the drive client (`rdpdr`).
 - `scard.md`: smart card redirection (MS-RDPESC): the NDR 2.0 subset, the call and return structures, the client over a PC/SC backend trait, what was read and the unverified readings (`scard`).
