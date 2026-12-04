@@ -83,8 +83,8 @@ requested protocol and the create request), `refuse_multitransport` and `finish_
 
 Decisions, none stated by the text, all unverified against a peer:
 
-- Soft-sync is declared by the caller (`set_multitransport_softsync`); the session does not parse the 2.2.1.3.8 and 2.2.1.4.6
-  blocks, which were not read. Off: a success sends nothing (the text asks for a response only on failure), a failure sends
+- Soft-sync is derived from the 2.2.1.3.8 and 2.2.1.4.6 blocks (both sides must carry `SOFTSYNC_TCP_TO_UDP`, see `session.md`),
+  and `set_multitransport_softsync` overrides it. Off: a success sends nothing (the text asks for a response only on failure), a failure sends
   `E_ABORT`. On: `S_OK` after success, `E_ABORT` after failure.
 - A request stays pending until `refuse_multitransport` or `finish_multitransport`; eight are remembered, the oldest is
   dropped, and a repeated `requestId` replaces the earlier request. A finished or refused id cannot be accepted: that is
