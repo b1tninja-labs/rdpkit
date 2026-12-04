@@ -28,7 +28,6 @@ options:
   --no-spnego               send NTLM bare in negoTokens instead of inside SPNEGO
   --lenient-ntlm            do not require sealing, 128-bit keys, key exchange and extended session security
   --allow-no-ems            accept a TLS 1.2 server without the extended main secret
-  --allow-weak-random       on a host where the OS generator is unavailable, use std's keyed hasher (lab only)
   --screen FORMAT           none, png, ppm or both (default none)
   --width N --height N      desktop size (default 1024x768)
   --connect-timeout-s N     time to reach the active state (default 30)
@@ -70,8 +69,6 @@ pub struct Cli {
     pub strict_ntlm: bool,
     /// Tolerate a missing extended main secret.
     pub allow_no_ems: bool,
-    /// Use the weak lab-only random source if the OS one fails.
-    pub allow_weak_random: bool,
     /// The picture to write.
     pub screen: ScreenFormat,
     /// Desktop width.
@@ -124,7 +121,6 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
         spnego: true,
         strict_ntlm: true,
         allow_no_ems: false,
-        allow_weak_random: false,
         screen: ScreenFormat::None,
         width: 1024,
         height: 768,
@@ -162,7 +158,6 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
             "--no-spnego" => cli.spnego = false,
             "--lenient-ntlm" => cli.strict_ntlm = false,
             "--allow-no-ems" => cli.allow_no_ems = true,
-            "--allow-weak-random" => cli.allow_weak_random = true,
             "--screen" => cli.screen = ScreenFormat::parse(&value("--screen")?)?,
             "--width" => cli.width = value("--width")?.parse().map_err(|_| "bad --width")?,
             "--height" => cli.height = value("--height")?.parse().map_err(|_| "bad --height")?,

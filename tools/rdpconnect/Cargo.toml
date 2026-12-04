@@ -18,6 +18,8 @@ rdpkit = { path = "../.." }
 # The path is right from the main checkout (D:\code\rdpkit\tools\rdpconnect -> D:\code\tlskit). Another checkout depth
 # needs the link described in README.md ("Where tlskit is found").
 tlskit = { path = "../../../tlskit" }
+# Its operating-system entropy source (BCryptGenRandom, getrandom, getentropy), by path, first-party.
+tlskit-io = { path = "../../../tlskit/tlskit-io" }
 
 [lints.rust]
 unsafe_code = "forbid"

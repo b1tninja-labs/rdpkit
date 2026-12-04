@@ -26,7 +26,7 @@ use tlskit::Alert;
 use tlskit::auth::{Authenticator, ServerAuth, Verdict};
 use tlskit::hash::Hash;
 use tlskit::sha2::Sha256;
-use tlskit::sigverify::{self, ProtocolVersion, PublicKeyMaterial};
+use tlskit::sigverify::{self, PublicKeyMaterial};
 
 /// A SHA-256 fingerprint of a certificate's DER.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -230,21 +230,6 @@ impl KeyKind {
     }
 }
 
-/// The version whose rules the signature check applies, from the signed content.
-///
-/// tlskit's `Authenticator` is not told the negotiated version. A TLS 1.3 `CertificateVerify` always signs 64
-/// spaces first (tlskit's `Signer` documentation cites RFC 9846 section 4.5.2 for it; the `rfc_*` tools failed when this was written, so the section number is unverified); a TLS 1.2 `ServerKeyExchange` signs `client_random || server_random ||
-/// params`, which begin with 64 random octets. Choosing the TLS 1.3 rules when the content starts with 64 spaces
-/// errs towards the stricter rules (PKCS#1 v1.5 and SHA-1 are refused), so a server cannot use the guess to
-/// downgrade the check.
-fn version_of(signed_content: &[u8]) -> ProtocolVersion {
-    if signed_content.len() >= 64 && signed_content[..64].iter().all(|b| *b == 0x20) {
-        ProtocolVersion::Tls13
-    } else {
-        ProtocolVersion::Tls12
-    }
-}
-
 /// The tlskit `Authenticator`: records, judges by the policy, verifies the signature.
 pub struct PinAuthenticator {
     policy: TrustPolicy,
@@ -286,7 +271,7 @@ impl PinAuthenticator {
             &key.kind.material(),
             a.signed_content,
             a.signature,
-            version_of(a.signed_content),
+            a.version,
         )
         .map_err(|_| Refusal::BadSignature)?;
         Ok(key)
@@ -357,15 +342,6 @@ mod tests {
         assert!(Fingerprint::parse("ab").is_err());
         assert!(Fingerprint::parse(&"g".repeat(64)).is_err());
         assert!(Fingerprint::parse(&"a".repeat(66)).is_err());
-    }
-
-    #[test]
-    fn the_signed_content_decides_the_rules() {
-        let mut c13 = vec![0x20u8; 64];
-        c13.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
-        assert_eq!(version_of(&c13), ProtocolVersion::Tls13);
-        assert_eq!(version_of(&[0x20; 63]), ProtocolVersion::Tls12);
-        assert_eq!(version_of(&[7; 80]), ProtocolVersion::Tls12);
     }
 
     #[test]

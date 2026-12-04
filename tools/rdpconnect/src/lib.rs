@@ -35,5 +35,5 @@ pub mod trust;
 pub use driver::{Options, Outcome, fingerprint_report, monotonic_ms, run};
 pub use nla::Credentials;
 pub use output::{ScreenFormat, inside_git_repo, summary, write_outputs};
-pub use rng::{Entropy, SharedRng};
+pub use rng::SharedRng;
 pub use trust::{Fingerprint, TrustPolicy};

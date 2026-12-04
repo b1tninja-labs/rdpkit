@@ -9,6 +9,8 @@
 
 use std::io::{self, Read, Write};
 
+use tlskit::Alert;
+use tlskit::Error as TlsError;
 use tlskit::auth::Verdict;
 use tlskit::tls::{Client, Config, Event, ProtocolVersion, Random};
 
@@ -34,6 +36,22 @@ pub struct TlsInfo {
     pub cipher_suite: Option<u16>,
 }
 
+/// The alerts that crossed the connection, typed. tlskit reports a received alert as an event (and as the error of
+/// `handle_input`, which is also what a locally detected fault looks like, so the event is what tells them apart).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TlsAlerts {
+    /// The fatal alert the server sent, if any.
+    pub received: Option<Alert>,
+    /// The alert this client sent, if any (a refused certificate, a protocol fault).
+    pub sent: Option<Alert>,
+}
+
+/// `BadCertificate (42)`: the typed name and the wire code, for output that must not guess.
+#[must_use]
+pub fn alert_text(a: Alert) -> String {
+    format!("{a:?} ({})", a.to_u8())
+}
+
 /// A TLS client connection over `S`.
 pub struct TlsChannel<S: Read + Write> {
     stream: S,
@@ -42,6 +60,7 @@ pub struct TlsChannel<S: Read + Write> {
     established: bool,
     ended: bool,
     scratch: Vec<u8>,
+    alerts: TlsAlerts,
 }
 
 fn is_timeout(e: &io::Error) -> bool {
@@ -71,6 +90,7 @@ impl<S: Read + Write> TlsChannel<S> {
             established: false,
             ended: false,
             scratch: vec![0u8; 16 * 1024],
+            alerts: TlsAlerts::default(),
         };
         me.flush_out()?;
         Ok(me)
@@ -93,7 +113,10 @@ impl<S: Read + Write> TlsChannel<S> {
                 Event::HandshakeComplete => self.established = true,
                 Event::ApplicationData(d) => self.plain.extend_from_slice(&d),
                 Event::PeerClosed | Event::TruncatedClose => self.ended = true,
-                Event::AlertReceived(a) => return Err(format!("the server sent the alert {a:?}")),
+                Event::AlertReceived(a) => {
+                    self.alerts.received = Some(a);
+                    return Err(format!("the server sent the TLS alert {}", alert_text(a)));
+                }
                 Event::AuthenticationNeeded => {
                     // The authenticator never defers; if the engine asks anyway, refuse rather than wait.
                     let _ = self
@@ -101,7 +124,7 @@ impl<S: Read + Write> TlsChannel<S> {
                         .resolve_authentication(Verdict::Reject(tlskit::Alert::AccessDenied));
                     return Err("the engine asked for a deferred authentication".into());
                 }
-                Event::AlertSent(_) => {}
+                Event::AlertSent(a) => self.alerts.sent = Some(a),
             }
         }
         Ok(())
@@ -126,7 +149,7 @@ impl<S: Read + Write> TlsChannel<S> {
                 // A fatal alert queued by the engine goes out before the error is reported.
                 let wrote = self.flush_out();
                 if let Err(e) = r {
-                    return Err(format!("TLS: {e}"));
+                    return Err(self.protocol_failure(e));
                 }
                 wrote?;
                 self.drain_events()?;
@@ -139,6 +162,34 @@ impl<S: Read + Write> TlsChannel<S> {
             Err(e) if is_timeout(&e) => Ok(Step::Idle),
             Err(e) => Err(format!("read failed: {}", e.kind())),
         }
+    }
+
+    /// The message for a `handle_input` failure. The events queued with it say whether the server sent the alert or
+    /// this side did; `Error::Alert` alone cannot (it also carries the alert the engine must send).
+    fn protocol_failure(&mut self, e: TlsError) -> String {
+        // The only error the loop can return is the received-alert report, which the field below already holds.
+        let _ = self.drain_events();
+        if let Some(a) = self.alerts.received {
+            return format!("the server sent the TLS alert {}", alert_text(a));
+        }
+        match self.alerts.sent {
+            Some(a) => format!("TLS: {e}; this side sent the alert {}", alert_text(a)),
+            None => format!("TLS: {e}"),
+        }
+    }
+
+    /// The alerts seen so far.
+    #[must_use]
+    pub fn alerts(&self) -> TlsAlerts {
+        self.alerts
+    }
+
+    /// The server's certificate chain as tlskit's engine holds it (DER, leaf first); empty until the server's
+    /// `Certificate` was accepted, and, after a refused handshake, possibly cleared by the engine (tlskit clears it
+    /// in TLS 1.3), which is why the authenticator still records what it judged.
+    #[must_use]
+    pub fn peer_certificates(&self) -> &[Vec<u8>] {
+        self.client.peer_certificates()
     }
 
     /// Whether the handshake is complete.
@@ -217,6 +268,12 @@ impl<S: Read + Write> TlsChannel<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alerts_are_named_with_their_wire_code() {
+        assert_eq!(alert_text(Alert::BadCertificate), "BadCertificate (42)");
+        assert_eq!(alert_text(Alert::Unknown(21)), "Unknown(21) (21)");
+    }
 
     #[test]
     fn timeouts_are_not_errors() {

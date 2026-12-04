@@ -19,7 +19,9 @@ The path it drives:
 2. TLS by `tlskit::tls::Client` over `std::net::TcpStream`. The certificate is judged by the tool's `Authenticator`
    (`trust.rs`): refused by default after recording its SHA-256 fingerprint, accepted for a pinned fingerprint
    (`--trust-fingerprint`) or for anything (`--insecure-trust-any`). In every accepting case the server's handshake
-   signature is verified against the leaf's key with `tlskit::sigverify`, because tlskit's engine does not.
+   signature is verified against the leaf's key with `tlskit::sigverify` under the version tlskit reports in
+   `ServerAuth::version`, because tlskit's engine does not verify it. A refusal leaves tlskit's typed alert in the
+   summary (`tls_alert_sent`), and an alert the server sends is typed too (`tls_alert_received`).
 3. CredSSP with NTLM inside SPNEGO over the decrypted stream (`rdpkit::credssp::CredSsp`), version 6 by default, the
    NTLM policy `strict` by default. Each `TSRequest` is read by its ASN.1 length and written in one TLS record.
 4. `Session::security_upgrade_done`, then the basic settings exchange to `State::Active` and a hold. HYBRID_EX waits
@@ -40,15 +42,15 @@ the same.
 
 ## Randomness
 
-tlskit and CredSSP need cryptographically secure octets; `std` has no call for them. `rng.rs`: Unix reads
-`/dev/urandom`; Windows runs `powershell` and asks .NET's `RandomNumberGenerator` (the operating system's generator) for
-4096 octets in hex, once per pool refill; anything else is an error. `--allow-weak-random` selects labrun's
-`RandomState`-keyed SipHash trick, which is not a vetted generator, and exists only so a lab host without PowerShell can
-connect to a throwaway guest. A failing source fails the connection; nothing falls back to a constant.
+tlskit and CredSSP need cryptographically secure octets; `std` has no call for them. `rng.rs` is a thin wrapper over
+`tlskit_io::os::fill_random` (`BCryptGenRandom`, `getrandom`, `getentropy`; the only `unsafe` is inside tlskit-io, with its
+own SAFETY arguments, which this tool did not review). The earlier PowerShell and `/dev/urandom` code is gone, and so is
+`--allow-weak-random`: tlskit-io has a source for Windows, Linux and the BSDs, and a target without one fails the
+connection. A failing source fails the connection; nothing falls back to a constant or to a weaker generator.
 
 ## What the loopback proves
 
-`tools/rdpconnect/tests/loopback.rs`, 12 cases, run from `tools/rdpconnect`. The server side is tlskit's
+`tools/rdpconnect/tests/loopback.rs`, 14 cases, run from `tools/rdpconnect`. The server side is tlskit's
 `tls13_server::Server` and `tls12_server::Server` test peers with an ECDSA P-256 key and a hand-built self-signed
 certificate, rdpkit's `CredSspServer` with an NTLM account, and a scripted RDP stream (labrun's). Covered: TLS 1.3 and
 TLS 1.2 each to `State::Active` with CredSSP (the delegated user, domain and password arrive intact), TLS alone,
@@ -56,12 +58,20 @@ HYBRID_EX with an Early User Authorization success and a denial, a pinned finger
 the real one reported and nothing sent after the handshake, the default policy refusing, `--insecure-trust-any`
 accepting, a handshake signed by another key refused under both trust-any and a matching pin, Standard RDP Security
 refused before the Connect Initial, a wrong password failing CredSSP without a leak, a server that closes at once,
-and the output files (PNG decoded back by the test's own stored-block reader, PPM header, no credential).
+the refusal alert this side sends (`UnknownCa` for a pin mismatch, `DecryptError` for a bad signature), an alert the
+server sends (`HandshakeFailure`, and RDP's untyped 21) reported typed in the error and the summary under both
+versions, the accepted chain taken from tlskit's `peer_certificates`, the signature rules following
+`ServerAuth::version` (a P-256 key under the `ecdsa_secp384r1_sha384` scheme is accepted as TLS 1.2 and refused as TLS
+1.3, so the old content-based guess cannot pass), and the output files (PNG decoded back by the test's own stored-block reader, PPM header, no credential).
 
 Mutation checks (2026-12-04, each reverted): pin check made always-pass fails
 `a_wrong_fingerprint_is_refused_and_the_real_one_is_reported`; signature verification made always-pass fails
 `a_handshake_signed_by_another_key_is_refused_...`; the `Refuse` policy made accepting fails
-`the_default_policy_refuses_and_says_which_fingerprint_it_saw`.
+`the_default_policy_refuses_and_says_which_fingerprint_it_saw`. Rerun after adopting tlskit's new API (each
+reverted): `ServerAuth::version` replaced by a constant TLS 1.2 fails `the_version_tlskit_reports_...`; verification
+result ignored fails that and the bad-signature test; the received-alert record dropped fails
+`an_alert_from_the_server_is_typed_...`; the sent-alert record dropped fails the two refusal tests; the pin check and
+the `Refuse` policy as before.
 
 ## What it does not prove
 
@@ -71,7 +81,9 @@ misreading between this portfolio's client and server code would pass every test
 
 ## tlskit gaps
 
-`tools/rdpconnect/docs/tlskit-gaps.md`. tlskit was not edited.
+`tools/rdpconnect/docs/tlskit-gaps.md`. tlskit was not edited. On 2026-12-04 tlskit closed gaps 1, 2 (in part), 5
+and 6 and the tool adopted them; 3 and 4 stay open (see the file). Built against tlskit `3d751e9` (local main, not
+pushed), whose workspace crate `tlskit-io` is a second path dependency.
 
 ## The matrix
 
@@ -95,4 +107,4 @@ their stubs, when the owner allows a change under `tests/`:
 | MS-RDPBCGR 2.2.1.1.1 | read 2026-12-04 | `requestedProtocols` values: SSL 0x1, HYBRID 0x2, RDSTLS 0x4, HYBRID_EX 0x8, RDSAAD 0x10; SSL "TLS 1.0, 1.1, or 1.2"; HYBRID SHOULD be accompanied by SSL; HYBRID_EX SHOULD be accompanied by HYBRID |
 | MS-RDPBCGR 3.2.5.3.4 as implemented in `Session` | not re-read | the server's Core Data echoes `clientRequestedProtocols`; the loopback script sets it (the first run failed without it) |
 | tlskit `docs/usage.md` section 3, `src/auth.rs`, `src/sigverify.rs`, `src/tls.rs` | read | the `Authenticator` contract and that the caller verifies the signature; the facade API |
-| RFC 9846 section 4.5.2 (as tlskit's `Signer` docs cite it) | NOT read: `rfc_search` returned an error on 2026-12-04 | the 64-space prefix of the TLS 1.3 `CertificateVerify` content, used to tell the version; section number unverified |
+| tlskit `docs/notes/apigaps.md`, `docs/usage.md` sections 2 and 5, `tlskit-io/src` | read 2026-12-04 | `ServerAuth::version`, `Client::peer_certificates`, typed received alerts (the event, because `Error::Alert` also carries the alert the engine must send), `tlskit_io::os::fill_random` |

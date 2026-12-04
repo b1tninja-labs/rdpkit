@@ -11,9 +11,8 @@ the scripted RDP stream) was written in this portfolio from the same specificati
   signature check against an RSA key through `tlskit::sigverify` has not run in a handshake here.
 - **`Certificate::parse` on a real Windows certificate**: the library's strict parser may refuse a certificate that
   Windows issues; the run then fails closed with "could not be used".
-- **The version heuristic** (`tlskit-gaps.md` item 1) and the 64-space prefix (RFC section unverified: the `rfc_*` tools
-  errored on 2026-12-04).
-- **Randomness on Windows** through PowerShell: works on this host; unreviewed beyond that.
+- **Randomness** now comes from `tlskit-io` (`BCryptGenRandom` on this host). The tool did not review tlskit-io's
+  `unsafe` module; the BSD and Apple `getentropy` branches are marked unverified by tlskit-io itself.
 - **The screen**: only the one bitmap update of the script was rendered; no real graphics stream.
 - **Licensing**: the session leaves licensing PDUs to the caller and this tool answers none; a server that requires a
   licence exchange will not reach the active state.

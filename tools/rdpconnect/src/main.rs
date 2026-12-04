@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use rdpconnect::cli::{self, CredentialSource};
 use rdpconnect::{
-    Credentials, Entropy, Options, SharedRng, TrustPolicy, fingerprint_report, inside_git_repo,
+    Credentials, Options, SharedRng, TrustPolicy, fingerprint_report, inside_git_repo,
     monotonic_ms, run, write_outputs,
 };
 
@@ -61,12 +61,7 @@ fn real_main() -> Result<ExitCode, String> {
         TcpStream::connect_timeout(&addr, cli.connect_timeout.min(Duration::from_secs(30)))
             .map_err(|e| format!("connect: {}", e.kind()))?;
 
-    let entropy = if cli.allow_weak_random {
-        Entropy::weak_lab_only()
-    } else {
-        Entropy::os()
-    };
-    let rng = SharedRng::new(entropy);
+    let rng = SharedRng::os();
 
     let mut opts = Options::new(credentials);
     opts.width = cli.width;

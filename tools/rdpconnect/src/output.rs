@@ -13,6 +13,7 @@ use tlskit::tls::ProtocolVersion;
 
 use crate::driver::Outcome;
 use crate::png;
+use crate::tlschan::alert_text;
 
 /// Which picture of the screen to write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,6 +104,19 @@ pub fn summary(out: &Outcome) -> String {
         }
         None => {
             let _ = writeln!(s, "tls_version: none");
+        }
+    }
+    for (label, alert) in [
+        ("tls_alert_received", out.tls_alerts.received),
+        ("tls_alert_sent", out.tls_alerts.sent),
+    ] {
+        match alert {
+            Some(x) => {
+                let _ = writeln!(s, "{label}: {}", alert_text(x));
+            }
+            None => {
+                let _ = writeln!(s, "{label}: none");
+            }
         }
     }
     let _ = writeln!(s, "certificate_accepted: {}", out.observed.accepted);

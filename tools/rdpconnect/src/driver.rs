@@ -23,7 +23,7 @@ use tlskit::tls::{ConfigBuilder, ExtendedMainSecret, ProtocolVersion};
 
 use crate::nla::{Credentials, NlaParams, run_credssp};
 use crate::rng::SharedRng;
-use crate::tlschan::{Step, TlsChannel, TlsInfo};
+use crate::tlschan::{Step, TlsAlerts, TlsChannel, TlsInfo};
 use crate::trust::{Fingerprint, Observed, PinAuthenticator, TrustPolicy};
 
 /// `PROTOCOL_SSL` (MS-RDPBCGR 2.2.1.1.1).
@@ -218,6 +218,8 @@ pub struct Outcome {
     pub tls: Option<TlsInfo>,
     /// What the trust step saw (fingerprints, verdict); empty when TLS never started.
     pub observed: Observed,
+    /// The TLS alerts that crossed the connection, typed (a refused certificate shows as the alert this side sent).
+    pub tls_alerts: TlsAlerts,
     /// The `CredSSP` version in force, when `CredSSP` ran to the end.
     pub credssp_version: Option<u32>,
 }
@@ -314,6 +316,17 @@ fn upgrade(
     let r = chan.establish(u.expired);
     out.observed = observed.borrow().clone();
     out.tls = Some(chan.info());
+    out.tls_alerts = chan.alerts();
+    if r.is_ok() && !chan.peer_certificates().is_empty() {
+        // The engine's own view of the accepted chain, not the authenticator's copy. The authenticator's record is
+        // kept for a refusal, where tlskit may have cleared the chain (TLS 1.3) and the failed handshake has taken
+        // the authenticator with it.
+        out.observed.chain = chan
+            .peer_certificates()
+            .iter()
+            .map(|c| Fingerprint::of(c))
+            .collect();
+    }
     if let Err(e) = r {
         // A refused certificate is the interesting case: say why, with the fingerprint left to the caller.
         return Err(match out.observed.refusal {
@@ -407,6 +420,7 @@ pub fn run(
         selected_protocol: None,
         tls: None,
         observed: Observed::default(),
+        tls_alerts: TlsAlerts::default(),
         credssp_version: None,
     };
     let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));

@@ -39,12 +39,13 @@ place to the real one instead, outside any repository:
     ln -s /path/to/tlskit /path/to/the/directory/above/the/checkout/tlskit
 
 (`TLSKIT_PATH` below is only a convention for your own script: the directory you link.) Remove the junction with
-`Remove-Item` on the link; that does not touch the target. tlskit moves: pin the commit you tested in the run notes.
+`Remove-Item` on the link; that does not touch the target. The same link serves the second path dependency, `tlskit-io` (`../../../tlskit/tlskit-io`, the operating-system
+entropy source). tlskit moves: pin the commit you tested in the run notes.
 
 ## Gates
 
 From this directory: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (the loopback runs
-a TLS handshake and an NTLM exchange per case and starts PowerShell for randomness on Windows; about a minute),
+a TLS handshake and an NTLM exchange per case; a few seconds with the dependencies optimised),
 `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`, `cargo build`, `cargo +1.85 build`. `tests/roadmap_rows.rs` in the
 repository root does not cover this crate.
 

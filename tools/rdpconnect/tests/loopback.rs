@@ -30,8 +30,7 @@ use std::time::{Duration, Instant};
 use rdpconnect::nla::der_sequence_len;
 use rdpconnect::trust::{Fingerprint, Refusal};
 use rdpconnect::{
-    Credentials, Entropy, Options, ScreenFormat, SharedRng, TrustPolicy, monotonic_ms, run,
-    write_outputs,
+    Credentials, Options, ScreenFormat, SharedRng, TrustPolicy, monotonic_ms, run, write_outputs,
 };
 use rdpkit::credssp::{
     Credentials as NtlmCredentials, SecretKey, TsCredentials, TsPasswordCreds, ntowf_v2,
@@ -48,6 +47,7 @@ use rdpkit::share::{DataBody, DataPdu, SERVER_CHANNEL_ID};
 use rdpkit::update::PDUTYPE2_UPDATE;
 use rdpkit::x224::{ConnectionConfirm, ConnectionRequest, NegData};
 use rdpkit::x509::Certificate;
+use tlskit::Alert;
 use tlskit::auth::SignatureScheme;
 use tlskit::hash::Hash;
 use tlskit::sha2::Sha256;
@@ -452,6 +452,8 @@ struct Plan {
     early_auth: Option<EarlyUserAuthorization>,
     /// Sign the handshake with a key that is not the certificate's.
     sign_with_other_key: bool,
+    /// Answer the `ClientHello` with this fatal alert description instead of a handshake (a plaintext record).
+    alert_to_hello: Option<u8>,
 }
 
 impl Plan {
@@ -461,6 +463,7 @@ impl Plan {
             selected,
             early_auth: None,
             sign_with_other_key: false,
+            alert_to_hello: None,
         }
     }
 }
@@ -512,7 +515,7 @@ fn read_some(conn: &mut TcpStream, report: &mut Report) -> Option<Vec<u8>> {
 fn spawn_server(plan: Plan) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let rng = SharedRng::new(Entropy::os());
+    let rng = SharedRng::os();
     let cert_key = p256::SecretKey::from_random_octets(&rng.array::<32>().unwrap()).unwrap();
     let cert = self_signed(
         &cert_key,
@@ -524,7 +527,7 @@ fn spawn_server(plan: Plan) -> Server {
     Certificate::parse(&cert).expect("the hand-built certificate parses");
     // The pool is not Send (it is shared by Rc); the server thread draws from its own.
     let handle = thread::spawn(move || {
-        let rng = SharedRng::new(Entropy::os());
+        let rng = SharedRng::os();
         serve(listener, &plan, &rng, cert_key, cert)
     });
     Server {
@@ -599,6 +602,12 @@ fn serve(
         let Some(d) = read_some(&mut conn, &mut report) else {
             return report;
         };
+        if let Some(code) = plan.alert_to_hello {
+            // content type 21 (alert), legacy version 3.3, length 2, level fatal, the description.
+            conn.write_all(&[21, 3, 3, 0, 2, 2, code]).unwrap();
+            while read_some(&mut conn, &mut report).is_some() && !overdue() {}
+            return report;
+        }
         if let Err(e) = tls.feed(&d) {
             let _ = conn.write_all(&tls.take_output());
             report.tls_error = Some(e);
@@ -716,7 +725,7 @@ fn options(trust: TrustPolicy, protocols: u32) -> Options {
 
 fn go(server: &Server, opts: &Options) -> rdpconnect::Outcome {
     let stream = TcpStream::connect(server.addr).unwrap();
-    let rng = SharedRng::new(Entropy::os());
+    let rng = SharedRng::os();
     let mut now = monotonic_ms();
     run(stream, opts, &rng, &mut now)
 }
@@ -887,6 +896,9 @@ fn a_wrong_fingerprint_is_refused_and_the_real_one_is_reported() {
         assert!(!out.reached_active);
         assert!(!out.observed.accepted);
         assert_eq!(out.observed.refusal, Some(Refusal::FingerprintMismatch));
+        // The refusal went out as the typed alert, and the server sent none of its own.
+        assert_eq!(out.tls_alerts.sent, Some(Alert::UnknownCa));
+        assert_eq!(out.tls_alerts.received, None);
         assert_eq!(out.observed.leaf(), Some(server.cert_fingerprint));
         assert!(out.observed.leaf_public_key.is_empty());
         let err = out.error.as_deref().unwrap();
@@ -921,12 +933,92 @@ fn the_default_policy_refuses_and_says_which_fingerprint_it_saw() {
 
 #[test]
 fn insecure_trust_any_accepts_a_certificate_nobody_pinned() {
-    let server = spawn_server(Plan::new(TlsVersion::V13, 2));
-    let opts = options(TrustPolicy::InsecureAny, HYBRID_PROTOCOLS);
-    let out = go(&server, &opts);
-    let _ = server.handle.join().unwrap();
-    assert_eq!(out.error, None, "{}", out.trace.render());
-    assert!(out.reached_active);
+    for version in [TlsVersion::V13, TlsVersion::V12] {
+        let server = spawn_server(Plan::new(version, 2));
+        let opts = options(TrustPolicy::InsecureAny, HYBRID_PROTOCOLS);
+        let out = go(&server, &opts);
+        let _ = server.handle.join().unwrap();
+        assert_eq!(out.error, None, "{}", out.trace.render());
+        assert!(out.reached_active);
+        // The accepted chain is the engine's own, and it is the certificate the server presented.
+        assert_eq!(out.observed.chain, vec![server.cert_fingerprint]);
+        assert_eq!(out.tls_alerts.received, None);
+    }
+}
+
+/// The negotiated version, handed over by tlskit in `ServerAuth::version`, decides the signature rules. An ECDSA
+/// P-256 key signing under the `ecdsa_secp384r1_sha384` scheme is valid in TLS 1.2 (the curve is not bound to the
+/// scheme there) and refused in TLS 1.3 (it is), so the same octets give opposite verdicts by version alone. The
+/// tool used to guess the version from the signed content; a guess cannot pass this test for both versions.
+#[test]
+fn the_version_tlskit_reports_decides_the_signature_rules() {
+    use tlskit::auth::{Authenticator, ProtocolVersion, ServerAuth, Verdict};
+    use tlskit::sha2::Sha384;
+
+    let rng = SharedRng::os();
+    let key = p256::SecretKey::from_random_octets(&rng.array::<32>().unwrap()).unwrap();
+    let cert = self_signed(&key, "version test", &rng.array::<32>().unwrap());
+    // Content that does NOT begin with 64 spaces, so a content-based guess says TLS 1.2; and a second content that
+    // does, so a guess says TLS 1.3.
+    for content in [vec![7u8; 100], [vec![0x20u8; 64], b"x".to_vec()].concat()] {
+        let digest = Sha384::digest(&content);
+        let sig =
+            ecdsa::p256::sign_with_nonce(&key, digest.as_bytes(), &rng.array::<32>().unwrap())
+                .unwrap();
+        let sig = ecdsa::p256::encode_der(&sig).unwrap();
+        for (version, accepted) in [
+            (ProtocolVersion::Tls12, true),
+            (ProtocolVersion::Tls13, false),
+        ] {
+            let (mut auth, seen) =
+                rdpconnect::trust::PinAuthenticator::new(TrustPolicy::InsecureAny);
+            let verdict = auth.authenticate_server(&ServerAuth {
+                version,
+                server_name: None,
+                certificates: vec![&cert],
+                scheme: SignatureScheme::ECDSA_SECP384R1_SHA384,
+                signed_content: &content,
+                signature: &sig,
+            });
+            assert_eq!(verdict == Verdict::Accept, accepted, "{version:?}");
+            assert_eq!(seen.borrow().accepted, accepted, "{version:?}");
+            if !accepted {
+                assert_eq!(seen.borrow().refusal, Some(Refusal::BadSignature));
+            }
+        }
+    }
+}
+
+#[test]
+fn an_alert_from_the_server_is_typed_in_the_error_and_the_summary() {
+    for version in [TlsVersion::V13, TlsVersion::V12] {
+        for (code, expect) in [
+            (40u8, Alert::HandshakeFailure),
+            // RDP servers send decryption_failed (21), which tlskit has no name for.
+            (21, Alert::Unknown(21)),
+        ] {
+            let mut plan = Plan::new(version, 2);
+            plan.alert_to_hello = Some(code);
+            let server = spawn_server(plan);
+            let out = go(
+                &server,
+                &options(TrustPolicy::InsecureAny, HYBRID_PROTOCOLS),
+            );
+            let _ = server.handle.join().unwrap();
+            assert!(!out.reached_active);
+            assert_eq!(out.tls_alerts.received, Some(expect));
+            let err = out.error.as_deref().unwrap();
+            assert!(
+                err.contains("the server sent the TLS alert") && err.contains(&format!("({code})")),
+                "{err}"
+            );
+            let text = rdpconnect::summary(&out);
+            assert!(
+                text.contains(&format!("tls_alert_received: {expect:?} ({code})")),
+                "{text}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -945,6 +1037,7 @@ fn a_handshake_signed_by_another_key_is_refused_even_under_trust_any_and_a_match
             let report = server.handle.join().unwrap();
             assert!(!out.reached_active);
             assert_eq!(out.observed.refusal, Some(Refusal::BadSignature));
+            assert_eq!(out.tls_alerts.sent, Some(Alert::DecryptError));
             assert!(!out.observed.accepted);
             assert!(!report.credssp_done);
         }
@@ -1012,7 +1105,7 @@ fn a_server_that_closes_at_once_is_a_recorded_failure() {
         drop(conn);
     });
     let stream = TcpStream::connect(addr).unwrap();
-    let rng = SharedRng::new(Entropy::os());
+    let rng = SharedRng::os();
     let mut now = monotonic_ms();
     let out = run(
         stream,
