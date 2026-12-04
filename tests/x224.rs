@@ -345,3 +345,35 @@ fn user_data_is_not_permitted_in_class_0_x224_13_3_5() {
         Err(Error::Unsupported("user data"))
     );
 }
+
+/// `PROTOCOL_RDSTLS` (0x04) and `PROTOCOL_RDSAAD` (0x10) are plain bits of `requestedProtocols` and
+/// values of `selectedProtocol` (MS-RDPBCGR 2.2.1.1.1, 2.2.1.2.1, 5.4.5.3.1, 5.4.5.4.1): they
+/// travel through the request and the response with every other bit untouched, little-endian.
+#[test]
+fn rdstls_and_rds_aad_bits_travel_in_the_negotiation() {
+    let req = ConnectionRequest {
+        src_ref: 0,
+        routing: Vec::new(),
+        neg_req: Some(NegReq {
+            flags: 0,
+            requested_protocols: 0x01 | 0x04 | 0x10,
+        }),
+        correlation_id: None,
+    };
+    let bytes = req.encode().unwrap();
+    assert_eq!(&bytes[bytes.len() - 8..], [1, 0, 8, 0, 0x15, 0, 0, 0]);
+    assert_eq!(ConnectionRequest::decode(&bytes).unwrap(), req);
+    for selected in [0x04_u32, 0x10] {
+        let rsp = NegData::Response {
+            flags: 0,
+            selected_protocol: selected,
+        };
+        assert_eq!(
+            rsp.to_bytes(),
+            [2, 0, 8, 0, selected.to_le_bytes()[0], 0, 0, 0]
+        );
+        let cc = ConnectionConfirm::with_neg_data(0, 1, rsp);
+        let decoded = ConnectionConfirm::decode(&cc.encode().unwrap()).unwrap();
+        assert_eq!(decoded.neg_data(), Ok(Some(rsp)));
+    }
+}

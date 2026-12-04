@@ -133,3 +133,49 @@ duplicate names; not enabling raw DVC from `configure`; sending by name at 1600 
 
 Unverified: everything above that rests on the crate's own peers; the priority mapping; the suspend reading; the options
 given to the `RAIL` channel; that a server accepts a Confirm Active with the RAIL sets when it did not advertise RAIL.
+
+## Static channel bulk compression and the Channel PDU Header (2026-12-04, second pass)
+
+Read through `openspecs_read` on 2026-12-04: MS-RDPBCGR 2.2.1.3.4.1, 2.2.6.1.1, 2.2.7.1.10, 3.1.5.2.1, 3.1.5.2.2, 3.1.5.2.2.1,
+3.1.8, 3.1.8.1, 3.1.8.2, 3.1.8.2.1, 3.1.8.3. This replaces the "What is not handled" paragraph above for compression and
+`SHOW_PROTOCOL`.
+
+What the text says, by reference: the compression usage for static channels is set by the Virtual Channel set
+(`VCCAPS_COMPR_SC` from the client, `VCCAPS_COMPR_CS_8K` from the server) and the level by the Client Info (3.1.5.2.1, 2.2.7.1.10);
+client to server is RDP 4.0 bulk compression, server to client the highest type the client advertised and the server supports
+(3.1.5.2.1); the sender "SHOULD compress before encryption" and the receiver decompresses after decryption (3.1.5.2.1,
+3.1.5.2.2); each chunk carries its own compression flags and type (2.2.6.1.1, 3.1.8.2.1); a flush, then at-front, then
+decompression (3.1.8.3); data that would expand "results in a flush and the data is sent uncompressed" (3.1.8.2); the history is
+"the local history buffer", a single one, reset by the sender notifying the receiver (3.1.8.1); with `SHOW_PROTOCOL` the Channel
+PDU Header MUST also be dispatched to the endpoint (3.1.5.2.2, 3.1.5.2.2.1).
+
+What is built (`src/session.rs`):
+
+- **Receiving.** `on_static_channel` decompresses a chunk that carries `CHANNEL_PACKET_COMPRESSED`, `AT_FRONT` or `FLUSHED`
+  before the `channel::Reassembler` sees it, with the decompressor of the chunk's own `CompressionTypeMask`: 0 `MppcDecompressor`
+  8K, 1 64K, 2 `Rdp6Decompressor` (needs `set_rdp6_bit_order`, else `Unsupported`), 3 `Rdp61Level1Decompressor::decompress_packet`
+  when `PACKET_COMPRESSED` is set and the data unchanged otherwise. The reassembler gets a header with the three bits and the
+  type cleared and the plain data, so its length checks apply to the uncompressed chunk. Gates: the Client Info must advertise a
+  level (`set_client_info`, `info.compression_type()`) and this end's Confirm Active must carry `VCCAPS_COMPR_SC`
+  (`CapabilityProfile::with_virtual_channel_compression`, or a list the caller built); a type above the level is `Invalid`; with
+  either missing the chunk is `Unsupported("compressed channel chunk")` as before. A chunk with neither the three bits nor a
+  gate is untouched, as before.
+- **Sending.** `compress_chunk` is applied to every chunk of `send_channel` and `send_channel_chunks` (pre-built chunks that
+  already claim compression are still refused). A channel is compressed when its option has `CHANNEL_OPTION_COMPRESS`, or
+  `CHANNEL_OPTION_COMPRESS_RDP` with a Client Info level (the reading of "if RDP data is being compressed"), and the server's set
+  has `VCCAPS_COMPR_CS_8K`. The compressor is one `MppcCompressor` (RDP 4.0), so every channel shares one history. A chunk of
+  8192 octets or more (the history is 8 KB, "smaller than the history") or no data goes plain. If the output is not smaller the
+  chunk goes plain and the compressor is flushed, so the next compressed chunk carries `PACKET_FLUSHED`.
+  `set_static_channels` no longer refuses `CHANNEL_OPTION_COMPRESS`: it is a request, and what is sent is decided at send time.
+- **The header.** `Session::set_channel_headers(true)` makes a received chunk whose flags have `SHOW_PROTOCOL` produce an
+  `Event::ChannelChunk { channel_id, header, data }` before the `Event::ChannelData` of the message it completes. The header has
+  the compression bits and type cleared, because `data` is the decompressed chunk. Off by default so that a caller that only
+  wants reassembled messages (the `ChannelHost`, which this change does not touch) sees what it always did; the specification's
+  MUST is for an endpoint that reassembles by itself.
+
+Unverified (row `Static channel bulk compression against a real peer`): one history for all channels in each direction (3.1.8.1
+speaks of one buffer; whether it spans channels and the slow-path and fast-path PDUs of the same connection is not said); the
+history across a Deactivate All is kept; the first packet of `MppcCompressor` carries no `PACKET_AT_FRONT` although 3.1.8.2.1
+describes it ("the first packet to be compressed"), which is harmless for a receiver that starts at offset 0; the outer flags of an
+RDP 6.1 chunk are refused rather than guessed at; the RDP 6.0 and 6.1 readings are those of `docs/notes/bulk.md`; and that
+`COMPRESS_RDP` means "the Client Info advertised compression".

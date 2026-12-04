@@ -54,3 +54,30 @@ certificate comparison and a TLS step the core does not own, so it is an `[open]
 
 - Live test against a Windows server after a redirection (row `RDSTLS against a Windows server ...`).
 - `Session` wiring (row `RDSTLS in Session ...`).
+
+## `PROTOCOL_RDSTLS` in the `Session` (2026-12-04)
+
+Read through `openspecs_read` on 2026-12-04: MS-RDPBCGR 5.4.5.3.1 again (RDSTLS only in the negotiation-based approach; the three
+PDUs are carried inside the TLS stream; afterwards ordinary RDP traffic follows inside it). The figure 16 is an image and was not
+read; the order below is the numbered list of the text. This replaces "Session wiring" in the Open list above.
+
+- `Session::enable_rdstls(Credential)` adds `PROTOCOL_RDSTLS` (0x04) to the `requestedProtocols` of the Connection Request while
+  that request is still queued (the `RDP_NEG_REQ` is created with no flags when the request had none), re-encodes it, and keeps
+  the credential inside an `rdstls::Client`. After the Connection Request is out it only succeeds when the bit is already in it.
+- The Connection Confirm is handled as for any enhanced protocol: a single bit the client requested is the selected protocol
+  (`SecurityPolicy::require_requested_protocol` decides whether an unrequested one is refused), `State::AwaitSecurityUpgrade`.
+- The caller runs TLS and calls `security_upgrade_done`. With RDSTLS selected the session enters `State::AwaitRdstls` (and
+  `Invalid("RDSTLS credential not set")` if `enable_rdstls` was never called). It sends nothing: the server speaks first.
+- `feed` in `AwaitRdstls` takes the TLS plaintext, in any split, into the client; the client's answer is queued for
+  `poll_transmit` as it is (no TPKT: it travels inside the TLS stream, like the four octets of the Early User Authorization
+  Result travel the other way). On success `Event::RdstlsAuthenticated` is queued, the client is dropped (with its credential)
+  and the Connect Initial is sent, so the Basic Settings Exchange follows RDSTLS as 5.4.5.3.1 orders it; octets that followed the
+  response in the same read go to the ordinary receive path. A non-zero `ResultCode` queues `Event::RdstlsRejected(code)` and
+  fails the session (the text says the client SHOULD drop the connection); a PDU that does not decode fails it too.
+- The secure channel stays the caller's. **Not done here:** the comparison of the presented certificate with the
+  `TargetCertificate` of the Server Redirection Packet (the session never sees the certificate); the row
+  `RDSTLS certificate check` is open.
+
+Tests: `tests/session_auth.rs` (the crate's own PDU encoders play the server), `tests/x224.rs` (the bits in the negotiation).
+Mutation checks: sending the Connect Initial at `security_upgrade_done` instead of entering `AwaitRdstls` fails four of them;
+dropping the bit from the re-encoded request fails the RDS AAD ones and the selection one.

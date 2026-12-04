@@ -66,12 +66,17 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::Error;
+use crate::bulk::{
+    MppcCompressor, MppcDecompressor, MppcKind, Rdp6BitOrder, Rdp6Decompressor,
+    Rdp61Level1Decompressor,
+};
 use crate::caps::{
     CAPSTYPE_RAIL, CAPSTYPE_WINDOW, CapabilitySet, INPUT_FLAG_FASTPATH_INPUT,
     INPUT_FLAG_FASTPATH_INPUT2,
 };
 use crate::channel::{
-    CHANNEL_FLAG_RESUME, CHANNEL_FLAG_SUSPEND, CHANNEL_PACKET_AT_FRONT, CHANNEL_PACKET_COMPRESSED,
+    CHANNEL_COMPRESSION_TYPE_MASK, CHANNEL_FLAG_RESUME, CHANNEL_FLAG_SHOW_PROTOCOL,
+    CHANNEL_FLAG_SUSPEND, CHANNEL_PACKET_AT_FRONT, CHANNEL_PACKET_COMPRESSED,
     CHANNEL_PACKET_FLUSHED, ChannelPduHeader, Reassembler as ChannelReassembler,
 };
 use crate::display::{UPDATETYPE_BITMAP, UPDATETYPE_PALETTE, parse_bitmap_update};
@@ -126,7 +131,7 @@ use crate::update::{
     PointerUpdate, SaveSessionInfo, SetKeyboardImeStatus, SetKeyboardIndicators, SurfaceCommand,
     SynchronizeUpdate, UPDATETYPE_SYNCHRONIZE,
 };
-use crate::x224::{ConnectionConfirm, ConnectionRequest, NegData, TPKT_HEADER_LEN};
+use crate::x224::{ConnectionConfirm, ConnectionRequest, NegData, NegReq, TPKT_HEADER_LEN};
 use crate::x509::{Certificate, ChainError, ServerCertificateChain};
 
 /// The X.224 Data TPDU that follows the TPKT header (`02 f0 80`), as in every section 4 dump.
@@ -187,6 +192,21 @@ const PROTOCOL_RDP: u32 = 0;
 /// `PROTOCOL_HYBRID_EX` (MS-RDPBCGR 2.2.1.1.1, 2.2.10.2): `CredSSP` followed by the Early User
 /// Authorization Result PDU.
 pub const PROTOCOL_HYBRID_EX: u32 = 0x0000_0008;
+/// `PROTOCOL_RDSTLS` (MS-RDPBCGR 2.2.1.1.1, 5.4.5.3): TLS, then the RDSTLS credential exchange of
+/// [`crate::rdstls`], then the Connect Initial.
+pub const PROTOCOL_RDSTLS: u32 = 0x0000_0004;
+/// `PROTOCOL_RDSAAD` (MS-RDPBCGR 2.2.1.1.1, 5.4.5.4.1): TLS, then the RDS AAD Auth exchange of
+/// [`crate::rdsaad`], then the Connect Initial.
+pub const PROTOCOL_RDSAAD: u32 = 0x0000_0010;
+/// `VCCAPS_COMPR_SC` of the Virtual Channel capability set `flags` (MS-RDPBCGR 2.2.7.1.10): the
+/// client supports compression of server-to-client virtual channel traffic.
+pub const VCCAPS_COMPR_SC: u32 = 0x0000_0001;
+/// `VCCAPS_COMPR_CS_8K` of the Virtual Channel capability set `flags` (MS-RDPBCGR 2.2.7.1.10): the
+/// server supports compression of client-to-server virtual channel traffic, RDP 4.0 bulk
+/// compression only.
+pub const VCCAPS_COMPR_CS_8K: u32 = 0x0000_0002;
+/// `CHANNEL_OPTION_COMPRESS_RDP` (MS-RDPBCGR 2.2.1.3.4.1).
+const CHANNEL_OPTION_COMPRESS_RDP: u32 = 0x0080_0000;
 /// The `DomainMCSPDU` choice of `DisconnectProviderUltimatum` (T.125 clause 11.15; the dump of
 /// MS-RDPBCGR 4.2.3 shows index 8).
 const CHOICE_DISCONNECT_PROVIDER_ULTIMATUM: u8 = 8;
@@ -774,7 +794,8 @@ const RAIL_NAME: [u8; 8] = *b"RAIL\0\0\0\0";
 /// (MS-RDPBCGR 2.2.1.3.4.1). No compression, no priority bits. The value is this crate's choice.
 const RAIL_CHANNEL_OPTIONS: u32 = 0xC000_0000;
 /// `CHANNEL_OPTION_COMPRESS`: the channel data MUST be compressed whatever the RDP settings
-/// (2.2.1.3.4.1). The session cannot compress, so a request for it is refused.
+/// (2.2.1.3.4.1). The session compresses what it sends on such a channel when the server's Virtual
+/// Channel set carries `VCCAPS_COMPR_CS_8K` (3.1.5.2.1).
 const CHANNEL_OPTION_COMPRESS: u32 = 0x0040_0000;
 /// `CHANNEL_OPTION_PRI_HIGH`.
 const CHANNEL_OPTION_PRI_HIGH: u32 = 0x0800_0000;
@@ -789,6 +810,25 @@ const PRIORITY_LOW: u8 = 3;
 const SERVER_VC_CHUNK_MIN: u32 = 1600;
 const SERVER_VC_CHUNK_MAX: u32 = 16256;
 
+/// The bulk compression state of the static channels: one history per direction, shared by every
+/// channel (3.1.8.1 describes one history buffer; that it spans channels is this crate's reading).
+#[derive(Default)]
+struct ChannelBulk {
+    mppc8: Option<MppcDecompressor>,
+    mppc64: Option<MppcDecompressor>,
+    rdp6: Option<Rdp6Decompressor>,
+    rdp61: Option<Rdp61Level1Decompressor>,
+    encoder: Option<MppcCompressor>,
+    /// The caller's choice of RDP 6.0 bit packing ([`Session::set_rdp6_bit_order`]).
+    rdp6_order: Option<Rdp6BitOrder>,
+    /// The highest compression type the Client Info advertises, when it does.
+    max_type: Option<u8>,
+    /// The `flags` of the server's Virtual Channel set.
+    server_flags: u32,
+    /// [`Session::set_channel_headers`].
+    headers: bool,
+}
+
 /// What [`Session::set_remote_programs`] asked for.
 #[derive(Debug, Clone, Copy)]
 struct RailRequest {
@@ -798,14 +838,11 @@ struct RailRequest {
 }
 
 /// Build one `CHANNEL_DEF` (2.2.1.3.4.1): the name is one to seven printable ASCII characters
-/// (no space), NUL padded to eight octets. `CHANNEL_OPTION_COMPRESS` is refused.
+/// (no space), NUL padded to eight octets.
 fn channel_def(name: &str, options: u32) -> Result<ChannelDef, Error> {
     let b = name.as_bytes();
     if b.is_empty() || b.len() > 7 || !b.iter().all(|c| (0x21..=0x7E).contains(c)) {
         return Err(Error::Invalid("static channel name"));
-    }
-    if options & CHANNEL_OPTION_COMPRESS != 0 {
-        return Err(Error::Unsupported("CHANNEL_OPTION_COMPRESS"));
     }
     let mut padded = [0u8; 8];
     padded[..b.len()].copy_from_slice(b);
@@ -1199,6 +1236,7 @@ impl CodecSelection {
 /// | [`with_stream_surface_bits`](Self::with_stream_surface_bits) | adds `SURFCMDS_STREAMSURFACEBITS` | Stream Surface Bits | parsed by the same decoder |
 /// | [`with_bitmap_codecs`](Self::with_bitmap_codecs) | Bitmap Codecs (2.2.7.2.10) with the `NSCodec` and `RemoteFX` GUIDs (2.2.7.2.10.1.1); implies surface commands, since the codecs are used by Set Surface Bits | surface bits and Cache Bitmap Revision 3 data encoded with those codecs | [`crate::nscodec`] decodes an `NSCODEC_BITMAP_STREAM` to RGBA; [`crate::rfx`] parses the message framing and decodes tiles as far as its own module documentation says (check it before advertising `RemoteFX` to a server that will send it) |
 /// | [`with_virtual_channel_chunk`](Self::with_virtual_channel_chunk) | Virtual Channel `VCChunkSize` (2.2.7.1.10) | none; the server ignores the client's value and chooses | [`crate::channel`] |
+/// | [`with_virtual_channel_compression`](Self::with_virtual_channel_compression) | Virtual Channel `VCCAPS_COMPR_SC` (2.2.7.1.10) | server-to-client static channel chunks compressed up to the level the Client Info advertises | the session decompresses with [`crate::bulk`] (`docs/notes/channel-host.md`) |
 /// | [`with_large_pointer`](Self::with_large_pointer) | Large Pointer (2.2.7.2.7) and Multifragment Update (2.2.7.2.6, which the text requires with it, with a `MaxRequestSize` of at least 38,055 or 608,299) | pointer shapes up to 96 or 384 pixels, Fast-Path Large Pointer Update | [`crate::update::PointerUpdate`]; fast-path reassembly up to [`crate::fastpath::DEFAULT_MAX_REASSEMBLED`] |
 /// | [`with_orders`](Self::with_orders) | the caller's Order set, plus Bitmap Cache Revision 2 and Glyph Cache sets | drawing orders (primary, secondary, alternate secondary) | [`crate::orders::OrderDecoder`] decodes every order type into [`crate::orders::Order`] |
 ///
@@ -1227,6 +1265,7 @@ pub struct CapabilityProfile {
     surface_commands: Option<u32>,
     codecs: Option<CodecSelection>,
     vc_chunk: Option<u32>,
+    vc_compression: bool,
     large_pointer: Option<LargePointerSize>,
     orders: Option<crate::caps::Order>,
 }
@@ -1248,6 +1287,7 @@ impl CapabilityProfile {
             surface_commands: None,
             codecs: None,
             vc_chunk: None,
+            vc_compression: false,
             large_pointer: None,
             orders: None,
         }
@@ -1299,11 +1339,20 @@ impl CapabilityProfile {
 
     /// Put `VCChunkSize` in the Virtual Channel set. The server ignores the client's value and
     /// the session sends chunks of `CHANNEL_CHUNK_LENGTH` regardless; [`Self::build`] fails
-    /// unless the size is 1600 to 16256 (2.2.7.1.10). No compression flag is ever set: the
-    /// channel reassembler does not decompress.
+    /// unless the size is 1600 to 16256 (2.2.7.1.10).
     #[must_use]
     pub fn with_virtual_channel_chunk(mut self, size: u32) -> Self {
         self.vc_chunk = Some(size);
+        self
+    }
+
+    /// Set `VCCAPS_COMPR_SC` in the Virtual Channel set (2.2.7.1.10): this client decompresses
+    /// server-to-client static channel traffic. The compression level is the one the Client Info
+    /// PDU advertises ([`Session::set_client_info`] with `INFO_COMPRESSION` and a type in
+    /// `INFO_COMPRESSION_TYPE_MASK`); the session accepts a compressed chunk only when both are set.
+    #[must_use]
+    pub fn with_virtual_channel_compression(mut self) -> Self {
+        self.vc_compression = true;
         self
     }
 
@@ -1363,6 +1412,9 @@ impl CapabilityProfile {
                             return Err(Error::Invalid("VCChunkSize"));
                         }
                         v.vc_chunk_size = Some(size);
+                    }
+                    if self.vc_compression {
+                        v.flags |= VCCAPS_COMPR_SC;
                     }
                 }
                 CapabilitySet::Order(o) => {
@@ -1486,6 +1538,16 @@ pub enum State {
     /// the Early User Authorization Result PDU (four octets, no framing) is awaited before the
     /// Connect Initial goes out (MS-RDPBCGR 2.2.10.2, 5.4.2.1).
     AwaitEarlyUserAuthorization,
+    /// The server selected `PROTOCOL_RDSTLS` and the caller reported the TLS step done: the
+    /// session runs the [`crate::rdstls::Client`] over what [`Session::feed`] receives and
+    /// [`Session::poll_transmit`] returns (the octets travel inside the TLS stream, with no TPKT
+    /// framing), then sends the Connect Initial.
+    AwaitRdstls,
+    /// The server selected `PROTOCOL_RDSAAD` and the caller reported the TLS step done: the
+    /// session runs the [`crate::rdsaad::Client`]. After [`Event::RdsAadServerNonce`] it waits for
+    /// [`Session::provide_rds_aad_assertion`], then for the Authentication Result, then sends the
+    /// Connect Initial.
+    AwaitRdsaad,
     /// Connect Initial sent, waiting for the Connect Response.
     AwaitConnectResponse,
     /// Erect Domain and Attach User sent, waiting for the Attach User Confirm.
@@ -1527,6 +1589,34 @@ pub enum Event {
     /// [`EarlyUserAuthorization::Success`] fails the session after this event is queued, and the
     /// caller drops the connection (3.2.5.10.2).
     EarlyUserAuthorization(EarlyUserAuthorization),
+    /// The RDSTLS exchange ended with a success `ResultCode` (`PROTOCOL_RDSTLS`); the Connect
+    /// Initial is queued.
+    RdstlsAuthenticated,
+    /// The server refused the RDSTLS credential with this `ResultCode`. The session fails after
+    /// this event is queued and the caller drops the connection (5.4.5.3.1).
+    RdstlsRejected(u32),
+    /// The Server Nonce PDU of RDS AAD Auth arrived (`PROTOCOL_RDSAAD`). Build and sign the
+    /// RDP Assertion over it ([`crate::rdsaad::AssertionInputs`]) and pass it to
+    /// [`Session::provide_rds_aad_assertion`].
+    RdsAadServerNonce(crate::rdsaad::ServerNonce),
+    /// The RDS AAD Auth Authentication Result was `S_OK`; the Connect Initial is queued.
+    RdsAadAuthenticated,
+    /// The server refused the RDS AAD Auth request with this `HRESULT`. The session fails after
+    /// this event is queued and the caller drops the connection.
+    RdsAadRejected(u32),
+    /// One chunk of a static virtual channel whose Channel PDU Header carried
+    /// `CHANNEL_FLAG_SHOW_PROTOCOL`, with the header the endpoint must see (MS-RDPBCGR 3.1.5.2.2).
+    /// Only emitted after [`Session::set_channel_headers`]. `header` has the compression bits and
+    /// the compression type cleared, because `data` is the chunk after decompression; it precedes
+    /// the [`Event::ChannelData`] of the message the chunk completes.
+    ChannelChunk {
+        /// The channel ID.
+        channel_id: u16,
+        /// The Channel PDU Header as received, minus the compression bits.
+        header: ChannelPduHeader,
+        /// The chunk's channel data, decompressed.
+        data: Vec<u8>,
+    },
     /// The Connect Response arrived and its GCC blocks were read.
     BasicSettingsExchanged {
         /// The I/O (global) channel ID (`MCSChannelId` of the server network data).
@@ -1783,6 +1873,13 @@ pub struct Session {
     server_window_list: Option<WindowListCaps>,
     /// The last server chunk that carried `CHANNEL_FLAG_SUSPEND` or `CHANNEL_FLAG_RESUME`.
     channels_suspended: bool,
+    /// Static channel bulk compression ([`Session::set_channel_headers`],
+    /// [`Session::set_rdp6_bit_order`], and what the server's Virtual Channel set allows).
+    chan_bulk: ChannelBulk,
+    /// The RDSTLS client, from [`Session::enable_rdstls`] until it ends.
+    rdstls: Option<crate::rdstls::Client>,
+    /// The RDS AAD Auth client, from [`Session::enable_rds_aad`] until it ends.
+    rdsaad: Option<crate::rdsaad::Client>,
 }
 
 /// `Debug` shows the state and sizes, never a buffer: the queued packets can hold a Client Info
@@ -1927,6 +2024,9 @@ impl Session {
             server_remote_programs: None,
             server_window_list: None,
             channels_suspended: false,
+            chan_bulk: ChannelBulk::default(),
+            rdstls: None,
+            rdsaad: None,
         })
     }
 
@@ -2096,6 +2196,7 @@ impl Session {
         ) {
             return Err(Error::Invalid("channels already joined"));
         }
+        self.chan_bulk.max_type = info.compression_type();
         self.client_info = Some(info);
         Ok(())
     }
@@ -2103,7 +2204,10 @@ impl Session {
     /// Tell the session that the TLS or `CredSSP` step the server selected is done; the
     /// Connect Initial is queued. When the server selected `PROTOCOL_HYBRID_EX` the Connect
     /// Initial waits instead: the session moves to [`State::AwaitEarlyUserAuthorization`] and
-    /// sends it after an Early User Authorization Result of success (2.2.10.2, 5.4.2.1).
+    /// sends it after an Early User Authorization Result of success (2.2.10.2, 5.4.2.1). With
+    /// `PROTOCOL_RDSTLS` or `PROTOCOL_RDSAAD` selected it moves to [`State::AwaitRdstls`] or
+    /// [`State::AwaitRdsaad`] ([`Self::enable_rdstls`], [`Self::enable_rds_aad`]) and sends the
+    /// Connect Initial when that exchange succeeds.
     ///
     /// # Errors
     /// [`Error::Invalid`] in any other state.
@@ -2115,7 +2219,131 @@ impl Session {
             self.state = State::AwaitEarlyUserAuthorization;
             return Ok(());
         }
+        if self.selected_protocol == PROTOCOL_RDSTLS {
+            if self.rdstls.is_none() {
+                return Err(Error::Invalid("RDSTLS credential not set"));
+            }
+            self.state = State::AwaitRdstls;
+            return Ok(());
+        }
+        if self.selected_protocol == PROTOCOL_RDSAAD {
+            if self.rdsaad.is_none() {
+                return Err(Error::Invalid("RDS AAD Auth not enabled"));
+            }
+            self.state = State::AwaitRdsaad;
+            return Ok(());
+        }
         self.send_connect_initial()
+    }
+
+    /// Select `PROTOCOL_RDSTLS` and keep `credential` for the RDSTLS exchange (MS-RDPBCGR 5.4.5.3,
+    /// [`crate::rdstls`]). Before the Connection Request is sent the protocol is added to the
+    /// `requestedProtocols` of its `RDP_NEG_REQ` (created, with no flags, when the request had none)
+    /// and the request is encoded again; after that the protocol must already have been requested.
+    ///
+    /// When the server selects it, the flow is the one of `CredSSP`: the caller runs the TLS
+    /// handshake (and compares the certificate the server presents with the
+    /// `TargetCertificate` of the Server Redirection Packet, 5.4.5.3.1: the session has no
+    /// certificate to compare), then calls [`Self::security_upgrade_done`]. The session then
+    /// runs the [`crate::rdstls::Client`] ([`State::AwaitRdstls`]): the octets of
+    /// [`Self::poll_transmit`] go into the TLS stream as they are (no TPKT) and the decrypted
+    /// octets the server sends go to [`Self::feed`]. [`Event::RdstlsAuthenticated`] and the
+    /// Connect Initial follow a success `ResultCode`; a refusal is [`Event::RdstlsRejected`] and
+    /// fails the session.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] once the Connection Request is out and did not carry the protocol, or in
+    /// a state after [`State::AwaitSecurityUpgrade`]; encoding errors of the request.
+    pub fn enable_rdstls(&mut self, credential: crate::rdstls::Credential) -> Result<(), Error> {
+        self.request_protocol(PROTOCOL_RDSTLS)?;
+        self.rdstls = Some(crate::rdstls::Client::new(credential));
+        Ok(())
+    }
+
+    /// Select `PROTOCOL_RDSAAD` (MS-RDPBCGR 5.4.5.4.1, [`crate::rdsaad`]); the request is edited
+    /// as for [`Self::enable_rdstls`]. The Azure AD token and nonce acquisition and the signing are
+    /// the caller's and come before the TLS handshake. After [`Self::security_upgrade_done`] the
+    /// session runs the [`crate::rdsaad::Client`] ([`State::AwaitRdsaad`]): it reports the server's
+    /// nonce ([`Event::RdsAadServerNonce`]), the caller answers with
+    /// [`Self::provide_rds_aad_assertion`], and the Authentication Result decides
+    /// ([`Event::RdsAadAuthenticated`] and the Connect Initial, or [`Event::RdsAadRejected`] and a
+    /// failed session).
+    ///
+    /// # Errors
+    /// As [`Self::enable_rdstls`].
+    pub fn enable_rds_aad(&mut self) -> Result<(), Error> {
+        self.request_protocol(PROTOCOL_RDSAAD)?;
+        self.rdsaad = Some(crate::rdsaad::Client::new());
+        Ok(())
+    }
+
+    /// Queue the RDS AAD Auth Authentication Request carrying `assertion` (the octets go into the
+    /// TLS stream as they are).
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] unless the session is in [`State::AwaitRdsaad`] and has reported the
+    /// server's nonce.
+    pub fn provide_rds_aad_assertion(
+        &mut self,
+        assertion: &crate::rdsaad::Assertion,
+    ) -> Result<(), Error> {
+        if self.state != State::AwaitRdsaad {
+            return Err(Error::Invalid("no RDS AAD Auth exchange pending"));
+        }
+        let bytes = self
+            .rdsaad
+            .as_mut()
+            .ok_or(Error::Invalid("no RDS AAD Auth exchange pending"))?
+            .send_assertion(assertion)?;
+        self.tx.push_back(bytes);
+        Ok(())
+    }
+
+    /// Add `bit` to the `requestedProtocols` of the Connection Request while it is still queued.
+    fn request_protocol(&mut self, bit: u32) -> Result<(), Error> {
+        if !matches!(
+            self.state,
+            State::AwaitConnectionConfirm | State::AwaitSecurityUpgrade
+        ) {
+            return Err(Error::Invalid("security protocol selection is over"));
+        }
+        if self.requested_protocols & bit != 0 {
+            return Ok(());
+        }
+        if self.state != State::AwaitConnectionConfirm || self.tx.is_empty() {
+            return Err(Error::Invalid("Connection Request already sent"));
+        }
+        let mut request = self.config.connection_request.clone();
+        let mut neg = request.neg_req.unwrap_or(NegReq {
+            flags: 0,
+            requested_protocols: PROTOCOL_RDP,
+        });
+        neg.requested_protocols |= bit;
+        request.neg_req = Some(neg);
+        let encoded = request.encode()?;
+        // The Connection Request is the last queued item (a pre-connection PDU goes before it).
+        if let Some(last) = self.tx.back_mut() {
+            *last = encoded;
+        }
+        self.config.connection_request = request;
+        self.requested_protocols |= bit;
+        Ok(())
+    }
+
+    /// Hand the static channel Channel PDU Header to the caller when a received chunk sets
+    /// `CHANNEL_FLAG_SHOW_PROTOCOL` ([`Event::ChannelChunk`]). The specification says the
+    /// header MUST be dispatched to the endpoint (3.1.5.2.2, 3.1.5.2.2.1); the default is off so
+    /// that a caller that only wants the reassembled message sees the [`Event::ChannelData`] it
+    /// always did.
+    pub fn set_channel_headers(&mut self, on: bool) {
+        self.chan_bulk.headers = on;
+    }
+
+    /// Name the bit packing of the RDP 6.0 bulk compression stream ([`Rdp6BitOrder`]); the
+    /// specification does not settle it (`docs/notes/bulk.md`). Without a choice a chunk compressed
+    /// with `PACKET_COMPR_TYPE_RDP6` is [`Error::Unsupported`].
+    pub fn set_rdp6_bit_order(&mut self, order: Rdp6BitOrder) {
+        self.chan_bulk.rdp6_order = Some(order);
     }
 
     /// Queue a Shutdown Request PDU (a Share Data Header with no body, `PDUTYPE2_SHUTDOWN_REQUEST`)
@@ -2448,7 +2676,9 @@ impl Session {
         match self.state {
             State::AwaitConnectionConfirm
             | State::AwaitSecurityUpgrade
-            | State::AwaitEarlyUserAuthorization => Ok(()),
+            | State::AwaitEarlyUserAuthorization
+            | State::AwaitRdstls
+            | State::AwaitRdsaad => Ok(()),
             _ => Err(Error::Invalid("Connect Initial already queued")),
         }
     }
@@ -2737,6 +2967,7 @@ impl Session {
         self.check_joined()?;
         let priority = self.channel_priority(channel_id);
         for chunk in crate::channel::encode_chunks(message, self.send_chunk)? {
+            let chunk = self.compress_chunk(channel_id, chunk)?;
             self.queue_protected_with(channel_id, 0, &chunk, priority)?;
         }
         Ok(())
@@ -2760,8 +2991,9 @@ impl Session {
     /// [`crate::channel::encode_chunks`] or [`crate::clip_session::encode_for_channel`] return
     /// them) on the static channel `name`. Every chunk is checked before any is queued: a header
     /// must be present, the data may not exceed [`Self::send_chunk_size`], and a chunk that claims
-    /// bulk compression is [`Error::Unsupported`] (this end never compresses). The flags are
-    /// otherwise the caller's.
+    /// bulk compression is [`Error::Unsupported`] (the session compresses by itself, per channel
+    /// option and server capability, and a chunk compressed elsewhere would break its history).
+    /// The flags are otherwise the caller's.
     ///
     /// # Errors
     /// As [`Self::send_channel`], plus the chunk checks above.
@@ -2784,7 +3016,8 @@ impl Session {
         }
         let priority = self.channel_priority(id);
         for chunk in chunks {
-            self.queue_protected_with(id, 0, chunk, priority)?;
+            let chunk = self.compress_chunk(id, chunk.clone())?;
+            self.queue_protected_with(id, 0, &chunk, priority)?;
         }
         Ok(())
     }
@@ -2910,10 +3143,86 @@ impl Session {
             State::AwaitSecurityUpgrade => {
                 return self.fail(Error::Invalid(SECURITY_UPGRADE_OCTETS));
             }
+            State::AwaitRdstls | State::AwaitRdsaad => {
+                let step = if self.state == State::AwaitRdstls {
+                    self.on_rdstls_octets(bytes)
+                } else {
+                    self.on_rdsaad_octets(bytes)
+                };
+                if let Err(e) = step {
+                    return self.fail(e);
+                }
+                if matches!(self.state, State::AwaitRdstls | State::AwaitRdsaad) {
+                    return Ok(());
+                }
+                return self.pump();
+            }
             _ => {}
         }
         self.rx.extend_from_slice(bytes);
         self.pump()
+    }
+
+    /// RDSTLS: feed the TLS plaintext to the client, queue what it answers, and on its final PDU
+    /// send the Connect Initial (octets after the response go to the ordinary receive path).
+    fn on_rdstls_octets(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        use crate::rdstls::Event as E;
+        let client = self
+            .rdstls
+            .as_mut()
+            .ok_or(Error::Invalid("no RDSTLS exchange pending"))?;
+        let out = client.feed(bytes)?;
+        let rest = if out.event.is_some() {
+            client.take_remaining()
+        } else {
+            Vec::new()
+        };
+        self.tx.extend(out.send);
+        match out.event {
+            None => Ok(()),
+            Some(E::Authenticated) => {
+                self.rdstls = None;
+                self.events.push_back(Event::RdstlsAuthenticated);
+                self.rx.extend_from_slice(&rest);
+                self.send_connect_initial()
+            }
+            Some(E::Rejected(code)) => {
+                self.events.push_back(Event::RdstlsRejected(code));
+                Err(Error::Invalid("RDSTLS authentication refused"))
+            }
+        }
+    }
+
+    /// RDS AAD Auth: as [`Self::on_rdstls_octets`]; the request waits for the caller's assertion.
+    fn on_rdsaad_octets(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        use crate::rdsaad::Event as E;
+        let client = self
+            .rdsaad
+            .as_mut()
+            .ok_or(Error::Invalid("no RDS AAD Auth exchange pending"))?;
+        let event = client.feed(bytes)?;
+        let rest = if matches!(event, Some(E::Authenticated | E::Rejected(_))) {
+            client.take_remaining()
+        } else {
+            Vec::new()
+        };
+        match event {
+            None => Ok(()),
+            Some(E::ServerNonce(nonce)) => {
+                self.events.push_back(Event::RdsAadServerNonce(nonce));
+                Ok(())
+            }
+            Some(E::Authenticated) => {
+                self.rdsaad = None;
+                self.events.push_back(Event::RdsAadAuthenticated);
+                self.rx.extend_from_slice(&rest);
+                self.send_connect_initial()
+            }
+            Some(E::Rejected(code)) => {
+                self.events.push_back(Event::RdsAadRejected(code));
+                Err(Error::Invalid("RDS AAD Auth refused"))
+            }
+        }
     }
 
     /// Process whole PDUs from the receive buffer. Held back while the client random is awaited.
@@ -3011,6 +3320,8 @@ impl Session {
         self.client_random = None;
         self.server_sec = None;
         self.client_info = None;
+        self.rdstls = None;
+        self.rdsaad = None;
     }
 
     fn on_frame(&mut self, frame: &[u8]) -> Result<(), Error> {
@@ -3019,6 +3330,8 @@ impl Session {
             State::AwaitConnectResponse => self.on_connect_response(frame),
             State::AwaitSecurityUpgrade
             | State::AwaitEarlyUserAuthorization
+            | State::AwaitRdstls
+            | State::AwaitRdsaad
             | State::Failed
             | State::Disconnected => Err(Error::Invalid("session state")),
             _ => {
@@ -3475,6 +3788,140 @@ impl Session {
 
     // ---- static and dynamic channels --------------------------------------------------------
 
+    /// The `flags` of this end's Virtual Channel capability set, as the Confirm Active carries it.
+    fn own_vc_flags(&self) -> u32 {
+        let flags_of = |caps: &[CapabilitySet]| {
+            caps.iter().find_map(|c| match c {
+                CapabilitySet::VirtualChannel(v) => Some(v.flags),
+                _ => None,
+            })
+        };
+        let flags = if self.config.capabilities.is_empty() {
+            flags_of(&default_capabilities(1024, 768))
+        } else {
+            flags_of(&self.config.capabilities)
+        };
+        flags.unwrap_or(0)
+    }
+
+    /// Decompress one received chunk of static channel data (3.1.5.2.2, 3.1.8.3). The compression
+    /// type is the `CompressionTypeMask` of the chunk's own flags; one history per type is kept
+    /// for all static channels.
+    fn decompress_chunk(&mut self, flags: u32, data: &[u8]) -> Result<Vec<u8>, Error> {
+        let Some(max) = self.chan_bulk.max_type else {
+            return Err(Error::Unsupported("compressed channel chunk"));
+        };
+        if self.own_vc_flags() & VCCAPS_COMPR_SC == 0 {
+            return Err(Error::Unsupported("compressed channel chunk"));
+        }
+        let kind = u8::try_from((flags & CHANNEL_COMPRESSION_TYPE_MASK) >> 16).unwrap_or(u8::MAX);
+        if kind > max {
+            return Err(Error::Invalid(
+                "channel compression type above the one advertised",
+            ));
+        }
+        // The compression flags octet of bulk: the type, then 0x20, 0x40 and 0x80.
+        let octet = kind | u8::try_from((flags >> 16) & 0xE0).unwrap_or(0);
+        let mut out = Vec::new();
+        match kind {
+            0 => self
+                .chan_bulk
+                .mppc8
+                .get_or_insert_with(|| MppcDecompressor::new(MppcKind::Rdp4))
+                .decompress(octet, data, &mut out)?,
+            1 => self
+                .chan_bulk
+                .mppc64
+                .get_or_insert_with(|| MppcDecompressor::new(MppcKind::Rdp5))
+                .decompress(octet, data, &mut out)?,
+            2 => {
+                let order = self
+                    .chan_bulk
+                    .rdp6_order
+                    .ok_or(Error::Unsupported("RDP 6.0 bit order not chosen"))?;
+                self.chan_bulk
+                    .rdp6
+                    .get_or_insert_with(|| Rdp6Decompressor::new(order))
+                    .decompress(octet, data, &mut out)?;
+            }
+            3 => {
+                // The outer flags carry no meaning of their own here: the level 1 and level 2
+                // flags of RDP61_COMPRESSED_DATA do the work. Refusing them is the conservative
+                // reading (unverified).
+                if octet & (crate::bulk::PACKET_AT_FRONT | crate::bulk::PACKET_FLUSHED) != 0 {
+                    return Err(Error::Unsupported(
+                        "RDP 6.1 channel chunk with history flags",
+                    ));
+                }
+                if octet & crate::bulk::PACKET_COMPRESSED == 0 {
+                    out.extend_from_slice(data);
+                } else {
+                    self.chan_bulk
+                        .rdp61
+                        .get_or_insert_with(Rdp61Level1Decompressor::new)
+                        .decompress_packet(data, &mut out)?;
+                }
+            }
+            _ => return Err(Error::Invalid("channel compression type")),
+        }
+        Ok(out)
+    }
+
+    /// The options of the channel `channel_id` as the Connect Initial asked for them.
+    fn channel_options(&self, channel_id: u16) -> u32 {
+        let Some((_, name)) = self
+            .static_channels
+            .iter()
+            .find(|(id, _)| *id == channel_id)
+        else {
+            return 0;
+        };
+        self.channel_defs
+            .iter()
+            .find(|d| d.name == *name)
+            .map_or(0, |d| d.options)
+    }
+
+    /// Compress `chunk` (Channel PDU Header and data) for `channel_id` when the channel asked for it
+    /// and the server allows it: `CHANNEL_OPTION_COMPRESS`, or `CHANNEL_OPTION_COMPRESS_RDP` with
+    /// the Client Info advertising compression, and `VCCAPS_COMPR_CS_8K` in the server's Virtual
+    /// Channel set (3.1.5.2.1: client to server is RDP 4.0 bulk compression). Data that does not
+    /// get smaller, is empty or does not fit the 8 KB history goes out as it is, and an expansion
+    /// flushes the history (3.1.8.2: "results in a flush and the data is sent uncompressed").
+    fn compress_chunk(&mut self, channel_id: u16, chunk: Vec<u8>) -> Result<Vec<u8>, Error> {
+        let options = self.channel_options(channel_id);
+        let wanted = options & CHANNEL_OPTION_COMPRESS != 0
+            || (options & CHANNEL_OPTION_COMPRESS_RDP != 0 && self.chan_bulk.max_type.is_some());
+        if !wanted || self.chan_bulk.server_flags & VCCAPS_COMPR_CS_8K == 0 {
+            return Ok(chunk);
+        }
+        let (header, data) = ChannelPduHeader::decode(&chunk)?;
+        if data.is_empty() || data.len() >= MppcKind::Rdp4.history_size() {
+            return Ok(chunk);
+        }
+        let encoder = self
+            .chan_bulk
+            .encoder
+            .get_or_insert_with(|| MppcCompressor::new(MppcKind::Rdp4));
+        let mut out = Vec::new();
+        let octet = encoder.compress(data, &mut out)?;
+        if out.len() >= data.len() {
+            encoder.flush();
+            return Ok(chunk);
+        }
+        let flags = header.flags | (u32::from(octet) << 16);
+        let mut v = Vec::with_capacity(crate::channel::CHANNEL_HEADER_LEN + out.len());
+        v.extend_from_slice(
+            &ChannelPduHeader {
+                length: header.length,
+                flags,
+            }
+            .encode(),
+        );
+        v.extend_from_slice(&out);
+        Ok(v)
+    }
+
     fn on_static_channel(&mut self, channel_id: u16, chunk: &[u8]) -> Result<(), Error> {
         if let Ok((header, data)) = ChannelPduHeader::decode(chunk) {
             let control = header.flags & (CHANNEL_FLAG_SUSPEND | CHANNEL_FLAG_RESUME);
@@ -3505,7 +3952,35 @@ impl Session {
                 .push((channel_id, ChannelReassembler::new(MAX_CHANNEL_MESSAGE)));
             self.chan_rx.len() - 1
         };
-        let Some(message) = self.chan_rx[at].1.push(chunk)? else {
+        // Decompression precedes reassembly (3.1.5.2.2): the reassembler sees a chunk whose header
+        // has no compression bits and whose data is the plain text.
+        let (header, data) = ChannelPduHeader::decode(chunk)?;
+        let bits = header.flags
+            & (CHANNEL_PACKET_COMPRESSED | CHANNEL_PACKET_AT_FRONT | CHANNEL_PACKET_FLUSHED);
+        let plain: Vec<u8>;
+        let (header, chunk) = if bits == 0 {
+            (header, chunk)
+        } else {
+            let data = self.decompress_chunk(header.flags, data)?;
+            let header = ChannelPduHeader {
+                length: header.length,
+                flags: header.flags & !(bits | CHANNEL_COMPRESSION_TYPE_MASK),
+            };
+            let mut v = Vec::with_capacity(crate::channel::CHANNEL_HEADER_LEN + data.len());
+            v.extend_from_slice(&header.encode());
+            v.extend_from_slice(&data);
+            plain = v;
+            (header, plain.as_slice())
+        };
+        let pushed = self.chan_rx[at].1.push(chunk)?;
+        if self.chan_bulk.headers && header.flags & CHANNEL_FLAG_SHOW_PROTOCOL != 0 {
+            self.events.push_back(Event::ChannelChunk {
+                channel_id,
+                header,
+                data: chunk[crate::channel::CHANNEL_HEADER_LEN..].to_vec(),
+            });
+        }
+        let Some(message) = pushed else {
             return Ok(());
         };
         let is_dvc = self
@@ -4110,6 +4585,13 @@ impl Session {
                 }
             }
         }
+        self.chan_bulk.server_flags = server
+            .iter()
+            .find_map(|c| match c {
+                CapabilitySet::VirtualChannel(v) => Some(v.flags),
+                _ => None,
+            })
+            .unwrap_or(0);
         let chunk_of = |caps: &[CapabilitySet]| {
             caps.iter().find_map(|c| match c {
                 CapabilitySet::VirtualChannel(v) => Some(v.vc_chunk_size),

@@ -581,14 +581,15 @@ fn the_channel_list_is_validated_and_only_settable_before_the_connect_initial() 
     let many: Vec<(&str, u32)> = names.iter().map(|n| (n.as_str(), 0)).collect();
     assert!(s.set_static_channels(&many).is_err());
     assert!(s.set_static_channels(&many[..31]).is_ok());
-    // CHANNEL_OPTION_COMPRESS cannot be honoured.
-    assert_eq!(
-        s.set_static_channels(&[("zip", OPT_COMPRESS)]),
-        Err(Error::Unsupported("CHANNEL_OPTION_COMPRESS"))
-    );
+    // CHANNEL_OPTION_COMPRESS is a request: it is accepted, and whether the session compresses
+    // is decided against the server's Virtual Channel set when it sends.
+    assert!(s.set_static_channels(&[("zip", OPT_COMPRESS)]).is_ok());
     // A refused call leaves the previous list in place.
     s.set_static_channels(&[("keep", 0)]).unwrap();
-    assert!(s.set_static_channels(&[("zip", OPT_COMPRESS)]).is_err());
+    assert!(
+        s.set_static_channels(&[("zip", OPT_COMPRESS), ("zip", 0)])
+            .is_err()
+    );
     let mut h = H::new(s, ChannelHost::new());
     h.feed(&CONNECTION_CONFIRM);
     assert_eq!(h.requested_channels(), vec![("keep".to_string(), 0)]);
@@ -1478,8 +1479,417 @@ fn device_redirection_answers_the_server_announce_through_the_host() {
     );
 }
 
-#[test]
-#[ignore = "not implemented: static channel bulk compression (VCCAPS_COMPR_*, the CHANNEL_PACKET_* flags) and dispatching the Channel PDU Header to the endpoint when CHANNEL_FLAG_SHOW_PROTOCOL is set"]
-fn static_channel_compression_and_show_protocol_headers() {
-    unreachable!("the session neither compresses nor decompresses channel data");
+// ---- static channel bulk compression and the Channel PDU Header (MS-RDPBCGR 3.1.5.2.1, 3.1.5.2.2,
+// 3.1.8) ----------------------------------------------------------------------------------------
+//
+// The server's compressed chunks are made with the crate's own compressors, so the tests show that
+// the session wires the decompressors into reassembly and the compressor into sending, not that a
+// Windows server produces or accepts the same streams.
+
+use rdpkit::bulk::{MppcCompressor, MppcDecompressor, MppcKind, Rdp6BitOrder, Rdp6Compressor};
+use rdpkit::info::{INFO_COMPRESSION, INFO_COMPRESSION_TYPE_SHIFT};
+use rdpkit::session::{VCCAPS_COMPR_CS_8K, VCCAPS_COMPR_SC};
+
+const OPT_COMPRESS_RDP: u32 = 0x0080_0000;
+const SHOW: u32 = rdpkit::channel::CHANNEL_FLAG_SHOW_PROTOCOL;
+
+/// The 4.1.13 Demand Active with the server's Virtual Channel `flags` set to `flags`.
+fn vc_demand_active(flags: u32) -> Vec<u8> {
+    let mut da = DemandActive::decode(&hex(DEMAND_ACTIVE)).unwrap();
+    for c in &mut da.capabilities {
+        if let CapabilitySet::VirtualChannel(v) = c {
+            v.flags = flags;
+        }
+    }
+    da.capabilities.retain(|c| {
+        !matches!(c, CapabilitySet::Unknown { cap_type, .. }
+            if *cap_type == CAPSTYPE_RAIL || *cap_type == CAPSTYPE_WINDOW)
+    });
+    da.encode().unwrap()
 }
+
+/// A session that joined the channels `channels` (ids 1004, 1005) and is active. `max_type` is the
+/// compression level the Client Info advertises, `own_sc` whether the Confirm Active carries
+/// `VCCAPS_COMPR_SC`, `server_flags` the server's Virtual Channel `flags`. Output and events so
+/// far are drained.
+fn compression_session(
+    max_type: Option<u8>,
+    own_sc: bool,
+    channels: &[(&str, u32)],
+    server_flags: u32,
+) -> Session {
+    let mut cfg = config();
+    if own_sc {
+        cfg.capabilities = CapabilityProfile::bitmap_only()
+            .with_virtual_channel_compression()
+            .build(1024, 768)
+            .unwrap();
+    }
+    let mut s = Session::new(cfg).unwrap();
+    let mut info = credentials();
+    if let Some(t) = max_type {
+        info.flags |= INFO_COMPRESSION | (u32::from(t) << INFO_COMPRESSION_TYPE_SHIFT);
+    }
+    s.set_client_info(info).unwrap();
+    s.set_static_channels(channels).unwrap();
+    let ids = [1004u16, 1005];
+    for p in join_packets(&ids[..channels.len()]) {
+        s.feed(&p).unwrap();
+    }
+    for p in activation_packets(&vc_demand_active(server_flags)) {
+        s.feed(&p).unwrap();
+    }
+    assert_eq!(s.state(), State::Active);
+    while s.poll_transmit().is_some() {}
+    while s.poll_event().is_some() {}
+    s
+}
+
+fn drain_events(s: &mut Session) -> Vec<Event> {
+    let mut v = Vec::new();
+    while let Some(e) = s.poll_event() {
+        v.push(e);
+    }
+    v
+}
+
+/// What the client sent on `channel`: each chunk's header and data, as it went on the wire.
+fn sent_chunks(s: &mut Session, channel: u16) -> Vec<(ChannelPduHeader, Vec<u8>)> {
+    let mut v = Vec::new();
+    while let Some(p) = s.poll_transmit() {
+        if p.first() != Some(&3) {
+            continue;
+        }
+        if let Some(Ok(McsPdu::SendData {
+            channel_id,
+            user_data,
+            ..
+        })) = p.get(7..).map(McsPdu::decode)
+        {
+            if channel_id == channel {
+                let (h, d) = ChannelPduHeader::decode(&user_data).unwrap();
+                v.push((h, d.to_vec()));
+            }
+        }
+    }
+    v
+}
+
+fn data_of(chunks: &[(ChannelPduHeader, Vec<u8>)]) -> Vec<u8> {
+    chunks.iter().flat_map(|(_, d)| d.iter().copied()).collect()
+}
+
+fn octet_of(flags: u32) -> u8 {
+    u8::try_from((flags >> 16) & 0xFF).unwrap()
+}
+
+fn wire_chunk(length: usize, flags: u32, octet: u8, body: &[u8]) -> Vec<u8> {
+    let mut v = ChannelPduHeader {
+        length: u32::try_from(length).unwrap(),
+        flags: flags | (u32::from(octet) << 16),
+    }
+    .encode()
+    .to_vec();
+    v.extend_from_slice(body);
+    v
+}
+
+fn text(n: usize) -> Vec<u8> {
+    b"the quick brown fox jumps over the lazy dog. "
+        .iter()
+        .copied()
+        .cycle()
+        .take(n)
+        .collect()
+}
+
+#[test]
+fn compressed_server_chunks_are_decompressed_and_reassembled_with_their_headers() {
+    for (kind, ty) in [(MppcKind::Rdp4, 0u8), (MppcKind::Rdp5, 1u8)] {
+        let mut s = compression_session(Some(1), true, &[("alpha", 0)], 0);
+        s.set_channel_headers(true);
+        let mut enc = MppcCompressor::new(kind);
+        let msg = text(1800);
+        let parts: Vec<&[u8]> = msg.chunks(700).collect();
+        assert_eq!(parts.len(), 3);
+        let flags_of = |i: usize| {
+            let mut flags = SHOW;
+            if i == 0 {
+                flags |= CHANNEL_FLAG_FIRST;
+            }
+            if i == 2 {
+                flags |= CHANNEL_FLAG_LAST;
+            }
+            flags
+        };
+        for (i, part) in parts.iter().enumerate() {
+            let mut out = Vec::new();
+            let octet = enc.compress(part, &mut out).unwrap();
+            assert_eq!(octet & 0x0F, ty);
+            assert!(octet & 0x20 != 0, "PACKET_COMPRESSED");
+            assert!(out.len() < part.len(), "the chunk really is smaller");
+            s.feed(&indication(
+                1004,
+                &wire_chunk(msg.len(), flags_of(i), octet, &out),
+            ))
+            .unwrap();
+        }
+        let events = drain_events(&mut s);
+        let mut want = Vec::new();
+        for (i, part) in parts.iter().enumerate() {
+            want.push(Event::ChannelChunk {
+                channel_id: 1004,
+                header: ChannelPduHeader {
+                    length: 1800,
+                    flags: flags_of(i),
+                },
+                data: part.to_vec(),
+            });
+        }
+        want.push(Event::ChannelData {
+            channel_id: 1004,
+            data: msg,
+        });
+        // The header events precede the message the last chunk completes.
+        assert_eq!(events, want, "{kind:?}");
+    }
+}
+
+#[test]
+fn compression_types_ncrush_and_rdp61_and_their_gates() {
+    let single = CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST;
+    // RDP 6.0 needs the caller's bit packing.
+    let msg = text(600);
+    let mut enc = Rdp6Compressor::new(Rdp6BitOrder::LsbFirst);
+    let mut body = Vec::new();
+    let octet = enc.compress(&msg, &mut body).unwrap();
+    assert_eq!(octet & 0x0F, 2);
+    let chunk = wire_chunk(msg.len(), single, octet, &body);
+    let mut s = compression_session(Some(2), true, &[("alpha", 0)], 0);
+    assert_eq!(
+        s.feed(&indication(1004, &chunk)),
+        Err(Error::Unsupported("RDP 6.0 bit order not chosen"))
+    );
+    let mut s = compression_session(Some(2), true, &[("alpha", 0)], 0);
+    s.set_rdp6_bit_order(Rdp6BitOrder::LsbFirst);
+    s.feed(&indication(1004, &chunk)).unwrap();
+    assert_eq!(
+        drain_events(&mut s),
+        vec![Event::ChannelData {
+            channel_id: 1004,
+            data: msg
+        }]
+    );
+
+    // RDP 6.1: the RDP61_COMPRESSED_DATA of MS-RDPEGDI, here the literal (L1_NO_COMPRESSION) form.
+    let mut s = compression_session(Some(3), true, &[("alpha", 0)], 0);
+    let mut body = vec![0x02, 0x00];
+    body.extend_from_slice(b"hello");
+    s.feed(&indication(1004, &wire_chunk(5, single, 3 | 0x20, &body)))
+        .unwrap();
+    assert_eq!(
+        drain_events(&mut s),
+        vec![Event::ChannelData {
+            channel_id: 1004,
+            data: b"hello".to_vec()
+        }]
+    );
+    // History flags on a type 3 chunk are refused rather than guessed at.
+    let mut s = compression_session(Some(3), true, &[("alpha", 0)], 0);
+    assert!(
+        s.feed(&indication(1004, &wire_chunk(5, single, 3 | 0xA0, &body)))
+            .is_err()
+    );
+
+    // A type above what the Client Info advertised is not what the server may use.
+    let mut enc = MppcCompressor::new(MppcKind::Rdp5);
+    let mut out = Vec::new();
+    let octet = enc.compress(&text(300), &mut out).unwrap();
+    let chunk = wire_chunk(300, single, octet, &out);
+    let mut s = compression_session(Some(0), true, &[("alpha", 0)], 0);
+    assert_eq!(
+        s.feed(&indication(1004, &chunk)),
+        Err(Error::Invalid(
+            "channel compression type above the one advertised"
+        ))
+    );
+    // Without VCCAPS_COMPR_SC in the Confirm Active, or without a level in the Client Info, the
+    // server may not compress at all.
+    let mut s = compression_session(Some(1), false, &[("alpha", 0)], 0);
+    assert_eq!(
+        s.feed(&indication(1004, &chunk)),
+        Err(Error::Unsupported("compressed channel chunk"))
+    );
+    let mut s = compression_session(None, true, &[("alpha", 0)], 0);
+    assert_eq!(
+        s.feed(&indication(1004, &chunk)),
+        Err(Error::Unsupported("compressed channel chunk"))
+    );
+    // The profile option is what sets the flag.
+    let flags = |caps: Vec<CapabilitySet>| {
+        caps.into_iter().find_map(|c| match c {
+            CapabilitySet::VirtualChannel(v) => Some(v.flags),
+            _ => None,
+        })
+    };
+    assert_eq!(
+        flags(
+            CapabilityProfile::bitmap_only()
+                .with_virtual_channel_compression()
+                .build(1024, 768)
+                .unwrap()
+        ),
+        Some(VCCAPS_COMPR_SC)
+    );
+    assert_eq!(
+        flags(CapabilityProfile::bitmap_only().build(1024, 768).unwrap()),
+        Some(0)
+    );
+}
+
+#[test]
+fn the_session_compresses_what_it_sends_when_the_channel_and_the_server_allow_it() {
+    let msg = text(3000);
+    let channels = [
+        ("zip", OPT_COMPRESS),
+        ("plain", 0),
+        ("rdpc", OPT_COMPRESS_RDP),
+    ];
+    // CHANNEL_OPTION_COMPRESS and VCCAPS_COMPR_CS_8K: RDP 4.0 bulk compression, one history.
+    let mut s = compression_session(None, false, &channels[..1], VCCAPS_COMPR_CS_8K);
+    s.send_channel("zip", &msg).unwrap();
+    let chunks = sent_chunks(&mut s, 1004);
+    assert_eq!(chunks.len(), 2, "3000 octets at 1600 per chunk");
+    let mut dec = MppcDecompressor::new(MppcKind::Rdp4);
+    let mut joined = Vec::new();
+    let mut wire = 0;
+    for (h, d) in &chunks {
+        assert_eq!(h.length, 3000, "length is the uncompressed length");
+        assert!(h.flags & CHANNEL_PACKET_COMPRESSED != 0);
+        assert_eq!(
+            h.flags & rdpkit::channel::CHANNEL_COMPRESSION_TYPE_MASK,
+            0,
+            "type 8K"
+        );
+        assert!(d.len() < 1600);
+        wire += d.len();
+        dec.decompress(octet_of(h.flags), d, &mut joined).unwrap();
+    }
+    assert_eq!(joined, msg);
+    assert!(wire < 3000);
+
+    // The server did not offer client-to-server compression: the option is not acted on.
+    let mut s = compression_session(None, false, &channels[..1], 0);
+    s.send_channel("zip", &msg).unwrap();
+    let chunks = sent_chunks(&mut s, 1004);
+    assert!(chunks.iter().all(|(h, _)| octet_of(h.flags) == 0));
+    assert_eq!(data_of(&chunks), msg);
+
+    // A channel without the option is left alone even when the server offers it.
+    let mut s = compression_session(None, false, &channels[1..2], VCCAPS_COMPR_CS_8K);
+    s.send_channel("plain", &msg).unwrap();
+    let chunks = sent_chunks(&mut s, 1004);
+    assert!(chunks.iter().all(|(h, _)| octet_of(h.flags) == 0));
+    assert_eq!(data_of(&chunks), msg);
+
+    // COMPRESS_RDP follows the Client Info: compression advertised, it compresses; not, it does not.
+    let mut s = compression_session(Some(1), false, &channels[2..], VCCAPS_COMPR_CS_8K);
+    s.send_channel("rdpc", &msg).unwrap();
+    assert!(
+        sent_chunks(&mut s, 1004)
+            .iter()
+            .all(|(h, _)| h.flags & CHANNEL_PACKET_COMPRESSED != 0)
+    );
+    let mut s = compression_session(None, false, &channels[2..], VCCAPS_COMPR_CS_8K);
+    s.send_channel("rdpc", &msg).unwrap();
+    assert!(
+        sent_chunks(&mut s, 1004)
+            .iter()
+            .all(|(h, _)| h.flags & CHANNEL_PACKET_COMPRESSED == 0)
+    );
+}
+
+/// Data that does not shrink goes out as it is and the history is flushed, so the next compressed
+/// chunk resynchronises the receiver (3.1.8.2: "results in a flush").
+#[test]
+fn data_that_would_grow_is_sent_plain_and_the_next_chunk_flushes() {
+    let mut s = compression_session(None, false, &[("zip", OPT_COMPRESS)], VCCAPS_COMPR_CS_8K);
+    // Octets of 0x80 and above cost nine bits each, and a linear congruential sequence does not
+    // repeat three in a row, so the compressed form is longer than the data.
+    let mut x = 12345u32;
+    let noise: Vec<u8> = (0..200)
+        .map(|_| {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            0x80 | u8::try_from((x >> 16) & 0x7F).unwrap()
+        })
+        .collect();
+    s.send_channel("zip", &noise).unwrap();
+    let first = sent_chunks(&mut s, 1004);
+    assert_eq!(first.len(), 1);
+    assert_eq!(octet_of(first[0].0.flags), 0, "not marked compressed");
+    assert_eq!(first[0].1, noise);
+    let msg = text(500);
+    s.send_channel("zip", &msg).unwrap();
+    let second = sent_chunks(&mut s, 1004);
+    assert_eq!(second.len(), 1);
+    let flags = second[0].0.flags;
+    assert!(flags & CHANNEL_PACKET_COMPRESSED != 0);
+    assert!(
+        flags & rdpkit::channel::CHANNEL_PACKET_FLUSHED != 0,
+        "history flushed"
+    );
+    // A receiver that saw the plain chunk and then this one reconstructs the text.
+    let mut dec = MppcDecompressor::new(MppcKind::Rdp4);
+    let mut out = Vec::new();
+    dec.decompress(0, &first[0].1, &mut out).unwrap();
+    assert_eq!(out, noise);
+    let mut out = Vec::new();
+    dec.decompress(octet_of(flags), &second[0].1, &mut out)
+        .unwrap();
+    assert_eq!(out, msg);
+}
+
+#[test]
+fn show_protocol_hands_the_header_to_the_endpoint_when_asked() {
+    let single = |flags: u32| {
+        let mut v = ChannelPduHeader {
+            length: 5,
+            flags: CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST | flags,
+        }
+        .encode()
+        .to_vec();
+        v.extend_from_slice(b"hello");
+        v
+    };
+    let data = Event::ChannelData {
+        channel_id: 1004,
+        data: b"hello".to_vec(),
+    };
+    // Off by default: the endpoint of this crate gets the message and nothing else.
+    let mut s = compression_session(None, false, &[("alpha", 0)], 0);
+    s.feed(&indication(1004, &single(SHOW))).unwrap();
+    assert_eq!(drain_events(&mut s), vec![data.clone()]);
+    // On: the header follows only for a chunk that sets SHOW_PROTOCOL, ahead of the message.
+    s.set_channel_headers(true);
+    s.feed(&indication(1004, &single(SHOW))).unwrap();
+    s.feed(&indication(1004, &single(0))).unwrap();
+    assert_eq!(
+        drain_events(&mut s),
+        vec![
+            Event::ChannelChunk {
+                channel_id: 1004,
+                header: ChannelPduHeader {
+                    length: 5,
+                    flags: CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST | SHOW
+                },
+                data: b"hello".to_vec()
+            },
+            data.clone(),
+            data
+        ]
+    );
+}
+
+#[test]
+#[ignore = "not implemented: needs a captured session with a real server compressing static channel data"]
+fn live_static_channel_compression() {}

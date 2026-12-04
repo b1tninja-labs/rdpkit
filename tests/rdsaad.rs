@@ -294,7 +294,3 @@ fn no_credential_reaches_debug_or_errors() {
 #[test]
 #[ignore = "not implemented: needs a real Windows server and an Azure AD tenant to prove the assertion layout"]
 fn live_rds_aad_logon() {}
-
-#[test]
-#[ignore = "not implemented: Session does not select PROTOCOL_RDSAAD or run this client after the TLS handshake"]
-fn session_wiring_for_protocol_rdsaad() {}

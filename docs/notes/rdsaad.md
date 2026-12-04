@@ -60,3 +60,23 @@ Everything with a key, a network or a clock is the caller's:
 - A real server and tenant (row `RDS AAD Auth against a real server and tenant ...`).
 - `Session` wiring.
 - No JWK, thumbprint or `req_cnf` builder: they belong to the token acquisition, which is the caller's.
+
+## `PROTOCOL_RDSAAD` in the `Session` (2026-12-04)
+
+Read through `openspecs_read` on 2026-12-04: MS-RDPBCGR 5.4.5.4.1 (steps 1 to 9: negotiate with `PROTOCOL_RDSAAD` 0x10, the
+client generates the key and acquires the token and the AAD nonce, TLS handshake, the server's Server Nonce PDU, the client's
+Authentication Request, the Authentication Result). Figure 18 is an image and was not read. A new section; the earlier text
+(which said the session did not select the protocol) is superseded by it.
+
+- `Session::enable_rds_aad()` adds `PROTOCOL_RDSAAD` to the Connection Request as `enable_rdstls` does (see `rdstls.md`).
+- Steps 2 to 4 (key, token, AAD nonce) are the caller's and come before the TLS handshake; the session has nothing to order,
+  it only refuses to proceed past the TLS step without having been enabled (`Invalid("RDS AAD Auth not enabled")`).
+- After `security_upgrade_done` the session is in `State::AwaitRdsaad`. The server's Server Nonce PDU, in any split, becomes
+  `Event::RdsAadServerNonce(ServerNonce)`; the caller builds and signs the assertion
+  (`AssertionInputs`, `assemble_assertion`) and passes it to `provide_rds_aad_assertion`, which queues the request octets for
+  `poll_transmit` (no TPKT; inside the TLS stream). It is `Invalid` before the nonce, in another state and a second time.
+- `S_OK`: `Event::RdsAadAuthenticated`, the client is dropped and the Connect Initial is sent. Any other `HRESULT`:
+  `Event::RdsAadRejected(code)` and a failed session. The access token and the assertion never reach the session's `Debug`
+  (it holds neither: the assertion passes straight into the client's encoder).
+
+Tests: `tests/session_auth.rs`. Live behaviour stays the open row `RDS AAD Auth against a real server and tenant`.

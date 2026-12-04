@@ -13,8 +13,11 @@
 //! - [`Reassembler::push`] takes the chunks of one channel in arrival order and yields each
 //!   complete message.
 //!
-//! Compression (the `CHANNEL_PACKET_*` flags) is not implemented: a chunk that claims it is
-//! rejected as [`Error::Unsupported`]. See `docs/notes/dvc.md`.
+//! Compression (the `CHANNEL_PACKET_*` flags) is not done here: [`Reassembler::push`] rejects a
+//! chunk that claims it as [`Error::Unsupported`]. The `Session` decompresses each chunk first
+//! ([`crate::bulk`], MS-RDPBCGR 3.1.5.2.2, 3.1.8.3) and hands the reassembler a chunk whose
+//! header has no compression bits; it compresses what it sends the same way
+//! (`docs/notes/channel-host.md`).
 
 use alloc::vec::Vec;
 

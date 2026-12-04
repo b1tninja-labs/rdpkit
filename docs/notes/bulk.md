@@ -250,3 +250,14 @@ side of `Rdp8Decompressor::new_lite`: type 6, history and distance 8,192, a bloc
   base (672 to 673) fails three of the five tests, the dump test still passes since the dumps use distance 1 only.
 - Not verified: a live peer's acceptance. The two dumps, the only specification vectors, use distance 1 matches only; the
   other distance classes are checked against our decoder, which reads the same table.
+
+## Update 2026-12-04: the decompressors and the MPPC compressor in the session
+
+Nothing in `src/bulk.rs` changed. `Session` now uses `MppcDecompressor` (8K and 64K), `Rdp6Decompressor`,
+`Rdp61Level1Decompressor::decompress_packet` and `MppcCompressor` (RDP 4.0) for static channel chunks
+(`docs/notes/channel-host.md`). Facts about the existing code that the wiring relied on and the tests pin: `MppcCompressor`
+emits every packet as `PACKET_COMPRESSED` and does not set `PACKET_AT_FRONT` on the first one (the session leaves that as it is);
+`MppcCompressor::flush` restarts with an empty history and the next packet carries `PACKET_FLUSHED`, which the session uses
+after a chunk that did not shrink; a plain chunk does not enter the receiver's history (`MppcDecompressor::decompress`), which
+matches the session sending an expanding chunk plain and flushing. The RDP 6.0 bit order is still the caller's
+(`Session::set_rdp6_bit_order`); no default is offered, as before.

@@ -627,3 +627,18 @@ Read through `openspecs_read`: MS-RDPBCGR 2.2.1.3.4, 2.2.1.3.4.1, 2.2.1.4.4, 2.2
   hooks the drivers lack).
 
 Tests: `tests/session_channels.rs`, with the server stream assembled from the 4.1.x dumps and the crate's own encoders.
+
+## Static channel compression and the enhanced-protocol exchanges (2026-12-04, second pass)
+
+`Session` now decompresses and compresses static channel chunks and hosts the RDSTLS and RDS AAD Auth clients between the TLS
+step and the Connect Initial. What was read and decided is in `docs/notes/channel-host.md` (compression and `SHOW_PROTOCOL`),
+`docs/notes/rdstls.md` and `docs/notes/rdsaad.md`. In this file's terms:
+
+- New states `AwaitRdstls` and `AwaitRdsaad` (after `AwaitSecurityUpgrade`); `feed` in them goes to the client instead of the
+  receive buffer, and `poll_transmit` may return octets that are not a TPKT (the client's answers, like the pre-connection PDU).
+- New events: `RdstlsAuthenticated`, `RdstlsRejected(u32)`, `RdsAadServerNonce`, `RdsAadAuthenticated`, `RdsAadRejected(u32)`
+  and `ChannelChunk`.
+- New calls: `enable_rdstls`, `enable_rds_aad`, `provide_rds_aad_assertion`, `set_channel_headers`, `set_rdp6_bit_order`; new
+  constants `PROTOCOL_RDSTLS`, `PROTOCOL_RDSAAD`, `VCCAPS_COMPR_SC`, `VCCAPS_COMPR_CS_8K`; `CapabilityProfile::with_virtual_channel_compression`.
+- `abort` drops the two clients (and so the RDSTLS credential).
+- `CHANNEL_OPTION_COMPRESS` is no longer refused by `set_static_channels`.

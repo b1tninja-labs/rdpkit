@@ -246,7 +246,3 @@ fn credential_is_dropped_once_sent() {
 #[test]
 #[ignore = "not implemented: needs a real server redirection and a TLS stack"]
 fn live_redirection_with_a_windows_server() {}
-
-#[test]
-#[ignore = "not implemented: Session does not select PROTOCOL_RDSTLS or run this client after the TLS handshake"]
-fn session_wiring_for_protocol_rdstls() {}
