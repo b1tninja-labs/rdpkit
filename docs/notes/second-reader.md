@@ -64,3 +64,37 @@ Not checked, and why:
 - Values the text only bounds (cache maxima such as 200, 600, 65535 entries, the 169-key limit of a Persistent Key List PDU, the GDI+ maxima) are not enforced by the crate and not tested as limits; the Rev2 vector uses the stated per-cache maxima as ordinary values.
 - Two points are not pinned from specification text: the 4-octet short Font set (the 4.1.12 dump's bug, a crate extension) and `lengthCapability` of the 6-octet sets that the pages of 2.2.7.2.7 to 2.2.7.2.10 and MS-RDPRFX 2.2.1.3 describe only as "the length in bytes of the capability data" (the tests assume the header is counted, as the 2.2.1.13.1.1.1 text says for every set).
 - The annotated dumps 4.1.12 and 4.1.13 (whole Demand/Confirm Active) were not re-read; `tests/caps.rs` and `tests/share.rs` carry them. Only the 4.1.14 Synchronize dump was read, for the `uncompressedLength` rule.
+# Second independent reading, part 5, 2026-12-04
+
+Tests: `tests/second_reader_5.rs`. The specification text (MS-RDPBCGR through `openspecs_read`) was read in the same session and the octets and constants were written by hand from the field tables, before the code was consulted for anything but its public names. Each structure is decoded through the public API, its fields asserted, and re-encoded to the same octets (padding the specification says to ignore re-encodes as zero, and is tested separately).
+
+| Item | Source read | Result |
+| --- | --- | --- |
+| Security headers: Basic, Non-FIPS (8 octet signature), FIPS (`length` 0x0010, `version`, `padlen`, signature); form selection by encryption method; all 15 `SEC_*` values | 2.2.8.1.1.2.1 to 2.2.8.1.1.2.3, 2.2.1.11.1, 2.2.1.12 | match; a FIPS `length` of 0x0011 is refused |
+| Info Packet: field order (`CodePage`, `flags`, five `cb` fields, five strings), `cb` excluding the terminator, 22 `INFO_*` values, `CompressionTypeMask` 0x1E00 shifted by 9 | 2.2.1.11.1.1 | match |
+| Extended Info: `cbClientAddress` and `cbClientDir` including the terminator, every optional-tail prefix (after `clientDir`, time zone, session id, performance flags, cookie, Dynamic DST), `cbAutoReconnectCookie` of 0 or 0x1C only, `reserved1`, `reserved2`, Dynamic DST name without terminator, the 80, 512 and 254 octet limits; 8 `PERF_*` values and `AF_INET`, `AF_INET6` | 2.2.1.11.1.1.1 | match |
+| Time zone: 172 octets, field order, two 32-character names, `TS_SYSTEMTIME` with eight distinct values per date (month, day of week, day, hour, minute, second, milliseconds in table order), negative `DaylightBias` | 2.2.1.11.1.1.1.1, 2.2.1.11.1.1.1.1.1 | match |
+| `ARC_CS_PRIVATE_PACKET`: `cbLen` 0x1C, `Version`, `LogonId`, 16 octet verifier | 2.2.4.3 | match |
+| Client Info PDU envelope: Basic header with `SEC_INFO_PKT`; `SEC_ENCRYPT` and a missing `SEC_INFO_PKT` refused | 2.2.1.11.1 | match |
+| Licensing: preamble (`bMsgType`, `flags`, `wMsgSize` counting the preamble), valid-client PDU octets, an `ERR_INVALID_SCOPE` message with a blob, the blob-type rule, 12 message and flag values, 9 blob types, 9 error codes, 4 state transitions | 2.2.1.12, 2.2.1.12.1 to 2.2.1.12.1.3 | match |
+| Slow-path input: seven event types in one list with distinct times and values, `messageType` values, the 12 octet event, ignored padding, the vertical wheel flag arithmetic, the relative mouse flag set | 2.2.8.1.1.3.1, 2.2.8.1.1.3.1.1 to 2.2.8.1.1.3.1.1.7 | match |
+| Fast-path input: eight event kinds, `eventCode << 5 | eventFlags`, zero flags on mouse, extended mouse, relative mouse and `QoE` events, code 7 refused | 2.2.8.1.2.2 to 2.2.8.1.2.2.7 | match |
+| Input gates: relative mouse needs `INPUT_FLAG_MOUSE_RELATIVE` 0x0080 and version 0x00080011; `QoE` needs 0x0200 (and 0x0100 is not it) | 2.2.7.1.6 | match |
+| Synchronize update: `updateType` 3, ignored padding, empty fast-path body | 2.2.9.1.1.3.1.3 | match |
+| Pointer updates, slow path (position, hidden, default, cached, color, new) and fast path (codes 5, 6, 8, 9, 0xA, 0xB, 0xC), with the 3x3 and 7x7 stride examples from the text, the optional pad octet, the 32, 96 and 384 pixel limits, and the Large Pointer's 32-bit lengths and lack of a slow-path form | 2.2.9.1.1.4 to 2.2.9.1.1.4.6, 2.2.9.1.2.1, 2.2.9.1.2.1.11 | match |
+| Set Keyboard Indicators: `UnitId` then `LedFlags`, four `TS_SYNC_*` values | 2.2.8.2.1.1 | match |
+| `pduType2` values used by these modules (0x02, 0x1B, 0x29, 0x2F) | 2.2.8.1.1.1.2 | match |
+| Set Error Info `errorInfo` table: all 120 rows (20 protocol-independent, 11 licensing, 11 Connection Broker, 78 RDP specific) checked value by value and by `ERRINFO_` name; no value from 0 to 0x12FF outside the 120 has a name; unknown codes survive a round trip | 2.2.5.1.1 | match, in both directions. The notes said the table was hand-typed; it has no missing, extra or mistyped row |
+
+No discrepancy was found, so no test in this file is `#[ignore]`d.
+
+How the tests were checked: the code was changed once per class and the tests failed, then it was restored (`git checkout src` leaves the tree clean). The month and day-of-week fields of `SystemTime::encode_into` swapped failed three tests (the time zone, the full tail and the prefix round trip); the `FP_MOUSEREL` event code changed from 5 to 7 failed the fast-path event and rejection tests; the value of `ERRINFO_DECRYPTFAILED2` changed from 0x1195 to 0x1196 failed the table test and the no-name-outside-the-table test; the order of `lengthAndMask` and `lengthXorMask` swapped in the Color Pointer encoder failed the color pointer test.
+
+Not checked, and why:
+
+- The Share Control Header and Share Data Header wrapped around the slow-path PDUs are not in these three modules; only the `pduType2` values they use are checked here.
+- The Security Exchange PDU (2.2.1.10) and the encrypted forms of the Client Info and licensing PDUs: the crate leaves the ciphertext to the caller, and the MAC and key derivation of 5.3.6 were not read.
+- `PERF_RESERVED1` (0x00000010) and `PERF_RESERVED2` (0x80000000) have no constants in the crate; both are "SHOULD be ignored", and a performance flags field carrying them is not rejected, which this reading did not need to test.
+- The ANSI form of the Info Packet is `Error::Unsupported` by design (`docs/notes/info.md`).
+- The licensing message bodies of MS-RDPELE are outside this pass.
+- The Set Keyboard IME Status, Play Sound, Refresh Rect, Suppress Output, Monitor Layout and Save Session Info PDUs of `src/update.rs`, and the surface commands, were not read in this pass.
