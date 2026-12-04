@@ -51,6 +51,8 @@
 //!   [`rdpepc`] (printers: the device data, the printer cache and print jobs over `RDPDR`), [`rdpesp`]
 //!   (serial and parallel ports over `RDPDR`), [`rdpepnp`] (Plug and Play devices on dynamic channels) and
 //!   [`rdpexps`] (the XPS print channels), each with a client driver that calls a caller-supplied backend.
+//!   (video capture device redirection, with its client driver). [`channel_host`] attaches those drivers to the static
+//!   channels a [`session::Session`] requests and routes the traffic both ways.
 //! * **Datagram transport:** [`udp`] (MS-RDPEUDP: datagram layouts, FEC, the handshake and the version 1 and 2 data
 //!   transfer) and [`udp2`] (MS-RDPEUDP2, the version 3 data transfer), sans-I/O state machines whose octets are the
 //!   (D)TLS stream of a [`tunnel`]; the secure channel itself is not in the crate.
@@ -77,7 +79,7 @@
 //! | Session driver | [`session`] |
 //! | Updates | [`fastpath`], [`update`], [`orders`], [`display`], [`input`], [`touch`] |
 //! | Codecs | [`nscodec`], [`planar`], [`rfx`], [`progressive`], [`clearcodec`], [`bulk`], [`egfx`] |
-//! | Channels | [`channel`], [`dvc`], [`dvc_manager`], [`tunnel`], [`egfx_client`], [`clip`], [`clip_session`], [`disp`], [`webauthn`], [`usb`], [`rdpsnd`], [`rdpdr`], [`rail`], [`camera`], [`rdpeai`], [`rdpegt`], [`rdpedc`], [`rdpev`], [`rdpevor`], [`scard`], [`rdpepc`], [`rdpesp`], [`rdpepnp`], [`rdpexps`] |
+//! | Channels | [`channel`], [`dvc`], [`dvc_manager`], [`tunnel`], [`egfx_client`], [`clip`], [`clip_session`], [`disp`], [`webauthn`], [`usb`], [`rdpsnd`], [`rdpdr`], [`rail`], [`camera`], [`rdpeai`], [`rdpegt`], [`rdpedc`], [`rdpev`], [`rdpevor`], [`scard`], [`rdpepc`], [`rdpesp`], [`rdpepnp`], [`rdpexps`], [`channel_host`] |
 //! | Channels | [`channel`], [`dvc`], [`dvc_manager`], [`tunnel`], [`egfx_client`], [`clip`], [`clip_session`], [`disp`], [`webauthn`], [`usb`] |
 //! | Datagram transport | [`udp`], [`udp2`] |
 //! | Authentication | [`credssp`], [`credssp_server`], [`spnego`], [`kerberos`], [`rdstls`], [`rdsaad`] |
@@ -193,6 +195,7 @@ pub mod bulk;
 pub mod camera;
 pub mod caps;
 pub mod channel;
+pub mod channel_host;
 pub mod clearcodec;
 pub mod clip;
 pub mod clip_session;

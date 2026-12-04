@@ -66,8 +66,14 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::Error;
-use crate::caps::{CapabilitySet, INPUT_FLAG_FASTPATH_INPUT, INPUT_FLAG_FASTPATH_INPUT2};
-use crate::channel::Reassembler as ChannelReassembler;
+use crate::caps::{
+    CAPSTYPE_RAIL, CAPSTYPE_WINDOW, CapabilitySet, INPUT_FLAG_FASTPATH_INPUT,
+    INPUT_FLAG_FASTPATH_INPUT2,
+};
+use crate::channel::{
+    CHANNEL_FLAG_RESUME, CHANNEL_FLAG_SUSPEND, CHANNEL_PACKET_AT_FRONT, CHANNEL_PACKET_COMPRESSED,
+    CHANNEL_PACKET_FLUSHED, ChannelPduHeader, Reassembler as ChannelReassembler,
+};
 use crate::display::{UPDATETYPE_BITMAP, UPDATETYPE_PALETTE, parse_bitmap_update};
 use crate::dvc::{DvcPdu, DvcReassembler, Sender as DvcSender};
 use crate::fastpath::{
@@ -76,21 +82,22 @@ use crate::fastpath::{
     bitmap_rects, parse_updates as parse_fast_updates,
 };
 use crate::gcc::{
-    ClientBlock, ConferenceCreateRequest, ConferenceCreateResponse, MonitorAttributes, MonitorDef,
-    ServerBlock, ServerSecurityData, cluster_reconnect_block, monitor_blocks,
-    requests_message_channel, server_message_channel_id, with_client_blocks,
-    with_server_selected_protocol,
+    ChannelDef, ClientBlock, ClientNetworkData, ConferenceCreateRequest, ConferenceCreateResponse,
+    MAX_STATIC_CHANNELS, MonitorAttributes, MonitorDef, ServerBlock, ServerSecurityData,
+    cluster_reconnect_block, monitor_blocks, requests_message_channel, server_message_channel_id,
+    with_client_blocks, with_server_selected_protocol,
 };
 use crate::info::{
     AF_INET, ExtendedInfo, HeaderForm, INFO_DISABLECTRLALTDEL, INFO_ENABLEWINDOWSKEY,
-    INFO_FORCE_ENCRYPTED_CS_PDU, INFO_LOGONNOTIFY, INFO_MOUSE, INFO_UNICODE, InfoPacket,
-    LicenseDataPdu, LicensePdu, Mac, Password, SEC_ENCRYPT, SEC_INFO_PKT, SEC_LICENSE_PKT,
-    SEC_SECURE_CHECKSUM, STATUS_VALID_CLIENT, SecurityHeader,
+    INFO_FORCE_ENCRYPTED_CS_PDU, INFO_HIDEF_RAIL_SUPPORTED, INFO_LOGONNOTIFY, INFO_MOUSE,
+    INFO_RAIL, INFO_UNICODE, InfoPacket, LicenseDataPdu, LicensePdu, Mac, Password, SEC_ENCRYPT,
+    SEC_INFO_PKT, SEC_LICENSE_PKT, SEC_SECURE_CHECKSUM, STATUS_VALID_CLIENT, SecurityHeader,
 };
 use crate::input::{FastPathEvent, InputPduData};
 use crate::mcs::{ConnectInitial, ConnectResponse, McsResult};
 use crate::orders::{Order, OrderDecoder, UPDATETYPE_ORDERS};
 use crate::preconnect::PreconnectionPdu;
+use crate::rail::{RemoteProgramsCaps, WindowListCaps};
 use crate::redirect::{
     AutoDetectRequest, AutoDetectResponse, BwResultsKind, BwStartKind, BwStopKind,
     EnhancedServerRedirection, HeartbeatPdu, InitiateMultitransportRequest,
@@ -760,6 +767,100 @@ const MAX_CHANNEL_MESSAGE: usize = 4 * 1024 * 1024;
 const SEND_CHUNK: usize = crate::channel::CHANNEL_CHUNK_LENGTH;
 /// The `ChannelName` of the dynamic virtual channel transport, padded with NULs.
 const DRDYNVC: [u8; 8] = *b"drdynvc\0";
+/// The `ChannelName` of Remote Programs (MS-RDPERP 2.1), padded with NULs.
+const RAIL_NAME: [u8; 8] = *b"RAIL\0\0\0\0";
+/// Options the session gives the "RAIL" channel it adds for [`Session::set_remote_programs`]:
+/// `CHANNEL_OPTION_INITIALIZED | CHANNEL_OPTION_ENCRYPT_RDP`, both of which the server ignores
+/// (MS-RDPBCGR 2.2.1.3.4.1). No compression, no priority bits. The value is this crate's choice.
+const RAIL_CHANNEL_OPTIONS: u32 = 0xC000_0000;
+/// `CHANNEL_OPTION_COMPRESS`: the channel data MUST be compressed whatever the RDP settings
+/// (2.2.1.3.4.1). The session cannot compress, so a request for it is refused.
+const CHANNEL_OPTION_COMPRESS: u32 = 0x0040_0000;
+/// `CHANNEL_OPTION_PRI_HIGH`.
+const CHANNEL_OPTION_PRI_HIGH: u32 = 0x0800_0000;
+/// `CHANNEL_OPTION_PRI_MED`.
+const CHANNEL_OPTION_PRI_MED: u32 = 0x0400_0000;
+/// `CHANNEL_OPTION_PRI_LOW`.
+const CHANNEL_OPTION_PRI_LOW: u32 = 0x0200_0000;
+/// The T.125 `DataPriority` values `medium` and `low` (`top` is 0, `high` is [`PRIORITY_HIGH`]).
+const PRIORITY_MEDIUM: u8 = 2;
+const PRIORITY_LOW: u8 = 3;
+/// The smallest and largest `VCChunkSize` (MS-RDPBCGR 2.2.7.1.10).
+const SERVER_VC_CHUNK_MIN: u32 = 1600;
+const SERVER_VC_CHUNK_MAX: u32 = 16256;
+
+/// What [`Session::set_remote_programs`] asked for.
+#[derive(Debug, Clone, Copy)]
+struct RailRequest {
+    caps: RemoteProgramsCaps,
+    window: WindowListCaps,
+    hidef: bool,
+}
+
+/// Build one `CHANNEL_DEF` (2.2.1.3.4.1): the name is one to seven printable ASCII characters
+/// (no space), NUL padded to eight octets. `CHANNEL_OPTION_COMPRESS` is refused.
+fn channel_def(name: &str, options: u32) -> Result<ChannelDef, Error> {
+    let b = name.as_bytes();
+    if b.is_empty() || b.len() > 7 || !b.iter().all(|c| (0x21..=0x7E).contains(c)) {
+        return Err(Error::Invalid("static channel name"));
+    }
+    if options & CHANNEL_OPTION_COMPRESS != 0 {
+        return Err(Error::Unsupported("CHANNEL_OPTION_COMPRESS"));
+    }
+    let mut padded = [0u8; 8];
+    padded[..b.len()].copy_from_slice(b);
+    Ok(ChannelDef {
+        name: padded,
+        options,
+    })
+}
+
+/// A channel name as the eight octets of a `CHANNEL_DEF`, or `None` when it cannot be one.
+fn padded_name(name: &str) -> Option<[u8; 8]> {
+    channel_def(name, 0).ok().map(|d| d.name)
+}
+
+/// The text of a `CHANNEL_DEF` name: the octets before the first NUL.
+fn name_string(name: [u8; 8]) -> String {
+    let end = name.iter().position(|b| *b == 0).unwrap_or(name.len());
+    String::from_utf8_lossy(&name[..end]).into_owned()
+}
+
+/// `user_data`, a Conference Create Request, with its `CS_NET` block replaced by one listing
+/// `defs` (put after the last Core or Security block when it had none).
+fn with_network_block(user_data: &[u8], defs: &[ChannelDef]) -> Result<Vec<u8>, Error> {
+    let mut request = ConferenceCreateRequest::decode(user_data)?;
+    let block = ClientBlock::Network(ClientNetworkData {
+        channels: defs.to_vec(),
+    });
+    let first = request
+        .blocks
+        .iter()
+        .position(|b| matches!(b, ClientBlock::Network(_)));
+    request
+        .blocks
+        .retain(|b| !matches!(b, ClientBlock::Network(_)));
+    let at = first.unwrap_or_else(|| {
+        request
+            .blocks
+            .iter()
+            .rposition(|b| matches!(b, ClientBlock::Core(_) | ClientBlock::Security(_)))
+            .map_or(request.blocks.len(), |i| i + 1)
+    });
+    request.blocks.insert(at, block);
+    request.encode()
+}
+
+/// The 16-bit type, 16-bit length and data of a capability set carried as
+/// [`CapabilitySet::Unknown`], as [`RemoteProgramsCaps::decode`] reads it.
+fn unknown_set_bytes(cap_type: u16, data: &[u8]) -> Option<Vec<u8>> {
+    let len = u16::try_from(data.len().checked_add(4)?).ok()?;
+    let mut v = Vec::with_capacity(usize::from(len));
+    v.extend_from_slice(&cap_type.to_le_bytes());
+    v.extend_from_slice(&len.to_le_bytes());
+    v.extend_from_slice(data);
+    Some(v)
+}
 
 /// What the caller supplies up front. Nothing here is a credential; credentials arrive through
 /// [`Session::set_client_info`].
@@ -1666,6 +1767,22 @@ pub struct Session {
     server_neg_flags: u8,
     /// The Connect Initial carried the monitor blocks.
     monitor_blocks_sent: bool,
+    /// The static channels the Connect Initial asks for, in order (`CS_NET`).
+    channel_defs: Vec<ChannelDef>,
+    /// A setter changed the channel list: the Connect Initial's `CS_NET` block is rewritten.
+    channels_changed: bool,
+    /// The largest chunk of data this end puts in one static channel PDU (3.1.5.2.1).
+    send_chunk: usize,
+    /// [`Session::set_raw_dvc`]: `drdynvc` messages are handed out whole as `Event::ChannelData`.
+    raw_dvc: bool,
+    /// [`Session::set_remote_programs`].
+    rail: Option<RailRequest>,
+    /// The Remote Programs capability set of the server's Demand Active, when it decoded.
+    server_remote_programs: Option<RemoteProgramsCaps>,
+    /// The Window List capability set of the server's Demand Active, when it decoded.
+    server_window_list: Option<WindowListCaps>,
+    /// The last server chunk that carried `CHANNEL_FLAG_SUSPEND` or `CHANNEL_FLAG_RESUME`.
+    channels_suspended: bool,
 }
 
 /// `Debug` shows the state and sizes, never a buffer: the queued packets can hold a Client Info
@@ -1700,6 +1817,7 @@ impl Session {
     ///
     /// # Errors
     /// Errors of encoding the Connection Request.
+    #[allow(clippy::too_many_lines)]
     pub fn new(config: Config) -> Result<Self, Error> {
         let mut tx = VecDeque::new();
         tx.push_back(config.connection_request.encode()?);
@@ -1710,7 +1828,7 @@ impl Session {
         let requests_msg_channel = request
             .as_ref()
             .is_some_and(|r| requests_message_channel(&r.blocks));
-        let requested_channels: Vec<[u8; 8]> = request
+        let channel_defs: Vec<ChannelDef> = request
             .map(|r| {
                 r.blocks
                     .into_iter()
@@ -1719,10 +1837,10 @@ impl Session {
                         _ => None,
                     })
                     .flatten()
-                    .map(|c| c.name)
                     .collect()
             })
             .unwrap_or_default();
+        let requested_channels: Vec<[u8; 8]> = channel_defs.iter().map(|c| c.name).collect();
         let offered_methods = ConferenceCreateRequest::decode(&config.connect_initial.user_data)
             .ok()
             .and_then(|r| {
@@ -1801,6 +1919,14 @@ impl Session {
             cluster_request: None,
             server_neg_flags: 0,
             monitor_blocks_sent: false,
+            channel_defs,
+            channels_changed: false,
+            send_chunk: SEND_CHUNK,
+            raw_dvc: false,
+            rail: None,
+            server_remote_programs: None,
+            server_window_list: None,
+            channels_suspended: false,
         })
     }
 
@@ -2133,6 +2259,191 @@ impl Session {
         self.monitor_blocks_sent
     }
 
+    /// Request the static virtual channels `channels` (name and `CHANNEL_DEF` option flags) in the
+    /// Client Network Data of the Connect Initial, replacing the `CS_NET` block of the caller's
+    /// Conference Create Request (MS-RDPBCGR 2.2.1.3.4, 2.2.1.3.4.1). The server answers with one
+    /// MCS channel id per channel in the same order (2.2.1.4.4); the session joins them and
+    /// [`Self::static_channel_id`] and [`Self::static_channels`] name them.
+    ///
+    /// A name is one to seven printable ASCII characters without a space, and at most 31 channels
+    /// may be requested (the `channelCount` limit). Names are matched exactly. The `RAIL` channel is
+    /// added by [`Self::set_remote_programs`] and need not be listed. `CHANNEL_OPTION_COMPRESS` is
+    /// refused ([`Error::Unsupported`]): the session does not compress. The priority options
+    /// (`CHANNEL_OPTION_PRI_*`) select the MCS `dataPriority` of what [`Self::send_channel`] sends
+    /// on the channel; with none set it is `high`, as it always was.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] after the Connect Initial was queued, for a Conference Create Request
+    /// that does not decode, a bad or repeated name or more than 31 channels;
+    /// [`Error::Unsupported`] for `CHANNEL_OPTION_COMPRESS`.
+    pub fn set_static_channels(&mut self, channels: &[(&str, u32)]) -> Result<(), Error> {
+        self.check_before_connect_initial()?;
+        if !self.request_known {
+            return Err(Error::Invalid("Conference Create Request does not decode"));
+        }
+        if channels.len() > MAX_STATIC_CHANNELS {
+            return Err(Error::Invalid("more than 31 static channels"));
+        }
+        let mut defs: Vec<ChannelDef> = Vec::with_capacity(channels.len());
+        for (name, options) in channels {
+            let def = channel_def(name, *options)?;
+            if defs.iter().any(|d| d.name == def.name) {
+                return Err(Error::Invalid("static channel requested twice"));
+            }
+            defs.push(def);
+        }
+        self.channel_defs = defs;
+        self.channels_changed = true;
+        self.requested_channels = self.channel_defs.iter().map(|c| c.name).collect();
+        Ok(())
+    }
+
+    /// Ask for Remote Programs (MS-RDPERP): the Connect Initial gets a `RAIL` static channel (if
+    /// the channel list has none), the Client Info PDU carries `INFO_RAIL` (and
+    /// `INFO_HIDEF_RAIL_SUPPORTED` when `hidef`, 3.2.5.1.3 and 3.2.5.1.5 of MS-RDPERP), and the
+    /// Confirm Active carries the Remote Programs and Window List capability sets (2.2.1.1.1 and
+    /// 2.2.1.1.2). The Window List set is confirmed as `WindowListCaps::confirm` computes it from
+    /// the server's (the icon cache sizes never above the server's); the sets are sent whether or
+    /// not the server advertised them. The server's sets are kept
+    /// ([`Self::server_remote_programs`], [`Self::server_window_list`]) for the
+    /// [`crate::rail::Policy`] of the client machine.
+    ///
+    /// The flags need a Client Info PDU the session sends itself ([`Self::set_client_info`]);
+    /// a caller that builds its own sets `INFO_RAIL` there.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] after the Connect Initial was queued, for a Conference Create Request that
+    /// does not decode, or for sets [`crate::rail`] refuses to encode.
+    pub fn set_remote_programs(
+        &mut self,
+        caps: RemoteProgramsCaps,
+        window: WindowListCaps,
+        hidef: bool,
+    ) -> Result<(), Error> {
+        self.check_before_connect_initial()?;
+        if !self.request_known {
+            return Err(Error::Invalid("Conference Create Request does not decode"));
+        }
+        caps.encode()?;
+        window.encode()?;
+        self.rail = Some(RailRequest {
+            caps,
+            window,
+            hidef,
+        });
+        Ok(())
+    }
+
+    /// Make the channel list final before the Connect Initial is sent: the `RAIL` channel is
+    /// appended when [`Self::set_remote_programs`] was called and the list has none.
+    fn finalize_channels(&mut self) -> Result<(), Error> {
+        if self.rail.is_some() && !self.channel_defs.iter().any(|c| c.name == RAIL_NAME) {
+            if self.channel_defs.len() >= MAX_STATIC_CHANNELS {
+                return Err(Error::TooLong("static channels"));
+            }
+            self.channel_defs.push(ChannelDef {
+                name: RAIL_NAME,
+                options: RAIL_CHANNEL_OPTIONS,
+            });
+            self.channels_changed = true;
+        }
+        self.requested_channels = self.channel_defs.iter().map(|c| c.name).collect();
+        Ok(())
+    }
+
+    /// The Remote Programs capability set of the server's Demand Active, once seen and when it
+    /// decodes (MS-RDPERP 2.2.1.1.1). Its `rail_support_level` is the `server_rail_level` of
+    /// [`crate::rail::Policy`].
+    #[must_use]
+    pub fn server_remote_programs(&self) -> Option<RemoteProgramsCaps> {
+        self.server_remote_programs
+    }
+
+    /// The Window List capability set of the server's Demand Active, once seen and when it
+    /// decodes (MS-RDPERP 2.2.1.1.2).
+    #[must_use]
+    pub fn server_window_list(&self) -> Option<WindowListCaps> {
+        self.server_window_list
+    }
+
+    /// Hand `drdynvc` messages out whole as [`Event::ChannelData`] instead of decoding them into
+    /// [`Event::Dvc`] and [`Event::DvcMessage`]: for a caller that attaches a
+    /// [`crate::dvc_manager::DvcManager`] (see [`crate::channel_host`]), which does its own
+    /// decoding and reassembly. Send with [`Self::send_channel`] then. Off by default.
+    pub fn set_raw_dvc(&mut self, on: bool) {
+        self.raw_dvc = on;
+    }
+
+    /// The MCS channel id the server assigned to the static channel `name`, once the Connect
+    /// Response was read; `None` for a name that was not requested.
+    #[must_use]
+    pub fn static_channel_id(&self, name: &str) -> Option<u16> {
+        let padded = padded_name(name)?;
+        self.static_channels
+            .iter()
+            .find(|(_, n)| *n == padded)
+            .map(|(id, _)| *id)
+    }
+
+    /// The name of the static channel with MCS channel id `channel_id`.
+    #[must_use]
+    pub fn static_channel_name(&self, channel_id: u16) -> Option<String> {
+        self.static_channels
+            .iter()
+            .find(|(id, _)| *id == channel_id)
+            .map(|(_, n)| name_string(*n))
+    }
+
+    /// Every static channel the server assigned an id to, as `(name, id)` in request order.
+    #[must_use]
+    pub fn static_channels(&self) -> Vec<(String, u16)> {
+        self.static_channels
+            .iter()
+            .map(|(id, n)| (name_string(*n), *id))
+            .collect()
+    }
+
+    /// Whether the last server chunk that carried `CHANNEL_FLAG_SUSPEND` or `CHANNEL_FLAG_RESUME`
+    /// carried the former (MS-RDPBCGR 2.2.6.1.1). Informational: the session does not hold back
+    /// what the caller sends, because the text does not say whose traffic it means (unverified).
+    #[must_use]
+    pub fn channels_suspended(&self) -> bool {
+        self.channels_suspended
+    }
+
+    /// The largest chunk of channel data this end sends in one PDU: 1600, or the server's
+    /// `VCChunkSize` when both Virtual Channel capability sets carried one (3.1.5.2.1).
+    #[must_use]
+    pub fn send_chunk_size(&self) -> usize {
+        self.send_chunk
+    }
+
+    /// The MCS `dataPriority` a PDU on `channel_id` goes out with: from the channel's
+    /// `CHANNEL_OPTION_PRI_*` option (2.2.1.3.4.1), `high` when it has none.
+    fn channel_priority(&self, channel_id: u16) -> u8 {
+        let Some((_, name)) = self
+            .static_channels
+            .iter()
+            .find(|(id, _)| *id == channel_id)
+        else {
+            return PRIORITY_HIGH;
+        };
+        let options = self
+            .channel_defs
+            .iter()
+            .find(|d| d.name == *name)
+            .map_or(0, |d| d.options);
+        if options & CHANNEL_OPTION_PRI_HIGH != 0 {
+            PRIORITY_HIGH
+        } else if options & CHANNEL_OPTION_PRI_MED != 0 {
+            PRIORITY_MEDIUM
+        } else if options & CHANNEL_OPTION_PRI_LOW != 0 {
+            PRIORITY_LOW
+        } else {
+            PRIORITY_HIGH
+        }
+    }
+
     fn check_before_connect_initial(&self) -> Result<(), Error> {
         match self.state {
             State::AwaitConnectionConfirm
@@ -2424,8 +2735,56 @@ impl Session {
             return Err(Error::Invalid("not a joined static channel"));
         }
         self.check_joined()?;
-        for chunk in crate::channel::encode_chunks(message, SEND_CHUNK)? {
-            self.queue_protected(channel_id, 0, &chunk)?;
+        let priority = self.channel_priority(channel_id);
+        for chunk in crate::channel::encode_chunks(message, self.send_chunk)? {
+            self.queue_protected_with(channel_id, 0, &chunk, priority)?;
+        }
+        Ok(())
+    }
+
+    /// Queue one message on the static channel `name`, chunked with the Channel PDU Header at
+    /// [`Self::send_chunk_size`] octets, encrypted when Standard RDP Security is in force and sent
+    /// at the channel's priority. The name-keyed form of [`Self::send_static_channel`].
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] for a name the server assigned no id, before the channels are joined, or
+    /// after a failure.
+    pub fn send_channel(&mut self, name: &str, message: &[u8]) -> Result<(), Error> {
+        let id = self
+            .static_channel_id(name)
+            .ok_or(Error::Invalid("not a joined static channel"))?;
+        self.send_static_channel(id, message)
+    }
+
+    /// Queue chunks the caller already built (each a Channel PDU Header and data, as
+    /// [`crate::channel::encode_chunks`] or [`crate::clip_session::encode_for_channel`] return
+    /// them) on the static channel `name`. Every chunk is checked before any is queued: a header
+    /// must be present, the data may not exceed [`Self::send_chunk_size`], and a chunk that claims
+    /// bulk compression is [`Error::Unsupported`] (this end never compresses). The flags are
+    /// otherwise the caller's.
+    ///
+    /// # Errors
+    /// As [`Self::send_channel`], plus the chunk checks above.
+    pub fn send_channel_chunks(&mut self, name: &str, chunks: &[Vec<u8>]) -> Result<(), Error> {
+        let id = self
+            .static_channel_id(name)
+            .ok_or(Error::Invalid("not a joined static channel"))?;
+        self.check_joined()?;
+        for chunk in chunks {
+            let (header, data) = ChannelPduHeader::decode(chunk)?;
+            if header.flags
+                & (CHANNEL_PACKET_COMPRESSED | CHANNEL_PACKET_AT_FRONT | CHANNEL_PACKET_FLUSHED)
+                != 0
+            {
+                return Err(Error::Unsupported("compressed channel chunk"));
+            }
+            if data.len() > self.send_chunk {
+                return Err(Error::TooLong("channel chunk"));
+            }
+        }
+        let priority = self.channel_priority(id);
+        for chunk in chunks {
+            self.queue_protected_with(id, 0, chunk, priority)?;
         }
         Ok(())
     }
@@ -2736,6 +3095,10 @@ impl Session {
         }
         if !extra.is_empty() {
             initial.user_data = with_client_blocks(&initial.user_data, extra)?;
+        }
+        self.finalize_channels()?;
+        if self.channels_changed {
+            initial.user_data = with_network_block(&initial.user_data, &self.channel_defs)?;
         }
         self.tx.push_back(initial.encode()?);
         self.state = State::AwaitConnectResponse;
@@ -3090,6 +3453,13 @@ impl Session {
             // force"; the flag keeps the server from processing unencrypted client packets.
             info.flags |= INFO_FORCE_ENCRYPTED_CS_PDU;
         }
+        if let Some(r) = self.rail {
+            // MS-RDPERP 3.2.5.1.3: INFO_RAIL, and INFO_HIDEF_RAIL_SUPPORTED for Enhanced RemoteApp.
+            info.flags |= INFO_RAIL;
+            if r.hidef {
+                info.flags |= INFO_HIDEF_RAIL_SUPPORTED;
+            }
+        }
         // 3.2.5.3.11: the header always carries `SEC_INFO_PKT`; with Standard RDP Security the rest
         // is encrypted and signed (2.2.8.1.1.2.1: the PDU "MUST also be encrypted").
         let mut payload = info.encode()?;
@@ -3106,6 +3476,17 @@ impl Session {
     // ---- static and dynamic channels --------------------------------------------------------
 
     fn on_static_channel(&mut self, channel_id: u16, chunk: &[u8]) -> Result<(), Error> {
+        if let Ok((header, data)) = ChannelPduHeader::decode(chunk) {
+            let control = header.flags & (CHANNEL_FLAG_SUSPEND | CHANNEL_FLAG_RESUME);
+            if control != 0 {
+                // RESUME wins when both are set. A chunk with a zero length and no data is a pure
+                // control PDU: it is not channel data and starts no message.
+                self.channels_suspended = control & CHANNEL_FLAG_RESUME == 0;
+                if header.length == 0 && data.is_empty() {
+                    return Ok(());
+                }
+            }
+        }
         let at = if let Some(i) = self.chan_rx.iter().position(|(id, _)| *id == channel_id) {
             i
         } else {
@@ -3131,7 +3512,7 @@ impl Session {
             .static_channels
             .iter()
             .any(|(id, name)| *id == channel_id && *name == DRDYNVC);
-        if is_dvc {
+        if is_dvc && !self.raw_dvc {
             self.on_dvc(&message)
         } else {
             self.events.push_back(Event::ChannelData {
@@ -3698,6 +4079,7 @@ impl Session {
         if let Some(ctx) = self.sec.as_mut() {
             ctx.set_salted_mac(salted);
         }
+        self.read_server_channel_caps(&d.capabilities);
         self.events.push_back(Event::DemandActive {
             share_id: d.share_id,
         });
@@ -3706,6 +4088,45 @@ impl Session {
             session_id: d.session_id,
         });
         self.confirm_and_finalize()
+    }
+
+    /// Take what the server's Demand Active says about static channels: the Remote Programs and
+    /// Window List sets (kept when they decode) and the `VCChunkSize`. 3.1.5.2.1: with no
+    /// `VCChunkSize` in either Virtual Channel set the data is at most 1600 octets; with one in
+    /// both, at most the server's value. A server value outside 1600..=16256 (2.2.7.1.10) is not
+    /// used.
+    fn read_server_channel_caps(&mut self, server: &[CapabilitySet]) {
+        self.server_remote_programs = None;
+        self.server_window_list = None;
+        for c in server {
+            if let CapabilitySet::Unknown { cap_type, data } = c {
+                let Some(bytes) = unknown_set_bytes(*cap_type, data) else {
+                    continue;
+                };
+                if *cap_type == CAPSTYPE_RAIL {
+                    self.server_remote_programs = RemoteProgramsCaps::decode(&bytes).ok();
+                } else if *cap_type == CAPSTYPE_WINDOW {
+                    self.server_window_list = WindowListCaps::decode(&bytes).ok();
+                }
+            }
+        }
+        let chunk_of = |caps: &[CapabilitySet]| {
+            caps.iter().find_map(|c| match c {
+                CapabilitySet::VirtualChannel(v) => Some(v.vc_chunk_size),
+                _ => None,
+            })
+        };
+        let ours = if self.config.capabilities.is_empty() {
+            chunk_of(&default_capabilities(1024, 768))
+        } else {
+            chunk_of(&self.config.capabilities)
+        };
+        self.send_chunk = match (ours.flatten(), chunk_of(server).flatten()) {
+            (Some(_), Some(s)) if (SERVER_VC_CHUNK_MIN..=SERVER_VC_CHUNK_MAX).contains(&s) => {
+                usize::try_from(s).unwrap_or(SEND_CHUNK)
+            }
+            _ => SEND_CHUNK,
+        };
     }
 
     fn on_data_pdu(&mut self, d: DataPdu) -> Result<(), Error> {
@@ -3893,11 +4314,29 @@ impl Session {
     }
 
     fn confirm_and_finalize(&mut self) -> Result<(), Error> {
-        let capabilities = if self.config.capabilities.is_empty() {
+        let mut capabilities = if self.config.capabilities.is_empty() {
             default_capabilities(1024, 768)
         } else {
             self.config.capabilities.clone()
         };
+        if let Some(r) = self.rail {
+            capabilities.retain(|c| {
+                !matches!(c, CapabilitySet::Unknown { cap_type, .. }
+                    if *cap_type == CAPSTYPE_RAIL || *cap_type == CAPSTYPE_WINDOW)
+            });
+            let window = self
+                .server_window_list
+                .map_or(r.window, |server| r.window.confirm(&server));
+            for (cap_type, encoded) in [
+                (CAPSTYPE_RAIL, r.caps.encode()?),
+                (CAPSTYPE_WINDOW, window.encode()?),
+            ] {
+                capabilities.push(CapabilitySet::Unknown {
+                    cap_type,
+                    data: encoded[4..].to_vec(),
+                });
+            }
+        }
         let confirm = ConfirmActive {
             pdu_source: self.user_id,
             share_id: self.share_id,
@@ -3942,6 +4381,17 @@ impl Session {
         flags: u16,
         payload: &[u8],
     ) -> Result<(), Error> {
+        self.queue_protected_with(channel_id, flags, payload, PRIORITY_HIGH)
+    }
+
+    /// [`Self::queue_protected`] with the MCS `dataPriority` of the Send Data Request.
+    fn queue_protected_with(
+        &mut self,
+        channel_id: u16,
+        flags: u16,
+        payload: &[u8],
+        priority: u8,
+    ) -> Result<(), Error> {
         // Everything that can refuse the packet is checked before `protect` moves the RC4 stream
         // and the MAC counter: a caller error must not cost the connection its keystream.
         let overhead = if let Some(ctx) = self.sec.as_ref() {
@@ -3970,7 +4420,7 @@ impl Session {
             v
         };
         let encrypted = self.sec.is_some();
-        let result = self.queue_send_data(channel_id, data);
+        let result = self.queue_send_data_with(channel_id, data, priority);
         if result.is_err() && encrypted {
             // The RC4 stream advanced for a packet that was never queued.
             self.abort();
@@ -3979,11 +4429,20 @@ impl Session {
     }
 
     fn queue_send_data(&mut self, channel_id: u16, user_data: Vec<u8>) -> Result<(), Error> {
+        self.queue_send_data_with(channel_id, user_data, PRIORITY_HIGH)
+    }
+
+    fn queue_send_data_with(
+        &mut self,
+        channel_id: u16,
+        user_data: Vec<u8>,
+        priority: u8,
+    ) -> Result<(), Error> {
         let pdu = McsPdu::SendData {
             indication: false,
             initiator: self.user_id,
             channel_id,
-            data_priority: PRIORITY_HIGH,
+            data_priority: priority,
             segmentation: SEGMENTATION_BEGIN_END,
             user_data,
         };

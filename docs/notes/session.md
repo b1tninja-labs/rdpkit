@@ -596,3 +596,34 @@ blocks is superseded: `Session::set_multitransport_request(flags)` sends `CS_MUL
 `EXTENDED_CLIENT_DATA_SUPPORTED`), the Connect Response's `SC_MULTITRANSPORT` is kept (`server_multitransport_flags`), and
 `finish_multitransport` sends `S_OK` when both sides have `SOFTSYNC_TCP_TO_UDP`; `set_multitransport_softsync` still
 overrides. See `docs/notes/gcc.md`. Test: `session_lifecycle::softsync_follows_both_sides_multitransport_flags_unless_the_caller_declares`.
+
+## Static channels, RAIL and the channel host (2026-12-04)
+
+Supersedes three older lines of this file: "Sending always chunks at 1600 octets; the server's `VCChunkSize` is not read back"
+(the "Static and dynamic channels" bullet), "`VCChunkSize` negotiation" under "Left out", and "`with_virtual_channel_chunk` only
+sets a value the server ignores; the session still sends 1600-octet chunks". The full record, with the sections read, is
+`docs/notes/channel-host.md`.
+
+Read through `openspecs_read`: MS-RDPBCGR 2.2.1.3.4, 2.2.1.3.4.1, 2.2.1.4.4, 2.2.6.1, 2.2.6.1.1, 2.2.7.1.10, 3.1.5.2.1,
+3.1.5.2.2; MS-RDPECLIP 2.1; T.125 `DataPriority` from the pinned PDF. Not read here: 3.1.8 (compression), 3.1.5.2.2.1.
+
+- `set_static_channels(&[(name, options)])` replaces the `CS_NET` block of the Connect Initial (names of one to seven printable
+  ASCII characters, at most 31, none repeated, `CHANNEL_OPTION_COMPRESS` refused). The join of the assigned ids is the exchange
+  already described above; `static_channel_id`, `static_channel_name` and `static_channels` expose the mapping.
+- `send_channel(name, message)` and `send_channel_chunks(name, chunks)` send by name. The chunk size is 1600 or the server's
+  `VCChunkSize` when both Virtual Channel capability sets carry one (3.1.5.2.1); the MCS priority follows the channel's
+  `CHANNEL_OPTION_PRI_*` (T.125: high 1, medium 2, low 3; none keeps high).
+- `set_raw_dvc(true)` hands `drdynvc` out as `Event::ChannelData` for a caller that attaches `dvc_manager::DvcManager`.
+- `SUSPEND` and `RESUME` chunks are tracked (`channels_suspended`), a control chunk (length zero, no data) is not delivered, and
+  nothing is held back (the text does not say whose traffic is suspended: unverified). Bulk compression and the dispatch of the
+  Channel PDU Header for `SHOW_PROTOCOL` stay unbuilt (the `[open]` row `session_channels::static_channel_compression_and_show_protocol_headers`).
+- `set_remote_programs(RemoteProgramsCaps, WindowListCaps, hidef)` adds the `RAIL` channel, `INFO_RAIL` (and
+  `INFO_HIDEF_RAIL_SUPPORTED`) in the Client Info the session sends, and both capability sets in the Confirm Active with the
+  icon caches limited to the server's; `server_remote_programs()` and `server_window_list()` return the server's sets.
+- `Event::ChannelData` keeps its two fields. The channel name is `static_channel_name(channel_id)`; adding a `name` field
+  would break `src/trace.rs` and `tests/session_flow.rs`, which match the event by its fields.
+- `channel_host::ChannelHost` attaches `rdpsnd::SndClient`, `rdpdr::Session`, `rail::RailClient`, `clip_session::ClipSession`
+  and `dvc_manager::DvcManager` to their channels through adapters (`docs/notes/channel-host.md`, including the follow-ups for
+  hooks the drivers lack).
+
+Tests: `tests/session_channels.rs`, with the server stream assembled from the 4.1.x dumps and the crate's own encoders.
