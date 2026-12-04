@@ -31,7 +31,15 @@
 //! little-endian `u16`: the first-listed field is the low bits. The other reading cannot tell the three
 //! forms apart, and the dumps of 4.1.1.3 and 4.1.1.4 confirm this one for the V-Bar hit and the Short
 //! V-Bar miss. The Short V-Bar hit (top bits `01`) has no dump: DERIVED by elimination.
+//!
+//! # Encoder
+//!
+//! [`ClearEncoder`] inverts [`ClearCodec`]: it takes B, G, R, A pixels (the order [`ClearCodec::decode`]
+//! returns) and a [`Composite`] naming the layers, and keeps a mirror of the peer's glyph, V-Bar and Short
+//! V-Bar storages so that repeated glyphs and columns become cache hits. See [`Composite`], [`SubCodec`]
+//! and [`EncodeOptions`]; the readings it relies on are those of the decoder (`docs/notes/clearcodec.md`).
 
+use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -523,5 +531,616 @@ impl ClearCodec {
             return Err(Error::Invalid("RLEX pixels do not fill the rectangle"));
         }
         Ok(out)
+    }
+}
+
+// ---- encoder ----
+
+/// How a [`SubRect`] is encoded (2.2.4.1.1.3.1, `subCodecId`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubCodec {
+    /// `subCodecId` 0: the raw B, G, R pixels.
+    Raw,
+    /// `subCodecId` 2: a palette of at most 127 colours in order of first appearance, then segments.
+    /// Falls back to [`SubCodec::Raw`] when the rectangle has more colours or the RLEX data would exceed
+    /// `3 * width * height` (`bitmapDataByteCount` MUST NOT, 2.2.4.1.1.3.1).
+    Rlex,
+    /// `subCodecId` 1: an `NSCODEC_BITMAP_STREAM` from [`crate::nscodec::encode`] (lossy; the alpha plane
+    /// is never carried). Falls back to [`SubCodec::Raw`] when the stream would exceed `3 * width * height`.
+    NsCodec(crate::nscodec::EncodeParams),
+}
+
+/// A rectangle of the subcodec layer (2.2.4.1.1.3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubRect {
+    /// `xStart`.
+    pub x: u16,
+    /// `yStart`.
+    pub y: u16,
+    /// `width`.
+    pub width: u16,
+    /// `height`.
+    pub height: u16,
+    /// The encoding of the pixels of the rectangle.
+    pub codec: SubCodec,
+}
+
+/// A band of the bands layer (2.2.4.1.1.2.1): `xEnd` and `yEnd` are inclusive, at most 52 rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Band {
+    /// `xStart`.
+    pub x_start: u16,
+    /// `xEnd`.
+    pub x_end: u16,
+    /// `yStart`.
+    pub y_start: u16,
+    /// `yEnd`.
+    pub y_end: u16,
+    /// The background B, G, R of the band; `None` takes the most frequent colour of the band (the
+    /// smallest B, G, R value among ties).
+    pub background: Option<[u8; 3]>,
+}
+
+/// Which layers an encoded bitmap uses and where (3.3.8.1: residual, then bands, then subcodecs).
+///
+/// Every pixel must be covered: `residual` covers the whole bitmap, a band or a subcodec rectangle its own
+/// area. A pixel covered by a later layer is "don't care" in the residual layer, which extends the run before
+/// it, so the residual of a bitmap mostly painted over by bands stays short.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Composite {
+    /// Emit the residual layer (runs of colour over the whole bitmap).
+    pub residual: bool,
+    /// The bands, drawn after the residual layer.
+    pub bands: Vec<Band>,
+    /// The subcodec rectangles, drawn last.
+    pub subcodecs: Vec<SubRect>,
+}
+
+impl Composite {
+    /// The residual layer only.
+    #[must_use]
+    pub fn residual_only() -> Self {
+        Self {
+            residual: true,
+            ..Self::default()
+        }
+    }
+
+    /// Full-width bands of at most [`MAX_BAND_HEIGHT`] rows covering a `width` by `height` bitmap.
+    #[must_use]
+    pub fn bands_for(width: u16, height: u16) -> Self {
+        let mut bands = Vec::new();
+        let mut y = 0usize;
+        while y < usize::from(height) && width > 0 {
+            let end = (y + MAX_BAND_HEIGHT).min(usize::from(height)) - 1;
+            bands.push(Band {
+                x_start: 0,
+                x_end: width - 1,
+                y_start: u16::try_from(y).unwrap_or(u16::MAX),
+                y_end: u16::try_from(end).unwrap_or(u16::MAX),
+                background: None,
+            });
+            y = end + 1;
+        }
+        Self {
+            bands,
+            ..Self::default()
+        }
+    }
+
+    /// One subcodec rectangle over the whole `width` by `height` bitmap.
+    #[must_use]
+    pub fn subcodec_for(width: u16, height: u16, codec: SubCodec) -> Self {
+        Self {
+            subcodecs: alloc::vec![SubRect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+                codec,
+            }],
+            ..Self::default()
+        }
+    }
+}
+
+/// Per-stream choices of [`ClearEncoder::encode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncodeOptions {
+    /// Use the glyph storage at this index (below [`GLYPH_SLOTS`], bitmap of at most [`GLYPH_MAX_PIXELS`]):
+    /// a bitmap equal to the slot is sent as a glyph hit, any other is sent in full and stored there.
+    pub glyph_index: Option<u16>,
+    /// Set `CLEARCODEC_FLAG_CACHE_RESET`: both storage cursors restart at 0 (the contents stay, as in the
+    /// decoder).
+    pub reset_caches: bool,
+    /// Send a V-Bar as a Short V-Bar without its leading and trailing background rows. When false the
+    /// whole column is the Short V-Bar (the form of the 4.1.1.4 dump).
+    pub trim_short_vbars: bool,
+}
+
+impl Default for EncodeOptions {
+    fn default() -> Self {
+        Self {
+            glyph_index: None,
+            reset_caches: false,
+            trim_short_vbars: true,
+        }
+    }
+}
+
+/// The encoder side of [`ClearCodec`]: it mirrors the decoder's glyph, V-Bar and Short V-Bar storages and
+/// cursors so it can emit cache hits, and it numbers the streams (2.2.4.1: 0 first, then plus one, wrapping
+/// after 0xFF).
+///
+/// The mirror follows the decoder in this crate (the readings of `docs/notes/clearcodec.md`): a V-Bar hit
+/// moves no cursor, a Short V-Bar hit stores the composed V-Bar, a miss stores both. The caller applies each
+/// stream to the peer in order; a stream that is dropped or reordered desynchronises the mirror, and the
+/// remedy is a new encoder with a stream flagged `reset_caches` or a new session.
+#[derive(Debug, Clone)]
+pub struct ClearEncoder {
+    glyphs: Vec<Option<Vec<u8>>>,
+    vbars: Vec<Option<Vec<u8>>>,
+    vbar_index: BTreeMap<Vec<u8>, usize>,
+    short_vbars: Vec<Option<Vec<u8>>>,
+    short_index: BTreeMap<Vec<u8>, usize>,
+    vbar_cursor: usize,
+    short_cursor: usize,
+    seq: u8,
+    max_pixels: usize,
+}
+
+impl Default for ClearEncoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Append a run length in the three-factor form of 2.2.4.1.1.1.1 (the same form RLEX segments use).
+fn push_run_length(out: &mut Vec<u8>, n: usize) {
+    if n < 0xFF {
+        out.push(u8::try_from(n).unwrap_or(0xFE));
+    } else if n < 0xFFFF {
+        out.push(0xFF);
+        out.extend_from_slice(&u16::try_from(n).unwrap_or(0xFFFE).to_le_bytes());
+    } else {
+        out.extend_from_slice(&[0xFF, 0xFF, 0xFF]);
+        out.extend_from_slice(&u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes());
+    }
+}
+
+/// One residual segment: B, G, R and the run length (2.2.4.1.1.1.1).
+fn push_rgb_run(out: &mut Vec<u8>, px: [u8; 3], n: usize) {
+    out.extend_from_slice(&px);
+    push_run_length(out, n);
+}
+
+/// The residual layer of `bgr`: runs left to right, top to bottom. Pixels with `care[i] == false` are
+/// painted over by a later layer and join the run before them (or the first run).
+fn residual_runs(bgr: &[u8], care: &[bool]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut cur: Option<[u8; 3]> = None;
+    let (mut count, mut pending) = (0usize, 0usize);
+    for (i, &c) in care.iter().enumerate() {
+        if !c {
+            if cur.is_some() {
+                count += 1;
+            } else {
+                pending += 1;
+            }
+            continue;
+        }
+        let px = [bgr[i * 3], bgr[i * 3 + 1], bgr[i * 3 + 2]];
+        match cur {
+            Some(p) if p == px => count += 1,
+            Some(p) => {
+                push_rgb_run(&mut out, p, count);
+                cur = Some(px);
+                count = 1;
+            }
+            None => {
+                cur = Some(px);
+                count = pending + 1;
+            }
+        }
+    }
+    if let Some(p) = cur {
+        push_rgb_run(&mut out, p, count);
+    }
+    out
+}
+
+/// The RLEX data (2.2.4.1.1.3.1.1) of `bgr` pixels, or `None` with more than 127 colours.
+fn rlex_encode(bgr: &[u8]) -> Option<Vec<u8>> {
+    let mut palette: Vec<[u8; 3]> = Vec::new();
+    let mut map: BTreeMap<[u8; 3], u8> = BTreeMap::new();
+    let mut idx = Vec::with_capacity(bgr.len() / 3);
+    for p in bgr.chunks_exact(3) {
+        let key = [p[0], p[1], p[2]];
+        if let Some(&i) = map.get(&key) {
+            idx.push(i);
+        } else {
+            let i = u8::try_from(palette.len()).ok().filter(|&i| i < 0x7F)?;
+            palette.push(key);
+            map.insert(key, i);
+            idx.push(i);
+        }
+    }
+    let count = palette.len();
+    // The stop index takes floor(log2(count - 1)) + 1 bits (zero for one entry, see clearcodec.md).
+    let stop_bits = usize::BITS - count.saturating_sub(1).leading_zeros();
+    let max_depth = 0xFFusize >> stop_bits;
+    let mut out = alloc::vec![u8::try_from(count).unwrap_or(0)];
+    for p in &palette {
+        out.extend_from_slice(p);
+    }
+    let mut i = 0;
+    while i < idx.len() {
+        let c = idx[i];
+        let run = idx[i..].iter().take_while(|&&b| b == c).count();
+        let (mut stop, mut depth, mut j) = (usize::from(c), 0usize, i + run);
+        while j < idx.len() && depth < max_depth && usize::from(idx[j]) == stop + 1 {
+            stop += 1;
+            depth += 1;
+            j += 1;
+        }
+        out.push(u8::try_from(stop | (depth << stop_bits)).unwrap_or(0));
+        push_run_length(&mut out, run - 1);
+        i = j;
+    }
+    Some(out)
+}
+
+impl ClearEncoder {
+    /// Empty storages, cursors at zero, the first stream numbered 0.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            glyphs: vec![None; GLYPH_SLOTS],
+            vbars: vec![None; VBAR_SLOTS],
+            vbar_index: BTreeMap::new(),
+            short_vbars: vec![None; SHORT_VBAR_SLOTS],
+            short_index: BTreeMap::new(),
+            vbar_cursor: 0,
+            short_cursor: 0,
+            seq: 0,
+            max_pixels: DEFAULT_MAX_PIXELS,
+        }
+    }
+
+    /// Bound `width * height` of encoded bitmaps.
+    pub fn set_max_pixels(&mut self, max_pixels: usize) {
+        self.max_pixels = max_pixels;
+    }
+
+    /// The `seqNumber` the next stream carries.
+    pub fn set_next_seq(&mut self, seq: u8) {
+        self.seq = seq;
+    }
+
+    /// The `seqNumber` the next stream carries.
+    #[must_use]
+    pub fn next_seq(&self) -> u8 {
+        self.seq
+    }
+
+    /// Record that the peer holds `bgr` at V-Bar storage position `index`, as [`ClearCodec::store_vbar`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for an index of [`VBAR_SLOTS`] or more, or a length that is not a multiple of 3.
+    pub fn store_vbar(&mut self, index: usize, bgr: &[u8]) -> Result<(), Error> {
+        if index >= VBAR_SLOTS || bgr.len() % 3 != 0 {
+            return Err(Error::Invalid("v-bar store"));
+        }
+        self.put_vbar(index, bgr.to_vec());
+        Ok(())
+    }
+
+    /// Record that the peer holds `bgr` in glyph slot `index`, as [`ClearCodec::store_glyph`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for an index of [`GLYPH_SLOTS`] or more, or a length that is not a multiple of 3.
+    pub fn store_glyph(&mut self, index: usize, bgr: &[u8]) -> Result<(), Error> {
+        if index >= GLYPH_SLOTS || bgr.len() % 3 != 0 {
+            return Err(Error::Invalid("glyph store"));
+        }
+        self.glyphs[index] = Some(bgr.to_vec());
+        Ok(())
+    }
+
+    /// The BGR octets the mirror holds in a glyph slot.
+    #[must_use]
+    pub fn glyph(&self, index: usize) -> Option<&[u8]> {
+        self.glyphs.get(index)?.as_deref()
+    }
+
+    /// The BGR octets the mirror holds in a V-Bar storage slot.
+    #[must_use]
+    pub fn vbar(&self, index: usize) -> Option<&[u8]> {
+        self.vbars.get(index)?.as_deref()
+    }
+
+    /// Where the peer will store the next V-Bar.
+    #[must_use]
+    pub fn vbar_cursor(&self) -> usize {
+        self.vbar_cursor
+    }
+
+    /// Where the peer will store the next Short V-Bar.
+    #[must_use]
+    pub fn short_vbar_cursor(&self) -> usize {
+        self.short_cursor
+    }
+
+    fn put_vbar(&mut self, slot: usize, col: Vec<u8>) {
+        if let Some(old) = self.vbars[slot].take() {
+            if self.vbar_index.get(&old) == Some(&slot) {
+                self.vbar_index.remove(&old);
+            }
+        }
+        self.vbar_index.entry(col.clone()).or_insert(slot);
+        self.vbars[slot] = Some(col);
+    }
+
+    fn put_short(&mut self, slot: usize, short: Vec<u8>) {
+        if let Some(old) = self.short_vbars[slot].take() {
+            if self.short_index.get(&old) == Some(&slot) {
+                self.short_index.remove(&old);
+            }
+        }
+        self.short_index.entry(short.clone()).or_insert(slot);
+        self.short_vbars[slot] = Some(short);
+    }
+
+    /// One V-Bar (2.2.4.1.1.2.1.1) of the column `col` (B, G, R rows) with the storage bookkeeping the
+    /// decoder does: a V-Bar hit moves nothing, a Short V-Bar hit stores the column, a miss stores both.
+    fn push_vbar(&mut self, out: &mut Vec<u8>, col: Vec<u8>, bg: [u8; 3], trim: bool) {
+        if let Some(&slot) = self.vbar_index.get(&col) {
+            out.extend_from_slice(&(0x8000 | u16::try_from(slot).unwrap_or(0)).to_le_bytes());
+            return;
+        }
+        let rows = col.len() / 3;
+        let is_bg = |r: usize| col[r * 3..r * 3 + 3] == bg;
+        let (y_on, y_off) = if !trim {
+            (0, rows)
+        } else if let Some(first) = (0..rows).find(|&r| !is_bg(r)) {
+            let last = (0..rows).rev().find(|&r| !is_bg(r)).unwrap_or(first);
+            (first, last + 1)
+        } else {
+            (0, 0)
+        };
+        let short = col[y_on * 3..y_off * 3].to_vec();
+        if let Some(&slot) = self.short_index.get(&short) {
+            let h = 0x4000 | u16::try_from(slot).unwrap_or(0);
+            out.extend_from_slice(&h.to_le_bytes());
+            out.push(u8::try_from(y_on).unwrap_or(0));
+        } else {
+            let h = u16::try_from(y_on | (y_off << 8)).unwrap_or(0);
+            out.extend_from_slice(&h.to_le_bytes());
+            out.extend_from_slice(&short);
+            let s = self.short_cursor;
+            self.put_short(s, short);
+            self.short_cursor = (s + 1) % SHORT_VBAR_SLOTS;
+        }
+        let v = self.vbar_cursor;
+        self.put_vbar(v, col);
+        self.vbar_cursor = (v + 1) % VBAR_SLOTS;
+    }
+
+    /// One band (2.2.4.1.1.2.1) of the `w`-wide `bgr` image; the extents were validated by the caller.
+    fn push_band(&mut self, out: &mut Vec<u8>, b: &Band, bgr: &[u8], w: usize, trim: bool) {
+        let (xs, xe) = (usize::from(b.x_start), usize::from(b.x_end));
+        let (ys, ye) = (usize::from(b.y_start), usize::from(b.y_end));
+        let bg = b.background.unwrap_or_else(|| {
+            let mut counts: BTreeMap<[u8; 3], usize> = BTreeMap::new();
+            for y in ys..=ye {
+                for x in xs..=xe {
+                    let at = (y * w + x) * 3;
+                    *counts
+                        .entry([bgr[at], bgr[at + 1], bgr[at + 2]])
+                        .or_insert(0) += 1;
+                }
+            }
+            let mut best = ([0u8; 3], 0usize);
+            for (k, n) in counts {
+                if n > best.1 {
+                    best = (k, n);
+                }
+            }
+            best.0
+        });
+        for v in [b.x_start, b.x_end, b.y_start, b.y_end] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&bg);
+        for x in xs..=xe {
+            let mut col = Vec::with_capacity((ye - ys + 1) * 3);
+            for y in ys..=ye {
+                let at = (y * w + x) * 3;
+                col.extend_from_slice(&bgr[at..at + 3]);
+            }
+            self.push_vbar(out, col, bg, trim);
+        }
+    }
+
+    /// Encode `width` by `height` pixels (`width * height * 4` octets, B, G, R, A per pixel, rows
+    /// top-down; alpha is ignored because `ClearCodec` has none) as a `CLEARCODEC_BITMAP_STREAM`.
+    ///
+    /// The result decodes, with a [`ClearCodec`] in the state the mirror describes, to exactly the input
+    /// pixels (alpha 0xFF) unless a [`SubCodec::NsCodec`] rectangle is lossy. The encoder is
+    /// deterministic and its storages change only when the call succeeds.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for zero or oversized dimensions, a pixel buffer of the wrong length, a glyph
+    /// index of [`GLYPH_SLOTS`] or more or on a bitmap over [`GLYPH_MAX_PIXELS`] pixels, a band or
+    /// rectangle outside the bitmap or a band over [`MAX_BAND_HEIGHT`] rows, an empty rectangle, a
+    /// composite that leaves a pixel uncovered, or an invalid `NSCodec` parameter.
+    #[allow(clippy::many_single_char_names)]
+    pub fn encode(
+        &mut self,
+        bgra: &[u8],
+        width: u16,
+        height: u16,
+        composite: &Composite,
+        options: &EncodeOptions,
+    ) -> Result<Vec<u8>, Error> {
+        let (w, h) = (usize::from(width), usize::from(height));
+        let n = w * h;
+        if n == 0 || n > self.max_pixels {
+            return Err(Error::Invalid("clearcodec dimensions"));
+        }
+        if bgra.len() != n * 4 {
+            return Err(Error::Invalid("clearcodec pixel buffer length"));
+        }
+        if let Some(i) = options.glyph_index {
+            if usize::from(i) >= GLYPH_SLOTS || n > GLYPH_MAX_PIXELS {
+                return Err(Error::Invalid("clearcodec glyph index"));
+            }
+        }
+        let bgr: Vec<u8> = bgra
+            .chunks_exact(4)
+            .flat_map(|p| [p[0], p[1], p[2]])
+            .collect();
+
+        // Validate the layers and compute what later layers paint over.
+        let mut painted = vec![false; n];
+        for b in &composite.bands {
+            let (xs, xe) = (usize::from(b.x_start), usize::from(b.x_end));
+            let (ys, ye) = (usize::from(b.y_start), usize::from(b.y_end));
+            if xs > xe || xe >= w || ys > ye || ye >= h || ye - ys + 1 > MAX_BAND_HEIGHT {
+                return Err(Error::Invalid("clearcodec band"));
+            }
+            for y in ys..=ye {
+                painted[y * w + xs..=y * w + xe].fill(true);
+            }
+        }
+        for r in &composite.subcodecs {
+            let (x, y) = (usize::from(r.x), usize::from(r.y));
+            let (sw, sh) = (usize::from(r.width), usize::from(r.height));
+            if sw == 0 || sh == 0 || x + sw > w || y + sh > h {
+                return Err(Error::Invalid("clearcodec subcodec rectangle"));
+            }
+            for row in y..y + sh {
+                painted[row * w + x..row * w + x + sw].fill(true);
+            }
+        }
+        if !composite.residual && painted.iter().any(|&p| !p) {
+            return Err(Error::Invalid(
+                "clearcodec composite leaves pixels uncovered",
+            ));
+        }
+
+        // The subcodec layer first: an NSCodec rectangle changes what the peer reconstructs.
+        let mut recon = bgr.clone();
+        let mut sub = Vec::new();
+        for r in &composite.subcodecs {
+            Self::push_subrect(&mut sub, r, &bgr, &mut recon, w)?;
+        }
+
+        let mut flags = 0u8;
+        let mut header = Vec::new();
+        let seq = self.seq;
+        if let Some(i) = options.glyph_index {
+            flags |= FLAG_GLYPH_INDEX;
+            header.extend_from_slice(&i.to_le_bytes());
+        }
+        if options.reset_caches {
+            flags |= FLAG_CACHE_RESET;
+            self.vbar_cursor = 0;
+            self.short_cursor = 0;
+        }
+        let hit = options
+            .glyph_index
+            .is_some_and(|i| self.glyphs[usize::from(i)].as_deref() == Some(&recon[..]));
+        let mut out = Vec::new();
+        if hit {
+            flags |= FLAG_GLYPH_HIT;
+            out.extend_from_slice(&[flags, seq]);
+            out.extend_from_slice(&header);
+            self.seq = seq.wrapping_add(1);
+            return Ok(out);
+        }
+
+        let residual = if composite.residual {
+            let care: Vec<bool> = painted.iter().map(|&p| !p).collect();
+            residual_runs(&bgr, &care)
+        } else {
+            Vec::new()
+        };
+        let mut bands = Vec::new();
+        for b in &composite.bands {
+            self.push_band(&mut bands, b, &bgr, w, options.trim_short_vbars);
+        }
+        out.extend_from_slice(&[flags, seq]);
+        out.extend_from_slice(&header);
+        for l in [&residual, &bands, &sub] {
+            out.extend_from_slice(&u32::try_from(l.len()).unwrap_or(u32::MAX).to_le_bytes());
+        }
+        out.extend_from_slice(&residual);
+        out.extend_from_slice(&bands);
+        out.extend_from_slice(&sub);
+        if let Some(i) = options.glyph_index {
+            self.glyphs[usize::from(i)] = Some(recon);
+        }
+        self.seq = seq.wrapping_add(1);
+        Ok(out)
+    }
+
+    /// One `CLEARCODEC_SUBCODEC` (2.2.4.1.1.3.1) for the rectangle `r` of the `w`-wide `bgr` image; an
+    /// `NSCodec` result is written into `recon` as the decoder will reconstruct it.
+    #[allow(clippy::many_single_char_names)]
+    fn push_subrect(
+        out: &mut Vec<u8>,
+        r: &SubRect,
+        bgr: &[u8],
+        recon: &mut [u8],
+        w: usize,
+    ) -> Result<(), Error> {
+        let (x, y) = (usize::from(r.x), usize::from(r.y));
+        let (sw, sh) = (usize::from(r.width), usize::from(r.height));
+        let mut px = Vec::with_capacity(sw * sh * 3);
+        for row in y..y + sh {
+            px.extend_from_slice(&bgr[(row * w + x) * 3..(row * w + x + sw) * 3]);
+        }
+        let limit = 3 * sw * sh;
+        let (id, data) = match r.codec {
+            SubCodec::Raw => (0u8, px.clone()),
+            SubCodec::Rlex => match rlex_encode(&px) {
+                Some(d) if d.len() <= limit => (2, d),
+                _ => (0, px.clone()),
+            },
+            SubCodec::NsCodec(params) => {
+                let rgba: Vec<u8> = px
+                    .chunks_exact(3)
+                    .flat_map(|p| [p[2], p[1], p[0], 0xFF])
+                    .collect();
+                let params = crate::nscodec::EncodeParams {
+                    alpha: false,
+                    ..params
+                };
+                let d = crate::nscodec::encode(&rgba, r.width, r.height, &params)?;
+                if d.len() <= limit {
+                    let back = crate::nscodec::decode(&d, r.width, r.height)?;
+                    for (row, line) in back.chunks_exact(sw * 4).enumerate() {
+                        let at = ((y + row) * w + x) * 3;
+                        for (k, p) in line.chunks_exact(4).enumerate() {
+                            recon[at + k * 3..at + k * 3 + 3].copy_from_slice(&[p[2], p[1], p[0]]);
+                        }
+                    }
+                    (1, d)
+                } else {
+                    (0, px.clone())
+                }
+            }
+        };
+        for v in [r.x, r.y, r.width, r.height] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&u32::try_from(data.len()).unwrap_or(u32::MAX).to_le_bytes());
+        out.push(id);
+        out.extend_from_slice(&data);
+        Ok(())
     }
 }

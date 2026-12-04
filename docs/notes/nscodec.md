@@ -32,7 +32,7 @@ Read through `openspecs_read` on 2026-12-02. No specification text is held here;
 - **Reserved** octets are ignored (the example calls them "ignored").
 - **Size cap.** `width * height` is limited to 2^24 (not from the specification) so a stream of tiny runs cannot ask for an unbounded allocation; planes are sized from the declared dimensions before any run is applied.
 - **Test status.** `decodes_spec_example` is a real specification vector (section 4). The remaining tests are DERIVED by hand from the layouts and the colour steps. The example is a subsampled image with colour loss level 3 and RLE on every plane; it does not exercise the 32-bit run length, an uncompressed plane, an absent alpha plane or odd dimensions, which the derived tests cover.
-- **Not built:** the encoder, the capability set structure, the Extended Bitmap Data wrapper, any surface or cache handling.
+- **Not built:** (the encoder was built on 2026-12-04, see the Encoder section) the capability set structure, the Extended Bitmap Data wrapper, any surface or cache handling.
 
 ## Decision on the B/R swap (2026-12-03, finding D7)
 
@@ -49,3 +49,27 @@ The openspecs tool still returned `[image: ...]` for Figures 1 to 6; they were r
 - **Colour loss reading: settled (agrees with the code).** The "shift left by ColorLossLevel" wording of Figure 6 defers to MS-RDPEGDI 3.1.9.1.4, which reduces by shifting toward zero with zeros in the high-order bits of a 9-bit two's complement value. Recovery is `(stored << level) & 0x1FF` read as signed nine bits, exactly `half_chroma`. The two readings agree once the 9-bit width is applied, and the worked example needs it. The planar decoder in `display.rs` was the one that disagreed and was fixed.
 - **B/R swap:** applied for every NSCodec stream, which always goes through the YCoCg path; Figure 6 has no non-converting path.
 - Figures 1 and 2 (encapsulation, server state diagram) hold no layout. Section 4 holds the only PDU example and it is already the verbatim test `decodes_spec_example`; no further full-PDU example exists, so the derived tests stay derived.
+
+## Encoder (2026-12-04)
+
+`nscodec::encode(pixels, width, height, &EncodeParams)` inverts `decode`. Read through `openspecs_read` on 2026-12-04: MS-RDPEGDI 3.1.9.1.2 (forward matrix, ranges, the B/R swap), 3.1.9.1.3 (2 by 2 average, edge handling), 3.1.9.1.4 (shift toward zero with zeros in the high-order bits, CLL 1 to 7). MS-RDPNSC 2.2.2 and the Figure 3, 4, 5 flows were read on 2026-12-02 (above) and not re-read; the encoder follows the notes of that pass.
+
+- **Input order.** The octets `decode` returns (R, G, B, A labels, the swap in effect): the third octet feeds the matrix red, the first the matrix blue. `colour_conversion` in the decoder tests and `channel_order_matches_the_decoder` for the encoder pin the same direction.
+- **RLE.** Figure 3 as noted above: the body is every octet but the last four, a run of one is a literal, 2 to 256 is a short run (factor = length - 2), longer takes the 32-bit form; `EndData` is copied. A plane is stored RLE only when strictly shorter than the raw plane (the decoder tells them apart by length, and an RLE length equal to the raw size would read as raw).
+- **Planes.** Subsampled: luma padded to `roundup8(width)` by repeating the last column, chroma 2 by 2 averages of the clamped (edge-repeating) plane into `roundup8(width)/2` by `roundup2(height)/2`; unsubsampled planes are `width * height`. Alpha is its own plane, absent when `alpha` is false.
+- **Colour loss.** The stored octet is the nine-bit two's complement chroma shifted right by the level with zeros entering at the top (a logical shift of the nine bits). The specification's own stream (section 4) stores `0x22` for the orange plane where an arithmetic shift would store `0xE2`; both recover to the same value, and the logical form is the one in the dump, so it is the one used. Found by comparing the re-encoded planes with the dump; the arithmetic form failed that test.
+
+### Verified against the specification
+
+- Every plane of the section 4 stream, decoded to octets and encoded again, is byte for byte the dump's plane (`spec_example_planes_re_encode_to_the_specification_bytes`): the RLE flow is canonical.
+- The 600-octet decoded bitmap, encoded with level 3, subsampling and alpha, gives the dump's orange chroma, green chroma and alpha planes **byte for byte** (averaging, rounding half up, the shift and the padding all agree). The luma plane is one octet longer (114 against 113): the decoder clamped some channels at 255, so the bitmap holds a luma that is one step lower than the server's. The decoded bitmap round-trips through the decoder exactly except on those clamped pixels, where it is one step off (`spec_example_bitmap_survives_an_encode_decode_round_trip`).
+
+### Chosen readings (unverified against a real decoder)
+
+- Luma is `(R + 2G + B + 2) >> 2` (nearest). The specification gives the matrix, not the rounding; with exact multiples of four the choice is invisible. `luma_rounds_to_nearest` pins the choice.
+- Chroma averages round half up; `Cg` is kept doubled until the shift so the half is not lost before colour loss.
+- A decoder cannot recover chroma bits lost to the level, so round trips are exact only for greys and for colours whose chroma is a multiple of `2^level`; other images are tested against a bound of `2^level + 2` per channel.
+
+### Not built
+
+- A choice of colour loss level or subsampling by the encoder (the caller passes both); the capability set (2.2.1); the live-peer questions in the `ROADMAP.md` open row.

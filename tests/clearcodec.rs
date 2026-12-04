@@ -3,6 +3,8 @@
 //! show; those cache contents are DERIVED (marked) and only the positions come from the dump. Vectors
 //! marked DERIVED are built by hand from the field tables of 2.2.4.1.
 
+#![allow(clippy::many_single_char_names)]
+
 use rdpkit::Error;
 use rdpkit::clearcodec::ClearCodec;
 
@@ -547,3 +549,945 @@ fn short_vbar_miss_with_yoff_over_31_and_yon_over_15() {
     assert_eq!(px(&out, 1, 0, 49), [9, 9, 9, 0xFF]);
     assert_eq!(px(&out, 1, 0, 50), [1, 2, 3, 0xFF]);
 }
+
+// ==== the encoder (`ClearEncoder`) ====
+//
+// Byte-exact checks use the four dumps of 4.1.1 above: each is decoded, and the decoded pixels are encoded again with
+// the encoder in the state the dump implies (sequence number, seeded caches). The cache contents behind the
+// hits are DERIVED (the specification does not show them), so those four are "the specification's bytes given
+// derived cache contents". Everything else is a round trip through `ClearCodec::decode`.
+
+use rdpkit::clearcodec::{
+    Band, ClearEncoder, Composite, EncodeOptions, GLYPH_SLOTS, MAX_BAND_HEIGHT, SHORT_VBAR_SLOTS,
+    SubCodec, SubRect, VBAR_SLOTS,
+};
+use rdpkit::nscodec;
+
+fn bgra(bgr: &[u8]) -> Vec<u8> {
+    bgr.chunks_exact(3)
+        .flat_map(|p| [p[0], p[1], p[2], 0xFF])
+        .collect()
+}
+
+fn opts() -> EncodeOptions {
+    EncodeOptions::default()
+}
+
+/// Encode with `enc`, decode with `dec`, require the identity (alpha 0xFF), return the stream.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn round_trip(
+    enc: &mut ClearEncoder,
+    dec: &mut ClearCodec,
+    img: &[u8],
+    w: u16,
+    h: u16,
+    c: &Composite,
+    o: &EncodeOptions,
+) -> Vec<u8> {
+    let s = enc.encode(img, w, h, c, o).unwrap();
+    let out = dec.decode(&s, w, h).unwrap();
+    let want: Vec<u8> = img
+        .chunks_exact(4)
+        .flat_map(|p| [p[0], p[1], p[2], 0xFF])
+        .collect();
+    assert!(out == want, "decode(encode(x)) differs from x");
+    assert_eq!(
+        (enc.vbar_cursor(), enc.short_vbar_cursor(), enc.next_seq()),
+        (
+            dec.vbar_cursor(),
+            dec.short_vbar_cursor(),
+            dec.expected_seq()
+        ),
+        "mirror and decoder agree on cursors and sequence"
+    );
+    s
+}
+
+/// A pseudo-random BGR image with horizontal and vertical structure.
+fn pic(w: usize, h: usize, seed: u32, colours: u32) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(2_654_435_761).wrapping_add(99);
+    let mut out = Vec::with_capacity(w * h * 4);
+    let mut cur = [0u8; 3];
+    for i in 0..w * h {
+        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        if (x >> 24) % 3 == 0 || i < w {
+            let v = (x >> 8) % colours;
+            cur = [
+                u8::try_from(v * 37 % 256).unwrap(),
+                u8::try_from(v * 91 % 256).unwrap(),
+                u8::try_from(v * 5 % 256).unwrap(),
+            ];
+        }
+        out.extend_from_slice(&[cur[0], cur[1], cur[2], 0xFF]);
+    }
+    out
+}
+
+fn assert_same_caches(enc: &ClearEncoder, dec: &ClearCodec) {
+    for i in 0..VBAR_SLOTS {
+        assert!(enc.vbar(i) == dec.vbar(i), "v-bar slot {i}");
+    }
+    for i in [0usize, 1, 17, 120, 3999] {
+        assert!(enc.glyph(i) == dec.glyph(i), "glyph slot {i}");
+    }
+}
+
+// ---- byte-exact against the dumps of 4.1.1 ----
+
+#[test]
+fn encodes_example_1_glyph_hit_to_the_specification_bytes() {
+    let glyph: Vec<u8> = (0..72u8)
+        .flat_map(|i| [i, i.wrapping_add(1), i.wrapping_add(2)])
+        .collect();
+    let mut enc = ClearEncoder::new();
+    enc.set_next_seq(195);
+    enc.store_glyph(17, &glyph).unwrap();
+    let o = EncodeOptions {
+        glyph_index: Some(17),
+        ..opts()
+    };
+    let s = enc
+        .encode(&bgra(&glyph), 8, 9, &Composite::residual_only(), &o)
+        .unwrap();
+    assert_eq!(s, [0x03, 0xC3, 0x11, 0x00]);
+    assert_eq!(enc.next_seq(), 196);
+}
+
+#[test]
+fn encodes_example_2_rlex_subcodec_to_the_specification_bytes() {
+    let mut dec = at_seq(13);
+    let img = dec.decode(&EXAMPLE_2, 78, 17).unwrap();
+    let mut enc = ClearEncoder::new();
+    enc.set_next_seq(13);
+    let c = Composite::subcodec_for(78, 17, SubCodec::Rlex);
+    let s = enc.encode(&img, 78, 17, &c, &opts()).unwrap();
+    assert!(s == EXAMPLE_2, "RLEX stream of 4.1.1.2");
+}
+
+#[test]
+fn encodes_example_3_residual_and_vbar_hits_to_the_specification_bytes() {
+    // Seeds keyed on the whole index so no two slots hold the same column (the dump's 9-pixel bars).
+    let bar = |idx: usize| -> Vec<u8> {
+        (0..9u8)
+            .flat_map(|r| {
+                [
+                    u8::try_from(idx & 0xFF).unwrap(),
+                    u8::try_from(idx >> 8).unwrap(),
+                    r,
+                ]
+            })
+            .collect()
+    };
+    let mut dec = at_seq(223);
+    let mut enc = ClearEncoder::new();
+    enc.set_next_seq(223);
+    for k in 0..64 {
+        let h = u16::from_le_bytes([EXAMPLE_3[39 + 2 * k], EXAMPLE_3[40 + 2 * k]]);
+        let idx = usize::from(h & 0x7FFF);
+        dec.store_vbar(idx, &bar(idx)).unwrap();
+        enc.store_vbar(idx, &bar(idx)).unwrap();
+    }
+    let img = dec.decode(&EXAMPLE_3, 64, 24).unwrap();
+    // The band of the dump: x 0..=63, rows 3..=11, background fe fe fe. The residual layer is the dump's
+    // three runs because the band's pixels are "don't care" and join the 1,408-pixel run.
+    let c = Composite {
+        residual: true,
+        bands: vec![Band {
+            x_start: 0,
+            x_end: 63,
+            y_start: 3,
+            y_end: 11,
+            background: Some([0xFE; 3]),
+        }],
+        subcodecs: vec![],
+    };
+    let s = enc.encode(&img, 64, 24, &c, &opts()).unwrap();
+    assert!(s == EXAMPLE_3, "stream of 4.1.1.3");
+}
+
+#[test]
+fn encodes_example_4_short_vbar_miss_hits_and_glyph_to_the_specification_bytes() {
+    let seeds = [0x1146usize, 0x1147, 0x1148, 0x1149, 0x114a, 0x111b];
+    let bar = |n: u8| -> Vec<u8> { (0..15u8).flat_map(|r| [n, r, 0x80]).collect() };
+    let mut dec = at_seq(11);
+    let mut enc = ClearEncoder::new();
+    enc.set_next_seq(11);
+    for (n, idx) in seeds.into_iter().enumerate() {
+        let n = u8::try_from(n).unwrap();
+        dec.store_vbar(idx, &bar(n)).unwrap();
+        enc.store_vbar(idx, &bar(n)).unwrap();
+    }
+    let img = dec.decode(&EXAMPLE_4, 7, 15).unwrap();
+    let o = EncodeOptions {
+        glyph_index: Some(120),
+        trim_short_vbars: false,
+        ..opts()
+    };
+    // The dump's band background is black (00 00 00); with the whole column sent as the Short V-Bar it does not
+    // matter for the pixels, but it is a byte of the stream.
+    let mut c = Composite::bands_for(7, 15);
+    c.bands[0].background = Some([0, 0, 0]);
+    let s = enc.encode(&img, 7, 15, &c, &o).unwrap();
+    assert!(s == EXAMPLE_4, "stream of 4.1.1.4");
+    // The mirror holds what the decoder holds afterwards.
+    assert_eq!((enc.vbar_cursor(), enc.short_vbar_cursor()), (1, 1));
+    assert_eq!(enc.glyph(120), dec.glyph(120));
+    assert_eq!(enc.vbar(0).unwrap().len(), 45);
+    // With trimming on, the same image sends the column without its white rows (a shorter miss).
+    let mut enc2 = ClearEncoder::new();
+    enc2.set_next_seq(11);
+    for (n, idx) in seeds.into_iter().enumerate() {
+        enc2.store_vbar(idx, &bar(u8::try_from(n).unwrap()))
+            .unwrap();
+    }
+    let t = enc2
+        .encode(&img, 7, 15, &Composite::bands_for(7, 15), &opts())
+        .unwrap();
+    assert!(t.len() < s.len());
+    let mut dec2 = at_seq(11);
+    for (n, idx) in seeds.into_iter().enumerate() {
+        dec2.store_vbar(idx, &bar(u8::try_from(n).unwrap()))
+            .unwrap();
+    }
+    assert!(dec2.decode(&t, 7, 15).unwrap() == img);
+}
+
+// ---- round trips, layer by layer ----
+
+#[test]
+fn residual_layer_round_trips_and_uses_every_run_length_form() {
+    for (w, h) in [(1u16, 1u16), (3, 2), (17, 9), (64, 64)] {
+        let img = pic(usize::from(w), usize::from(h), u32::from(w) + 5, 6);
+        let (mut enc, mut dec) = (ClearEncoder::new(), ClearCodec::new());
+        round_trip(
+            &mut enc,
+            &mut dec,
+            &img,
+            w,
+            h,
+            &Composite::residual_only(),
+            &opts(),
+        );
+    }
+    // 300 by 300 of one colour is a single run of 90,000 (the 32-bit form); a run of exactly 255 and of
+    // 65,535 take the 16-bit and 32-bit forms at their boundaries.
+    for (w, h, extra) in [
+        (300u16, 300u16, 9usize),
+        (255, 1, 4),
+        (65_535 / 5, 5, 4),
+        (254, 1, 4),
+    ] {
+        let n = usize::from(w) * usize::from(h);
+        let img = bgra(&[7, 8, 9].repeat(n));
+        let (mut enc, mut dec) = (ClearEncoder::new(), ClearCodec::new());
+        let s = round_trip(
+            &mut enc,
+            &mut dec,
+            &img,
+            w,
+            h,
+            &Composite::residual_only(),
+            &opts(),
+        );
+        // flags, seq, three counts, then B G R and the length factors.
+        let factors = match n {
+            0..=254 => 1,
+            255..=65_534 => 3,
+            _ => 7,
+        };
+        assert_eq!(s.len(), 14 + 3 + factors, "{n} pixels {extra}");
+    }
+}
+
+#[test]
+fn bands_round_trip_with_hits_and_the_mirror_tracks_the_decoder() {
+    let (w, h) = (23u16, 120u16); // bands of 52, 52 and 16 rows
+    let c = Composite::bands_for(w, h);
+    assert_eq!(c.bands.len(), 3);
+    assert!(
+        c.bands
+            .iter()
+            .all(|b| usize::from(b.y_end - b.y_start) < MAX_BAND_HEIGHT)
+    );
+    let img = pic(usize::from(w), usize::from(h), 4, 5);
+    let (mut enc, mut dec) = (ClearEncoder::new(), ClearCodec::new());
+    let first = round_trip(&mut enc, &mut dec, &img, w, h, &c, &opts());
+    assert_same_caches(&enc, &dec);
+    // The same image again: every column is a V-Bar hit (two octets), nothing is stored.
+    let cursors = (enc.vbar_cursor(), enc.short_vbar_cursor());
+    let second = round_trip(&mut enc, &mut dec, &img, w, h, &c, &opts());
+    assert_eq!((enc.vbar_cursor(), enc.short_vbar_cursor()), cursors);
+    assert!(
+        second.len() < first.len() / 2,
+        "{} vs {}",
+        second.len(),
+        first.len()
+    );
+    // 14 header octets, then per band 11 + 2 per column.
+    assert_eq!(second.len(), 14 + 3 * 11 + 2 * 3 * usize::from(w));
+}
+
+#[test]
+fn short_vbars_are_reused_at_other_offsets_and_backgrounds() {
+    // A 3-pixel pattern drawn at row 2 of one band and row 5 of another, over different backgrounds: the
+    // second is a Short V-Bar hit (header 0x4000 | index, then YOn).
+    let pattern = [[1u8, 2, 3], [4, 5, 6], [7, 8, 9]];
+    let make = |bg: [u8; 3], top: usize| -> Vec<u8> {
+        let mut px = Vec::new();
+        for y in 0..10 {
+            let c = if (top..top + 3).contains(&y) {
+                pattern[y - top]
+            } else {
+                bg
+            };
+            px.extend_from_slice(&[c[0], c[1], c[2], 0xFF]);
+        }
+        px
+    };
+    let (mut enc, mut dec) = (ClearEncoder::new(), ClearCodec::new());
+    let c = Composite::bands_for(1, 10);
+    let a = round_trip(&mut enc, &mut dec, &make([50; 3], 2), 1, 10, &c, &opts());
+    assert_eq!(
+        a.len(),
+        14 + 11 + 2 + 9,
+        "a miss: header, bands header, 2 octets, 3 pixels"
+    );
+    assert_eq!(&a[25..27], &[2, 5], "YOn 2, YOff 5");
+    let b = round_trip(&mut enc, &mut dec, &make([60; 3], 5), 1, 10, &c, &opts());
+    // A Short V-Bar hit: 0x4000 | index 0, then YOn 5.
+    assert_eq!(&b[25..28], &[0x00, 0x40, 5]);
+    // The hit stored the composed V-Bar, so the cursors agree (asserted in round_trip) and the next
+    // identical column is a V-Bar hit on slot 1.
+    let c2 = round_trip(&mut enc, &mut dec, &make([60; 3], 5), 1, 10, &c, &opts());
+    assert_eq!(&c2[25..27], &[0x01, 0x80]);
+}
+
+#[test]
+fn a_column_of_background_is_an_empty_short_vbar() {
+    let img = bgra(&[9, 9, 9].repeat(6));
+    let (mut enc, mut dec) = (ClearEncoder::new(), ClearCodec::new());
+    let s = round_trip(
+        &mut enc,
+        &mut dec,
+        &img,
+        1,
+        6,
+        &Composite::bands_for(1, 6),
+        &opts(),
+    );
+    // YOn 0, YOff 0, no pixels.
+    assert_eq!(&s[25..27], &[0, 0]);
+}
+
+#[test]
+fn explicit_band_backgrounds_and_partial_bands_with_a_residual_underneath() {
+    let (w, h) = (12u16, 30u16);
+    let img = pic(usize::from(w), usize::from(h), 8, 3);
+    let c = Composite {
+        residual: true,
+        bands: vec![
+            Band {
+                x_start: 2,
+                x_end: 9,
+                y_start: 4,
+                y_end: 20,
+                background: Some([1, 2, 3]),
+            },
+            Band {
+                x_start: 0,
+                x_end: 11,
+                y_start: 25,
+                y_end: 29,
+                background: None,
+            },
+        ],
+        subcodecs: vec![],
+    };
+    let (mut enc, mut dec) = (ClearEncoder::new(), ClearCodec::new());
+    round_trip(&mut enc, &mut dec, &img, w, h, &c, &opts());
+    assert_same_caches(&enc, &dec);
+}
+
+#[test]
+fn subcodec_layers_round_trip() {
+    let (w, h) = (20u16, 12u16);
+    let img = pic(usize::from(w), usize::from(h), 21, 4);
+    for codec in [SubCodec::Raw, SubCodec::Rlex] {
+        let c = Composite::subcodec_for(w, h, codec);
+        let (mut enc, mut dec) = (ClearEncoder::new(), ClearCodec::new());
+        let s = round_trip(&mut enc, &mut dec, &img, w, h, &c, &opts());
+        // id of the first subcodec rectangle: flags, seq, three counts, x y w h, count, id.
+        let id = s[14 + 12];
+        assert_eq!(id, if codec == SubCodec::Raw { 0 } else { 2 });
+        assert!(
+            codec == SubCodec::Raw || s.len() < 14 + 13 + 3 * 240,
+            "four colours compress"
+        );
+    }
+    // Lossless NSCodec: grey pixels at every level are exact.
+    let grey: Vec<u8> = (0..240usize)
+        .flat_map(|i| {
+            let v = u8::try_from(i * 7 % 256).unwrap();
+            [v, v, v, 0xFF]
+        })
+        .collect();
+    let ns = SubCodec::NsCodec(nscodec::EncodeParams {
+        color_loss_level: 2,
+        chroma_subsampling: true,
+        alpha: true,
+    });
+    let c = Composite::subcodec_for(w, h, ns);
+    let (mut enc, mut dec) = (ClearEncoder::new(), ClearCodec::new());
+    let s = round_trip(&mut enc, &mut dec, &grey, w, h, &c, &opts());
+    assert_eq!(s[14 + 12], 1, "NSCodec subcodec id");
+    // The alpha plane is never carried: AlphaPlaneByteCount (header octets 12..16) is zero.
+    assert_eq!(&s[14 + 13 + 12..14 + 13 + 16], &[0, 0, 0, 0]);
+}
+
+#[test]
+fn subcodec_falls_back_to_raw_when_it_cannot_help() {
+    // More than 127 colours: RLEX is impossible.
+    let img: Vec<u8> = (0..200usize)
+        .flat_map(|i| {
+            [
+                u8::try_from(i).unwrap(),
+                u8::try_from(i / 2 + 1).unwrap(),
+                9,
+                0xFF,
+            ]
+        })
+        .collect();
+    let c = Composite::subcodec_for(20, 10, SubCodec::Rlex);
+    let (mut enc, mut dec) = (ClearEncoder::new(), ClearCodec::new());
+    let s = round_trip(&mut enc, &mut dec, &img, 20, 10, &c, &opts());
+    assert_eq!(s[14 + 12], 0);
+    // A single pixel: RLEX (1 + 3 + 2 octets) would exceed 3 * 1 * 1, which bitmapDataByteCount MUST NOT.
+    let one = [1u8, 2, 3, 0xFF];
+    let (mut enc, mut dec) = (ClearEncoder::new(), ClearCodec::new());
+    let s = round_trip(
+        &mut enc,
+        &mut dec,
+        &one,
+        1,
+        1,
+        &Composite::subcodec_for(1, 1, SubCodec::Rlex),
+        &opts(),
+    );
+    assert_eq!(s[14 + 12], 0);
+    // NSCodec's 20-octet header makes a small rectangle larger than raw.
+    let ns = SubCodec::NsCodec(nscodec::EncodeParams {
+        color_loss_level: 1,
+        chroma_subsampling: false,
+        alpha: false,
+    });
+    let (mut enc, mut dec) = (ClearEncoder::new(), ClearCodec::new());
+    let s = round_trip(
+        &mut enc,
+        &mut dec,
+        &one,
+        1,
+        1,
+        &Composite::subcodec_for(1, 1, ns),
+        &opts(),
+    );
+    assert_eq!(s[14 + 12], 0);
+}
+
+#[test]
+fn rlex_uses_suites_and_every_palette_size() {
+    // 0 1 2 3 4 5 then 5 5 5: one suite then a run; a palette of one entry; 127 entries.
+    let seq: Vec<u8> = [0u8, 1, 2, 3, 4, 5, 5, 5, 5]
+        .iter()
+        .flat_map(|&v| [v, 0, 0, 0xFF])
+        .collect();
+    let c = Composite::subcodec_for(9, 1, SubCodec::Rlex);
+    let (mut enc, mut dec) = (ClearEncoder::new(), ClearCodec::new());
+    let s = round_trip(&mut enc, &mut dec, &seq, 9, 1, &c, &opts());
+    // count 6, palette 18 octets, then a segment (stop 5, depth 5: run 0) and one more for the three extra 5s.
+    assert_eq!(s[14 + 13], 6);
+    let seg = &s[14 + 13 + 1 + 18..];
+    assert_eq!(seg, [5 | (5 << 3), 0, 5, 2]);
+    // 127 colours, each twice, in rectangles wide enough for RLEX to win.
+    let many: Vec<u8> = (0..127u8)
+        .flat_map(|v| [v, v, 7, 0xFF, v, v, 7, 0xFF])
+        .collect();
+    let c = Composite::subcodec_for(254, 1, SubCodec::Rlex);
+    let (mut enc, mut dec) = (ClearEncoder::new(), ClearCodec::new());
+    let s = round_trip(&mut enc, &mut dec, &many, 254, 1, &c, &opts());
+    assert_eq!(s[14 + 12], 2);
+    assert_eq!(s[14 + 13], 127);
+    // One colour: one segment, any rectangle.
+    let flat = bgra(&[5, 5, 5].repeat(40));
+    let c = Composite::subcodec_for(8, 5, SubCodec::Rlex);
+    let (mut enc, mut dec) = (ClearEncoder::new(), ClearCodec::new());
+    let s = round_trip(&mut enc, &mut dec, &flat, 8, 5, &c, &opts());
+    assert_eq!(s[14 + 13..], [1, 5, 5, 5, 0, 39]);
+}
+
+#[test]
+fn all_three_layers_compose_in_the_decoders_order() {
+    let (w, h) = (30u16, 20u16);
+    let img = pic(usize::from(w), usize::from(h), 5, 5);
+    let c = Composite {
+        residual: true,
+        bands: vec![Band {
+            x_start: 5,
+            x_end: 24,
+            y_start: 2,
+            y_end: 12,
+            background: None,
+        }],
+        subcodecs: vec![
+            SubRect {
+                x: 20,
+                y: 8,
+                width: 10,
+                height: 12,
+                codec: SubCodec::Raw,
+            },
+            SubRect {
+                x: 0,
+                y: 14,
+                width: 12,
+                height: 6,
+                codec: SubCodec::Rlex,
+            },
+        ],
+    };
+    let (mut enc, mut dec) = (ClearEncoder::new(), ClearCodec::new());
+    let s = round_trip(&mut enc, &mut dec, &img, w, h, &c, &opts());
+    // All three layer byte counts are non-zero.
+    let counts: Vec<u32> = (0..3)
+        .map(|i| u32::from_le_bytes(s[2 + 4 * i..6 + 4 * i].try_into().unwrap()))
+        .collect();
+    assert!(counts.iter().all(|&n| n > 0), "{counts:?}");
+}
+
+#[test]
+fn a_composite_must_cover_every_pixel_and_fit_the_bitmap() {
+    let img = bgra(&[1, 2, 3].repeat(16));
+    let mut enc = ClearEncoder::new();
+    let run = |enc: &mut ClearEncoder, c: &Composite| enc.encode(&img, 4, 4, c, &opts());
+    let bad = Error::Invalid("clearcodec composite leaves pixels uncovered");
+    assert_eq!(run(&mut enc, &Composite::default()), Err(bad));
+    let half = Composite::subcodec_for(4, 2, SubCodec::Raw);
+    assert_eq!(run(&mut enc, &half), Err(bad));
+    for b in [
+        Band {
+            x_start: 3,
+            x_end: 2,
+            y_start: 0,
+            y_end: 0,
+            background: None,
+        },
+        Band {
+            x_start: 0,
+            x_end: 4,
+            y_start: 0,
+            y_end: 0,
+            background: None,
+        },
+        Band {
+            x_start: 0,
+            x_end: 0,
+            y_start: 0,
+            y_end: 4,
+            background: None,
+        },
+    ] {
+        let c = Composite {
+            residual: true,
+            bands: vec![b],
+            subcodecs: vec![],
+        };
+        assert_eq!(run(&mut enc, &c), Err(Error::Invalid("clearcodec band")));
+    }
+    let tall = Composite::bands_for(1, 53);
+    let big = bgra(&[0, 0, 0].repeat(53));
+    let c = Composite {
+        residual: true,
+        bands: vec![Band {
+            x_start: 0,
+            x_end: 0,
+            y_start: 0,
+            y_end: 52,
+            background: None,
+        }],
+        subcodecs: vec![],
+    };
+    assert_eq!(
+        enc.encode(&big, 1, 53, &c, &opts()),
+        Err(Error::Invalid("clearcodec band"))
+    );
+    assert_eq!(tall.bands.len(), 2, "bands_for splits at 52 rows");
+    for r in [
+        SubRect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 1,
+            codec: SubCodec::Raw,
+        },
+        SubRect {
+            x: 3,
+            y: 0,
+            width: 2,
+            height: 1,
+            codec: SubCodec::Raw,
+        },
+        SubRect {
+            x: 0,
+            y: 3,
+            width: 1,
+            height: 2,
+            codec: SubCodec::Raw,
+        },
+    ] {
+        let c = Composite {
+            residual: true,
+            bands: vec![],
+            subcodecs: vec![r],
+        };
+        assert_eq!(
+            run(&mut enc, &c),
+            Err(Error::Invalid("clearcodec subcodec rectangle"))
+        );
+    }
+    // An invalid NSCodec parameter is the caller's error, not a silent fallback.
+    let ns = SubCodec::NsCodec(nscodec::EncodeParams {
+        color_loss_level: 0,
+        chroma_subsampling: false,
+        alpha: false,
+    });
+    assert!(matches!(
+        run(&mut enc, &Composite::subcodec_for(4, 4, ns)),
+        Err(Error::Invalid(_))
+    ));
+}
+
+// ---- glyphs, sequence numbers, caches ----
+
+#[test]
+fn glyphs_are_stored_hit_and_replaced_like_the_decoder() {
+    let a = pic(8, 8, 1, 4);
+    let b = pic(8, 8, 2, 4);
+    let o = EncodeOptions {
+        glyph_index: Some(33),
+        ..opts()
+    };
+    let (mut enc, mut dec) = (ClearEncoder::new(), ClearCodec::new());
+    let c = Composite::residual_only();
+    let first = round_trip(&mut enc, &mut dec, &a, 8, 8, &c, &o);
+    assert_eq!(first[0], 0x01);
+    assert_eq!(&first[2..4], &[33, 0]);
+    // Same bitmap: a hit, four octets, flags 0x03.
+    let hit = round_trip(&mut enc, &mut dec, &a, 8, 8, &c, &o);
+    assert_eq!(hit, [0x03, 1, 33, 0]);
+    // A different bitmap in the slot is sent in full and replaces it; then it hits.
+    let miss = round_trip(&mut enc, &mut dec, &b, 8, 8, &c, &o);
+    assert_eq!(miss[0], 0x01);
+    let hit = round_trip(&mut enc, &mut dec, &b, 8, 8, &c, &o);
+    assert_eq!(hit[0], 0x03);
+    assert_same_caches(&enc, &dec);
+    // The same area in another shape does not hit: the decoder holds the linear pixels, so a 16 by 4 image
+    // equal to the slot's pixels would; the encoder compares the pixels, as the decoder does.
+    let lin = round_trip(&mut enc, &mut dec, &b, 16, 4, &c, &o);
+    assert_eq!(lin[0], 0x03);
+}
+
+#[test]
+fn glyph_limits() {
+    let mut enc = ClearEncoder::new();
+    let small = pic(4, 4, 1, 3);
+    let c = Composite::residual_only();
+    for i in [4000u16, u16::MAX] {
+        let o = EncodeOptions {
+            glyph_index: Some(i),
+            ..opts()
+        };
+        assert_eq!(
+            enc.encode(&small, 4, 4, &c, &o),
+            Err(Error::Invalid("clearcodec glyph index"))
+        );
+    }
+    // 1,024 pixels is the most a glyph may have; 1,025 is refused, 1,024 is accepted.
+    let o = EncodeOptions {
+        glyph_index: Some(3999),
+        ..opts()
+    };
+    let ok = pic(32, 32, 1, 3);
+    assert!(enc.encode(&ok, 32, 32, &c, &o).is_ok());
+    let over = pic(1025, 1, 1, 3);
+    assert_eq!(
+        enc.encode(&over, 1025, 1, &c, &o),
+        Err(Error::Invalid("clearcodec glyph index"))
+    );
+    assert_eq!(GLYPH_SLOTS, 4000);
+}
+
+#[test]
+fn sequence_numbers_start_at_zero_and_wrap() {
+    let img = pic(3, 3, 1, 3);
+    let (mut enc, mut dec) = (ClearEncoder::new(), ClearCodec::new());
+    dec.set_strict_start(true);
+    for i in 0..300usize {
+        let s = round_trip(
+            &mut enc,
+            &mut dec,
+            &img,
+            3,
+            3,
+            &Composite::residual_only(),
+            &opts(),
+        );
+        assert_eq!(usize::from(s[1]), i % 256);
+    }
+}
+
+#[test]
+fn the_caches_wrap_and_stay_in_step_with_the_decoder() {
+    // 170 images of 200 columns of 4 pixels: 34,000 V-Bars, past the 32,768 slots. Columns are
+    // pseudo-random so they do not hit; the cursors wrap in both.
+    let (mut enc, mut dec) = (ClearEncoder::new(), ClearCodec::new());
+    let c = Composite::bands_for(200, 4);
+    let mut keep = Vec::new();
+    let mut stored = 0usize;
+    for k in 0..170u32 {
+        let img = pic(200, 4, k + 1000, 250);
+        let before = enc.vbar_cursor();
+        round_trip(&mut enc, &mut dec, &img, 200, 4, &c, &opts());
+        stored += (enc.vbar_cursor() + VBAR_SLOTS - before) % VBAR_SLOTS;
+        if k == 0 || k == 169 {
+            keep.push(img);
+        }
+    }
+    assert!(
+        stored > VBAR_SLOTS,
+        "the V-Bar cursor wrapped ({stored} stored)"
+    );
+    assert!(enc.short_vbar_cursor() < SHORT_VBAR_SLOTS);
+    assert_same_caches(&enc, &dec);
+    // The oldest image's columns were overwritten; the encoder must not claim hits on stale slots.
+    round_trip(&mut enc, &mut dec, &keep[0], 200, 4, &c, &opts());
+    round_trip(&mut enc, &mut dec, &keep[1], 200, 4, &c, &opts());
+}
+
+#[test]
+fn reset_caches_rewinds_both_cursors_in_both_directions() {
+    let (mut enc, mut dec) = (ClearEncoder::new(), ClearCodec::new());
+    let img = pic(10, 4, 3, 6);
+    let c = Composite::bands_for(10, 4);
+    round_trip(&mut enc, &mut dec, &img, 10, 4, &c, &opts());
+    assert!(enc.vbar_cursor() > 0);
+    let o = EncodeOptions {
+        reset_caches: true,
+        ..opts()
+    };
+    let img2 = pic(10, 4, 9, 6);
+    let s = round_trip(&mut enc, &mut dec, &img2, 10, 4, &c, &o);
+    assert_eq!(s[0] & 0x04, 0x04);
+    assert!(enc.vbar_cursor() <= 10);
+    assert_same_caches(&enc, &dec);
+}
+
+#[test]
+fn the_encoder_is_deterministic_bounded_and_changes_nothing_on_error() {
+    let img = pic(16, 16, 5, 7);
+    let c = Composite {
+        residual: true,
+        bands: Composite::bands_for(16, 16).bands,
+        subcodecs: vec![],
+    };
+    let a = ClearEncoder::new()
+        .encode(&img, 16, 16, &c, &opts())
+        .unwrap();
+    let b = ClearEncoder::new()
+        .encode(&img, 16, 16, &c, &opts())
+        .unwrap();
+    assert!(a == b);
+    // Alpha of the input is ignored.
+    let mut noisy = img.clone();
+    for p in noisy.chunks_exact_mut(4) {
+        p[3] = 0x12;
+    }
+    assert!(
+        ClearEncoder::new()
+            .encode(&noisy, 16, 16, &c, &opts())
+            .unwrap()
+            == a
+    );
+    // Errors: sizes, buffer length, cap.
+    let mut enc = ClearEncoder::new();
+    assert_eq!(
+        enc.encode(&img, 0, 16, &c, &opts()),
+        Err(Error::Invalid("clearcodec dimensions"))
+    );
+    assert_eq!(
+        enc.encode(&img[1..], 16, 16, &c, &opts()),
+        Err(Error::Invalid("clearcodec pixel buffer length"))
+    );
+    enc.set_max_pixels(255);
+    assert_eq!(
+        enc.encode(&img, 16, 16, &c, &opts()),
+        Err(Error::Invalid("clearcodec dimensions"))
+    );
+    assert_eq!(
+        ClearEncoder::new().encode(&[], u16::MAX, u16::MAX, &c, &opts()),
+        Err(Error::Invalid("clearcodec dimensions"))
+    );
+    // A failed call leaves the sequence number and the cursors alone.
+    let mut enc = ClearEncoder::new();
+    enc.encode(&img, 16, 16, &c, &opts()).unwrap();
+    let before = (enc.next_seq(), enc.vbar_cursor(), enc.short_vbar_cursor());
+    let o = EncodeOptions {
+        reset_caches: true,
+        ..opts()
+    };
+    assert!(enc.encode(&img, 16, 16, &Composite::default(), &o).is_err());
+    assert_eq!(
+        (enc.next_seq(), enc.vbar_cursor(), enc.short_vbar_cursor()),
+        before
+    );
+}
+
+#[test]
+fn encoder_store_hooks_validate_like_the_decoders() {
+    let mut enc = ClearEncoder::new();
+    assert!(enc.store_vbar(VBAR_SLOTS, &[0; 3]).is_err());
+    assert!(enc.store_vbar(0, &[0; 4]).is_err());
+    assert!(enc.store_glyph(GLYPH_SLOTS, &[0; 3]).is_err());
+    assert!(enc.store_glyph(0, &[0; 2]).is_err());
+    enc.store_vbar(5, &[1, 2, 3]).unwrap();
+    assert_eq!(enc.vbar(5), Some(&[1u8, 2, 3][..]));
+    assert_eq!(enc.vbar(6), None);
+    assert_eq!(enc.glyph(4000), None);
+}
+
+/// Random bands, rectangles and options over small images: every call is an error or a stream the decoder
+/// reproduces; nothing panics.
+#[test]
+fn random_composites_never_panic_and_round_trip_when_accepted() {
+    let mut x = 0x1234_5678u32;
+    let mut next = move |m: u32| {
+        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (x >> 8) % m
+    };
+    let (mut enc, mut dec) = (ClearEncoder::new(), ClearCodec::new());
+    let mut accepted = 0;
+    for round in 0..2000u32 {
+        let (w, h) = (
+            u16::try_from(next(12)).unwrap(),
+            u16::try_from(next(9)).unwrap(),
+        );
+        let img = pic(usize::from(w), usize::from(h), round, 1 + next(5));
+        let mut c = Composite {
+            residual: next(2) == 0,
+            ..Composite::default()
+        };
+        for _ in 0..next(3) {
+            c.bands.push(Band {
+                x_start: u16::try_from(next(6)).unwrap(),
+                x_end: u16::try_from(next(12)).unwrap(),
+                y_start: u16::try_from(next(4)).unwrap(),
+                y_end: u16::try_from(next(9)).unwrap(),
+                background: (next(2) == 0).then_some([1, 2, 3]),
+            });
+        }
+        for _ in 0..next(3) {
+            c.subcodecs.push(SubRect {
+                x: u16::try_from(next(6)).unwrap(),
+                y: u16::try_from(next(4)).unwrap(),
+                width: u16::try_from(next(8)).unwrap(),
+                height: u16::try_from(next(6)).unwrap(),
+                codec: [SubCodec::Raw, SubCodec::Rlex][usize::try_from(next(2)).unwrap()],
+            });
+        }
+        let o = EncodeOptions {
+            glyph_index: (next(3) == 0).then(|| u16::try_from(next(4)).unwrap()),
+            reset_caches: next(5) == 0,
+            trim_short_vbars: next(2) == 0,
+        };
+        let snapshot = enc.clone();
+        match enc.encode(&img, w, h, &c, &o) {
+            Ok(s) => {
+                accepted += 1;
+                let out = dec.decode(&s, w, h).unwrap();
+                let want: Vec<u8> = img
+                    .chunks_exact(4)
+                    .flat_map(|p| [p[0], p[1], p[2], 0xFF])
+                    .collect();
+                assert!(out == want, "round {round}");
+                assert_eq!(enc.next_seq(), dec.expected_seq());
+            }
+            Err(_) => assert_eq!(enc.next_seq(), snapshot.next_seq()),
+        }
+    }
+    assert!(accepted > 30, "only {accepted} accepted");
+}
+
+/// A lossy `NSCodec` rectangle changes what the decoder reconstructs, so the glyph the encoder remembers must be
+/// the reconstruction, not the source: the same image sent again is a glyph hit, and both sides hold the same slot.
+#[test]
+fn a_lossy_nscodec_glyph_is_remembered_as_the_decoder_reconstructed_it() {
+    let (w, h) = (16u16, 16u16);
+    // Strongly coloured pixels lose chroma bits at level 4.
+    let img: Vec<u8> = (0..256usize)
+        .flat_map(|i| {
+            [
+                u8::try_from(30 + i % 7 * 11).unwrap(),
+                u8::try_from(200 - i % 5 * 13).unwrap(),
+                u8::try_from(90 + i / 16 * 9).unwrap(),
+                0xFF,
+            ]
+        })
+        .collect();
+    let ns = SubCodec::NsCodec(nscodec::EncodeParams {
+        color_loss_level: 4,
+        chroma_subsampling: true,
+        alpha: false,
+    });
+    let c = Composite::subcodec_for(w, h, ns);
+    let o = EncodeOptions {
+        glyph_index: Some(5),
+        ..opts()
+    };
+    let (mut enc, mut dec) = (ClearEncoder::new(), ClearCodec::new());
+    let s = enc.encode(&img, w, h, &c, &o).unwrap();
+    assert_eq!(
+        s[14 + 12 + 2],
+        1,
+        "NSCodec subcodec id (after the glyph index)"
+    );
+    let out = dec.decode(&s, w, h).unwrap();
+    assert_ne!(out, img, "the chosen level is lossy for this image");
+    assert_eq!(enc.glyph(5), dec.glyph(5));
+    // The decoder's reconstruction stays near the source (chroma loses 4 bits and is averaged).
+    for (a, b) in img.chunks_exact(4).zip(out.chunks_exact(4)) {
+        for k in 0..3 {
+            assert!(a[k].abs_diff(b[k]) <= 80, "{a:?} vs {b:?}");
+        }
+    }
+    // Sending the source again hits the slot only if the mirror kept the reconstruction; the hit and the
+    // full stream decode to the same pixels.
+    let again = enc.encode(&img, w, h, &c, &o).unwrap();
+    assert_eq!(again, [0x03, 1, 5, 0]);
+    assert_eq!(dec.decode(&again, w, h).unwrap(), out);
+}
+
+/// The band background is the most frequent colour; among equal counts the smallest B, G, R value, so the
+/// choice does not depend on scan order.
+#[test]
+fn band_background_ties_take_the_smallest_colour() {
+    let img = [4u8, 5, 6, 0xFF, 1, 2, 3, 0xFF];
+    let mut enc = ClearEncoder::new();
+    let s = enc
+        .encode(&img, 1, 2, &Composite::bands_for(1, 2), &opts())
+        .unwrap();
+    // flags, seq, three counts, then xStart, xEnd, yStart, yEnd (8 octets) and the background.
+    assert_eq!(&s[22..25], &[1, 2, 3]);
+}
+
+/// Encoder streams accepted by a real client (a `Screen` fed by a real server): needs a live peer.
+#[test]
+#[ignore = "not implemented: needs a live peer"]
+fn encoder_streams_are_accepted_by_a_real_client_clearcodec() {}

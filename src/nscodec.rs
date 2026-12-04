@@ -21,7 +21,17 @@
 //! stream is checked against the plane size before any octet is written, so the output of
 //! [`decode`] never exceeds the declared dimensions whatever the stream claims.
 //!
-//! Not built: encoding, the capability set (2.2.1).
+//! # Encoder
+//!
+//! [`encode`] is the inverse of [`decode`]: it takes `width * height * 4` octets in exactly the order
+//! [`decode`] returns (R, G, B, A labels, with the MS-RDPEGDI 3.1.9.1.2 B/R swap in effect, so the
+//! first octet of a pixel feeds the blue slot of the forward matrix and the third octet the red slot)
+//! and produces an `NSCODEC_BITMAP_STREAM`. See [`EncodeParams`] for what is lossy. The RLE of a plane
+//! is the flow of MS-RDPNSC Figure 3 (3.1.8.1.1), applied to a plane only when the result is shorter
+//! than the raw plane (Figure 5). Encoding is deterministic, allocates in proportion to the input and
+//! never reads a clock or a random source.
+//!
+//! Not built: the capability set (2.2.1).
 
 use alloc::vec::Vec;
 
@@ -94,9 +104,14 @@ fn round_up(v: usize, to: usize) -> usize {
     v.div_ceil(to) * to
 }
 
-/// Decode one plane (2.2.2, 2.2.2.1): raw when `data` is exactly the expected size, otherwise
+/// Decode one plane of `expected` octets (2.2.2, 2.2.2.1): raw when `data` is exactly the expected size, otherwise
 /// RLE segments followed by the four `EndData` octets.
-fn decode_plane(data: &[u8], expected: usize) -> Result<Vec<u8>, Error> {
+///
+/// # Errors
+///
+/// [`Error::Invalid`] for a byte count above `expected`, a plane of four octets or fewer that is not raw, a run
+/// past the end of the plane or octets after `EndData`; [`Error::Truncated`] when the data ends early.
+pub fn decode_plane(data: &[u8], expected: usize) -> Result<Vec<u8>, Error> {
     if data.len() == expected {
         return Ok(data.to_vec());
     }
@@ -221,6 +236,195 @@ pub fn decode(stream: &[u8], width: u16, height: u16) -> Result<Vec<u8>, Error> 
             // MS-RDPEGDI 3.1.9.1.2: swap B and R after the inverse transform.
             out.extend_from_slice(&[blue, green, red, alpha]);
         }
+    }
+    Ok(out)
+}
+
+/// What [`encode`] does to the pixels.
+///
+/// The transform is lossy in two places that the specification leaves to the encoder: the luma
+/// `Y = (R + 2G + B + 2) >> 2` is rounded to nearest, and chroma is reduced by `color_loss_level`
+/// bits (MS-RDPEGDI 3.1.9.1.4), so a round trip returns the source only where the chroma values are
+/// multiples of `2^color_loss_level` and `R + 2G + B` is a multiple of four (grey pixels always are).
+/// The rounding rules are chosen, not specified (unverified against a real decoder).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncodeParams {
+    /// `ColorLossLevel`, 1 to 7 (2.2.2); the chroma planes are shifted right by it.
+    pub color_loss_level: u8,
+    /// Average chroma over 2 by 2 blocks (`ChromaSubsamplingLevel` 1, MS-RDPEGDI 3.1.9.1.3).
+    pub chroma_subsampling: bool,
+    /// Carry an alpha plane. When false `AlphaPlaneByteCount` is zero and a decoder yields 0xFF.
+    pub alpha: bool,
+}
+
+/// Append the RLE form of `plane` (2.2.2.1): segments over all but the last four octets, then
+/// those four octets as `EndData`, following Figure 3 of MS-RDPNSC (3.1.8.1.1) as noted in
+/// `docs/notes/nscodec.md`. Returns `None` when the plane has four octets or fewer.
+fn rle_plane(plane: &[u8]) -> Option<Vec<u8>> {
+    if plane.len() <= 4 {
+        return None;
+    }
+    let (body, end) = plane.split_at(plane.len() - 4);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < body.len() {
+        let v = body[i];
+        let run = body[i..].iter().take_while(|&&b| b == v).count();
+        if run == 1 {
+            out.push(v);
+        } else {
+            out.extend_from_slice(&[v, v]);
+            if run <= 256 {
+                // Run lengths 2 to 256 are factor 0 to 254.
+                out.push(u8::try_from(run - 2).unwrap_or(0xFE));
+            } else {
+                out.push(0xFF);
+                out.extend_from_slice(&u32::try_from(run).unwrap_or(u32::MAX).to_le_bytes());
+            }
+        }
+        i += run;
+    }
+    out.extend_from_slice(end);
+    Some(out)
+}
+
+/// Encode one plane for the stream: the RLE form (MS-RDPNSC Figure 3) when that is strictly shorter than the raw
+/// plane (the decoder tells them apart by length, 2.2.2), otherwise the raw octets.
+#[must_use]
+pub fn encode_plane(plane: &[u8]) -> Vec<u8> {
+    match rle_plane(plane) {
+        Some(rle) if rle.len() < plane.len() => rle,
+        _ => plane.to_vec(),
+    }
+}
+
+/// Colour loss reduction of one chroma value (MS-RDPEGDI 3.1.9.1.4): the nine-bit two's complement value moved
+/// toward zero by `level` bits with zeros in the high-order bits, kept as one octet. The specification's own
+/// stream (MS-RDPNSC 4) stores 0x22 where an arithmetic shift would give 0xE2; both recover to the same value.
+fn reduce(v: i32, level: u32) -> u8 {
+    u8::try_from((v & 0x1FF) >> level).unwrap_or(0)
+}
+
+/// Replicate the last column and row: sample `(x, y)` of a `w` by `h` plane, clamped (Figure 4).
+fn clamped(plane: &[i32], w: usize, h: usize, x: usize, y: usize) -> i32 {
+    plane[y.min(h - 1) * w + x.min(w - 1)]
+}
+
+/// Average over 2 by 2 blocks of the clamped plane, rounding half up, into `cw` by `ch` samples.
+fn average_2x2(plane: &[i32], w: usize, h: usize, cw: usize, ch: usize) -> Vec<i32> {
+    let mut out = Vec::with_capacity(cw * ch);
+    for cy in 0..ch {
+        for cx in 0..cw {
+            let sum = clamped(plane, w, h, 2 * cx, 2 * cy)
+                + clamped(plane, w, h, 2 * cx + 1, 2 * cy)
+                + clamped(plane, w, h, 2 * cx, 2 * cy + 1)
+                + clamped(plane, w, h, 2 * cx + 1, 2 * cy + 1);
+            out.push((sum + 2) >> 2);
+        }
+    }
+    out
+}
+
+/// Encode `width` by `height` pixels (`width * height * 4` octets, the order [`decode`] returns)
+/// as an `NSCODEC_BITMAP_STREAM`.
+///
+/// # Errors
+///
+/// [`Error::Invalid`] for zero or oversized dimensions, a pixel buffer of the wrong length, or a
+/// colour loss level outside 1 to 7.
+#[allow(clippy::many_single_char_names)]
+pub fn encode(
+    pixels: &[u8],
+    width: u16,
+    height: u16,
+    params: &EncodeParams,
+) -> Result<Vec<u8>, Error> {
+    let (w, h) = (usize::from(width), usize::from(height));
+    if w == 0 || h == 0 || w * h > MAX_PIXELS {
+        return Err(Error::Invalid("nscodec dimensions"));
+    }
+    if pixels.len() != w * h * 4 {
+        return Err(Error::Invalid("nscodec pixel buffer length"));
+    }
+    let level = u32::from(params.color_loss_level);
+    if !(1..=7).contains(&params.color_loss_level) {
+        return Err(Error::Invalid("nscodec ColorLossLevel"));
+    }
+
+    // Forward AYCoCg (MS-RDPEGDI 3.1.9.1.2). The decoder swaps B and R after the inverse, so the
+    // matrix red is the third octet and the matrix blue the first. Cg is kept doubled (2G - R - B)
+    // until the final shift so no bit is lost before colour loss.
+    let mut luma = Vec::with_capacity(w * h);
+    let mut co = Vec::with_capacity(w * h);
+    let mut cg2 = Vec::with_capacity(w * h);
+    for p in pixels.chunks_exact(4) {
+        let (r, g, b) = (i32::from(p[2]), i32::from(p[1]), i32::from(p[0]));
+        luma.push((r + 2 * g + b + 2) >> 2);
+        co.push(r - b);
+        cg2.push(2 * g - r - b);
+    }
+    let to_u8 = |v: i32| u8::try_from(v & 0xFF).unwrap_or(0);
+
+    let (luma_plane, orange_plane, green_plane) = if params.chroma_subsampling {
+        let stride = round_up(w, 8);
+        let (cw, ch) = (stride / 2, round_up(h, 2) / 2);
+        // Luma is padded to the 8-aligned stride by repeating the last column (Figure 4).
+        let mut lp = Vec::with_capacity(stride * h);
+        for y in 0..h {
+            for x in 0..stride {
+                lp.push(to_u8(clamped(&luma, w, h, x, y)));
+            }
+        }
+        let orange_sub = average_2x2(&co, w, h, cw, ch);
+        let green_sub = average_2x2(&cg2, w, h, cw, ch);
+        (
+            lp,
+            orange_sub
+                .iter()
+                .map(|&v| reduce(v, level))
+                .collect::<Vec<_>>(),
+            green_sub
+                .iter()
+                .map(|&v| reduce(v >> 1, level))
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        (
+            luma.iter().map(|&v| to_u8(v)).collect::<Vec<_>>(),
+            co.iter().map(|&v| reduce(v, level)).collect::<Vec<_>>(),
+            cg2.iter()
+                .map(|&v| reduce(v >> 1, level))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let alpha_plane: Vec<u8> = if params.alpha {
+        pixels.chunks_exact(4).map(|p| p[3]).collect()
+    } else {
+        Vec::new()
+    };
+
+    let planes = [
+        encode_plane(&luma_plane),
+        encode_plane(&orange_plane),
+        encode_plane(&green_plane),
+        if params.alpha {
+            encode_plane(&alpha_plane)
+        } else {
+            Vec::new()
+        },
+    ];
+    let mut out = Vec::with_capacity(HEADER_LEN + planes.iter().map(Vec::len).sum::<usize>());
+    for p in &planes {
+        out.extend_from_slice(&u32::try_from(p.len()).unwrap_or(u32::MAX).to_le_bytes());
+    }
+    out.extend_from_slice(&[
+        params.color_loss_level,
+        u8::from(params.chroma_subsampling),
+        0,
+        0,
+    ]);
+    for p in &planes {
+        out.extend_from_slice(p);
     }
     Ok(out)
 }

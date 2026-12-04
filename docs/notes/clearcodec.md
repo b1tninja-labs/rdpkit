@@ -82,7 +82,7 @@ hand-off for whoever updates `docs/sources.md` and `ROADMAP.md`; neither was edi
 
 - RDP 4.0 and 5.0 bulk compression (MS-RDPBCGR 3.1.8): the pages in the tool are figures only, so the 8 KB and 64 KB
   encodings could not be read. RDP 6.0 and 6.1 bulk compression (MS-RDPEGDI 3.1.8) were not read.
-- Any encoder (bulk or ClearCodec).
+- A bulk encoder (the ClearCodec encoder was built on 2026-12-04, see the Encoder section).
 - Wiring `bulk` into `egfx` is done: `SegmentedData::into_bytes_with`; see `docs/notes/bulk.md`.
 - NSCodec as a ClearCodec subcodec is routed to `nscodec::decode` but no ClearCodec test exercises it; the NSCodec decoder
   has its own spec example. The NSCodec subcodec's `bitmapDataByteCount <= 3 * w * h` check is applied before it.
@@ -107,3 +107,40 @@ Figure 4 of MS-RDPEGFX (3.3.8.1.2) and the 2.2.4.1.1.x bit text were read from `
 - **Alpha and output order: settled.** Figure 4: read the flags; with the glyph-index flag read `glyphIndex`; a glyph hit copies the pixels from glyph storage to the output and finishes; otherwise read the composite header, decompress the residual layer, then the bands layer, then the subcodec layer, each only when its byte count is above zero, then "Set alpha channel in output bitmap to fully opaque (0xFF)", then, when the glyph-index flag is set, copy the decoded bitmap into the glyph slot. That is the order of `decode` and its `A = 0xFF`. The pixel octets are B, G, R in the V-Bar and subcodec text ("blue in the first byte"), and RDPGFX_COLOR32 is B, G, R, XA (2.2.1.3), so the B, G, R, 0xFF output is the 32bpp wire form of surface formats 0x20 and 0x21; `bgra_to_rgba` stays a convenience.
 - **One-entry RLEX palette: still open, but no observable difference (decided as zero bits on 2026-12-03, see below).** The width formula is `floor(log2(paletteCount - 1)) + 1`, undefined for one entry; the worked example computes 4 bits for 14 entries by that formula. `stopIndex` is "maximum 7 bits" (0x7F entries gives 7) and `suiteDepth` "maximum 8 bits", which only a zero-bit stop index can reach, so the likely reading is zero bits for one entry. Both readings accept only the octet 0x00 for a one-entry palette (stop 0, depth 0) and reject every other octet (zero bits: depth above stop; one bit: stop 1 beyond the palette), so the code keeps one bit.
 - **Test vectors:** 4.1.1.x are already verbatim where the page prints the bytes; the figures supply none further (Figures 10 to 13 are glyph pixel layouts with no bytes).
+
+## Encoder (2026-12-04)
+
+`clearcodec::ClearEncoder` inverts `ClearCodec`. Read through `openspecs_read` on 2026-12-04: MS-RDPEGFX 2.2.4.1 (flags, `seqNumber` 0 first then plus one, `glyphIndex`, the glyph flag limits), 2.2.4.1.1 (the composite payload), 2.2.4.1.1.1.1 (the three-factor run length), 2.2.4.1.1.2, 2.2.4.1.1.2.1 (bands, 52 rows), 2.2.4.1.1.2.1.1 and its three headers `.1` to `.3` (hit and miss forms, the storage updates), 2.2.4.1.1.3.1 (subcodec rectangle, `bitmapDataByteCount` MUST NOT exceed `3 * width * height`), 2.2.4.1.1.3.1.1 and `.1.2` (RLEX, suites). 3.3.1.9 to 3.3.1.13 and 4.1.1.x were not re-read; the encoder's mirror follows the decoder's reading of them (above), and the byte vectors of 4.1.1.1 to 4.1.1.4 come from the existing tests.
+
+### What is built
+
+- `ClearEncoder::encode(bgra, width, height, &Composite, &EncodeOptions)`. A `Composite` names the layers: `residual` (the whole bitmap), `bands` (rectangles of at most 52 rows, each with an optional background) and `subcodecs` (rectangles, each `Raw`, `Rlex` or `NsCodec`). Every pixel must be covered or the call is `Invalid` (the decoder leaves an uncovered pixel zero, which the specification does not say; the encoder refuses to rely on it). `Composite::residual_only`, `bands_for` and `subcodec_for` are conveniences.
+- Residual: runs of one colour; a pixel painted over by a band or a subcodec rectangle is don't-care and joins the run before it, so the residual layer of 4.1.1.3 is the dump's three runs.
+- Bands: per column, in order, a V-Bar hit if the whole column is in the V-Bar mirror, else a Short V-Bar hit if the trimmed column is in the Short V-Bar mirror, else a miss. The mirror updates as the decoder does: a V-Bar hit moves nothing, a Short V-Bar hit stores the composed V-Bar, a miss stores the short and the composed column. A trimmed Short V-Bar drops background rows at both ends (all-background is an empty miss, YOn = YOff = 0); `trim_short_vbars: false` sends the whole column (the form of the 4.1.1.4 dump). The background defaults to the most frequent colour of the band, smallest B, G, R value among ties.
+- Glyphs: `glyph_index` stores the bitmap, or sends a hit when the slot holds the same pixels (compared with what the peer reconstructs, so a lossy NSCodec rectangle is remembered as decoded).
+- Subcodecs: raw; RLEX with the palette in order of first appearance, a suite extended while the next pixel is the next index, and the stop-index width of the decoder (`floor(log2(count - 1)) + 1`, zero bits for one entry); NSCodec through `nscodec::encode` with the alpha plane dropped. RLEX and NSCodec fall back to raw when they would exceed `3 * width * height` (the MUST NOT of 2.2.4.1.1.3.1) or when the palette has more than 127 colours.
+- `reset_caches` sets `CLEARCODEC_FLAG_CACHE_RESET` and rewinds both cursors (the contents stay, as in the decoder); the sequence number is the encoder's own counter, settable with `set_next_seq`. A failed call changes nothing.
+- Size caps: `width * height` at most `DEFAULT_MAX_PIXELS` (settable), a glyph index below 4,000 on at most 1,024 pixels, bands of at most 52 rows; the input length must match exactly; no panic path (a fuzz-style test runs 2,000 random composites).
+
+### Verified against the specification (byte for byte)
+
+Each dump of 4.1.1.1 to 4.1.1.4 is decoded and the decoded pixels encoded again by an encoder in the state the dump implies (sequence number, seeded caches); the output equals the dump:
+
+- 4.1.1.1 glyph hit (`03 C3 11 00`): `encodes_example_1_glyph_hit_to_the_specification_bytes`.
+- 4.1.1.2 RLEX subcodec, 78 by 17, 144 octets: `encodes_example_2_rlex_subcodec_to_the_specification_bytes`. The palette in first-appearance order and the greedy suites reproduce the server's segments exactly.
+- 4.1.1.3 residual runs plus 64 V-Bar hits, 167 octets: `encodes_example_3_residual_and_vbar_hits_to_the_specification_bytes` (band rows 3 to 11, background `FE FE FE`, don't-care residual).
+- 4.1.1.4 short V-Bar miss, five hits and a glyph store, 86 octets: `encodes_example_4_short_vbar_miss_hits_and_glyph_to_the_specification_bytes` (untrimmed column, band background black as in the dump).
+
+The cache contents behind the hits of 4.1.1.1, 4.1.1.3 and 4.1.1.4 are DERIVED (the specification does not show them), so these are the specification's bytes given derived cache contents. Everything else is a round trip through `ClearCodec::decode` with the mirror's cursors, sequence number and storages compared to the decoder's (`round_trip`, `assert_same_caches`), including a run past both cursor wraps.
+
+### Chosen readings (unverified against a real decoder)
+
+- The mirror's storage rules are the decoder's (previous section); a real server's cursor behaviour on a Short V-Bar hit is the reading flagged DERIVED there.
+- A residual layer is optional: bands or subcodec rectangles alone may cover the bitmap (byte count zero for the other layers, as Figure 4 allows). Whether a real peer accepts a stream with no residual layer is not known.
+- An empty Short V-Bar (YOn = YOff = 0) for a column that is all background is allowed by "YOff MUST be larger than or equal to YOn"; peer behaviour unknown.
+- The first stream is numbered 0 (the MUST of 2.2.4.1), unlike the decoder's lenient start.
+
+### Not built
+
+- Choosing layers, band heights or tile boundaries automatically (the caller supplies the `Composite`); a "smallest of" mode (it would need a snapshot of the 32,768-entry mirror per attempt).
+- Handling a reset-graphics PDU's effect on the storages (still open on the decoder side).
