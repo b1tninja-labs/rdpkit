@@ -38,6 +38,7 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::any::Any;
 use core::cell::RefCell;
 
 use crate::Error;
@@ -1526,6 +1527,14 @@ impl DvcHandler for Handler {
     fn close_requested(&mut self, _channel_id: u32) -> bool {
         matches!(self.role, Role::Enumerator) && self.inner.try_borrow().is_ok_and(|d| d.failed)
     }
+
+    fn as_any(&self) -> Option<&dyn Any> {
+        Some(self)
+    }
+
+    fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
+        Some(self)
+    }
 }
 
 impl CameraClient {
@@ -1749,6 +1758,19 @@ impl CameraClient {
     #[must_use]
     pub fn is_failed(&self) -> bool {
         self.inner.try_borrow().is_ok_and(|d| d.failed)
+    }
+
+    /// The client a handler of this module belongs to, read back from a
+    /// [`DvcManager`](crate::dvc_manager::DvcManager) with
+    /// [`DvcManager::handler`](crate::dvc_manager::DvcManager::handler): a clone that shares the driver, so
+    /// a host that kept no handle can still call [`Self::take_events`] and the other methods. `None` when
+    /// `handler` is not one this module made.
+    #[must_use]
+    pub fn from_handler(handler: &dyn DvcHandler) -> Option<Self> {
+        let h = handler.as_any()?.downcast_ref::<Handler>()?;
+        Some(Self {
+            inner: Rc::clone(&h.inner),
+        })
     }
 
     /// Drain the event queue.

@@ -1585,3 +1585,60 @@ fn compressed_sending_with_odd_pdu_bounds_is_an_error_or_fits_and_never_panics()
         }
     }
 }
+
+// ---- reading a registered handler back ----
+
+struct Counter {
+    seen: usize,
+}
+
+impl DvcHandler for Counter {
+    fn open(&mut self, _channel_id: u32, _priority: u8) -> bool {
+        true
+    }
+    fn message(&mut self, _channel_id: u32, _data: &[u8]) -> Vec<Vec<u8>> {
+        self.seen += 1;
+        Vec::new()
+    }
+    fn closed(&mut self, _channel_id: u32) {}
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+}
+
+#[test]
+#[allow(clippy::assert_is_empty)]
+fn a_registered_handler_can_be_read_back_and_downcast() {
+    let (mut m, _log) = manager(DvcLimits::default(), true);
+    m.register(b"counter", Box::new(Counter { seen: 0 }))
+        .unwrap();
+    assert_eq!(m.handler_names(), vec![&b"testdvc"[..], &b"counter"[..]]);
+    assert!(m.handler(b"counter").is_some());
+    assert!(m.handler(b"missing").is_none());
+    assert!(m.handler_mut(b"missing").is_none());
+
+    // A handler that opted in is a Counter; the state its messages changed is readable.
+    m.handle(&CAPS_V2).unwrap();
+    m.handle(&[0x10, 0x05, b'c', b'o', b'u', b'n', b't', b'e', b'r', 0])
+        .unwrap();
+    m.handle(&enc(DvcPdu::Data {
+        channel_id: 5,
+        data: vec![1, 2, 3],
+    }))
+    .unwrap();
+    assert_eq!(m.handler_as::<Counter>(b"counter").unwrap().seen, 1);
+    m.handler_as_mut::<Counter>(b"counter").unwrap().seen = 40;
+    assert_eq!(m.handler_as::<Counter>(b"counter").unwrap().seen, 40);
+    // The wrong type, the wrong name and a handler that did not opt in give None.
+    assert!(m.handler_as::<String>(b"counter").is_none());
+    assert!(m.handler_as::<Counter>(b"missing").is_none());
+    assert!(m.handler_as::<Counter>(b"testdvc").is_none());
+    // The borrowed handler is the registered one: drive it directly.
+    let h = m.handler_mut(b"counter").unwrap();
+    assert!(h.open(9, 0));
+    assert!(h.message(9, &[1]).is_empty());
+    assert_eq!(m.handler_as::<Counter>(b"counter").unwrap().seen, 41);
+}

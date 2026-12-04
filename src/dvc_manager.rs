@@ -61,6 +61,7 @@
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+use core::any::Any;
 
 use crate::Error;
 use crate::bulk::{LITE_MAX_SEGMENT_OUTPUT, Rdp8Decompressor, Rdp8LiteCompressor};
@@ -170,6 +171,16 @@ pub trait DvcHandler {
     fn chunk(&mut self, channel_id: u32, chunk: &StaticChunk<'_>) -> Vec<Vec<u8>> {
         let _ = (channel_id, chunk);
         Vec::new()
+    }
+    /// For [`DvcManager::handler_as`]: a handler that wants to be read back through the manager returns
+    /// `Some(self)`. Default: `None`, the handler cannot be downcast (a handler that shares its state
+    /// with the caller, like the camera and graphics drivers, is read through the caller's own handle).
+    fn as_any(&self) -> Option<&dyn Any> {
+        None
+    }
+    /// For [`DvcManager::handler_as_mut`]; see [`Self::as_any`].
+    fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
+        None
     }
 }
 
@@ -405,6 +416,45 @@ impl DvcManager {
         }
         self.handlers.push((name.to_vec(), handler, false));
         Ok(())
+    }
+
+    /// The names of the registered handlers (dynamic and tunnelled static), in registration order.
+    #[must_use]
+    pub fn handler_names(&self) -> Vec<&[u8]> {
+        self.handlers.iter().map(|(n, _, _)| n.as_slice()).collect()
+    }
+
+    /// The handler registered under `name`, borrowed.
+    #[must_use]
+    pub fn handler(&self, name: &[u8]) -> Option<&dyn DvcHandler> {
+        self.handlers
+            .iter()
+            .find(|(n, _, _)| n == name)
+            .map(|(_, h, _)| h.as_ref())
+    }
+
+    /// The handler registered under `name`, borrowed mutably. A handler that holds the application's
+    /// state (an audio client, say) can be driven between messages this way.
+    #[must_use]
+    pub fn handler_mut(&mut self, name: &[u8]) -> Option<&mut dyn DvcHandler> {
+        for (n, h, _) in &mut self.handlers {
+            if n == name {
+                return Some(&mut **h);
+            }
+        }
+        None
+    }
+
+    /// The handler under `name` as a `T`, when it opted in with [`DvcHandler::as_any`] and is one.
+    #[must_use]
+    pub fn handler_as<T: Any>(&self, name: &[u8]) -> Option<&T> {
+        self.handler(name)?.as_any()?.downcast_ref::<T>()
+    }
+
+    /// As [`Self::handler_as`], mutably.
+    #[must_use]
+    pub fn handler_as_mut<T: Any>(&mut self, name: &[u8]) -> Option<&mut T> {
+        self.handler_mut(name)?.as_any_mut()?.downcast_mut::<T>()
     }
 
     /// Register the application end of a static virtual channel that the server tunnels over a dynamic

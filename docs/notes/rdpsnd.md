@@ -38,7 +38,7 @@ Read through `openspecs_read` on 2026-12-04 (owner direction of the same day: a 
 - **Error, not ignore.** 3.1.5 says malformed, unrecognized and out-of-sequence packets MUST be ignored. The session returns `Err` and leaves its state as it was (a PDU that arrives in place of a Wave drops the half sample first), so a caller can log and continue, which is the specification's reading.
 - **Confirms.** Pending samples are held per `cBlockNo` (a second sample of a block still awaiting its confirm is `Duplicate`). `confirm(block, now)` returns the Wave Confirm with timestamp `wTimeStamp + (now - received) mod 2^16`. For a Wave2 the same rule is applied; 3.2.5.2.1.6 names only WaveInfo, Wave Encrypt and UDP Wave Last (**unverified** for Wave2). `Transport::DynamicLossy` owes no confirm (3.2.5.2.1.6 exempts an unreliable transport), so nothing is held.
 - **Block numbers** are not checked for continuity: 3.3.5.2.1.1 binds the server. A caller wanting gap detection can see `block_no` in each sample.
-- **Dynamic channels.** The specification names the two channels and gives no separate PDU set; the same PDUs run on them. The client accepts WaveInfo and Wave on any transport (the product notes say Windows 8 sends either them or Wave2 on its virtual channels; 2.2.3.3's "static virtual channels" is not enforced). Binding to `dvc_manager` is an open row.
+- **Dynamic channels.** The specification names the two channels and gives no separate PDU set; the same PDUs run on them. The client accepts WaveInfo and Wave on any transport (the product notes say Windows 8 sends either them or Wave2 on its virtual channels; 2.2.3.3's "static virtual channels" is not enforced). The binding to `dvc_manager` is `SndDvc`, below.
 - **Bounds.** `Policy` caps the server format list, the unconfirmed samples and the sample size. The specification states no limit; they are this crate's.
 - **No clock, no RNG.** Timestamps come from the caller.
 
@@ -53,6 +53,57 @@ Read through `openspecs_read` on 2026-12-04 (owner direction of the same day: a 
 ## Not modelled (rows in `ROADMAP.md`, `#[ignore]` stubs)
 
 - **Wave Encrypt decryption and signature checks.** 3.3.5.2.1.3 keys RC4 with the SHA-1 of a 36-octet number "and the field data", and says the original (plain) audio is what is encrypted. Read literally the key then depends on the plaintext the receiver is trying to recover, so the text cannot be implemented as written; the same words are used for the signature. This is a finding to put to the owner, not something to guess at. The PDUs themselves decode and encode. SHA-1 and RC4 exist in the crate (`security::sha1`, `credssp::crypto::Rc4`), so no dependency would be added.
-- **The server side**: sending formats, training, waves and close, and the server's state diagram of 3.1.5.
-- **The dynamic-channel binding** over `dvc_manager`, including the choice of channel name and, for the lossy channel, the transport itself.
+- **The UDP states of the server's diagram** (arrows 7, 9 to 16 of 3.1.5): `SndServer` follows the virtual-channel path only and ignores `wDGramPort`; open row `rdpsnd::server_over_udp`.
 - **UDP transport**, the datagram socket, the Training over UDP and the fallback timers (3.3.2 and the product notes give the Windows timeouts: 10 s for the client formats, 1 s with up to 10 retries for UDP training). The core owns no timer.
+
+## The client on the `dvc_manager` channels (`SndDvc`)
+
+Added 2026-12-04, no new section of the specification needed (2.1 names the two channels; 3.1.5 and 3.2.5.2.1.6 were read for
+the client). `SndDvc::register(&mut DvcManager)` registers one handler under `AUDIO_PLAYBACK_DVC` and one under
+`AUDIO_PLAYBACK_LOSSY_DVC` (`reliable_handler`, `lossy_handler` for a caller that registers them itself); both feed one
+`SndClient`.
+
+- The client is made when a channel opens, with `Policy::transport` set to `DynamicReliable` or `DynamicLossy` from the
+  name, so a lossy channel owes no Wave Confirm (3.2.5.2.1.6) and a new channel starts the protocol afresh (3.2.5.2.1.7 lifts
+  Close on a new Server Formats PDU; a new channel is the same restart). Choice: a second channel is refused while one is
+  open (the text does not say what a client does when the server opens both; the server uses one at a time).
+- A `DvcHandler` has no clock and no error return, so: the caller feeds the clock with `set_time_ms` before the manager
+  handles a message (the clock the Wave Confirm elapsed time uses); a PDU the client refuses is *ignored* and counted
+  (`ignored`, `last_error`; 3.1.5: malformed, unrecognized and out-of-sequence packets MUST be ignored), which is the reading
+  `SndClient::receive` leaves to its caller; `Event`s queue for `take_events` (bounded, the oldest dropped, counted).
+- A Wave Confirm is made by `confirm(block)` and queued for `take_outgoing`; the caller sends it on `channel_id()` with
+  `DvcManager::queue_message`. The handler returns nothing for it because the played-time is the caller's.
+- Closing the channel (by the peer or the manager) forgets the client and any queued confirms.
+
+## The server (`SndServer`)
+
+Added 2026-12-04 from MS-RDPEA 3.1.5 (the 22 arrows and the "MUST be ignored" sentence, read), 3.3.5.1.1.1 (the first message is
+the Server Audio Formats and Version PDU) and 3.3.5.2.1.1 (`cBlockNo` one more than the last, 255 then 0, the first one
+more than `cLastBlockConfirmed`; the sample over four octets; the PDUs MUST be sent over virtual channels), re-read here;
+the earlier pass's reads of 3.2.5.1.1.x and 3.3.5.2.1.x stand. Sans-I/O, virtual-channel path only, caller clock.
+
+| Arrow | Event | What `SndServer` does |
+| --- | --- | --- |
+| 1 | connected | `start` returns the formats PDU; `wDGramPort` 0, flags, volume and pitch unused |
+| 2, 3 | client formats / timeout | `receive`; `formats_timeout_ms` (caller's) ends the protocol (`ServerEvent::Terminated`) |
+| 4, 5, 6 | versions / quality / timeout | both versions at least 6 wait for Quality Mode; `quality_timeout_ms` goes on without it; otherwise Training at once |
+| 7 to 16 | UDP | not modelled (the port is ignored; the virtual-channel arrows 8 and 17 are taken) |
+| 17, 18, 19 | training | the Training PDU is sent; the confirm must echo `wTimeStamp` and `wPackSize`; `training_timeout_ms` ends the protocol |
+| 20, 21 | data / confirm | `send_sample` returns the WaveInfo and Wave messages (block numbers as above); a confirm clears its block |
+| 16, 22 | failure | `close` returns the Close PDU and ends the protocol (the failure to send is the caller's to detect) |
+
+Choices (unverified against Windows): the client's format list must be non-empty, within `max_formats`, and every format must
+equal one the server offered (2.2.2.2 says a subset); a refused input is an `Err` that leaves the state (3.1.5's ignore); the
+Wave Confirm's `wTimeStamp` is reported and not checked; Wave2 is never sent (the text allows WaveInfo and Wave, or Wave2);
+Quality Mode is accepted only in `AwaitQuality`; the timer durations are the caller's (3.3.2 and the product notes give
+Windows' own, not read for this change). The Wave Encrypt keying contradiction stays an owner question; nothing here guesses
+at it.
+
+Tests (`tests/rdpsnd.rs`): `client_over_dvc_manager`, `lossy_channel_owes_no_confirm`,
+`one_channel_at_a_time_and_garbage_is_ignored`, `events_are_bounded_and_the_oldest_goes`, `server_state_machine`,
+`server_skips_quality_below_version_6_and_numbers_blocks_modulo_256`, `server_timers_follow_the_diagram`,
+`server_and_client_agree_over_the_channel` (the two ends of this crate, so they show agreement, not Windows). Mutation checks,
+each reverted and each failing a test: allowing a second channel, not setting the transport, not counting ignored PDUs, not
+freeing the channel on close, not counting dropped events, no confirm bound, skipping quality only for the client, not
+checking the offered formats, not checking the training echo, not advancing the block number, each of the three timers at
+`>` instead of `>=`, the first block number, the format-number bound and not clearing a confirmed block.

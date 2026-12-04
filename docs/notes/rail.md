@@ -29,8 +29,9 @@ Read through `openspecs_read` on 2026-12-04 (MS-RDPERP, the catalogue copy; the 
 | MS-RDPERP 3.2.5.2.3.1, 3.2.5.2.4.1, 3.2.5.2.5.1, 3.2.5.2.5.4, 3.2.5.2.6.1, 3.2.5.2.6.2 | read | When the PDUs are sent; the language bar PDU MUST NOT be sent without the server's docked language bar support |
 | MS-RDPERP 3.2.5.2.7.1 to 3.2.5.2.7.4, 3.2.5.2.8.1, 3.2.5.2.9.1, 3.2.5.2.9.2, 3.2.5.2.10.1, 3.2.5.2.13.1 | read | Move/size PDUs ignored without local move/size; Z-order marker stored; cloak sent when both support it; text scale sent when the server advertises it |
 | MS-RDPERP 3.3.7.2 | read | The language profile PDU is client to server |
+| MS-RDPERP 3.1.1.2, 3.2.1, 3.2.5.1.6 to 3.2.5.1.8, 2.2.1.2.3, 2.2.1.2.4, 2.2.1.1.2 | read 2026-12-04 | The icon cache state (`NumIconCaches`, `NumIconCacheEntries`, entries named by a Cached Icon Info pair); 3.2.1 is only the statement that the data model is conceptual; window information orders (new window: SHOULD create a local window and SHOULD store the `WindowId` association; existing: SHOULD apply the update, SHOULD ignore when no window is found; icon and cached icon: SHOULD apply to the window, ignore when unknown; deleted: SHOULD destroy, ignore when unknown; toolbar registration and edge updates the same; the boundaries exclude the resize margins and need not match a Window Move/Snap PDU); notification icon orders keyed by `WindowId` and `NotifyIconId` the same way; desktop orders (`ARC_BEGAN` with `HOOKED`: discard all windows and notify icons; non-monitored desktop: discard; `HOOKED`: prepare; `WindowIds`: apply the Z-order; `ActiveWindowId`: activate); `CacheEntry` and `CacheId` of an icon "MUST be stored" at that place, bounded by the negotiated sizes, `CacheId` "0xFFFF" means do not cache; a Cached Icon Info "MUST have been previously specified" |
 | MS-RDPERP 4.1.1.1 to 4.1.1.6, 4.2.1, 4.2.2, 4.3.1, 4.3.2, 4.4.1, 4.5.1 to 4.5.7, 4.6.1 to 4.6.3, 4.7.1, 4.8.1 | read | The examples; vectors in `tests/rail.rs` (SPEC) |
-| MS-RDPERP 1.1 to 1.6, 1.8, 1.3.2.2, 1.3.2.5, 1.3.3, 1.3.4, 3.1.1.2, 3.1.4, 3.1.6, 3.1.7, 3.2.1, 3.2.2, 3.2.4, 3.2.5.1.2, 3.2.5.1.6 to 3.2.5.1.8, 3.2.5.2.5.2, 3.2.5.2.5.3, 3.2.5.2.7.5, 3.2.5.2.8.2, 3.2.5.2.8.3, 3.2.5.2.9, 3.2.5.2.10.2, 3.2.5.2.11 to 3.2.5.2.13.2 (the sending sections not listed above), all of 3.3 except 3.3.7.2, 5, 6 | not read | Outline only; no field or rule from these is used |
+| MS-RDPERP 1.1 to 1.6, 1.8, 1.3.2.2, 1.3.2.5, 1.3.3, 1.3.4, 3.1.4, 3.1.6, 3.1.7, 3.2.2, 3.2.4, 3.2.5.1.2, 3.2.5.2.5.2, 3.2.5.2.5.3, 3.2.5.2.7.5, 3.2.5.2.8.2, 3.2.5.2.8.3, 3.2.5.2.9, 3.2.5.2.10.2, 3.2.5.2.11 to 3.2.5.2.13.2 (the sending sections not listed above), all of 3.3 except 3.3.7.2, 5, 6 | not read | Outline only; no field or rule from these is used |
 
 ## Built
 
@@ -68,7 +69,66 @@ The PDUs of all of 2.2.2 (both directions), the windowing orders of 2.2.1.3, the
 ## Not modelled (rows in `ROADMAP.md`, `#[ignore]` stubs)
 
 - The server role (3.3), including the ability store and marker window.
-- The client's handling of window, notification and desktop orders: no window table, no icon caches, no window-to-local-window association, resize margin geometry (3.1.1.2, 3.2.1, 3.2.5.1.6 to 3.2.5.1.8 not read).
+- The window-to-local-window association and the geometry of the resize margins: the table keeps what the server sent; making a local window from it, and the hit-test of a margin, are the host's (open row `rail::local_window_association_and_resize_margins`). 3.2.5.1.6 to 3.2.5.1.8 were read on 2026-12-04, see "The client window table".
 - Anything about Enhanced RemoteApp beyond the handshake flag: the window mapping PDU lives in `egfx.md` / `egfx_client.md`.
-- Session wiring: the `Session` does not yet advertise the RAIL capability sets, set `INFO_RAIL`, or open the "RAIL" channel; a caller does that with `caps.rs`, `info.rs` and `channel.rs` and these types.
+- Session wiring: done in `Session::set_remote_programs` and `ChannelHost` (`channel-host.md`); the Window List caps the client confirmed reach the table through `RailClient::set_window_caps` and the server's Remote Programs level through `RailClient::set_server_rail_level` (the host calls them after the Demand Active).
 - Confirmation against a real peer (widths, padding, strictness above).
+
+## The client window table (`WindowTable`, `RailClient::window_order`)
+
+Added 2026-12-04. The windowing orders travel in the graphics update stream, not on the `RAIL` channel, so the table does
+not wait for the handshake: `RailClient::window_order(&WindowOrder)` and `window_orders(&[u8])` (a buffer of orders, each
+from the control octet on; every order is decoded before any is applied, so a buffer that does not decode changes nothing,
+while an order the table then refuses leaves the orders before it applied) feed it, and the result is `Event`s. The table
+is `RailClient::windows()`; it can also be used alone (`WindowTable::apply`).
+
+What it does, with the reading each rule rests on (the SHOULDs of 3.2.5.1.6 to 3.2.5.1.8 are followed; this crate's own
+choices are marked):
+
+- **Windows.** A new window order makes a `WindowState` (the merged `WindowInfo` plus the small, big and overlay icons).
+  An order for a held id merges: each optional field the order carries replaces the held one, the others stay. An order for
+  an id the table does not hold is valid and reported as `Event::Ignored` (SHOULD ignore). A deleted-window order removes the
+  window, drops it from the Z-order and clears the active window if it was that one. Choice: a *new* order for an id already
+  held replaces the window and its icons (the text does not say), reported as `WindowCreated`. Choice: the order
+  `WINDOW_ORDER_FIELD_ICON_OVERLAY_NULL` clears the overlay icon and the overlay description. The three fields that need
+  `TS_WINDOW_LEVEL_SUPPORTED_EX` are merged whatever the confirmed level (as the decoder accepts them); only
+  `TS_WINDOW_LEVEL_NOT_SUPPORTED` makes the table refuse every order (`NotAllowed`, choice).
+- **Icon caches.** `RailClient::set_window_caps` (the set the client confirmed) fixes the level, `NumIconCaches` and
+  `NumIconCacheEntries`; until it is called there are no caches. A full icon (window or notification) is stored on its owner
+  and at `(CacheId, CacheEntry)` (2.2.1.2.3 "MUST be stored"). A location outside the negotiated sizes is
+  `LimitExceeded` and nothing is stored (the text bounds the values by the negotiated sizes). Choice: `CacheId` 0xFF is read
+  as "do not cache" (2.2.1.2.3 says 0xFFFF for a one-octet field; the all-ones value is the only reading that fits), so the icon
+  is kept on its owner only. A Cached Icon order (window or notification) copies the cached icon to the owner; one that was
+  never cached is `Unsolicited` (2.2.1.2.4 "MUST have been previously specified"), and the table is unchanged. A new capability
+  set drops cached icons outside the new sizes. The caches are *not* discarded by a desktop reset (the text lists windows and
+  notify icons only).
+- **Notification icons**, keyed by `(WindowId, NotifyIconId)`: new creates (replacing a held one), existing merges, an unknown
+  one is ignored, deleted removes. The last balloon tip is kept and announced by `NotifyBalloon`. Choice: deleting a window does
+  not delete its notification icons (not stated).
+- **Desktop.** `ARC_BEGAN` with `HOOKED` discards all windows, notification icons, the Z-order and the active window
+  (`DesktopReset`); a non-monitored desktop does the same and unhooks; `HOOKED` is recorded (`DesktopHooked`); `WindowIds`
+  is kept as sent (`ZOrder`; an id the table does not hold is kept, since its window order may follow, and a deleted window is
+  removed from it); `ActiveWindowId` activates only a window the table holds (otherwise `Ignored`); `ARC_COMPLETED` is reported
+  (`DesktopSyncCompleted`).
+- **Bounds** (`WindowLimits`, none stated by the text): 256 windows, 256 notification icons, 16 MiB of icon octets counting the
+  cache and every owner's copy (a cached icon on a window counts twice, so the bound is conservative; replacing an icon gives
+  the old one back).
+- **Boundaries.** `window_offset` and `window_size` are the visible area, without resize margins; 3.2.5.1.6 says a client SHOULD
+  NOT expect them to equal what a Window Move or Snap PDU sent. The table does not reconcile them.
+
+Driver hooks added with it: `RailClient::set_server_rail_level` / `server_rail_level` (the level is known only after the
+Demand Active, so the policy no longer has to be rebuilt) and `RailClient::receive_octets` returning `OutputOctets` with each
+PDU encoded (as `rdpdr::Output` does); `receive` and `send` are unchanged.
+
+Tests (`tests/rail.rs`, the server is this crate's own encoder): `window_order_processing_is_modelled`,
+`window_orders_in_a_buffer_apply_in_order_and_decode_first`, `windowing_not_supported_refuses_orders`,
+`icon_caches_and_notification_icons`, `desktop_orders_reset_order_and_activate`, `window_table_bounds_are_enforced`,
+`server_level_and_octet_output`. Mutation checks, each reverted and each failing at least one test: merging absent fields,
+keeping a deleted window in the Z-order, ignoring the cache id bound, the "do not cache" id, not trimming the caches on a new
+capability set, discarding on `HOOKED` alone, activating an unheld window, counting a cached icon once, an off-by-one window
+bound, not unhooking, ignoring the level, not storing the server level, encoding one PDU of `receive_octets`, not keeping the
+Z-order, the balloon event, clearing the overlay icon, the notification icon bound, and giving back no octets on replacement.
+
+Unverified: everything above that rests on the crate's own encoder as the peer; the `0xFF` reading; the replacement of a held
+window by a new order; that Windows sends `ARC_BEGAN` only with `HOOKED`; the behaviour of a real server that sends a field
+needing `TS_WINDOW_LEVEL_SUPPORTED_EX` below that level.

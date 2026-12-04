@@ -2,6 +2,12 @@
 //! the specification prints; elided data is filled in and said so); the client tests drive a
 //! constructed server.
 
+#![allow(
+    clippy::assert_is_empty,
+    clippy::many_single_char_names,
+    clippy::too_many_lines
+)]
+
 use rdpkit::Error;
 use rdpkit::rdpsnd::{
     AudioFormat, CryptKey, Event, Formats, Output, Policy, QualityMode, SndClient, SndError,
@@ -899,10 +905,516 @@ fn malformed_input_never_panics() {
 #[ignore = "not implemented: the Wave Encrypt decryption and the signature check, because the text of 3.3.5.2.1.3 keys the cipher with a hash of the very data it encrypts"]
 fn udp_wave_encrypt_decryption_and_signature() {}
 
-#[test]
-#[ignore = "not implemented: the server side of the protocol (send formats, training, waves, close)"]
-fn server_state_machine() {}
+// ---- the client on the dvc_manager channels ----
+
+mod over_dvc {
+    use super::*;
+    use rdpkit::dvc::{CapsRequest, DvcPdu, Sender};
+    use rdpkit::dvc_manager::{CREATE_STATUS_FAILED, DvcLimits, DvcManager};
+    use rdpkit::rdpsnd::{DVC_LOSSY_NAME, DVC_NAME, SndDvc};
+
+    pub fn open(m: &mut DvcManager, id: u32, name: &str) -> i32 {
+        let rsp = m
+            .handle(
+                &DvcPdu::CreateRequest {
+                    channel_id: id,
+                    priority: 0,
+                    name: name.as_bytes().to_vec(),
+                }
+                .encode()
+                .unwrap(),
+            )
+            .unwrap();
+        match DvcPdu::decode(&rsp[0], Sender::Client).unwrap() {
+            DvcPdu::CreateResponse { status, .. } => status,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The SND messages a DVC reply carries.
+    fn decode_snd(out: &[Vec<u8>]) -> Vec<SndPdu> {
+        out.iter()
+            .filter_map(|p| match DvcPdu::decode(p, Sender::Client).unwrap() {
+                DvcPdu::Data { data, .. } => Some(SndPdu::decode(&data).unwrap()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn data(m: &mut DvcManager, id: u32, msg: &[u8]) -> Vec<Vec<u8>> {
+        m.handle(
+            &DvcPdu::Data {
+                channel_id: id,
+                data: msg.to_vec(),
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    pub fn rig() -> (DvcManager, SndDvc) {
+        let snd = SndDvc::new(policy()).unwrap();
+        let mut m = DvcManager::new(DvcLimits::default());
+        snd.register(&mut m).unwrap();
+        m.handle(&DvcPdu::CapsRequest(CapsRequest::V1).encode().unwrap())
+            .unwrap();
+        (m, snd)
+    }
+
+    #[test]
+    pub fn client_over_dvc_manager() {
+        let (mut m, snd) = rig();
+        assert_eq!(open(&mut m, 3, DVC_NAME), 0);
+        assert_eq!(snd.channel_id(), Some(3));
+        assert_eq!(snd.transport(), Some(Transport::DynamicReliable));
+
+        // The server's formats are answered on the channel: formats, then quality mode (both 8).
+        let out = data(&mut m, 3, &server_pdu(8, server_formats()));
+        let pdus = decode_snd(&out);
+        assert_eq!(pdus.len(), 2);
+        assert!(matches!(&pdus[0], SndPdu::Formats(f) if f.formats.len() == 3));
+        assert!(matches!(&pdus[1], SndPdu::QualityMode(_)));
+        let ev = snd_events(&snd);
+        assert!(matches!(ev.as_slice(), [Event::Negotiated { .. }]));
+
+        // Training is answered with the same stamp.
+        let t = SndPdu::Training(Training::new(0x1234, vec![]).unwrap())
+            .encode()
+            .unwrap();
+        let pdus = decode_snd(&data(&mut m, 3, &t));
+        assert_eq!(
+            pdus,
+            vec![SndPdu::Training(Training::new(0x1234, vec![]).unwrap())]
+        );
+        assert_eq!(snd_events(&snd), vec![Event::Trained]);
+
+        // A sample arrives as WaveInfo and Wave messages; the clock is the caller's.
+        let sample: Vec<u8> = (0..60).collect();
+        let (info, wave) = encode_wave_pair(500, 1, 0, &sample).unwrap();
+        snd.set_time_ms(1000);
+        assert!(data(&mut m, 3, &info).is_empty());
+        assert!(data(&mut m, 3, &wave).is_empty());
+        let ev = snd_events(&snd);
+        let [Event::Sample(s)] = ev.as_slice() else {
+            panic!("{ev:?}")
+        };
+        assert_eq!((s.block_no, s.data.clone()), (0, sample));
+        assert_eq!(snd.unconfirmed(), 1);
+
+        // Played 25 ms later: the confirm goes out on the channel.
+        snd.set_time_ms(1025);
+        snd.confirm(0).unwrap();
+        let queued = snd.take_outgoing();
+        assert_eq!(queued.len(), 1);
+        m.queue_message(snd.channel_id().unwrap(), &queued[0])
+            .unwrap();
+        let sent = m.next_outbound().unwrap();
+        let pdus = decode_snd(&[sent.pdu]);
+        assert_eq!(
+            pdus,
+            vec![SndPdu::WaveConfirm(WaveConfirm {
+                timestamp: 525,
+                block_no: 0
+            })]
+        );
+        assert_eq!(snd.unconfirmed(), 0);
+        assert!(snd.take_outgoing().is_empty());
+    }
+
+    #[test]
+    pub fn lossy_channel_owes_no_confirm() {
+        let (mut m, snd) = rig();
+        assert_eq!(open(&mut m, 4, DVC_LOSSY_NAME), 0);
+        assert_eq!(snd.transport(), Some(Transport::DynamicLossy));
+        data(&mut m, 4, &server_pdu(8, server_formats()));
+        let (info, wave) = encode_wave_pair(1, 0, 0, &[9; 40]).unwrap();
+        data(&mut m, 4, &info);
+        data(&mut m, 4, &wave);
+        assert!(
+            snd_events(&snd)
+                .iter()
+                .any(|e| matches!(e, Event::Sample(_)))
+        );
+        assert_eq!(snd.unconfirmed(), 0);
+        assert_eq!(
+            snd.confirm(0),
+            Err(SndError::NotAvailable("block awaiting confirm"))
+        );
+        assert!(snd.take_outgoing().is_empty());
+    }
+
+    #[test]
+    pub fn one_channel_at_a_time_and_garbage_is_ignored() {
+        let (mut m, snd) = rig();
+        assert_eq!(snd.confirm(0), Err(SndError::NotAvailable("open channel")));
+        assert_eq!(open(&mut m, 3, DVC_NAME), 0);
+        // The lossy twin is refused while the reliable channel is open.
+        assert_eq!(open(&mut m, 4, DVC_LOSSY_NAME), CREATE_STATUS_FAILED);
+        assert_eq!(snd.channel_id(), Some(3));
+
+        // Malformed and out-of-sequence PDUs are ignored (3.1.5): nothing sent, counted.
+        assert!(data(&mut m, 3, &[0xFF, 0, 0, 0]).is_empty());
+        assert!(data(&mut m, 3, &[1]).is_empty());
+        assert_eq!(snd.ignored(), 2);
+        assert!(snd.last_error().is_some());
+        // Nothing before the formats counts as a sample.
+        let wave_before = SndPdu::Close.encode().unwrap();
+        data(&mut m, 3, &wave_before);
+        assert!(
+            !snd_events(&snd)
+                .iter()
+                .any(|e| matches!(e, Event::Sample(_)))
+        );
+
+        // Closing frees the slot; the lossy channel can now open and starts afresh.
+        m.close(3).unwrap();
+        assert_eq!(snd.channel_id(), None);
+        assert_eq!(open(&mut m, 4, DVC_LOSSY_NAME), 0);
+        assert_eq!(snd.transport(), Some(Transport::DynamicLossy));
+        assert_eq!(snd.unconfirmed(), 0);
+        // A message for a channel that is not the open one is not delivered.
+        let mut again = DvcManager::new(DvcLimits::default());
+        assert!(snd.register(&mut again).is_ok());
+        assert_eq!(
+            snd.register(&mut again),
+            Err(Error::Invalid("DVC listener name"))
+        );
+    }
+
+    #[test]
+    pub fn events_are_bounded_and_the_oldest_goes() {
+        use rdpkit::rdpsnd::DvcLimits as SndLimits;
+        let snd = SndDvc::with_limits(
+            policy(),
+            SndLimits {
+                max_events: 2,
+                max_outgoing: 1,
+            },
+        )
+        .unwrap();
+        let mut m = DvcManager::new(DvcLimits::default());
+        snd.register(&mut m).unwrap();
+        m.handle(&DvcPdu::CapsRequest(CapsRequest::V1).encode().unwrap())
+            .unwrap();
+        open(&mut m, 3, DVC_NAME);
+        data(&mut m, 3, &server_pdu(8, server_formats())); // Negotiated
+        for _ in 0..2 {
+            let t = SndPdu::Training(Training::new(1, vec![]).unwrap())
+                .encode()
+                .unwrap();
+            data(&mut m, 3, &t); // Trained
+        }
+        assert_eq!(snd.events_dropped(), 1);
+        assert_eq!(snd_events(&snd), vec![Event::Trained, Event::Trained]);
+        // At most one confirm is held.
+        let (i1, w1) = encode_wave_pair(1, 0, 0, &[1; 8]).unwrap();
+        let (i2, w2) = encode_wave_pair(1, 0, 1, &[1; 8]).unwrap();
+        for p in [&i1, &w1, &i2, &w2] {
+            data(&mut m, 3, p);
+        }
+        snd.confirm(0).unwrap();
+        assert_eq!(
+            snd.confirm(1),
+            Err(SndError::LimitExceeded("outgoing messages"))
+        );
+    }
+}
+
+fn snd_events(s: &rdpkit::rdpsnd::SndDvc) -> Vec<Event> {
+    s.take_events()
+}
+
+// ---- the server ----
 
 #[test]
-#[ignore = "not implemented: wiring the client to dvc_manager's channel for AUDIO_PLAYBACK_DVC and its lossy twin"]
-fn client_over_dvc_manager() {}
+#[ignore = "not implemented: the UDP states of the server's diagram (3.1.5 arrows 7 and 9 to 16): Training through UDP, Crypt Key, UDP Wave and Wave Encrypt data"]
+fn server_over_udp() {}
+
+mod server {
+    use super::*;
+    use rdpkit::rdpsnd::{ServerEvent, ServerPolicy, ServerState, SndServer};
+
+    fn offered() -> ServerPolicy {
+        ServerPolicy {
+            formats: server_formats(),
+            last_block_confirmed: 255,
+            ..ServerPolicy::default()
+        }
+    }
+
+    fn client_reply(version: u16, formats: Vec<AudioFormat>) -> Vec<u8> {
+        SndPdu::Formats(Formats {
+            flags: TSSNDCAPS_ALIVE,
+            volume: 0,
+            pitch: 0,
+            dgram_port: 0,
+            last_block_confirmed: 0,
+            version,
+            formats,
+        })
+        .encode()
+        .unwrap()
+    }
+
+    #[test]
+    pub fn server_state_machine() {
+        let f = server_formats();
+        let mut s = SndServer::new(ServerPolicy {
+            version: 8,
+            ..offered()
+        })
+        .unwrap();
+        assert_eq!(s.state(), ServerState::Idle);
+        // Nothing but the formats may be sent first; nothing is taken before the start.
+        assert!(s.receive(&client_reply(8, f.clone()), 0).is_err());
+        assert_eq!(s.close(), Err(SndError::Unexpected("nothing to close")));
+
+        // Arrow 1: the first message is the Server Audio Formats and Version PDU.
+        let SndPdu::Formats(first) = s.start(0).unwrap() else {
+            panic!()
+        };
+        assert_eq!(first.formats, f);
+        assert_eq!((first.version, first.last_block_confirmed), (8, 255));
+        assert_eq!(first.dgram_port, 0);
+        assert_eq!(s.state(), ServerState::AwaitClientFormats);
+        assert!(s.start(0).is_err());
+
+        // Out of sequence (a confirm, a Training) is refused and changes nothing.
+        let c = SndPdu::WaveConfirm(WaveConfirm {
+            timestamp: 0,
+            block_no: 0,
+        })
+        .encode()
+        .unwrap();
+        assert_eq!(
+            s.receive(&c, 1),
+            Err(SndError::Unexpected("PDU out of sequence"))
+        );
+        // A format the server did not offer, and an empty list, are refused.
+        let mut odd = f[0].clone();
+        odd.channels += 1;
+        assert_eq!(
+            s.receive(&client_reply(8, vec![odd]), 1),
+            Err(SndError::Invalid("client format not offered"))
+        );
+        assert_eq!(
+            s.receive(&client_reply(8, vec![]), 1),
+            Err(SndError::NotAvailable("client formats"))
+        );
+        assert_eq!(s.state(), ServerState::AwaitClientFormats);
+
+        // Arrows 2 and 5: both versions at least 6 wait for Quality Mode.
+        let o = s
+            .receive(&client_reply(8, vec![f[1].clone(), f[0].clone()]), 5)
+            .unwrap();
+        assert!(o.send.is_empty());
+        assert!(matches!(
+            o.events.as_slice(),
+            [ServerEvent::ClientFormats { version: 8, formats, .. }] if formats.len() == 2
+        ));
+        assert_eq!(s.state(), ServerState::AwaitQuality);
+        assert_eq!(s.client_formats(), &[f[1].clone(), f[0].clone()]);
+        // Arrows 6 and 17: Quality Mode, then the Training PDU goes out.
+        let q = SndPdu::QualityMode(QualityMode::High).encode().unwrap();
+        let o = s.receive(&q, 6).unwrap();
+        assert_eq!(o.events, vec![ServerEvent::Quality(QualityMode::High)]);
+        let [SndPdu::Training(t)] = o.send.as_slice() else {
+            panic!("{o:?}")
+        };
+        assert_eq!(s.state(), ServerState::AwaitTrainingConfirm);
+        // No data before the confirm; a confirm that does not echo the stamp is refused.
+        assert_eq!(
+            s.send_sample(7, 0, &[1; 10]),
+            Err(SndError::Unexpected("not ready to send data"))
+        );
+        let mut bad = t.confirm();
+        bad.timestamp ^= 1;
+        assert_eq!(
+            s.receive(&SndPdu::Training(bad).encode().unwrap(), 7),
+            Err(SndError::Invalid("training confirm"))
+        );
+        // Arrow 18.
+        let o = s
+            .receive(&SndPdu::Training(t.confirm()).encode().unwrap(), 8)
+            .unwrap();
+        assert_eq!(o.events, vec![ServerEvent::Trained]);
+        assert_eq!(s.state(), ServerState::Ready);
+
+        // Arrow 20: samples, block numbers from cLastBlockConfirmed + 1 (255 + 1 wraps to 0).
+        assert_eq!(s.next_block_no(), 0);
+        let (info, wave) = s.send_sample(9, 1, &[7; 12]).unwrap();
+        let SndPdu::WaveInfo(w) = SndPdu::decode(&info).unwrap() else {
+            panic!()
+        };
+        assert_eq!((w.block_no, w.format_no, w.body_size), (0, 1, 20));
+        assert_eq!(Wave::decode(&wave).unwrap().data, vec![7; 8]);
+        s.send_sample(9, 0, &[7; 12]).unwrap();
+        assert_eq!(s.unconfirmed(), 2);
+        assert_eq!(s.next_block_no(), 2);
+        // A format number outside the client's list, and a sample of four octets, are refused and do
+        // not use a block number.
+        assert_eq!(
+            s.send_sample(9, 2, &[7; 12]),
+            Err(SndError::NotAvailable("client format number"))
+        );
+        assert!(s.send_sample(9, 0, &[7; 4]).is_err());
+        assert_eq!(s.next_block_no(), 2);
+
+        // Arrow 21: a confirm clears its block; one for no block sent is refused.
+        let c0 = SndPdu::WaveConfirm(WaveConfirm {
+            timestamp: 33,
+            block_no: 0,
+        })
+        .encode()
+        .unwrap();
+        let o = s.receive(&c0, 20).unwrap();
+        assert_eq!(
+            o.events,
+            vec![ServerEvent::Confirmed {
+                block_no: 0,
+                timestamp: 33
+            }]
+        );
+        assert_eq!(s.unconfirmed(), 1);
+        assert_eq!(
+            s.receive(&c0, 21),
+            Err(SndError::NotAvailable("sample awaiting confirm"))
+        );
+
+        // Close ends the protocol; nothing is taken or sent afterwards.
+        assert_eq!(s.close().unwrap(), SndPdu::Close);
+        assert_eq!(s.state(), ServerState::Terminated);
+        assert_eq!(
+            s.receive(&c0, 22),
+            Err(SndError::Unexpected("protocol ended"))
+        );
+        assert!(s.send_sample(23, 0, &[7; 12]).is_err());
+    }
+
+    #[test]
+    pub fn server_skips_quality_below_version_6_and_numbers_blocks_modulo_256() {
+        let mut s = SndServer::new(ServerPolicy {
+            version: 5,
+            last_block_confirmed: 254,
+            max_unconfirmed: 300,
+            ..offered()
+        })
+        .unwrap();
+        s.start(0).unwrap();
+        let f = server_formats();
+        // Version 5 on the server: arrow 4, the Training PDU follows the client's formats at once.
+        let o = s.receive(&client_reply(8, f.clone()), 1).unwrap();
+        assert!(matches!(o.send.as_slice(), [SndPdu::Training(_)]));
+        assert_eq!(s.state(), ServerState::AwaitTrainingConfirm);
+        let SndPdu::Training(t) = &o.send[0] else {
+            panic!()
+        };
+        s.receive(&SndPdu::Training(t.confirm()).encode().unwrap(), 2)
+            .unwrap();
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let (info, _) = s.send_sample(3, 0, &[1; 9]).unwrap();
+            let SndPdu::WaveInfo(w) = SndPdu::decode(&info).unwrap() else {
+                panic!()
+            };
+            seen.push(w.block_no);
+        }
+        assert_eq!(seen, vec![255, 0, 1]);
+        // The same with the client at version 5 and the server at 8.
+        let mut s = SndServer::new(offered()).unwrap();
+        s.start(0).unwrap();
+        let o = s.receive(&client_reply(5, f), 1).unwrap();
+        assert!(matches!(o.send.as_slice(), [SndPdu::Training(_)]));
+    }
+
+    #[test]
+    pub fn server_timers_follow_the_diagram() {
+        let f = server_formats();
+        let p = ServerPolicy {
+            formats_timeout_ms: Some(100),
+            quality_timeout_ms: Some(50),
+            training_timeout_ms: Some(200),
+            ..offered()
+        };
+        // Arrow 3: no client formats in time ends the protocol.
+        let mut s = SndServer::new(p.clone()).unwrap();
+        s.start(1000).unwrap();
+        assert!(s.poll(1099).events.is_empty());
+        assert_eq!(s.state(), ServerState::AwaitClientFormats);
+        assert_eq!(
+            s.poll(1100).events,
+            vec![ServerEvent::Terminated("client formats")]
+        );
+        assert_eq!(s.state(), ServerState::Terminated);
+
+        // Arrow 6: no Quality Mode in time goes on to the Training PDU.
+        let mut s = SndServer::new(p.clone()).unwrap();
+        s.start(0).unwrap();
+        s.receive(&client_reply(8, f.clone()), 10).unwrap();
+        assert!(s.poll(59).send.is_empty());
+        let o = s.poll(60);
+        assert!(matches!(o.send.as_slice(), [SndPdu::Training(_)]));
+        assert_eq!(s.state(), ServerState::AwaitTrainingConfirm);
+
+        // Arrow 19: no Training Confirm in time ends the protocol.
+        assert!(s.poll(259).events.is_empty());
+        assert_eq!(
+            s.poll(260).events,
+            vec![ServerEvent::Terminated("training confirm")]
+        );
+        assert_eq!(s.state(), ServerState::Terminated);
+
+        // No timer, no timeout.
+        let mut s = SndServer::new(offered()).unwrap();
+        s.start(0).unwrap();
+        assert!(s.poll(u32::MAX).events.is_empty());
+    }
+
+    #[test]
+    pub fn server_and_client_agree_over_the_channel() {
+        let mut srv = SndServer::new(offered()).unwrap();
+        let mut cli = SndClient::new(policy()).unwrap();
+        let first = srv.start(0).unwrap().encode().unwrap();
+        let mut to_srv: Vec<Vec<u8>> = cli
+            .receive(&first, 0)
+            .unwrap()
+            .send
+            .iter()
+            .map(|p| p.encode().unwrap())
+            .collect();
+        let mut to_cli = Vec::new();
+        for m in to_srv.drain(..) {
+            for p in srv.receive(&m, 1).unwrap().send {
+                to_cli.push(p.encode().unwrap());
+            }
+        }
+        let mut back = Vec::new();
+        for m in to_cli {
+            for p in cli.receive(&m, 2).unwrap().send {
+                back.push(p.encode().unwrap());
+            }
+        }
+        for m in back {
+            srv.receive(&m, 3).unwrap();
+        }
+        assert_eq!(srv.state(), ServerState::Ready);
+        // The server's index is the client's list: the client prefers ADPCM first, which the
+        // server sees at index 0.
+        assert_eq!(srv.client_formats(), cli.negotiated_formats());
+        let (info, wave) = srv.send_sample(10, 0, &[5; 33]).unwrap();
+        cli.receive(&info, 11).unwrap();
+        let o = cli.receive(&wave, 11).unwrap();
+        assert_eq!(samples(&o)[0].data, vec![5; 33]);
+        let confirm = cli.confirm(0, 31).unwrap().encode().unwrap();
+        let o = srv.receive(&confirm, 31).unwrap();
+        assert_eq!(
+            o.events,
+            vec![ServerEvent::Confirmed {
+                block_no: 0,
+                timestamp: 30
+            }]
+        );
+        assert_eq!(srv.unconfirmed(), 0);
+    }
+}

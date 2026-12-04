@@ -56,6 +56,7 @@
     clippy::trivially_copy_pass_by_ref
 )]
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -2744,6 +2745,547 @@ impl WindowOrder {
 }
 
 // ---------------------------------------------------------------------------------------------
+// The client's window table (3.1.1.2, 3.2.5.1.6 to 3.2.5.1.8)
+// ---------------------------------------------------------------------------------------------
+
+/// Which icon of a window an icon order set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IconSlot {
+    /// Neither `ICON_BIG` nor `ICON_OVERLAY`.
+    Small,
+    /// `WINDOW_ORDER_FIELD_ICON_BIG`.
+    Big,
+    /// `WINDOW_ORDER_FIELD_ICON_OVERLAY`.
+    Overlay,
+}
+
+impl IconSlot {
+    fn of(big: bool, overlay: bool) -> Self {
+        if overlay {
+            Self::Overlay
+        } else if big {
+            Self::Big
+        } else {
+            Self::Small
+        }
+    }
+}
+
+/// Bounds of a [`WindowTable`]. The specification states none; every one is enforced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowLimits {
+    /// The most windows held at once.
+    pub max_windows: usize,
+    /// The most notification icons held at once.
+    pub max_notify_icons: usize,
+    /// The most octets of icon data held (the cache, the windows' icons and the notification icons
+    /// together; an icon shared by the cache and a window counts twice, so the bound is conservative).
+    pub max_icon_octets: usize,
+}
+
+impl Default for WindowLimits {
+    fn default() -> Self {
+        Self {
+            max_windows: 256,
+            max_notify_icons: 256,
+            max_icon_octets: 16 << 20,
+        }
+    }
+}
+
+/// One window of the table: what the server told the client, merged over the orders received. The
+/// `info` fields are `Some` once an order carried them; `is_new` and `icon_overlay_null` are not state
+/// and read false.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowState {
+    pub info: WindowInfo,
+    pub icon_small: Option<IconInfo>,
+    pub icon_big: Option<IconInfo>,
+    pub icon_overlay: Option<IconInfo>,
+}
+
+/// One notification icon of the table, merged over the orders received.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotifyIconState {
+    pub version: Option<u32>,
+    pub tool_tip: Option<WString>,
+    /// The last balloon tip the server sent.
+    pub info_tip: Option<InfoTip>,
+    pub state: Option<u32>,
+    pub icon: Option<IconInfo>,
+}
+
+impl NotifyIconState {
+    fn empty() -> Self {
+        Self {
+            version: None,
+            tool_tip: None,
+            info_tip: None,
+            state: None,
+            icon: None,
+        }
+    }
+}
+
+fn icon_octets(i: &IconInfo) -> usize {
+    i.bits_mask.len() + i.bits_color.len() + i.color_table.as_ref().map_or(0, Vec::len)
+}
+
+/// The windows, notification icons and icon caches a RAIL client keeps from the windowing orders
+/// (2.2.1.3), and the desktop state of the Desktop Information orders. No I/O: the orders arrive with
+/// [`WindowTable::apply`] and the result is [`Event`]s. See `docs/notes/rail.md` for the rules.
+#[derive(Debug, Clone)]
+pub struct WindowTable {
+    limits: WindowLimits,
+    level: u32,
+    num_caches: u8,
+    num_entries: u16,
+    caches: BTreeMap<(u8, u16), IconInfo>,
+    windows: BTreeMap<u32, WindowState>,
+    notify: BTreeMap<(u32, u32), NotifyIconState>,
+    z_order: Vec<u32>,
+    active: Option<u32>,
+    hooked: bool,
+}
+
+impl Default for WindowTable {
+    fn default() -> Self {
+        Self::new(WindowLimits::default())
+    }
+}
+
+impl WindowTable {
+    /// An empty table: windowing at `TS_WINDOW_LEVEL_SUPPORTED_EX`, no icon caches (set them with
+    /// [`Self::set_caps`], from the Window List capability set this client confirmed).
+    #[must_use]
+    pub fn new(limits: WindowLimits) -> Self {
+        Self {
+            limits,
+            level: window_level::SUPPORTED_EX,
+            num_caches: 0,
+            num_entries: 0,
+            caches: BTreeMap::new(),
+            windows: BTreeMap::new(),
+            notify: BTreeMap::new(),
+            z_order: Vec::new(),
+            active: None,
+            hooked: false,
+        }
+    }
+
+    /// Take the windowing level and the icon cache dimensions from the Window List capability set
+    /// the client confirmed (3.1.1.2: `NumIconCaches` and `NumIconCacheEntries`). Entries outside the
+    /// new dimensions are dropped.
+    pub fn set_caps(&mut self, caps: &WindowListCaps) {
+        self.level = caps.wnd_support_level;
+        self.num_caches = caps.num_icon_caches;
+        self.num_entries = caps.num_icon_cache_entries;
+        let (nc, ne) = (self.num_caches, self.num_entries);
+        self.caches.retain(|&(c, e), _| c < nc && e < ne);
+    }
+
+    pub fn set_limits(&mut self, limits: WindowLimits) {
+        self.limits = limits;
+    }
+
+    #[must_use]
+    pub fn window(&self, window_id: u32) -> Option<&WindowState> {
+        self.windows.get(&window_id)
+    }
+    /// The window ids held, ascending.
+    #[must_use]
+    pub fn window_ids(&self) -> Vec<u32> {
+        self.windows.keys().copied().collect()
+    }
+    #[must_use]
+    pub fn window_count(&self) -> usize {
+        self.windows.len()
+    }
+    #[must_use]
+    pub fn notify_icon(&self, window_id: u32, notify_icon_id: u32) -> Option<&NotifyIconState> {
+        self.notify.get(&(window_id, notify_icon_id))
+    }
+    #[must_use]
+    pub fn notify_icon_count(&self) -> usize {
+        self.notify.len()
+    }
+    /// The cached icon at `cache_id`, `cache_entry`.
+    #[must_use]
+    pub fn cached_icon(&self, cache_id: u8, cache_entry: u16) -> Option<&IconInfo> {
+        self.caches.get(&(cache_id, cache_entry))
+    }
+    /// Icons held in the cache.
+    #[must_use]
+    pub fn cached_icon_count(&self) -> usize {
+        self.caches.len()
+    }
+    /// The window ids of the last Desktop Information order that carried them, as sent (a window it
+    /// names that was never created is kept; one deleted since is removed).
+    #[must_use]
+    pub fn z_order(&self) -> &[u32] {
+        &self.z_order
+    }
+    /// The window the server last said is active, when the table held it.
+    #[must_use]
+    pub fn active_window(&self) -> Option<u32> {
+        self.active
+    }
+    /// Whether the last Desktop Information order with an opinion said the desktop is monitored
+    /// (`WINDOW_ORDER_FIELD_DESKTOP_HOOKED`).
+    #[must_use]
+    pub fn desktop_hooked(&self) -> bool {
+        self.hooked
+    }
+    /// The octets of icon data held; the figure [`WindowLimits::max_icon_octets`] bounds.
+    #[must_use]
+    pub fn icon_octets(&self) -> usize {
+        let w = self.windows.values().flat_map(|w| {
+            [&w.icon_small, &w.icon_big, &w.icon_overlay]
+                .into_iter()
+                .flatten()
+                .map(icon_octets)
+        });
+        let n = self
+            .notify
+            .values()
+            .filter_map(|n| n.icon.as_ref())
+            .map(icon_octets);
+        self.caches
+            .values()
+            .map(icon_octets)
+            .chain(w)
+            .chain(n)
+            .sum()
+    }
+
+    fn clear(&mut self) {
+        self.windows.clear();
+        self.notify.clear();
+        self.z_order.clear();
+        self.active = None;
+    }
+
+    /// Where an icon is stored: `None` for "do not cache" (this crate reads `CacheId` 0xFF, the one
+    /// octet form of the 0xFFFF 2.2.1.2.3 names, so), an error for a location outside the negotiated
+    /// dimensions.
+    fn slot(&self, i: &IconInfo) -> Result<Option<(u8, u16)>, RailError> {
+        if i.cache_id == 0xFF {
+            return Ok(None);
+        }
+        if i.cache_id >= self.num_caches || i.cache_entry >= self.num_entries {
+            return Err(RailError::LimitExceeded("icon cache location"));
+        }
+        Ok(Some((i.cache_id, i.cache_entry)))
+    }
+
+    /// Check an icon about to be stored: its location and the octet budget, given the octets of the
+    /// icon it replaces on its owner (`replaced`) and the cache entry it overwrites.
+    fn admit(&self, i: &IconInfo, replaced: usize) -> Result<Option<(u8, u16)>, RailError> {
+        let slot = self.slot(i)?;
+        let in_cache = slot
+            .and_then(|s| self.caches.get(&s))
+            .map_or(0, icon_octets);
+        let copies = if slot.is_some() { 2 } else { 1 };
+        let total = self
+            .icon_octets()
+            .saturating_sub(replaced)
+            .saturating_sub(in_cache)
+            .saturating_add(copies * icon_octets(i));
+        if total > self.limits.max_icon_octets {
+            return Err(RailError::LimitExceeded("icon octets"));
+        }
+        Ok(slot)
+    }
+
+    fn lookup(&self, c: &CachedIconInfo) -> Result<IconInfo, RailError> {
+        self.caches
+            .get(&(c.cache_id, c.cache_entry))
+            .cloned()
+            .ok_or(RailError::Unsolicited("cached icon"))
+    }
+
+    fn admit_copy(&self, icon: &IconInfo, replaced: usize) -> Result<(), RailError> {
+        let total = self
+            .icon_octets()
+            .saturating_sub(replaced)
+            .saturating_add(icon_octets(icon));
+        if total > self.limits.max_icon_octets {
+            return Err(RailError::LimitExceeded("icon octets"));
+        }
+        Ok(())
+    }
+
+    /// Apply one windowing order (3.2.5.1.6 to 3.2.5.1.8). An order for a window or notification icon
+    /// the table does not hold is valid and ignored (the text says SHOULD ignore), reported as
+    /// [`Event::Ignored`]. On an error the table is unchanged.
+    ///
+    /// # Errors
+    /// [`RailError::NotAllowed`] when the confirmed level is `TS_WINDOW_LEVEL_NOT_SUPPORTED`;
+    /// [`RailError::LimitExceeded`] for a bound of [`WindowLimits`] or an icon cache location outside
+    /// the negotiated caches; [`RailError::Unsolicited`] for a Cached Icon the cache does not hold.
+    pub fn apply(&mut self, order: &WindowOrder) -> Result<Vec<Event>, RailError> {
+        if self.level == window_level::NOT_SUPPORTED {
+            return Err(RailError::NotAllowed("windowing not negotiated"));
+        }
+        let mut ev = Vec::new();
+        match order {
+            WindowOrder::Window(w) => self.window_info(w, &mut ev)?,
+            WindowOrder::Icon(i) => {
+                if self.windows.contains_key(&i.window_id) {
+                    let slot = IconSlot::of(i.big, i.overlay);
+                    let replaced = self.window_icon(i.window_id, slot).map_or(0, icon_octets);
+                    let cache = self.admit(&i.icon, replaced)?;
+                    if let Some(c) = cache {
+                        self.caches.insert(c, i.icon.clone());
+                    }
+                    self.set_window_icon(i.window_id, slot, i.icon.clone());
+                    ev.push(Event::WindowIcon {
+                        window_id: i.window_id,
+                        slot,
+                    });
+                } else {
+                    ev.push(Event::Ignored("icon for an unknown window"));
+                }
+            }
+            WindowOrder::CachedIcon(c) => {
+                if self.windows.contains_key(&c.window_id) {
+                    let icon = self.lookup(&c.cached)?;
+                    let slot = IconSlot::of(c.big, c.overlay);
+                    let replaced = self.window_icon(c.window_id, slot).map_or(0, icon_octets);
+                    self.admit_copy(&icon, replaced)?;
+                    self.set_window_icon(c.window_id, slot, icon);
+                    ev.push(Event::WindowIcon {
+                        window_id: c.window_id,
+                        slot,
+                    });
+                } else {
+                    ev.push(Event::Ignored("icon for an unknown window"));
+                }
+            }
+            WindowOrder::DeletedWindow { window_id } => {
+                if self.windows.remove(window_id).is_some() {
+                    self.z_order.retain(|id| id != window_id);
+                    if self.active == Some(*window_id) {
+                        self.active = None;
+                    }
+                    ev.push(Event::WindowDeleted {
+                        window_id: *window_id,
+                    });
+                } else {
+                    ev.push(Event::Ignored("deleted window not held"));
+                }
+            }
+            WindowOrder::NotifyIcon(n) => self.notify_info(n, &mut ev)?,
+            WindowOrder::DeletedNotifyIcon {
+                window_id,
+                notify_icon_id,
+            } => {
+                if self.notify.remove(&(*window_id, *notify_icon_id)).is_some() {
+                    ev.push(Event::NotifyIconDeleted {
+                        window_id: *window_id,
+                        notify_icon_id: *notify_icon_id,
+                    });
+                } else {
+                    ev.push(Event::Ignored("deleted notification icon not held"));
+                }
+            }
+            WindowOrder::Desktop(d) => {
+                if d.hooked && d.arc_began {
+                    self.clear();
+                    ev.push(Event::DesktopReset);
+                }
+                if d.hooked {
+                    self.hooked = true;
+                    ev.push(Event::DesktopHooked);
+                }
+                if let Some(ids) = &d.window_ids {
+                    self.z_order.clone_from(ids);
+                    ev.push(Event::ZOrder {
+                        window_ids: ids.clone(),
+                    });
+                }
+                if let Some(id) = d.active_window_id {
+                    if self.windows.contains_key(&id) {
+                        self.active = Some(id);
+                        ev.push(Event::ActiveWindow { window_id: id });
+                    } else {
+                        ev.push(Event::Ignored("active window not held"));
+                    }
+                }
+                if d.arc_completed {
+                    ev.push(Event::DesktopSyncCompleted);
+                }
+            }
+            WindowOrder::NonMonitoredDesktop => {
+                self.clear();
+                self.hooked = false;
+                ev.push(Event::DesktopReset);
+            }
+        }
+        Ok(ev)
+    }
+
+    fn window_icon(&self, id: u32, slot: IconSlot) -> Option<&IconInfo> {
+        let w = self.windows.get(&id)?;
+        match slot {
+            IconSlot::Small => w.icon_small.as_ref(),
+            IconSlot::Big => w.icon_big.as_ref(),
+            IconSlot::Overlay => w.icon_overlay.as_ref(),
+        }
+    }
+
+    fn set_window_icon(&mut self, id: u32, slot: IconSlot, icon: IconInfo) {
+        if let Some(w) = self.windows.get_mut(&id) {
+            match slot {
+                IconSlot::Small => w.icon_small = Some(icon),
+                IconSlot::Big => w.icon_big = Some(icon),
+                IconSlot::Overlay => w.icon_overlay = Some(icon),
+            }
+        }
+    }
+
+    fn window_info(&mut self, w: &WindowInfo, ev: &mut Vec<Event>) -> Result<(), RailError> {
+        if w.is_new {
+            if !self.windows.contains_key(&w.window_id)
+                && self.windows.len() >= self.limits.max_windows
+            {
+                return Err(RailError::LimitExceeded("windows"));
+            }
+            let mut st = WindowState {
+                info: WindowInfo {
+                    window_id: w.window_id,
+                    ..WindowInfo::default()
+                },
+                icon_small: None,
+                icon_big: None,
+                icon_overlay: None,
+            };
+            merge_window(&mut st, w);
+            self.windows.insert(w.window_id, st);
+            ev.push(Event::WindowCreated {
+                window_id: w.window_id,
+            });
+        } else if let Some(st) = self.windows.get_mut(&w.window_id) {
+            merge_window(st, w);
+            ev.push(Event::WindowUpdated {
+                window_id: w.window_id,
+            });
+        } else {
+            ev.push(Event::Ignored("window information for an unknown window"));
+        }
+        Ok(())
+    }
+
+    fn notify_info(&mut self, n: &NotifyIconInfo, ev: &mut Vec<Event>) -> Result<(), RailError> {
+        let key = (n.window_id, n.notify_icon_id);
+        let held = self.notify.get(&key);
+        if n.is_new {
+            if held.is_none() && self.notify.len() >= self.limits.max_notify_icons {
+                return Err(RailError::LimitExceeded("notification icons"));
+            }
+        } else if held.is_none() {
+            ev.push(Event::Ignored(
+                "notification icon information for an unknown icon",
+            ));
+            return Ok(());
+        }
+        // Resolve and admit the icon before anything changes.
+        let replaced = held.and_then(|h| h.icon.as_ref()).map_or(0, icon_octets);
+        let mut new_icon = None;
+        if let Some(i) = &n.icon {
+            let slot = self.admit(i, replaced)?;
+            new_icon = Some((i.clone(), slot));
+        } else if let Some(c) = &n.cached_icon {
+            let icon = self.lookup(c)?;
+            self.admit_copy(&icon, replaced)?;
+            new_icon = Some((icon, None));
+        }
+        let mut st = if n.is_new {
+            NotifyIconState::empty()
+        } else {
+            self.notify
+                .remove(&key)
+                .unwrap_or_else(NotifyIconState::empty)
+        };
+        if let Some(v) = n.version {
+            st.version = Some(v);
+        }
+        if let Some(t) = &n.tool_tip {
+            st.tool_tip = Some(t.clone());
+        }
+        if let Some(t) = &n.info_tip {
+            st.info_tip = Some(t.clone());
+        }
+        if let Some(s) = n.state {
+            st.state = Some(s);
+        }
+        if let Some((icon, slot)) = new_icon {
+            if let Some(s) = slot {
+                self.caches.insert(s, icon.clone());
+            }
+            st.icon = Some(icon);
+        }
+        self.notify.insert(key, st);
+        let (window_id, notify_icon_id) = key;
+        ev.push(if n.is_new {
+            Event::NotifyIconCreated {
+                window_id,
+                notify_icon_id,
+            }
+        } else {
+            Event::NotifyIconUpdated {
+                window_id,
+                notify_icon_id,
+            }
+        });
+        if n.info_tip.is_some() {
+            ev.push(Event::NotifyBalloon {
+                window_id,
+                notify_icon_id,
+            });
+        }
+        Ok(())
+    }
+}
+
+fn merge_window(st: &mut WindowState, w: &WindowInfo) {
+    macro_rules! merge {
+        ($($f:ident),*) => {$(
+            if w.$f.is_some() {
+                st.info.$f.clone_from(&w.$f);
+            }
+        )*};
+    }
+    merge!(
+        owner_window_id,
+        style,
+        show_state,
+        title,
+        client_offset,
+        client_area_size,
+        resize_margin_x,
+        resize_margin_y,
+        rp_content,
+        root_parent_handle,
+        window_offset,
+        window_client_delta,
+        window_size,
+        window_rects,
+        visible_offset,
+        visibility_rects,
+        overlay_description,
+        taskbar_button,
+        enforce_server_zorder,
+        app_bar_state,
+        app_bar_edge
+    );
+    if w.icon_overlay_null {
+        st.icon_overlay = None;
+        st.info.overlay_description = None;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // The client state machine
 // ---------------------------------------------------------------------------------------------
 
@@ -2908,6 +3450,53 @@ pub enum Event {
     TaskbarInfo(TaskbarInfo),
     /// The PDU was valid and is ignored for the stated reason (the text says SHOULD ignore).
     Ignored(&'static str),
+    /// A window order made a window (a new order for a held id replaces it).
+    WindowCreated {
+        window_id: u32,
+    },
+    /// A window order changed a held window.
+    WindowUpdated {
+        window_id: u32,
+    },
+    WindowDeleted {
+        window_id: u32,
+    },
+    /// An icon (or cached icon) order set one of a window's icons.
+    WindowIcon {
+        window_id: u32,
+        slot: IconSlot,
+    },
+    NotifyIconCreated {
+        window_id: u32,
+        notify_icon_id: u32,
+    },
+    NotifyIconUpdated {
+        window_id: u32,
+        notify_icon_id: u32,
+    },
+    NotifyIconDeleted {
+        window_id: u32,
+        notify_icon_id: u32,
+    },
+    /// A notification icon order carried a balloon tip (read it from the table).
+    NotifyBalloon {
+        window_id: u32,
+        notify_icon_id: u32,
+    },
+    /// All windows and notification icons were discarded (3.2.5.1.8: the begin of a synchronisation
+    /// with the desktop hooked, or a non-monitored desktop).
+    DesktopReset,
+    /// A Desktop Information order said the desktop is monitored.
+    DesktopHooked,
+    /// The Z-order the server sent (3.2.5.1.8), also in [`WindowTable::z_order`].
+    ZOrder {
+        window_ids: Vec<u32>,
+    },
+    ActiveWindow {
+        window_id: u32,
+    },
+    /// `WINDOW_ORDER_FIELD_DESKTOP_ARC_COMPLETED`: the synchronisation of 1.3.2.3 is done.
+    DesktopSyncCompleted,
 }
 
 /// The result of one received PDU.
@@ -2915,6 +3504,13 @@ pub enum Event {
 pub struct Output {
     /// PDUs to send, in order.
     pub send: Vec<ClientPdu>,
+    pub events: Vec<Event>,
+}
+
+/// As [`Output`], with the PDUs already encoded: each element of `send` is one channel message.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OutputOctets {
+    pub send: Vec<Vec<u8>>,
     pub events: Vec<Event>,
 }
 
@@ -2936,6 +3532,7 @@ pub struct RailClient {
     server_flags: u32,
     pending: Vec<PendingExec>,
     marker_window: Option<u32>,
+    windows: WindowTable,
 }
 
 impl RailClient {
@@ -2950,7 +3547,84 @@ impl RailClient {
             server_flags: 0,
             pending: Vec::new(),
             marker_window: None,
+            windows: WindowTable::default(),
         }
+    }
+
+    /// Record the `RailSupportLevel` of the server's Remote Programs capability set, known only after
+    /// the Demand Active (`Policy::server_rail_level` is that value when the policy is built after it).
+    /// It gates the language bar, IME and cloak PDUs from the next PDU on.
+    pub fn set_server_rail_level(&mut self, level: u32) {
+        self.policy.server_rail_level = level;
+    }
+
+    /// The `RailSupportLevel` recorded for the server.
+    #[must_use]
+    pub fn server_rail_level(&self) -> u32 {
+        self.policy.server_rail_level
+    }
+
+    /// Set the Window List capability set this client confirmed ([`WindowListCaps::confirm`]): the
+    /// windowing level and the icon cache dimensions of the window table.
+    pub fn set_window_caps(&mut self, caps: &WindowListCaps) {
+        self.windows.set_caps(caps);
+    }
+
+    /// Replace the bounds of the window table.
+    pub fn set_window_limits(&mut self, limits: WindowLimits) {
+        self.windows.set_limits(limits);
+    }
+
+    /// The windows, notification icons, icon caches and desktop state the orders applied so far made.
+    #[must_use]
+    pub fn windows(&self) -> &WindowTable {
+        &self.windows
+    }
+
+    /// Apply one windowing order. The orders arrive in the graphics update stream, not on the RAIL
+    /// channel, so this does not depend on the handshake. See [`WindowTable::apply`].
+    pub fn window_order(&mut self, order: &WindowOrder) -> Result<Vec<Event>, RailError> {
+        self.windows.apply(order)
+    }
+
+    /// Apply the windowing orders in `buf`, each from its control octet on, one after the other
+    /// ([`WindowOrder::decode`] gives each size). Every order is decoded before any is applied, so a
+    /// buffer that does not decode changes nothing; an order that is then refused by the table leaves
+    /// the orders before it applied.
+    pub fn window_orders(&mut self, buf: &[u8]) -> Result<Vec<Event>, RailError> {
+        let mut orders = Vec::new();
+        let mut rest = buf;
+        while !rest.is_empty() {
+            let (o, n) = WindowOrder::decode(rest)?;
+            if n == 0 || n > rest.len() {
+                return Err(RailError::Codec(Error::Invalid("window order size")));
+            }
+            orders.push(o);
+            rest = &rest[n..];
+        }
+        let mut ev = Vec::new();
+        for o in &orders {
+            ev.extend(self.windows.apply(o)?);
+        }
+        Ok(ev)
+    }
+
+    /// As [`Self::receive`], with each PDU to send already encoded.
+    pub fn receive_octets(
+        &mut self,
+        now_ms: u64,
+        message: &[u8],
+    ) -> Result<OutputOctets, RailError> {
+        let out = self.receive(now_ms, message)?;
+        let send = out
+            .send
+            .iter()
+            .map(ClientPdu::encode)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(OutputOctets {
+            send,
+            events: out.events,
+        })
     }
 
     /// The channel is open: start waiting for the server's handshake (3.1.3).

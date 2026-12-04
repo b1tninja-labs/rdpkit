@@ -67,3 +67,5 @@ brightness of 0 to 255 with step 1) reads as a default value, and that is how th
 - The codec content of a sample is not examined: the crate carries opaque octets (H.264 start codes and SPS/PPS per
   2.2.3.8.1 are the caller's business).
 - Whether Windows servers open the device channels strictly after the notification, and at which priority, was not examined.
+- Additive, 2026-12-04: the handlers implement `DvcHandler::as_any` and `CameraClient::from_handler` reads a clone of the
+  client back from a `DvcManager` (`dvc.md`); nothing else changed. Test: `camera::a_camera_client_is_read_back_from_a_registered_handler`.

@@ -213,3 +213,16 @@ Left out: the Channel PDU Header flags the text says cannot be recovered (compre
 `SHOW_PROTOCOL` choice (never set); how a caller wraps what a handler returns back into the static channel's own message
 format (it is the application's message, sent as DVC data); the Multitransport Channel Data blocks themselves (`gcc`, not
 this pass's files).
+
+## Reading a registered handler back (2026-12-04)
+
+`DvcHandler` gained two provided methods, `as_any` and `as_any_mut`, both returning `None` by default so no handler breaks. The
+manager gained `handler_names`, `handler(name)`, `handler_mut(name)`, `handler_as::<T>(name)` and `handler_as_mut::<T>(name)`.
+A handler that returns `Some(self)` from `as_any` can be read back as its own type; one that does not is still borrowable as a
+`dyn DvcHandler` (and can be driven with `open`, `message` and `closed`). This closes the "no accessor" gap listed in
+`channel-host.md`. The handlers of `camera` opt in, and `CameraClient::from_handler(&dyn DvcHandler)` returns a clone sharing the
+driver, so a host that kept no handle can take the camera events (`take_events`) through the manager. The `egfx_client` handler
+shares its driver the same way (`Rc<RefCell>`) but lives in a file outside this change and does not opt in yet, so
+`EgfxClient::take_events` still needs the caller's own handle (a follow-up: `as_any` on its `Handler` and an
+`EgfxClient::from_handler`). No section of a specification is involved. Tests: `dvc_manager::a_registered_handler_can_be_read_back_and_downcast`,
+`camera::a_camera_client_is_read_back_from_a_registered_handler`; mutation checks: the name match, and a handler that does not opt in.

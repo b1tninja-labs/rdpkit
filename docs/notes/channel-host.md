@@ -108,16 +108,15 @@ Every adapter requests its channel with `DEFAULT_CHANNEL_OPTIONS` (0xC0000000). 
 then pumps; output that cannot be sent (the session is before the joins or waiting for the client random) stays queued and
 goes out with the next call that finds the session in `AwaitDemandActive`, `Finalizing` or `Active`.
 
-## Hooks the drivers lack (follow-ups, nothing edited)
+## Hooks the drivers lacked (done 2026-12-04 unless marked open)
 
-- `DvcManager` has no accessor for a registered handler, so the events of `egfx_client` and `camera` (handlers under the DVC
-  manager) cannot be taken back through the host once registered; a handler that must report shares its state with the
-  caller (a shared queue) or the manager gains `handler_mut(name)`.
-- `RailClient::receive` returns `ClientPdu` values and `RailClient::send` returns bytes; the two shapes are bridged in the
-  adapter, but a single `Output` of encoded octets (as `rdpdr::Output` has) would remove the encode step and its error path.
-- `RailClient` has no hook for learning the server's `RailSupportLevel` after construction: `rail::Policy` carries
-  `server_rail_level`, which is known only after the Demand Active (`Session::server_remote_programs`), so the policy must be
-  built after it or the client rebuilt. A `set_server_rail_level` would let the host do it.
+- **Done.** `DvcManager::handler`, `handler_mut`, `handler_as` and `handler_as_mut` (`dvc.md`); `CameraClient::from_handler` reads
+  the camera driver back through a registered handler. The `egfx_client` handler does not opt in yet (open; the caller keeps its
+  `EgfxClient`, which shares the driver). A host reaches the manager through `DvcChannel`.
+- **Done.** `RailClient::receive_octets` returns `OutputOctets` with each PDU encoded; `receive` and `send` are unchanged, so
+  `RailChannel` still works as written and may switch to the octet form.
+- **Done.** `RailClient::set_server_rail_level` (and `set_window_caps` for the window table, `rail.md`). Wiring the host to call
+  them after the Demand Active is the host's (`session.rs` and `channel_host.rs` are not part of this change).
 - No driver reports which `CHANNEL_DEF` options it wants; the adapters carry the default.
 
 ## Tests

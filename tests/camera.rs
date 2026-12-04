@@ -1370,6 +1370,37 @@ fn enumerator_channel_close_reannounces_on_reopen() {
     assert_eq!(out.len(), 1);
 }
 
+#[test]
+fn a_camera_client_is_read_back_from_a_registered_handler() {
+    struct Plain;
+    impl rdpkit::dvc_manager::DvcHandler for Plain {
+        fn open(&mut self, _: u32, _: u8) -> bool {
+            true
+        }
+        fn message(&mut self, _: u32, _: &[u8]) -> Vec<Vec<u8>> {
+            Vec::new()
+        }
+        fn closed(&mut self, _: u32) {}
+    }
+    let (mut r, _initial) = Rig::new(2);
+    let h = r
+        .client
+        .add_device(device(CH), Box::new(Mock(Rc::clone(&r.log))))
+        .unwrap();
+    r.manager.register(CH.as_bytes(), h).unwrap();
+    r.manager.register(b"plain", Box::new(Plain)).unwrap();
+    for name in [CH.as_bytes(), ENUMERATOR_CHANNEL_NAME] {
+        let back = CameraClient::from_handler(r.manager.handler(name).unwrap()).unwrap();
+        // It shares the driver: the device added through the original is visible.
+        assert!(back.device_state(CH).is_some());
+    }
+    assert!(CameraClient::from_handler(r.manager.handler(b"plain").unwrap()).is_none());
+    // And it is the same driver both ways: removing through the clone shows in the original.
+    let back = CameraClient::from_handler(r.manager.handler(CH.as_bytes()).unwrap()).unwrap();
+    back.remove_device(CH).unwrap();
+    assert!(r.client.device_state(CH).is_none());
+}
+
 // ---- rows kept open ----
 
 #[test]

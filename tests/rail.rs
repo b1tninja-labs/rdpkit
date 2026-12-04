@@ -6,6 +6,7 @@
 //! section 4 has no dump for them. Anomalies in the dumps are noted where they are used.
 
 #![allow(clippy::too_many_lines)] // one assertion per annotated PDU
+#![allow(clippy::assert_is_empty)] // the checks read as emptiness
 
 use rdpkit::Error;
 use rdpkit::rail::*;
@@ -2233,8 +2234,568 @@ fn application_id_width_is_confirmed_by_a_real_peer() {
     unreachable!("no real-peer capture");
 }
 
+// ---------------------------------------------------------------------------------------------
+// The client's window table (MS-RDPERP 3.1.1.2, 3.2.5.1.6 to 3.2.5.1.8). The server is this crate's own
+// encoder, so these show that the table follows the text, not that Windows agrees.
+// ---------------------------------------------------------------------------------------------
+
+fn caps(level: u32, caches: u8, entries: u16) -> WindowListCaps {
+    WindowListCaps {
+        wnd_support_level: level,
+        num_icon_caches: caches,
+        num_icon_cache_entries: entries,
+    }
+}
+
+fn table() -> WindowTable {
+    let mut t = WindowTable::default();
+    t.set_caps(&caps(window_level::SUPPORTED_EX, 3, 4));
+    t
+}
+
+fn new_window(id: u32) -> WindowInfo {
+    WindowInfo {
+        window_id: id,
+        is_new: true,
+        owner_window_id: Some(0),
+        style: Some((0x00CF_0000, 0x100)),
+        show_state: Some(5),
+        title: Some(ws("one")),
+        window_offset: Some((10, 20)),
+        window_size: Some((300, 200)),
+        window_rects: Some(vec![Rect16 {
+            left: 0,
+            top: 0,
+            right: 300,
+            bottom: 200,
+        }]),
+        ..WindowInfo::default()
+    }
+}
+
+fn icon(cache_id: u8, entry: u16, fill: u8) -> IconInfo {
+    IconInfo {
+        cache_entry: entry,
+        cache_id,
+        bpp: 32,
+        width: 2,
+        height: 2,
+        color_table: None,
+        bits_mask: vec![0; 2],
+        bits_color: vec![fill; 16],
+    }
+}
+
+fn win_icon(id: u32, big: bool, i: IconInfo) -> WindowOrder {
+    WindowOrder::Icon(WindowIcon {
+        window_id: id,
+        is_new: false,
+        big,
+        overlay: false,
+        icon: i,
+    })
+}
+
+fn cached(id: u32, big: bool, cache_id: u8, entry: u16) -> WindowOrder {
+    WindowOrder::CachedIcon(WindowCachedIcon {
+        window_id: id,
+        is_new: false,
+        big,
+        overlay: false,
+        cached: CachedIconInfo {
+            cache_entry: entry,
+            cache_id,
+        },
+    })
+}
+
 #[test]
-#[ignore = "not implemented: the client's handling of window orders (3.2.5.1.6 to 3.2.5.1.8), the icon caches (3.1.1.2) and the window-to-local-window association"]
 fn window_order_processing_is_modelled() {
-    unreachable!("no window table yet");
+    let mut t = table();
+    let ev = t.apply(&WindowOrder::Window(new_window(7))).unwrap();
+    assert_eq!(ev, vec![Event::WindowCreated { window_id: 7 }]);
+    let w = t.window(7).unwrap();
+    assert_eq!(w.info.title, Some(ws("one")));
+    assert_eq!(w.info.window_size, Some((300, 200)));
+    assert!(!w.info.is_new, "is_new is not state");
+
+    // An update merges: the fields it carries replace, the others stay.
+    let upd = WindowInfo {
+        window_id: 7,
+        window_size: Some((640, 480)),
+        title: Some(ws("two")),
+        resize_margin_x: Some((4, 5)),
+        app_bar_edge: Some(2),
+        ..WindowInfo::default()
+    };
+    let ev = t.apply(&WindowOrder::Window(upd)).unwrap();
+    assert_eq!(ev, vec![Event::WindowUpdated { window_id: 7 }]);
+    let w = &t.window(7).unwrap().info;
+    assert_eq!(w.title, Some(ws("two")));
+    assert_eq!(w.window_size, Some((640, 480)));
+    assert_eq!(w.window_offset, Some((10, 20)), "untouched field kept");
+    assert_eq!(w.show_state, Some(5));
+    assert_eq!(w.resize_margin_x, Some((4, 5)));
+    assert_eq!(w.app_bar_edge, Some(2));
+
+    // An update for a window the table does not hold is ignored (3.2.5.1.6), not an error.
+    let ghost = WindowInfo {
+        window_id: 99,
+        title: Some(ws("x")),
+        ..WindowInfo::default()
+    };
+    let ev = t.apply(&WindowOrder::Window(ghost)).unwrap();
+    assert!(matches!(ev.as_slice(), [Event::Ignored(_)]));
+    assert!(t.window(99).is_none());
+
+    // A new order for a held id replaces the window and its icons.
+    t.apply(&win_icon(7, false, icon(0, 0, 1))).unwrap();
+    t.apply(&WindowOrder::Window(new_window(7))).unwrap();
+    let w = t.window(7).unwrap();
+    assert_eq!(w.info.title, Some(ws("one")));
+    assert!(w.icon_small.is_none());
+    assert_eq!(t.window_count(), 1);
+
+    // Delete.
+    let ev = t
+        .apply(&WindowOrder::DeletedWindow { window_id: 7 })
+        .unwrap();
+    assert_eq!(ev, vec![Event::WindowDeleted { window_id: 7 }]);
+    assert_eq!(t.window_count(), 0);
+    let ev = t
+        .apply(&WindowOrder::DeletedWindow { window_id: 7 })
+        .unwrap();
+    assert!(matches!(ev.as_slice(), [Event::Ignored(_)]));
+
+    // Overlay null clears the overlay description and icon.
+    t.apply(&WindowOrder::Window(WindowInfo {
+        overlay_description: Some(ws("badge")),
+        ..new_window(8)
+    }))
+    .unwrap();
+    t.apply(&WindowOrder::Icon(WindowIcon {
+        window_id: 8,
+        is_new: false,
+        big: false,
+        overlay: true,
+        icon: icon(1, 1, 9),
+    }))
+    .unwrap();
+    assert!(t.window(8).unwrap().icon_overlay.is_some());
+    t.apply(&WindowOrder::Window(WindowInfo {
+        window_id: 8,
+        icon_overlay_null: true,
+        ..WindowInfo::default()
+    }))
+    .unwrap();
+    let w = t.window(8).unwrap();
+    assert!(w.icon_overlay.is_none());
+    assert!(w.info.overlay_description.is_none());
+}
+
+#[test]
+fn window_orders_in_a_buffer_apply_in_order_and_decode_first() {
+    let mut c = RailClient::new(Policy::default());
+    c.set_window_caps(&caps(window_level::SUPPORTED_EX, 1, 1));
+    let a = WindowOrder::Window(new_window(1)).encode().unwrap();
+    let b = WindowOrder::Window(WindowInfo {
+        window_id: 1,
+        title: Some(ws("later")),
+        ..WindowInfo::default()
+    })
+    .encode()
+    .unwrap();
+    let mut buf = a.clone();
+    buf.extend_from_slice(&b);
+    let ev = c.window_orders(&buf).unwrap();
+    assert_eq!(
+        ev,
+        vec![
+            Event::WindowCreated { window_id: 1 },
+            Event::WindowUpdated { window_id: 1 }
+        ]
+    );
+    assert_eq!(c.windows().window(1).unwrap().info.title, Some(ws("later")));
+
+    // A buffer whose second order does not decode applies nothing.
+    let mut d = RailClient::new(Policy::default());
+    let mut bad = a;
+    bad.extend_from_slice(&[0x2E, 0x05]);
+    assert!(d.window_orders(&bad).is_err());
+    assert_eq!(d.windows().window_count(), 0);
+
+    // The table needs no handshake: orders come in the graphics stream.
+    assert_eq!(d.state(), ClientState::Idle);
+    d.window_order(&WindowOrder::Window(new_window(3))).unwrap();
+    assert_eq!(d.windows().window_count(), 1);
+}
+
+#[test]
+fn windowing_not_supported_refuses_orders() {
+    let mut t = table();
+    t.set_caps(&caps(window_level::NOT_SUPPORTED, 0, 0));
+    assert_eq!(
+        t.apply(&WindowOrder::Window(new_window(1))),
+        Err(RailError::NotAllowed("windowing not negotiated"))
+    );
+    assert_eq!(t.window_count(), 0);
+}
+
+#[test]
+fn icon_caches_and_notification_icons() {
+    let mut t = table();
+    t.apply(&WindowOrder::Window(new_window(1))).unwrap();
+    t.apply(&WindowOrder::Window(new_window(2))).unwrap();
+
+    // A full icon is stored on the window and at its cache location.
+    let ev = t.apply(&win_icon(1, true, icon(2, 3, 0xAA))).unwrap();
+    assert_eq!(
+        ev,
+        vec![Event::WindowIcon {
+            window_id: 1,
+            slot: IconSlot::Big
+        }]
+    );
+    assert_eq!(t.window(1).unwrap().icon_big, Some(icon(2, 3, 0xAA)));
+    assert_eq!(t.cached_icon(2, 3), Some(&icon(2, 3, 0xAA)));
+    assert_eq!(t.cached_icon_count(), 1);
+
+    // A cached icon order for another window takes it from the cache, into the slot asked for.
+    t.apply(&cached(2, false, 2, 3)).unwrap();
+    assert_eq!(t.window(2).unwrap().icon_small, Some(icon(2, 3, 0xAA)));
+    assert!(t.window(2).unwrap().icon_big.is_none());
+
+    // A cached icon the cache does not hold is an error and changes nothing.
+    assert_eq!(
+        t.apply(&cached(2, true, 1, 1)),
+        Err(RailError::Unsolicited("cached icon"))
+    );
+    assert!(t.window(2).unwrap().icon_big.is_none());
+
+    // A location outside NumIconCaches or NumIconCacheEntries is refused; nothing is stored.
+    assert_eq!(
+        t.apply(&win_icon(1, false, icon(3, 0, 1))),
+        Err(RailError::LimitExceeded("icon cache location"))
+    );
+    assert_eq!(
+        t.apply(&win_icon(1, false, icon(0, 4, 1))),
+        Err(RailError::LimitExceeded("icon cache location"))
+    );
+    assert!(t.window(1).unwrap().icon_small.is_none());
+    assert_eq!(t.cached_icon_count(), 1);
+
+    // CacheId 0xFF means do not cache: kept on the window only.
+    t.apply(&win_icon(1, false, icon(0xFF, 0xFFFF, 7))).unwrap();
+    assert!(t.window(1).unwrap().icon_small.is_some());
+    assert_eq!(t.cached_icon_count(), 1);
+
+    // An icon for an unknown window is ignored.
+    let ev = t.apply(&win_icon(42, false, icon(0, 0, 1))).unwrap();
+    assert!(matches!(ev.as_slice(), [Event::Ignored(_)]));
+    assert_eq!(t.cached_icon_count(), 1);
+
+    // Shrinking the caches (a new capability set) drops what lies outside.
+    t.set_caps(&caps(window_level::SUPPORTED_EX, 2, 4));
+    assert_eq!(t.cached_icon_count(), 0);
+
+    // Notification icons: new with an icon, update with a cached icon, a balloon tip, delete.
+    t.apply(&win_icon(1, false, icon(1, 1, 5))).unwrap();
+    let n = NotifyIconInfo {
+        window_id: 1,
+        notify_icon_id: 9,
+        is_new: true,
+        version: Some(4),
+        tool_tip: Some(ws("tip")),
+        info_tip: None,
+        state: None,
+        icon: Some(icon(0, 2, 6)),
+        cached_icon: None,
+    };
+    let ev = t.apply(&WindowOrder::NotifyIcon(n)).unwrap();
+    assert_eq!(
+        ev,
+        vec![Event::NotifyIconCreated {
+            window_id: 1,
+            notify_icon_id: 9
+        }]
+    );
+    assert_eq!(t.cached_icon(0, 2), Some(&icon(0, 2, 6)));
+    let st = t.notify_icon(1, 9).unwrap();
+    assert_eq!(st.version, Some(4));
+    assert_eq!(st.tool_tip, Some(ws("tip")));
+
+    let upd = NotifyIconInfo {
+        window_id: 1,
+        notify_icon_id: 9,
+        is_new: false,
+        version: None,
+        tool_tip: None,
+        info_tip: Some(InfoTip {
+            timeout: 5000,
+            info_flags: 1,
+            text: ws("body"),
+            title: ws("head"),
+        }),
+        state: Some(1),
+        icon: None,
+        cached_icon: Some(CachedIconInfo {
+            cache_entry: 1,
+            cache_id: 1,
+        }),
+    };
+    let ev = t.apply(&WindowOrder::NotifyIcon(upd)).unwrap();
+    assert_eq!(
+        ev,
+        vec![
+            Event::NotifyIconUpdated {
+                window_id: 1,
+                notify_icon_id: 9
+            },
+            Event::NotifyBalloon {
+                window_id: 1,
+                notify_icon_id: 9
+            }
+        ]
+    );
+    let st = t.notify_icon(1, 9).unwrap();
+    assert_eq!(st.tool_tip, Some(ws("tip")), "untouched field kept");
+    assert_eq!(st.state, Some(1));
+    assert_eq!(st.icon, Some(icon(1, 1, 5)));
+    assert_eq!(st.info_tip.as_ref().unwrap().timeout, 5000);
+
+    // An update for an unknown icon is ignored; a delete removes; a second delete is ignored.
+    let ghost = NotifyIconInfo {
+        window_id: 1,
+        notify_icon_id: 77,
+        is_new: false,
+        version: Some(3),
+        tool_tip: None,
+        info_tip: None,
+        state: None,
+        icon: None,
+        cached_icon: None,
+    };
+    let ev = t.apply(&WindowOrder::NotifyIcon(ghost)).unwrap();
+    assert!(matches!(ev.as_slice(), [Event::Ignored(_)]));
+    let del = WindowOrder::DeletedNotifyIcon {
+        window_id: 1,
+        notify_icon_id: 9,
+    };
+    let ev = t.apply(&del).unwrap();
+    assert_eq!(
+        ev,
+        vec![Event::NotifyIconDeleted {
+            window_id: 1,
+            notify_icon_id: 9
+        }]
+    );
+    assert_eq!(t.notify_icon_count(), 0);
+    assert!(matches!(
+        t.apply(&del).unwrap().as_slice(),
+        [Event::Ignored(_)]
+    ));
+}
+
+#[test]
+fn desktop_orders_reset_order_and_activate() {
+    let mut t = table();
+    for id in [1, 2, 3] {
+        t.apply(&WindowOrder::Window(new_window(id))).unwrap();
+    }
+    t.apply(&WindowOrder::NotifyIcon(NotifyIconInfo {
+        window_id: 1,
+        notify_icon_id: 1,
+        is_new: true,
+        version: None,
+        tool_tip: None,
+        info_tip: None,
+        state: None,
+        icon: Some(icon(0, 0, 1)),
+        cached_icon: None,
+    }))
+    .unwrap();
+
+    // Z-order and the active window.
+    let d = MonitoredDesktop {
+        hooked: true,
+        active_window_id: Some(2),
+        window_ids: Some(vec![3, 2, 1]),
+        ..MonitoredDesktop::default()
+    };
+    let ev = t.apply(&WindowOrder::Desktop(d)).unwrap();
+    assert_eq!(
+        ev,
+        vec![
+            Event::DesktopHooked,
+            Event::ZOrder {
+                window_ids: vec![3, 2, 1]
+            },
+            Event::ActiveWindow { window_id: 2 }
+        ]
+    );
+    assert_eq!(t.z_order(), &[3, 2, 1]);
+    assert_eq!(t.active_window(), Some(2));
+    assert!(t.desktop_hooked());
+
+    // Deleting a window removes it from the order and from the active slot.
+    t.apply(&WindowOrder::DeletedWindow { window_id: 2 })
+        .unwrap();
+    assert_eq!(t.z_order(), &[3, 1]);
+    assert_eq!(t.active_window(), None);
+
+    // An active window the table does not hold is not activated.
+    let d = MonitoredDesktop {
+        active_window_id: Some(50),
+        ..MonitoredDesktop::default()
+    };
+    let ev = t.apply(&WindowOrder::Desktop(d)).unwrap();
+    assert!(matches!(ev.as_slice(), [Event::Ignored(_)]));
+    assert_eq!(t.active_window(), None);
+
+    // Hooked without ARC_BEGAN does not discard; with it everything but the icon caches goes.
+    t.apply(&win_icon(1, false, icon(1, 1, 3))).unwrap();
+    let d = MonitoredDesktop {
+        hooked: true,
+        ..MonitoredDesktop::default()
+    };
+    t.apply(&WindowOrder::Desktop(d)).unwrap();
+    assert_eq!(t.window_count(), 2);
+    let d = MonitoredDesktop {
+        hooked: true,
+        arc_began: true,
+        ..MonitoredDesktop::default()
+    };
+    let ev = t.apply(&WindowOrder::Desktop(d)).unwrap();
+    assert_eq!(ev, vec![Event::DesktopReset, Event::DesktopHooked]);
+    assert_eq!(t.window_count(), 0);
+    assert_eq!(t.notify_icon_count(), 0);
+    assert!(t.z_order().is_empty());
+    assert_eq!(t.cached_icon_count(), 2, "the caches are not discarded");
+
+    // ARC_COMPLETED is reported; a non-monitored desktop discards and unhooks.
+    let d = MonitoredDesktop {
+        arc_completed: true,
+        ..MonitoredDesktop::default()
+    };
+    let ev = t.apply(&WindowOrder::Desktop(d)).unwrap();
+    assert_eq!(ev, vec![Event::DesktopSyncCompleted]);
+    t.apply(&WindowOrder::Window(new_window(5))).unwrap();
+    let ev = t.apply(&WindowOrder::NonMonitoredDesktop).unwrap();
+    assert_eq!(ev, vec![Event::DesktopReset]);
+    assert_eq!(t.window_count(), 0);
+    assert!(!t.desktop_hooked());
+}
+
+#[test]
+fn window_table_bounds_are_enforced() {
+    let mut t = table();
+    t.set_limits(WindowLimits {
+        max_windows: 2,
+        max_notify_icons: 1,
+        max_icon_octets: 40,
+    });
+    t.apply(&WindowOrder::Window(new_window(1))).unwrap();
+    t.apply(&WindowOrder::Window(new_window(2))).unwrap();
+    assert_eq!(
+        t.apply(&WindowOrder::Window(new_window(3))),
+        Err(RailError::LimitExceeded("windows"))
+    );
+    // Re-creating a held id is not a new window.
+    t.apply(&WindowOrder::Window(new_window(2))).unwrap();
+    assert_eq!(t.window_count(), 2);
+
+    // An icon is 18 octets; cached it counts twice (window and cache): 36 of 40.
+    t.apply(&win_icon(1, false, icon(0, 0, 1))).unwrap();
+    assert_eq!(t.icon_octets(), 36);
+    assert_eq!(
+        t.apply(&win_icon(2, false, icon(0, 1, 2))),
+        Err(RailError::LimitExceeded("icon octets"))
+    );
+    assert!(t.window(2).unwrap().icon_small.is_none());
+    assert_eq!(t.cached_icon_count(), 1);
+    // Replacing the icon in the same slot gives the old one back.
+    t.apply(&win_icon(1, false, icon(0, 0, 9))).unwrap();
+    assert_eq!(t.icon_octets(), 36);
+
+    let n = |id| {
+        WindowOrder::NotifyIcon(NotifyIconInfo {
+            window_id: 1,
+            notify_icon_id: id,
+            is_new: true,
+            version: None,
+            tool_tip: None,
+            info_tip: None,
+            state: Some(0),
+            icon: None,
+            cached_icon: None,
+        })
+    };
+    t.apply(&n(1)).unwrap();
+    assert_eq!(
+        t.apply(&n(2)),
+        Err(RailError::LimitExceeded("notification icons"))
+    );
+
+    // A cached icon is held twice (owner and cache): 36 octets do not fit a bound of 30, while the
+    // same icon marked do-not-cache (18 octets) does.
+    let mut t = table();
+    t.set_limits(WindowLimits {
+        max_windows: 4,
+        max_notify_icons: 4,
+        max_icon_octets: 30,
+    });
+    t.apply(&WindowOrder::Window(new_window(1))).unwrap();
+    assert_eq!(
+        t.apply(&win_icon(1, false, icon(0, 0, 1))),
+        Err(RailError::LimitExceeded("icon octets"))
+    );
+    t.apply(&win_icon(1, false, icon(0xFF, 0, 1))).unwrap();
+    assert_eq!(t.icon_octets(), 18);
+}
+
+#[test]
+#[ignore = "not implemented: making a local window from the table, applying resize margins to hit testing and reconciling the reported boundaries with a Window Move or Snap PDU are the host's (3.2.5.1.6)"]
+fn local_window_association_and_resize_margins() {
+    unreachable!("host side");
+}
+
+#[test]
+fn server_level_and_octet_output() {
+    // The level is learned after construction and gates the language bar PDU.
+    let mut c = active(
+        Policy {
+            server_rail_level: level::SUPPORTED,
+            rail_level: level::SUPPORTED | level::DOCKED_LANGBAR_SUPPORTED,
+            ..Policy::default()
+        },
+        None,
+    );
+    let lb = ClientPdu::LangBar { status: 0 };
+    assert!(matches!(
+        c.send(2_000, &lb),
+        Err(RailError::NotAllowed("language bar not negotiated"))
+    ));
+    c.set_server_rail_level(level::SUPPORTED | level::DOCKED_LANGBAR_SUPPORTED);
+    assert_eq!(
+        c.server_rail_level(),
+        level::SUPPORTED | level::DOCKED_LANGBAR_SUPPORTED
+    );
+    assert!(c.send(2_000, &lb).is_ok());
+
+    // receive_octets returns what receive returns, encoded.
+    let mut a = started(Policy {
+        build_number: 0x55,
+        client_status: 0x3,
+        ..Policy::default()
+    });
+    let mut b = a.clone();
+    let hs = server_handshake();
+    let want = a.receive(1_001, &hs).unwrap();
+    let got = b.receive_octets(1_001, &hs).unwrap();
+    assert_eq!(got.events, want.events);
+    assert_eq!(got.send.len(), 2);
+    for (octets, pdu) in got.send.iter().zip(&want.send) {
+        assert_eq!(octets, &pdu.encode().unwrap());
+    }
+    assert!(b.receive_octets(1_002, &hs).is_err());
 }

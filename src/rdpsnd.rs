@@ -33,11 +33,15 @@
 //! Audio octets are the peer's. Errors carry static text; `Debug` of every PDU that carries audio
 //! prints only a length, and the crypt key is redacted.
 
-use alloc::collections::BTreeMap;
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::rc::Rc;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 use core::fmt;
 
 use crate::Error;
+use crate::dvc_manager::{DvcHandler, DvcManager};
 
 /// The static virtual channel name.
 pub const CHANNEL_NAME: &str = "RDPSND";
@@ -1516,5 +1520,636 @@ impl SndClient {
                 .wrapping_add(u16::try_from(elapsed & 0xFFFF).unwrap_or(0)),
             block_no,
         }))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The client on the dynamic channels (MS-RDPEA 2.1)
+// ---------------------------------------------------------------------------------------------
+
+/// Bounds of a [`SndDvc`]. The specification states none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DvcLimits {
+    /// The most events held; the oldest is dropped beyond it ([`SndDvc::events_dropped`]).
+    pub max_events: usize,
+    /// The most unprompted messages (Wave Confirms) held for [`SndDvc::take_outgoing`].
+    pub max_outgoing: usize,
+}
+
+impl Default for DvcLimits {
+    fn default() -> Self {
+        Self {
+            max_events: 256,
+            max_outgoing: 256,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct DvcState {
+    policy: Policy,
+    limits: DvcLimits,
+    client: Option<SndClient>,
+    /// The open channel and which of the two names it is.
+    channel: Option<(u32, Transport)>,
+    now_ms: u32,
+    events: VecDeque<Event>,
+    events_dropped: u64,
+    outgoing: VecDeque<Vec<u8>>,
+    ignored: u64,
+    last_error: Option<SndError>,
+}
+
+impl DvcState {
+    fn push_event(&mut self, e: Event) {
+        if self.events.len() >= self.limits.max_events.max(1) {
+            self.events.pop_front();
+            self.events_dropped = self.events_dropped.saturating_add(1);
+        }
+        self.events.push_back(e);
+    }
+
+    fn ignore(&mut self, e: SndError) {
+        self.ignored = self.ignored.saturating_add(1);
+        self.last_error = Some(e);
+    }
+}
+
+/// The audio output client on the two dynamic channels of MS-RDPEA 2.1, [`DVC_NAME`] (reliable) and
+/// [`DVC_LOSSY_NAME`] (the lossy channel the specification pairs with UDP), as a
+/// [`DvcHandler`] pair for [`DvcManager::register`].
+///
+/// The handlers run [`SndClient`] on whichever channel the server opens: the client is made when the
+/// channel opens (so a new channel starts the protocol afresh), with [`Policy::transport`] set to
+/// [`Transport::DynamicReliable`] or [`Transport::DynamicLossy`] to match the name, which is what makes
+/// the lossy channel owe no Wave Confirm. A second channel is refused while one is open.
+///
+/// A [`DvcHandler`] has no clock and cannot return an error: the caller feeds the clock with
+/// [`Self::set_time_ms`] before the manager handles a message, reads [`Event`]s with
+/// [`Self::take_events`], and sends a Wave Confirm by calling [`Self::confirm`] and then sending
+/// [`Self::take_outgoing`] on [`Self::channel_id`] (for example with
+/// [`DvcManager::queue_message`]). A PDU the client refuses is ignored, as 3.1.5 says malformed,
+/// unrecognized and out-of-sequence packets MUST be: it is counted ([`Self::ignored`],
+/// [`Self::last_error`]) and nothing is sent for it.
+///
+/// Clones share one client. It is single-threaded (`Rc`); a call made while another holds the state
+/// returns its default.
+#[derive(Debug, Clone)]
+pub struct SndDvc {
+    inner: Rc<RefCell<DvcState>>,
+}
+
+struct DvcSide {
+    inner: Rc<RefCell<DvcState>>,
+    transport: Transport,
+}
+
+impl DvcHandler for DvcSide {
+    fn open(&mut self, channel_id: u32, _priority: u8) -> bool {
+        let Ok(mut s) = self.inner.try_borrow_mut() else {
+            return false;
+        };
+        if s.channel.is_some() {
+            return false;
+        }
+        let mut policy = s.policy.clone();
+        policy.transport = self.transport;
+        let Ok(client) = SndClient::new(policy) else {
+            return false;
+        };
+        s.client = Some(client);
+        s.channel = Some((channel_id, self.transport));
+        true
+    }
+
+    fn message(&mut self, channel_id: u32, data: &[u8]) -> Vec<Vec<u8>> {
+        let Ok(mut s) = self.inner.try_borrow_mut() else {
+            return Vec::new();
+        };
+        if s.channel.map(|c| c.0) != Some(channel_id) {
+            return Vec::new();
+        }
+        let now = s.now_ms;
+        let Some(client) = s.client.as_mut() else {
+            return Vec::new();
+        };
+        match client.receive(data, now) {
+            Ok(out) => {
+                let mut sent = Vec::new();
+                for pdu in &out.send {
+                    match pdu.encode() {
+                        Ok(b) => sent.push(b),
+                        Err(e) => s.ignore(SndError::Codec(e)),
+                    }
+                }
+                for e in out.events {
+                    s.push_event(e);
+                }
+                sent
+            }
+            Err(e) => {
+                s.ignore(e);
+                Vec::new()
+            }
+        }
+    }
+
+    fn closed(&mut self, channel_id: u32) {
+        if let Ok(mut s) = self.inner.try_borrow_mut() {
+            if s.channel.map(|c| c.0) == Some(channel_id) {
+                s.channel = None;
+                s.client = None;
+                s.outgoing.clear();
+            }
+        }
+    }
+}
+
+impl SndDvc {
+    /// A client with `policy` (its `transport` is replaced by the channel's) and default limits.
+    ///
+    /// # Errors
+    /// As [`SndClient::new`].
+    pub fn new(policy: Policy) -> Result<Self, SndError> {
+        Self::with_limits(policy, DvcLimits::default())
+    }
+
+    /// As [`Self::new`] with explicit limits.
+    ///
+    /// # Errors
+    /// As [`SndClient::new`].
+    pub fn with_limits(policy: Policy, limits: DvcLimits) -> Result<Self, SndError> {
+        SndClient::new(policy.clone())?;
+        Ok(Self {
+            inner: Rc::new(RefCell::new(DvcState {
+                policy,
+                limits,
+                client: None,
+                channel: None,
+                now_ms: 0,
+                events: VecDeque::new(),
+                events_dropped: 0,
+                outgoing: VecDeque::new(),
+                ignored: 0,
+                last_error: None,
+            })),
+        })
+    }
+
+    /// The handler to register under [`DVC_NAME`].
+    #[must_use]
+    pub fn reliable_handler(&self) -> Box<dyn DvcHandler> {
+        Box::new(DvcSide {
+            inner: Rc::clone(&self.inner),
+            transport: Transport::DynamicReliable,
+        })
+    }
+
+    /// The handler to register under [`DVC_LOSSY_NAME`].
+    #[must_use]
+    pub fn lossy_handler(&self) -> Box<dyn DvcHandler> {
+        Box::new(DvcSide {
+            inner: Rc::clone(&self.inner),
+            transport: Transport::DynamicLossy,
+        })
+    }
+
+    /// Register both handlers with `manager` under their names.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] when a name is already registered.
+    pub fn register(&self, manager: &mut DvcManager) -> Result<(), Error> {
+        manager.register(DVC_NAME.as_bytes(), self.reliable_handler())?;
+        manager.register(DVC_LOSSY_NAME.as_bytes(), self.lossy_handler())
+    }
+
+    /// The caller's millisecond clock, read when the next message arrives and when a confirm is made.
+    pub fn set_time_ms(&self, now_ms: u32) {
+        if let Ok(mut s) = self.inner.try_borrow_mut() {
+            s.now_ms = now_ms;
+        }
+    }
+
+    /// The channel id of the open channel, for sending [`Self::take_outgoing`].
+    #[must_use]
+    pub fn channel_id(&self) -> Option<u32> {
+        self.inner.try_borrow().ok()?.channel.map(|c| c.0)
+    }
+
+    /// The transport the open channel runs ([`Transport::DynamicReliable`] or
+    /// [`Transport::DynamicLossy`]).
+    #[must_use]
+    pub fn transport(&self) -> Option<Transport> {
+        self.inner.try_borrow().ok()?.channel.map(|c| c.1)
+    }
+
+    /// Drain the events.
+    #[must_use]
+    pub fn take_events(&self) -> Vec<Event> {
+        self.inner
+            .try_borrow_mut()
+            .map(|mut s| s.events.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    /// Events dropped because the queue was full.
+    #[must_use]
+    pub fn events_dropped(&self) -> u64 {
+        self.inner.try_borrow().map_or(0, |s| s.events_dropped)
+    }
+
+    /// The sample of `block_no` was played: queue its Wave Confirm (3.2.5.2.1.6), timestamped from the
+    /// clock of [`Self::set_time_ms`]. Send it with [`Self::take_outgoing`].
+    ///
+    /// # Errors
+    /// [`SndError::NotAvailable`] with no open channel, no sample of that block awaiting a confirm, or on
+    /// the lossy channel; [`SndError::LimitExceeded`] when too many messages are held.
+    pub fn confirm(&self, block_no: u8) -> Result<(), SndError> {
+        let mut s = self
+            .inner
+            .try_borrow_mut()
+            .map_err(|_| SndError::Unexpected("client busy"))?;
+        let now = s.now_ms;
+        if s.outgoing.len() >= s.limits.max_outgoing {
+            return Err(SndError::LimitExceeded("outgoing messages"));
+        }
+        let pdu = s
+            .client
+            .as_mut()
+            .ok_or(SndError::NotAvailable("open channel"))?
+            .confirm(block_no, now)?;
+        let bytes = pdu.encode()?;
+        s.outgoing.push_back(bytes);
+        Ok(())
+    }
+
+    /// The messages to send on [`Self::channel_id`] unprompted (the Wave Confirms), taken.
+    #[must_use]
+    pub fn take_outgoing(&self) -> Vec<Vec<u8>> {
+        self.inner
+            .try_borrow_mut()
+            .map(|mut s| s.outgoing.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    /// Samples delivered whose confirm is still owed.
+    #[must_use]
+    pub fn unconfirmed(&self) -> usize {
+        self.inner
+            .try_borrow()
+            .ok()
+            .and_then(|s| s.client.as_ref().map(SndClient::unconfirmed))
+            .unwrap_or(0)
+    }
+
+    /// PDUs ignored because the client refused them (3.1.5), since the start.
+    #[must_use]
+    pub fn ignored(&self) -> u64 {
+        self.inner.try_borrow().map_or(0, |s| s.ignored)
+    }
+
+    /// The last refusal (no audio in it).
+    #[must_use]
+    pub fn last_error(&self) -> Option<SndError> {
+        self.inner.try_borrow().ok()?.last_error
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The server over a virtual channel (MS-RDPEA 3.1.5, 3.3)
+// ---------------------------------------------------------------------------------------------
+
+/// The server's configuration and limits. Every limit is enforced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerPolicy {
+    /// `wVersion` of the Server Audio Formats and Version PDU.
+    pub version: u16,
+    /// The formats offered, in order.
+    pub formats: Vec<AudioFormat>,
+    /// `cLastBlockConfirmed` of that PDU; the first sample's `cBlockNo` is one more (3.3.5.2.1.1).
+    pub last_block_confirmed: u8,
+    /// The data of the Training PDU (arbitrary, ignored by the client); empty sends none.
+    pub training_data: Vec<u8>,
+    /// How long to wait for the Client Audio Formats and Version PDU (arrow 3 ends the protocol);
+    /// `None` for no timer (the specification names the event, not the duration; the product notes
+    /// give Windows' own).
+    pub formats_timeout_ms: Option<u32>,
+    /// How long to wait for the Quality Mode PDU (arrow 6 goes on without it).
+    pub quality_timeout_ms: Option<u32>,
+    /// How long to wait for the Training Confirm PDU (arrow 19 ends the protocol).
+    pub training_timeout_ms: Option<u32>,
+    /// The most formats offered or accepted from the client.
+    pub max_formats: usize,
+    /// The most samples sent and not yet confirmed.
+    pub max_unconfirmed: usize,
+}
+
+impl Default for ServerPolicy {
+    fn default() -> Self {
+        Self {
+            version: 8,
+            formats: Vec::new(),
+            last_block_confirmed: 0,
+            training_data: Vec::new(),
+            formats_timeout_ms: None,
+            quality_timeout_ms: None,
+            training_timeout_ms: None,
+            max_formats: 256,
+            max_unconfirmed: 64,
+        }
+    }
+}
+
+/// Where the server is, after the state diagram of 3.1.5 (the UDP states are not modelled).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerState {
+    /// Before [`SndServer::start`].
+    Idle,
+    /// The Server Audio Formats and Version PDU is out; waiting for the client's (arrows 1 to 3).
+    AwaitClientFormats,
+    /// Both versions are at least 6: waiting for the Quality Mode PDU (arrow 5).
+    AwaitQuality,
+    /// The Training PDU is out; waiting for the confirm (arrows 17 to 19).
+    AwaitTrainingConfirm,
+    /// "Ready to Send Data through Virtual Channel".
+    Ready,
+    /// The protocol ended (a timeout, or a Close PDU was sent).
+    Terminated,
+}
+
+/// What happened to the server, for the caller to act on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerEvent {
+    /// The client's formats arrived; `formats` is its list (sample `wFormatNo` indexes it).
+    ClientFormats {
+        /// The client's `wVersion`.
+        version: u16,
+        /// The client's `dwFlags` (`TSSNDCAPS_*`).
+        flags: u32,
+        /// The client's list.
+        formats: Vec<AudioFormat>,
+    },
+    /// The client's Quality Mode.
+    Quality(QualityMode),
+    /// The Training Confirm arrived: data may be sent.
+    Trained,
+    /// A Wave Confirm for a sample sent.
+    Confirmed {
+        /// `cConfirmedBlockNo`.
+        block_no: u8,
+        /// `wTimeStamp` of the confirm.
+        timestamp: u16,
+    },
+    /// The protocol ended (arrow 3 or 19).
+    Terminated(&'static str),
+}
+
+/// The result of one input of the server.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ServerOutput {
+    /// PDUs to send, in order.
+    pub send: Vec<SndPdu>,
+    /// Things for the caller to act on.
+    pub events: Vec<ServerEvent>,
+}
+
+/// The audio output server over a virtual channel (the `RDPSND` static channel or a dynamic
+/// channel): it sends the formats, trains, sends samples and closes, following the state diagram of
+/// 3.1.5 without the UDP states. No I/O, no clock of its own (`now_ms` comes from the caller); a
+/// refused input leaves the state as it was, which is the 3.1.5 rule that out-of-sequence and
+/// malformed packets are ignored.
+#[derive(Debug, Clone)]
+pub struct SndServer {
+    policy: ServerPolicy,
+    state: ServerState,
+    since_ms: u32,
+    client_version: u16,
+    client_flags: u32,
+    client_formats: Vec<AudioFormat>,
+    training: Option<(u16, u16)>,
+    next_block: u8,
+    unconfirmed: Vec<u8>,
+}
+
+impl SndServer {
+    /// A server in [`ServerState::Idle`].
+    ///
+    /// # Errors
+    /// [`SndError::LimitExceeded`] when `policy.formats` is over `max_formats`;
+    /// [`SndError::Invalid`] when it is empty.
+    pub fn new(policy: ServerPolicy) -> Result<Self, SndError> {
+        if policy.formats.len() > policy.max_formats {
+            return Err(SndError::LimitExceeded("server format list"));
+        }
+        if policy.formats.is_empty() {
+            return Err(SndError::Invalid("no formats to offer"));
+        }
+        let next_block = policy.last_block_confirmed.wrapping_add(1);
+        Ok(Self {
+            policy,
+            state: ServerState::Idle,
+            since_ms: 0,
+            client_version: 0,
+            client_flags: 0,
+            client_formats: Vec::new(),
+            training: None,
+            next_block,
+            unconfirmed: Vec::new(),
+        })
+    }
+
+    /// Where the server is.
+    #[must_use]
+    pub fn state(&self) -> ServerState {
+        self.state
+    }
+    /// The client's list once it arrived; `wFormatNo` indexes it.
+    #[must_use]
+    pub fn client_formats(&self) -> &[AudioFormat] {
+        &self.client_formats
+    }
+    /// The client's `wVersion` once its formats arrived.
+    #[must_use]
+    pub fn client_version(&self) -> u16 {
+        self.client_version
+    }
+    /// Samples sent whose Wave Confirm has not arrived.
+    #[must_use]
+    pub fn unconfirmed(&self) -> usize {
+        self.unconfirmed.len()
+    }
+    /// The `cBlockNo` the next sample will carry.
+    #[must_use]
+    pub fn next_block_no(&self) -> u8 {
+        self.next_block
+    }
+
+    /// The connection is up (arrow 1): the Server Audio Formats and Version PDU to send first
+    /// (3.3.5.1.1.1). `wDGramPort` is 0, the flags, volume and pitch are unused.
+    ///
+    /// # Errors
+    /// [`SndError::Unexpected`] when already started.
+    pub fn start(&mut self, now_ms: u32) -> Result<SndPdu, SndError> {
+        if self.state != ServerState::Idle {
+            return Err(SndError::Unexpected("already started"));
+        }
+        self.state = ServerState::AwaitClientFormats;
+        self.since_ms = now_ms;
+        Ok(SndPdu::Formats(Formats {
+            flags: 0,
+            volume: 0,
+            pitch: 0,
+            dgram_port: 0,
+            last_block_confirmed: self.policy.last_block_confirmed,
+            version: self.policy.version,
+            formats: self.policy.formats.clone(),
+        }))
+    }
+
+    fn training_pdu(&mut self, now_ms: u32) -> Result<SndPdu, SndError> {
+        let stamp = u16::try_from(now_ms & 0xFFFF).unwrap_or(0);
+        let t = Training::new(stamp, self.policy.training_data.clone())?;
+        self.training = Some((t.timestamp, t.pack_size));
+        self.state = ServerState::AwaitTrainingConfirm;
+        self.since_ms = now_ms;
+        Ok(SndPdu::Training(t))
+    }
+
+    /// Timers (arrows 3, 6 and 19). Call whenever the caller's clock moves.
+    pub fn poll(&mut self, now_ms: u32) -> ServerOutput {
+        let mut out = ServerOutput::default();
+        let waited = now_ms.wrapping_sub(self.since_ms);
+        match self.state {
+            ServerState::AwaitClientFormats
+                if self.policy.formats_timeout_ms.is_some_and(|t| waited >= t) =>
+            {
+                self.state = ServerState::Terminated;
+                out.events.push(ServerEvent::Terminated("client formats"));
+            }
+            ServerState::AwaitQuality
+                if self.policy.quality_timeout_ms.is_some_and(|t| waited >= t) =>
+            {
+                if let Ok(t) = self.training_pdu(now_ms) {
+                    out.send.push(t);
+                }
+            }
+            ServerState::AwaitTrainingConfirm
+                if self.policy.training_timeout_ms.is_some_and(|t| waited >= t) =>
+            {
+                self.state = ServerState::Terminated;
+                out.events.push(ServerEvent::Terminated("training confirm"));
+            }
+            _ => {}
+        }
+        out
+    }
+
+    /// Process one message from the client.
+    ///
+    /// # Errors
+    /// [`SndError::Unexpected`] for a PDU the state does not take (including any after the protocol
+    /// ended), [`SndError::NotAvailable`] for an empty client list or a Wave Confirm for no sample
+    /// sent, [`SndError::Invalid`] for a client format the server did not offer, a list over the
+    /// bound or a Training Confirm that does not echo the Training PDU; the state is unchanged.
+    pub fn receive(&mut self, msg: &[u8], now_ms: u32) -> Result<ServerOutput, SndError> {
+        let pdu = SndPdu::decode(msg)?;
+        let mut out = ServerOutput::default();
+        match (self.state, pdu) {
+            (ServerState::AwaitClientFormats, SndPdu::Formats(f)) => {
+                if f.formats.is_empty() {
+                    return Err(SndError::NotAvailable("client formats"));
+                }
+                if f.formats.len() > self.policy.max_formats {
+                    return Err(SndError::Invalid("client format list size"));
+                }
+                if f.formats.iter().any(|c| !self.policy.formats.contains(c)) {
+                    return Err(SndError::Invalid("client format not offered"));
+                }
+                self.client_version = f.version;
+                self.client_flags = f.flags;
+                self.client_formats.clone_from(&f.formats);
+                out.events.push(ServerEvent::ClientFormats {
+                    version: f.version,
+                    flags: f.flags,
+                    formats: f.formats,
+                });
+                if self.client_version >= 6 && self.policy.version >= 6 {
+                    self.state = ServerState::AwaitQuality;
+                    self.since_ms = now_ms;
+                } else {
+                    out.send.push(self.training_pdu(now_ms)?);
+                }
+            }
+            (ServerState::AwaitQuality, SndPdu::QualityMode(q)) => {
+                out.events.push(ServerEvent::Quality(q));
+                out.send.push(self.training_pdu(now_ms)?);
+            }
+            (ServerState::AwaitTrainingConfirm, SndPdu::Training(t)) => {
+                if self.training != Some((t.timestamp, t.pack_size)) || !t.data.is_empty() {
+                    return Err(SndError::Invalid("training confirm"));
+                }
+                self.state = ServerState::Ready;
+                out.events.push(ServerEvent::Trained);
+            }
+            (ServerState::Ready, SndPdu::WaveConfirm(c)) => {
+                let i = self
+                    .unconfirmed
+                    .iter()
+                    .position(|b| *b == c.block_no)
+                    .ok_or(SndError::NotAvailable("sample awaiting confirm"))?;
+                self.unconfirmed.remove(i);
+                out.events.push(ServerEvent::Confirmed {
+                    block_no: c.block_no,
+                    timestamp: c.timestamp,
+                });
+            }
+            (ServerState::Terminated, _) => return Err(SndError::Unexpected("protocol ended")),
+            _ => return Err(SndError::Unexpected("PDU out of sequence")),
+        }
+        Ok(out)
+    }
+
+    /// Send one sample (arrow 20, 3.3.5.2.1.1): the `WaveInfo` and Wave messages, in that order, each
+    /// one channel message. `format_no` indexes the client's list; the sample is longer than four
+    /// octets; `cBlockNo` is one more than the last sample's (255 then 0).
+    ///
+    /// # Errors
+    /// [`SndError::Unexpected`] unless [`ServerState::Ready`]; [`SndError::NotAvailable`] for a format
+    /// number outside the client's list; [`SndError::LimitExceeded`] at `max_unconfirmed`;
+    /// [`SndError::Codec`] for a sample of four octets or fewer or one that does not fit `BodySize`.
+    /// A failed send does not use the block number.
+    pub fn send_sample(
+        &mut self,
+        now_ms: u32,
+        format_no: u16,
+        sample: &[u8],
+    ) -> Result<(Vec<u8>, Vec<u8>), SndError> {
+        if self.state != ServerState::Ready {
+            return Err(SndError::Unexpected("not ready to send data"));
+        }
+        if usize::from(format_no) >= self.client_formats.len() {
+            return Err(SndError::NotAvailable("client format number"));
+        }
+        if self.unconfirmed.len() >= self.policy.max_unconfirmed {
+            return Err(SndError::LimitExceeded("unconfirmed samples"));
+        }
+        let stamp = u16::try_from(now_ms & 0xFFFF).unwrap_or(0);
+        let pair = encode_wave_pair(stamp, format_no, self.next_block, sample)?;
+        self.unconfirmed.push(self.next_block);
+        self.next_block = self.next_block.wrapping_add(1);
+        Ok(pair)
+    }
+
+    /// End the protocol with a Close PDU (arrows 16 and 22 do this on a failure to send): the PDU to
+    /// send. Afterwards only a new server (a new Server Audio Formats and Version PDU) restarts audio.
+    ///
+    /// # Errors
+    /// [`SndError::Unexpected`] before the start or after the end.
+    pub fn close(&mut self) -> Result<SndPdu, SndError> {
+        if matches!(self.state, ServerState::Idle | ServerState::Terminated) {
+            return Err(SndError::Unexpected("nothing to close"));
+        }
+        self.state = ServerState::Terminated;
+        Ok(SndPdu::Close)
     }
 }
