@@ -147,3 +147,6 @@ for the `requestedProtocols` flag values (`PROTOCOL_SSL` 0x1, `PROTOCOL_HYBRID` 
 `PROTOCOL_SSL` means TLS 1.0, 1.1 or 1.2). The `CredSSP`, session and TLS behaviour the tool drives is that of the library
 and of tlskit, each of which cites its own sections; the tool added no layout. The ECDSA and RSA leaf-key handling follows
 the `tlskit::sigverify` contract (tlskit `docs/usage.md`, section 3). Nothing was checked against a Windows server.
+## Second readings, parts 8 and 9 (2026-12-04)
+
+Read through `openspecs_read` in the session of `tests/second_reader_8.rs` and `tests/second_reader_9.rs`: MS-RDPEA 2.2; MS-RDPEFS 2.2 and 4.25, 4.29; MS-FSCC 2.4.6 to 2.4.47 and 2.5.1 to 2.5.10; MS-SMB2 2.2.13 and 2.2.13.1.1; MS-ERREF 2.3.1 (by search per code); MS-RDPERP 2.2.1 and 2.2.2; MS-RDPEGDI 2.2.2.2.1.3.1.1; MS-RDPBCGR 2.2.17 and 2.2.18; MS-TSGU 2.2.5.3 and 2.2.10; MS-RDPEGT 2.2.1.1; MS-RDPEDC 2.2; MS-RDPEAI 2.2; MS-RDPEPC 2.2.2; MS-RDPESP 2.2.2.1 and 2.2.2.6; MS-RDPECAM 2.2; MS-RDPEUDP 2.2 and 4.1; MS-RDPEUDP2 2.2.1 and 4.4.4; MS-RDPESC 2.2.5 to 2.2.8 and 3.1.4; RFC 2361 Appendix A (registration numbers by grep of the codec ids); RFC 4648 sections 5 and 10. Not read in those sessions: MS-RDPEPNP, MS-RDPEXPS, MS-RDPEV, MS-RDPEVOR and the NDR bodies of MS-RDPESC.

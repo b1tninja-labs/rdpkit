@@ -33,7 +33,7 @@ The list grows with the matrix; the crate documentation in `src/lib.rs` is the m
 `tests/<module>.rs` for each module (same name), plus `tests/transport.rs`, `tests/session_flow.rs` and
 `tests/session_lifecycle.rs` for the session over split streams and whole flows, `tests/session_channels.rs` for static channels and the channel host through the session, `tests/gcc_blocks.rs`,
 `tests/input_extra.rs` and `tests/kerberos_credssp.rs` for parts of a module that outgrew its file,
-`tests/second_reader.rs` and `tests/second_reader_2.rs` to `tests/second_reader_7.rs` (`docs/notes/second-reader.md`), `tests/roadmap_rows.rs`
+`tests/second_reader.rs` and `tests/second_reader_2.rs` to `tests/second_reader_9.rs` (`docs/notes/second-reader.md`), `tests/roadmap_rows.rs`
 (`docs/notes/roadmap-rows.md`) and `tests/robustness.rs`, a sweep over every public decoder, and `tests/robustness_2.rs`, the same for the stateful modules.
 
 ## The test-only helper crate

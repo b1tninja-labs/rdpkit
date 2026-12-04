@@ -164,3 +164,31 @@ Not checked, and why:
 - The encryption levels 0 to 4 are not constants in the crate (`session.rs` keeps three private ones and the rest is carried as a raw `u32`), so the test pins only that the method and level words pass through the Server Security Data unchanged.
 - The RC4 key update of 5.3.7.1 beyond its interval, the RSA exchange and the proprietary certificate (5.3.4, 2.2.1.4.3.1), the Client Info and licensing PDUs, and the Share Control and Share Data headers beyond `pduType` of the redirection PDU.
 - A Send Data user data above 16383 octets (PER fragmentation, X.691 11.9.3.8) is refused by the crate and not tested here.
+
+## Second independent reading, parts 8 and 9, 2026-12-04
+
+Tests: `tests/second_reader_8.rs` (39 tests: `rdpsnd`, `rdpdr` with the MS-FSCC classes, `rail`) and `tests/second_reader_9.rs` (21 tests: `rdstls`, `rdsaad`, `tsgu`, `rdpegt`, `rdpedc`, `rdpeai`, `rdpepc`, `rdpesp`, `camera`, `udp`, `udp2`, `scard` constants). Specification text read in the same session through `openspecs_read` (MS-RDPEA, MS-RDPEFS, MS-FSCC 2.4 and 2.5, MS-SMB2 2.2.13, MS-ERREF 2.3 by search, MS-RDPERP, MS-RDPEGDI 2.2.2.2.1.3.1.1, MS-RDPBCGR 2.2.17 and 2.2.18, MS-TSGU, MS-RDPEGT, MS-RDPEDC, MS-RDPEAI, MS-RDPEPC, MS-RDPESP, MS-RDPECAM, MS-RDPEUDP, MS-RDPEUDP2, MS-RDPESC) and `rfc_read` (RFC 2361 Appendix A by grep, RFC 4648 sections 5 and 10). Every vector is hand-typed with values that differ from the specification dumps and the module tests, decoded through the public API, asserted field by field and re-encoded.
+
+| Item | Source read | Result |
+|---|---|---|
+| rdpsnd: `SNDC_*`, `TSSNDCAPS_*`, WAVE tags, every PDU (formats with big-endian `wDGramPort`, quality mode, crypt key, training, WaveInfo and Wave, Wave2, Wave Encrypt with and without signature, UDP Wave one- and two-octet `cFragNo`, UDP Wave Last, confirm, volume, pitch, close) | MS-RDPEA 2.2.1 to 2.2.4, RFC 2361 | match |
+| rdpdr: component, packet ids, capability types and versions, `IRP_MJ_*`, minor functions, `RDPDR_IRP_MJ_*`, extended PDU, lock operations, dispositions, options, access masks, 21 NTSTATUS values, every initialization PDU, general capability v1 and v2, every I/O request body and completion body, lock info | MS-RDPEFS 2.2.1 to 2.2.3, MS-SMB2 2.2.13, MS-ERREF 2.3.1, MS-FSCC | match |
+| MS-FSCC classes: basic, standard, attribute tag, FS volume, size, full size, attribute, device, label, rename, the four directory entries with 8-octet alignment, all without the `Reserved` fields MS-RDPEFS says must not be present | MS-FSCC 2.4.6 to 2.4.47, 2.5.1 to 2.5.10, MS-RDPEFS 2.2.3.3.6 to 2.2.3.3.10 | match |
+| rail: 26 order types, capability levels, client status, handshake-ex, exec flags and results, 30 system parameters, move/size and `SC_*` values, every client and server PDU, both capability sets, the window information order (all optional fields in table order, EX fields), icon (with and without colour table), cached icon, deleted window, notification icon, desktop orders | MS-RDPERP 2.2.1 to 2.2.2, MS-RDPEGDI 2.2.2.2.1.3.1.1 | match |
+| rdstls, rdsaad (with base64url against RFC 4648), tsgu (15 packet types, all enumerations, every packet), rdpegt, rdpedc, rdpeai, rdpepc, rdpesp (all 49 IOCTLs by name and value), camera (all ids, errors, structures), udp (flags, versions, SYN with SYNEX, data with ACK vector, FEC, ack of acks), udp2 (flags, header, every payload, ACKVEC) | the sections named above | match |
+| scard: 47 IOCTL values, 67 return codes, `SCARD_STATE_*`, protocols, share modes | MS-RDPESC 3.1.4, 2.2.5 to 2.2.8 | match |
+
+No discrepancy between the crate and the specification was found; no test is `#[ignore]`d. Observations about the sources, none a crate defect:
+
+- MS-RDPEFS 2.2.3.4.7 (Set Volume Information response) lists no padding, but the 4.25 dump has one trailing octet; the crate follows the dump and the test pins it.
+- MS-RDPERP 2.2.2.8.1 prints `ApplicationId` as 520 octets, the 4.5.7 dump has 512; known, the crate reads both (`docs/notes/rail.md`).
+- MS-RDPESC 2.2.7 draws the Reader State `Count` in bits 0 to 15 and `State` in 16 to 31, while the `SCARD_STATE_*` values are small low-word constants; the constants were asserted, the composite word was not.
+- MS-RDPEUDP 4.1.2 prints the header as `02 01` in the table and `00 05` in the dump; MS-RDPEUDP2 4.4.4 prints header `18 c0` for a packet whose payloads make 0xc055 (already in `docs/notes/udp.md`).
+
+How the tests were checked: one change per class, each failing at least one test, then `git checkout src`: `SNDC_WAVE2` 0x0D to 0x0E; `FIELD_RESIZE_MARGIN_Y`; `FLAG_CWR` of `udp`; `E_FILE_NOT_FOUND` of `scard`; `HTTP_CAPABILITY_REAUTH`; the padding of the Notify Change Directory request 27 to 26.
+
+Not checked, and why:
+
+- `rdpepnp`, `rdpexps`, `rdpev` and `rdpevor` were not re-read; the work ran out before their specifications were.
+- The NDR call and return bodies of `scard` (field order of every `*_Call` and `*_Return`), the `SCARD_SCOPE_*`, card state and disposition values, and the structures of `GetStatusChange`, `Transmit` and the others were not re-read.
+- The `ACKVEC` state-map mode bit order of MS-RDPEUDP2, FEC arithmetic, the `PacketPrefixByte`, the FilterKeys, StickyKeys, ToggleKeys and AccentColor bodies of RAIL, language bar and compartment PDUs, `rdpeai` HRESULT constants other than the dump's, `nRgnSize` of the RGNDATAHEADER (the crate writes 0), the `rdsaad` assertion JWS and the `tsgu` `SEC_E_LOGON_DENIED` value.
