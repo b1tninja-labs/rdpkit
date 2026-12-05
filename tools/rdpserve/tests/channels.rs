@@ -202,6 +202,7 @@ impl Lab {
             strict_ntlm: true,
             server_public_key: public_key,
             workstation: "LABCLIENT",
+            kerberos: None,
         };
         run_credssp(&mut chan, &params, &rng, &mut expired).expect("CredSSP");
         session.security_upgrade_done().unwrap();
