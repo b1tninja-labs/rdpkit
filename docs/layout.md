@@ -42,7 +42,9 @@ file, `tests/second_reader.rs` and `tests/second_reader_2.rs` to `tests/second_r
 `tests/robustness.rs` over every public decoder, `tests/robustness_2.rs` over the stateful modules,
 `tests/robustness_3.rs` over the channel drivers, transports and gateway clients added after it, and
 `tests/robustness_4.rs` over the server drivers, the encoders and the gateway RPC layers added after that
-(`docs/notes/robustness-4.md`).
+(`docs/notes/robustness-4.md`), and `tests/robustness_5.rs` over the server channel host, the server session features
+(reactivation, monitor layout, compression, redirection, the pre-connection PDU), the dynamic channel and `RDPDR` device
+servers and the RAIL window table added after that (`docs/notes/robustness-5.md`).
 
 ## The test-only helper crate
 
@@ -130,6 +132,11 @@ notes file is added):
   layers (`tests/robustness_4.rs`): `server_session`, `licensing_server`, `dvc_server`, `egfx_server`, `update_server`, the
   NSCodec, planar, ClearCodec, RemoteFX and progressive encoders, `rdpdr_server`, `rail_server`, `rdpsnd::SndServer`, `rpce`,
   `ndr`, `tsgu_rpc`, `rdgudp`, the FSCTL and notify decoders, with its knobs and findings.
+- `robustness-5.md`: the sweep of the server channel host and the later server drivers (`tests/robustness_5.rs`):
+  `server_channel_host`, the `server_session` features and the client `Session`'s compression and `SHOW_PROTOCOL` paths,
+  `camera_server`, `rdpeai_server`, `rdpegt_server`, `rdpev_server`, `rdpevor_server`, `rdpepnp_server`, `rdpexps_server`,
+  `scard_server`, `rdpepc_server`, `rdpesp_server`, `rdpdr` with devices attached, `rail::LocalWindows` and the window table,
+  with its knobs and findings.
 - `screen.md`: screen assembly from session events: canvas, pointer store, dirty rectangle and the unsupported count (`screen`).
 - `second-reader.md`: the second independent reading of derived vectors and constants (`tests/second_reader*.rs`).
 - `security.md`: Standard RDP Security: certificates, RSA, RC4, MACs, DES and Triple DES, the FIPS packet path (`security`).
