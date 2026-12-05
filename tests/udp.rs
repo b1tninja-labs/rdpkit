@@ -575,14 +575,65 @@ fn version_3_needs_a_matching_cookie_hash() {
     assert_eq!(c.negotiated().unwrap().version, PROTOCOL_VERSION_2);
 }
 
-/// RFC 6234 test vector `abc`: the hash the SYN carries is SHA-256 of the cookie octets.
+/// RFC 6234 test vector `abc`: the digest is `ba7816bf 8f01cfea 414140de 5dae2223 b00361a3 96177a9c
+/// b410ff61 f20015ad`; the field carries each of its eight words byte-reversed (see `cookie_hash`).
 #[test]
-fn cookie_hash_is_sha256() {
+fn cookie_hash_is_sha256_with_each_word_reversed() {
     let h = udp::cookie_hash(b"abc");
     let want = hex(
-        "ba 78 16 bf 8f 01 cf ea 41 41 40 de 5d ae 22 23 b0 03 61 a3 96 17 7a 9c b4 10 ff 61 f2 00 15 ad",
+        "bf 16 78 ba ea cf 01 8f de 40 41 41 23 22 ae 5d a3 61 03 b0 9c 7a 17 96 61 ff 10 b4 ad 15 00 f2",
     );
     assert_eq!(h.to_vec(), want);
+}
+
+/// Two SYN datagrams captured from the Windows Server 2025 Remote Desktop client (mstscax 10.0.26100, the
+/// ActiveX control; captured from Windows Server 2025 client, 2026-12-05), sent to a server of this
+/// repository's that had put the `securityCookie` of its own choosing in the Initiate Multitransport
+/// Request: the first 84 octets (the rest is zero padding to 1232). The client offered version 2 and
+/// *still* sent a 32-octet `cookieHash`; it is the SHA-256 of the 16 cookie octets alone with each
+/// 4-octet word byte-reversed: neither the request id nor the protocol enters. A Windows Server 2025
+/// server answered a SYN with this field at version 2 and silently dropped the same SYN with one octet
+/// of the hash changed (`docs/notes/live-udp.md`).
+const WINDOWS_CLIENT_SYNS: [(&str, &str); 2] = [
+    (
+        "0123456789abcdeffedcba9876543210",
+        "ffffffff00401801 9b51661a04d004d0 5dff6b7d278c4b0e83088308ffa50000 00000000000000000000000000000000 \
+         00010002 1d3f1d413fff9023dfc82a488007734e191a08bb2f3d282ffd383137fec81d10",
+    ),
+    (
+        "00112233445566778899aabbccddeeff",
+        "ffffffff00401801 51cfdcdb04d004d0 bd93f358f67d41e78e757be35b900000 00000000000000000000000000000000 \
+         00010002 6aedfaa8125cf3bb406eb2a49db1fef604906d73f9b9835c8d631fa311683e32",
+    ),
+];
+
+fn hex_compact(s: &str) -> Vec<u8> {
+    let digits: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    digits
+        .chunks(2)
+        .map(|p| u8::from_str_radix(core::str::from_utf8(p).unwrap(), 16).unwrap())
+        .collect()
+}
+
+#[test]
+fn the_cookie_hash_reproduces_the_one_a_windows_client_sent() {
+    for (cookie, syn) in WINDOWS_CLIENT_SYNS {
+        let cookie = hex_compact(cookie);
+        let mut wire = hex_compact(syn);
+        assert_eq!(wire.len(), 84);
+        assert_eq!(&wire[52..84], &udp::cookie_hash(&cookie)[..]);
+        // the plain digest (the words not reversed) is not what the client sends
+        let mut plain = udp::cookie_hash(&cookie);
+        plain.chunks_exact_mut(4).for_each(<[u8]>::reverse);
+        assert_ne!(&wire[52..84], &plain[..]);
+        // the datagram reads: SYN, correlation identifier, SYN extension, version 2
+        wire.resize(1232, 0);
+        let dg = Datagram::decode(&wire).unwrap();
+        assert_eq!(dg.header.flags, FLAG_SYN | FLAG_CORRELATION_ID | FLAG_SYNEX);
+        assert_eq!(dg.header.receive_window, 64);
+        assert_eq!(dg.synex.unwrap().version, Some(PROTOCOL_VERSION_2));
+        assert!(udp::correlation_id_is_valid(&dg.correlation_id.unwrap()));
+    }
 }
 
 #[test]

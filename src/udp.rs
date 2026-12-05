@@ -256,11 +256,20 @@ pub fn correlation_id_is_valid(id: &[u8; 16]) -> bool {
     id[0] != 0x00 && id[0] != 0xF4 && !id.contains(&0x0D)
 }
 
-/// The `cookieHash` of 2.2.2.9: SHA-256 of the `securityCookie` octets of the Initiate
-/// Multitransport Request PDU (MS-RDPBCGR 2.2.15.1).
+/// The 32 octets of the `cookieHash` field of 2.2.2.9 for a `securityCookie` (MS-RDPBCGR
+/// 2.2.15.1): the SHA-256 of the cookie octets and nothing else, **each of the eight 4-octet words of
+/// the digest then written byte-reversed**. The text calls the field "an array of 8 4-byte unsigned
+/// integer values where each value is transmitted in network byte order"; the Windows Server 2025
+/// client (mstscax 10.0.26100) puts the eight words of the digest on the wire in little-endian order,
+/// as the oracle capture of 2026-12-05 shows (`docs/notes/live-udp.md`). Both ends of this crate
+/// use this function, so a peer that sends the plain digest order does not match.
 #[must_use]
 pub fn cookie_hash(security_cookie: &[u8]) -> [u8; 32] {
-    sha256(security_cookie)
+    let mut h = sha256(security_cookie);
+    for w in h.chunks_exact_mut(4) {
+        w.reverse();
+    }
+    h
 }
 
 impl Datagram {

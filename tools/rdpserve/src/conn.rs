@@ -389,6 +389,7 @@ struct Conn<'a> {
     link: Link,
     report: Report,
     painter: Painter,
+    mtlab: Option<crate::mtlab::MtLab>,
     fast_path: bool,
     /// The client's General set carries `NO_BITMAP_COMPRESSION_HDR`: compressed Bitmap Update rectangles go without the
     /// `TS_CD_HEADER`. A Windows client (mstscax from Windows Server 2025, 2026-12-05) that offers the bit disconnects
@@ -703,6 +704,15 @@ impl Conn<'_> {
                 ));
             }
             ServerEvent::ClientInfo(_) => {
+                if let Some(lab) = self.mtlab.clone() {
+                    let r = self.session.send_multitransport_request(
+                        lab.request_id,
+                        rdpkit::redirect::RequestedProtocol::UdpFecReliable,
+                        rdpkit::redirect::SecurityCookie(lab.cookie),
+                    );
+                    self.log
+                        .line(&format!("mtlab: multitransport request sent: {r:?}"));
+                }
                 self.host_event(&ev);
                 self.report.client_info = true;
                 self.log.line("client info received (contents not logged)");
@@ -1175,7 +1185,15 @@ pub fn serve_connection(stream: TcpStream, opts: &ServeOptions, log: &Log) -> Re
         }
     };
     let caps = server_capabilities(opts);
+    let mtlab = crate::mtlab::MtLab::from_env();
+    if let (Some(lab), Ok(addr)) = (&mtlab, stream.local_addr()) {
+        match lab.listen(addr) {
+            Ok(()) => log.line(&format!("mtlab: udp listening on {addr}")),
+            Err(e) => log.line(&format!("mtlab: {e}")),
+        }
+    }
     let config = ServerConfig {
+        multitransport: mtlab.as_ref().map(|m| m.flags),
         allow_standard_rdp: matches!(opts.security, Security::NoTls),
         enhanced_protocols: opts.enhanced_protocols(),
         capabilities: caps,
@@ -1195,6 +1213,7 @@ pub fn serve_connection(stream: TcpStream, opts: &ServeOptions, log: &Log) -> Re
         link: Link::Plain(stream),
         report,
         painter,
+        mtlab,
         fast_path: false,
         no_comp_header: false,
         host: ServerChannelHost::new(),

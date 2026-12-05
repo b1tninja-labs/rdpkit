@@ -46,6 +46,7 @@ pub mod clipboard;
 pub mod conn;
 pub mod display;
 pub mod log;
+pub mod mtlab;
 pub mod pattern;
 pub mod png;
 pub mod tlsserver;
