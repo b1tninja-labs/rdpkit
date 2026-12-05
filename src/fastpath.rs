@@ -4,16 +4,18 @@
 //!
 //! The crate is sans-I/O: [`pdu_length`] tells a stream reader how many octets the next PDU
 //! occupies, [`InputPdu`] and [`OutputPdu`] frame one PDU, [`parse_updates`] splits the update array
-//! and [`Reassembler`] joins fragments. Encryption is not implemented: when `dataSignature` is
-//! present the body stays opaque ciphertext. Compressed updates are [`Error::Unsupported`] in the
-//! reassembler. Update bodies are opaque octets; [`bitmap_rects`] and [`apply_palette_update`]
+//! and [`Reassembler`] joins fragments. A PDU with `dataSignature` keeps its body as ciphertext
+//! here; [`OutputPdu::protect`] builds one from a server [`SecurityContext`] and the session opens
+//! it. Compressed updates are [`Error::Unsupported`] in the reassembler. Update bodies are opaque octets; [`bitmap_rects`] and [`apply_palette_update`]
 //! hand bodies to the decoders in [`crate::display`]. See `docs/notes/fastpath.md`.
 
 use alloc::vec::Vec;
 
 use crate::Error;
 use crate::display::{BitmapRect, Framebuffer, parse_bitmap_update};
+use crate::info::{HeaderForm, Mac, SEC_SECURE_CHECKSUM, SecurityHeader};
 use crate::input::{FastPathEvent, decode_fast_path_events, encode_fast_path_events};
+use crate::security::{EncryptionMethod, SecurityContext};
 
 /// `FASTPATH_INPUT_SECURE_CHECKSUM` / `FASTPATH_OUTPUT_SECURE_CHECKSUM` (2.2.8.1.2, 2.2.9.1.2).
 pub const FASTPATH_SECURE_CHECKSUM: u8 = 0x1;
@@ -346,6 +348,61 @@ impl OutputPdu {
             },
             p.total,
         ))
+    }
+
+    /// The most octets [`OutputPdu::protect`] adds to the update array beyond the length field of
+    /// at most three octets: the 8-octet `dataSignature` and, for FIPS, the 4-octet
+    /// `fipsInformation` and up to seven octets of padding to a block of eight (5.3.6.2).
+    #[must_use]
+    pub const fn protection_overhead(method: EncryptionMethod) -> usize {
+        match method {
+            EncryptionMethod::Fips => FIPS_LEN + SIGNATURE_LEN + 7,
+            _ => SIGNATURE_LEN,
+        }
+    }
+
+    /// Sign and encrypt the update array `updates` with the server end of a Standard RDP Security
+    /// session and frame it as one Server Fast-Path Update PDU (MS-RDPBCGR 2.2.9.1.2): the MAC
+    /// and the optional `fipsInformation` of 5.3.6 are lifted out of the security header into the
+    /// fast-path header, `FASTPATH_OUTPUT_ENCRYPTED` is set, and `FASTPATH_OUTPUT_SECURE_CHECKSUM`
+    /// when the salted MAC is in force. Any compression was applied to the updates before this
+    /// (3.3.5.9.3: before the MAC and encryption). PDUs must be sent in the order they are
+    /// protected, because the cipher is a stream.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLong`] when the PDU would exceed [`MAX_PDU_LENGTH`] (checked before the cipher
+    /// moves, so a refusal leaves the session usable).
+    pub fn protect(ctx: &mut SecurityContext, updates: &[u8]) -> Result<Vec<u8>, Error> {
+        let method = ctx.method();
+        if updates.len() + Self::protection_overhead(method) + 3 > MAX_PDU_LENGTH {
+            return Err(Error::TooLong("fast-path PDU"));
+        }
+        let wire = ctx.protect(0, updates)?;
+        let form = if method == EncryptionMethod::Fips {
+            HeaderForm::Fips
+        } else {
+            HeaderForm::NonFips
+        };
+        let (header, cipher) = SecurityHeader::decode(&wire, form)?;
+        let (fips, signature) = match header.mac {
+            Mac::NonFips(s) => (None, s),
+            Mac::Fips {
+                version,
+                pad_len,
+                data_signature,
+            } => (Some(FipsInfo { version, pad_len }), data_signature),
+            Mac::None => return Err(Error::Invalid("security header form")),
+        };
+        Self {
+            security: Security {
+                secure_checksum: header.flags & SEC_SECURE_CHECKSUM != 0,
+                fips,
+                signature: Some(signature),
+            },
+            updates: cipher.to_vec(),
+        }
+        .encode()
     }
 
     /// Split the update array of an unencrypted PDU; see [`parse_updates`].

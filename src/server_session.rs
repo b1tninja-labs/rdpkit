@@ -48,7 +48,7 @@ use crate::channel::{
 };
 use crate::credssp_server::CredSspServer;
 use crate::fastpath::{
-    self, FipsInfo, InputPdu as FastInputPdu, OutputPdu, Security as FastSecurity, UpdateCode,
+    self, InputPdu as FastInputPdu, OutputPdu, Security as FastSecurity, UpdateCode,
 };
 use crate::gcc::{
     ChannelDef, ClientBlock, ConferenceCreateRequest, ConferenceCreateResponse,
@@ -2555,42 +2555,12 @@ impl ServerSession {
             );
             return Ok(());
         }
-        // Refuse a PDU that cannot be framed before the RC4 stream moves: the largest header is
-        // the FIPS one (4 octets of FIPS information, 8 of signature) plus the length field.
-        if updates.len() + 7 + 12 + 3 > fastpath::MAX_PDU_LENGTH {
-            return Err(Error::TooLong("fast-path PDU"));
-        }
         let ctx = self
             .sec
             .as_mut()
             .ok_or(Error::Invalid("no security context"))?;
-        let wire = ctx.protect(0, updates)?;
-        let form = if ctx.method() == EncryptionMethod::Fips {
-            HeaderForm::Fips
-        } else {
-            HeaderForm::NonFips
-        };
-        let (header, cipher) = SecurityHeader::decode(&wire, form)?;
-        let (fips, signature) = match header.mac {
-            Mac::NonFips(s) => (None, s),
-            Mac::Fips {
-                version,
-                pad_len,
-                data_signature,
-            } => (Some(FipsInfo { version, pad_len }), data_signature),
-            Mac::None => return Err(Error::Invalid("security header form")),
-        };
-        self.tx.push_back(
-            OutputPdu {
-                security: FastSecurity {
-                    secure_checksum: header.flags & SEC_SECURE_CHECKSUM != 0,
-                    fips,
-                    signature: Some(signature),
-                },
-                updates: cipher.to_vec(),
-            }
-            .encode()?,
-        );
+        let pdu = OutputPdu::protect(ctx, updates)?;
+        self.tx.push_back(pdu);
         Ok(())
     }
 

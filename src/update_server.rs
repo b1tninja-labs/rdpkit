@@ -17,10 +17,13 @@
 //!   Surface Commands around a codec payload this module never looks into.
 //!
 //! No I/O, no clock, no random numbers; every size is bounded and checked, and a bad input is an
-//! [`Error`], not a panic. Encryption is not done here: a [`FastPathBuilder`] writes PDUs with no
-//! signature (Enhanced RDP Security, where the external protocol protects the PDU), and a slow-path
-//! Share Data PDU is returned for the caller's security layer. Slow-path compression
-//! (`compressedType` of the Share Data Header) is not written. See `docs/notes/update-server.md`.
+//! [`Error`], not a panic. [`FastPathBuilder::build`] writes PDUs with no signature (Enhanced RDP
+//! Security, where the external protocol protects the PDU); under Standard RDP Security
+//! [`FastPathBuilder::build_sealed`] signs and encrypts each PDU with the connection's
+//! [`SecurityContext`], after the compression. A slow-path Share Data PDU is returned for the
+//! caller's security layer; slow-path compression (`compressedType` of the Share Data Header) is
+//! the session's ([`crate::server_session::ServerSession::send_slow_path_update`]), not written
+//! here. See `docs/notes/update-server.md`.
 
 use alloc::vec::Vec;
 
@@ -34,6 +37,9 @@ use crate::fastpath::{
     Fragmentation, MAX_PDU_LENGTH, OutputPdu, Security, Update, UpdateCode, fragment,
 };
 use crate::orders::{frame_fast_path_update, frame_slow_path_update};
+use crate::planar::{self, EncodeParams};
+use crate::security::{EncryptionMethod, SecurityContext};
+use crate::session::PDUTYPE2_SHUTDOWN_DENIED;
 use crate::share::{DataBody, DataPdu, SERVER_CHANNEL_ID, STREAM_LOW};
 use crate::update::{
     AutoReconnectStatus, ColorPointer, ErrorInfo, ExBitmapData, ExBitmapHeader, FrameAction,
@@ -58,7 +64,9 @@ pub const MAX_BITMAP_RECT_DATA: usize = 0xFFFF;
 pub enum BitmapCoding {
     /// Bottom-up rows padded to four octets; any depth of 8, 15, 16, 24 or 32.
     Uncompressed,
-    /// Interleaved RLE (8, 15, 16 and 24 bits per pixel). With `compression_header` the stream
+    /// Interleaved RLE (8, 15, 16 and 24 bits per pixel), or, at 32 bits per pixel, RDP 6.0
+    /// Bitmap Compression (the planar codec of [`crate::planar`], lossless, every plane run-length
+    /// coded; whether a client accepts it without a capability is unverified). With `compression_header` the stream
     /// follows a `TS_CD_HEADER`, which makes the width a multiple of four (the encoder repeats
     /// the last column; the destination rectangle keeps the real width); without it the
     /// `NO_BITMAP_COMPRESSION_HDR` flag is set, which a client allows through its General
@@ -67,8 +75,8 @@ pub enum BitmapCoding {
         /// Write the `bitmapComprHdr`.
         compression_header: bool,
     },
-    /// RLE when it is smaller than the uncompressed form and fits, else uncompressed; 32 bits
-    /// per pixel is always uncompressed (it would use the planar codec, which is not here).
+    /// The compressed form ([`Self::Rle`]) when it is smaller than the uncompressed form and
+    /// fits, else uncompressed.
     Auto {
         /// Write the `bitmapComprHdr` when RLE is chosen.
         compression_header: bool,
@@ -133,7 +141,7 @@ fn bytes_per_pixel(bits_per_pixel: u16) -> Result<usize, Error> {
 /// # Errors
 ///
 /// [`Error::Invalid`] for a zero size, a pixel buffer of the wrong length or a rectangle past
-/// 65535; [`Error::Unsupported`] for an unknown depth or RLE at 32 bits per pixel;
+/// 65535; [`Error::Unsupported`] for an unknown depth;
 /// [`Error::TooLong`] if the data does not fit `bitmapLength` (cut the image into tiles with
 /// [`tile_bitmap`]).
 pub fn bitmap_rect(
@@ -186,9 +194,6 @@ pub fn bitmap_rect(
         finish(width, 0, data)
     };
     let rle = |header: bool| -> Result<OwnedBitmapRect, Error> {
-        if bits_per_pixel == 32 {
-            return Err(Error::Unsupported("RLE at 32 bits per pixel"));
-        }
         let wp = if header {
             usize::from(width).next_multiple_of(4)
         } else {
@@ -203,7 +208,25 @@ pub fn bitmap_rect(
                 stream.extend_from_slice(&r[row - px..]);
             }
         }
-        let body = rle_compress(&stream, wp, h, bits_per_pixel)?;
+        let body = if bits_per_pixel == 32 {
+            // RDP 6.0 Bitmap Compression (2.2.9.1.1.3.1.2.2): ARGB planes, every plane
+            // run-length coded, the alpha plane only when some pixel is not opaque (otherwise the
+            // NA bit is set and a decoder yields 0xFF). Lossless.
+            let alpha = stream.chunks_exact(4).any(|p| p[3] != 0xFF);
+            planar::encode(
+                &stream,
+                wp,
+                h,
+                &EncodeParams {
+                    color_loss_level: 0,
+                    chroma_subsampling: false,
+                    rle: true,
+                    alpha,
+                },
+            )?
+        } else {
+            rle_compress(&stream, wp, h, bits_per_pixel)?
+        };
         if header {
             let mut data = compressed_data_header(body.len(), wp16, wp * px * h)?.to_vec();
             data.extend_from_slice(&body);
@@ -217,9 +240,6 @@ pub fn bitmap_rect(
         BitmapCoding::Rle { compression_header } => rle(compression_header),
         BitmapCoding::Auto { compression_header } => {
             let plain = uncompressed();
-            if bits_per_pixel == 32 {
-                return plain;
-            }
             match (rle(compression_header), plain) {
                 (Ok(c), Ok(p)) if c.data.len() < p.data.len() => Ok(c),
                 (Ok(c), Err(_)) => Ok(c),
@@ -740,6 +760,17 @@ impl SlowPath {
         .encode_from_server()
     }
 
+    /// The Shutdown Request Denied PDU (2.2.2.2.1): a Data PDU of `PDUTYPE2_SHUTDOWN_DENIED` with
+    /// no body, the answer to a client's Shutdown Request PDU (2.2.2.1.1). The client side
+    /// decodes it as `Event::ShutdownDenied`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::data_pdu`] (cannot happen for an empty body).
+    pub fn shutdown_denied(&self) -> Result<Vec<u8>, Error> {
+        self.data_pdu(PDUTYPE2_SHUTDOWN_DENIED, Vec::new())
+    }
+
     /// The Data PDU for `update`.
     ///
     /// # Errors
@@ -813,6 +844,8 @@ pub struct FastPathBuilder {
     max_pdu: usize,
     max_request: Option<usize>,
     compression: OutputCompression,
+    /// Octets of the PDU the security fields take (see [`Self::with_protection`]).
+    reserve: usize,
 }
 
 impl FastPathBuilder {
@@ -831,7 +864,17 @@ impl FastPathBuilder {
             max_pdu,
             max_request: None,
             compression: OutputCompression::None,
+            reserve: 0,
         })
+    }
+
+    /// Leave room in each PDU for the security fields [`Self::build_sealed`] adds under Standard
+    /// RDP Security with `method`, so a sealed PDU is still at most the bound given to
+    /// [`Self::new`]. Call it with the method the connection negotiated.
+    #[must_use]
+    pub fn with_protection(mut self, method: EncryptionMethod) -> Self {
+        self.reserve = OutputPdu::protection_overhead(method);
+        self
     }
 
     /// Allow fragmentation, for updates up to `max_request_size` octets (the client's
@@ -862,13 +905,57 @@ impl FastPathBuilder {
     /// above the `MaxRequestSize`, or whose compressed form overran its PDU (cannot happen with
     /// the sizes chosen here, but is checked).
     pub fn build(&mut self, updates: &[(UpdateCode, &[u8])]) -> Result<Vec<Vec<u8>>, Error> {
-        let mut pdus = Vec::new();
+        self.build_arrays(updates)?
+            .into_iter()
+            .map(Self::frame)
+            .collect()
+    }
+
+    /// The update arrays (`fpOutputUpdates`) of the PDUs [`Self::build`] would frame, each already
+    /// compressed and within the bound; the caller frames them, or hands them to
+    /// `ServerSession::send_fast_path_updates` which signs and encrypts them.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::build`].
+    pub fn build_arrays(&mut self, updates: &[(UpdateCode, &[u8])]) -> Result<Vec<Vec<u8>>, Error> {
+        let mut arrays = Vec::new();
         let mut touched = false;
-        let r = self.build_inner(updates, &mut pdus, &mut touched);
+        let r = self.build_inner(updates, &mut arrays, &mut touched);
         if r.is_err() && touched {
             self.compression.flush();
         }
-        r.map(|()| pdus)
+        r.map(|()| arrays)
+    }
+
+    /// [`Self::build`] for a Standard RDP Security connection: each array is compressed, then
+    /// signed and encrypted by `ctx` in order and framed ([`OutputPdu::protect`]). Nothing is
+    /// protected unless the whole build succeeded, so a failed call leaves the cipher where it was;
+    /// if a protection step itself fails (cannot happen with the bound of
+    /// [`Self::with_protection`]) the connection is out of step and must be dropped. Use
+    /// [`Self::with_protection`] with the connection's method so the PDUs stay within the bound.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::build`], and [`Error::TooLong`] when a protected PDU exceeds the PDU limit.
+    pub fn build_sealed(
+        &mut self,
+        ctx: &mut SecurityContext,
+        updates: &[(UpdateCode, &[u8])],
+    ) -> Result<Vec<Vec<u8>>, Error> {
+        let arrays = self.build_arrays(updates)?;
+        let method = ctx.method();
+        let mut pdus = Vec::with_capacity(arrays.len());
+        for a in &arrays {
+            // The sealed PDU is the array, the length field and the security fields.
+            if a.len() + 3 + OutputPdu::protection_overhead(method) > self.max_pdu {
+                return Err(Error::TooLong("sealed fast-path PDU above the bound"));
+            }
+        }
+        for a in &arrays {
+            pdus.push(OutputPdu::protect(ctx, a)?);
+        }
+        Ok(pdus)
     }
 
     /// [`Self::build`] for [`ServerUpdate`]s.
@@ -892,8 +979,9 @@ impl FastPathBuilder {
         pdus: &mut Vec<Vec<u8>>,
         touched: &mut bool,
     ) -> Result<(), Error> {
-        // Octets of updates one PDU can carry, taking the three-octet length form.
-        let body_max = self.max_pdu - 3;
+        // Octets of updates one PDU can carry, taking the three-octet length form and the
+        // security fields reserved by `with_protection`.
+        let body_max = self.max_pdu - 3 - self.reserve;
         let plain_piece = (body_max - 3).min(usize::from(u16::MAX));
         let comp_piece = self
             .compression
@@ -906,7 +994,7 @@ impl FastPathBuilder {
             if data.len() <= piece {
                 let enc = self.encode_one(code, Fragmentation::Single, data, compress, touched)?;
                 if acc.len() + enc.len() > body_max {
-                    pdus.push(Self::frame(core::mem::take(&mut acc))?);
+                    pdus.push(core::mem::take(&mut acc));
                 }
                 acc.extend_from_slice(&enc);
                 continue;
@@ -918,18 +1006,18 @@ impl FastPathBuilder {
                 return Err(Error::TooLong("fast-path update above MaxRequestSize"));
             }
             if !acc.is_empty() {
-                pdus.push(Self::frame(core::mem::take(&mut acc))?);
+                pdus.push(core::mem::take(&mut acc));
             }
             // Every fragment of a sequence carries the same compression field (3.2.5.9.3.1).
             let compress = self.compression.is_active();
             let piece = if compress { comp_piece } else { plain_piece };
             for (frag, chunk) in fragment(data, piece)? {
                 let enc = self.encode_one(code, frag, chunk, compress, touched)?;
-                pdus.push(Self::frame(enc)?);
+                pdus.push(enc);
             }
         }
         if !acc.is_empty() {
-            pdus.push(Self::frame(acc)?);
+            pdus.push(acc);
         }
         Ok(())
     }
@@ -963,7 +1051,7 @@ impl FastPathBuilder {
             }
             .encode_into(&mut out)?;
         }
-        if out.len() > self.max_pdu - 3 {
+        if out.len() > self.max_pdu - 3 - self.reserve {
             return Err(Error::TooLong("fast-path update larger than its PDU"));
         }
         Ok(out)

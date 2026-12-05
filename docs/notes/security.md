@@ -100,8 +100,9 @@ reused from `credssp::crypto`.
   DES here is bitwise and table driven: it is not constant time and is meant for this protocol's packets only.
 - X.509 certificate chains (`CERT_CHAIN_VERSION_2`), signing a certificate (the TS private key is not held; the
   signing block is built by `certificate_signing_block`).
-- Fast-path framing of encrypted packets is done by the session (`session.rs`), which lifts the MAC out of the security header into the
-  fast-path header, in the non-FIPS and the FIPS form.
+- Fast-path framing of encrypted packets: the client session (`session.rs`) and the server session lift the MAC out of the security header
+  into the fast-path header, in the non-FIPS and the FIPS form; the server's output side is `OutputPdu::protect` in `fastpath.rs`, also
+  used by `FastPathBuilder::build_sealed` (see `update-server.md`).
 - A random number generator; the caller supplies the client random.
 - Hardened (blinded, CRT) big-integer arithmetic; see the third review round below.
 

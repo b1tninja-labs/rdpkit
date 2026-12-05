@@ -215,23 +215,21 @@ fn auto_coding_picks_the_smaller_form() {
     // Noise at 8 bpp: RLE would expand it, so the uncompressed form wins.
     let noise = bitmap_rect(&image(32, 32, 8, 0), 32, 32, 8, 0, 0, auto).unwrap();
     assert_eq!(noise.flags, 0);
-    // 32 bpp is never RLE.
-    let argb = bitmap_rect(&image(8, 8, 32, 1), 8, 8, 32, 0, 0, auto).unwrap();
-    assert_eq!(argb.flags, 0);
-    assert_eq!(
-        bitmap_rect(
-            &image(8, 8, 32, 1),
-            8,
-            8,
-            32,
-            0,
-            0,
-            BitmapCoding::Rle {
-                compression_header: true
-            }
-        ),
-        Err(Error::Unsupported("RLE at 32 bits per pixel"))
-    );
+    // 32 bpp uses the planar codec: a flat image is compressed, noise is not (the planes
+    // would be larger than the pixels).
+    let flat32 = bitmap_rect(&image(32, 32, 32, 1), 32, 32, 32, 0, 0, auto).unwrap();
+    assert_eq!(flat32.flags, BITMAP_COMPRESSION);
+    assert!(flat32.data.len() < 4096 / 4);
+    // Full 32-bit noise, alpha included: the planes cost more than the pixels.
+    let mut seed = 99u32;
+    let wild: Vec<u8> = (0..32 * 32 * 4)
+        .map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 24) as u8
+        })
+        .collect();
+    let noise32 = bitmap_rect(&wild, 32, 32, 32, 0, 0, auto).unwrap();
+    assert_eq!(noise32.flags, 0);
 }
 
 #[test]
@@ -1127,6 +1125,332 @@ fn a_pdu_is_filled_to_its_maximum_and_no_further() {
 #[ignore = "not implemented: a captured session or a Windows client to settle the open readings"]
 fn server_update_readings_are_confirmed_by_a_real_client() {}
 
+// ---- RDP 6.0 Bitmap Compression at 32 bpp ----------------------------------------------------
+
 #[test]
-#[ignore = "not implemented: slow-path compression, fast-path MAC and encryption, Shutdown Denied"]
-fn slow_path_compression_and_fast_path_encryption_are_not_built() {}
+fn planar_bitmap_rects_round_trip_at_32_bpp() {
+    for (w, h) in [(4usize, 4usize), (5, 3), (13, 6), (32, 8), (1, 1)] {
+        for kind in 0..4u8 {
+            let img = image(w, h, 32, kind);
+            for header in [true, false] {
+                let r = bitmap_rect(
+                    &img,
+                    w as u16,
+                    h as u16,
+                    32,
+                    5,
+                    1,
+                    BitmapCoding::Rle {
+                        compression_header: header,
+                    },
+                )
+                .unwrap();
+                if header {
+                    assert_eq!(r.flags, BITMAP_COMPRESSION);
+                    assert_eq!(usize::from(r.width), w.next_multiple_of(4));
+                    // cbCompMainBodySize and cbUncompressedSize of the 2.2.9.1.1.3.1.2.3 header.
+                    let main = usize::from(u16::from_le_bytes([r.data[2], r.data[3]]));
+                    assert_eq!(main, r.data.len() - 8);
+                    let unc = usize::from(u16::from_le_bytes([r.data[6], r.data[7]]));
+                    assert_eq!(unc, usize::from(r.width) * 4 * h);
+                } else {
+                    assert_eq!(r.flags, BITMAP_COMPRESSION | NO_BITMAP_COMPRESSION_HDR);
+                    assert_eq!(usize::from(r.width), w);
+                }
+                assert_eq!(usize::from(r.dest_right), 5 + w - 1);
+                let fb = show(&body_of(&[r]), 64, 16, 32);
+                assert_eq!(
+                    region(&fb, 5, 1, w, h),
+                    img,
+                    "32 bpp {w}x{h} kind {kind} header {header}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_planar_stream_has_an_alpha_plane_only_when_a_pixel_is_not_opaque() {
+    // FormatHeader is the first octet of the stream; NA (0x20) says there is no alpha plane and
+    // RLE (0x10) that the planes are run-length coded (MS-RDPEGDI 2.2.2.5.1.1 as `planar.rs`
+    // reads it).
+    let no_header = BitmapCoding::Rle {
+        compression_header: false,
+    };
+    let mut opaque = image(8, 8, 32, 2);
+    for p in opaque.chunks_exact_mut(4) {
+        p[3] = 0xFF;
+    }
+    let r = bitmap_rect(&opaque, 8, 8, 32, 0, 0, no_header).unwrap();
+    assert_eq!(r.data[0], 0x10 | 0x20);
+    let mut translucent = opaque.clone();
+    translucent[4 * 9 + 3] = 0x80;
+    let r = bitmap_rect(&translucent, 8, 8, 32, 0, 0, no_header).unwrap();
+    assert_eq!(r.data[0], 0x10);
+    let fb = show(&body_of(&[r]), 8, 8, 32);
+    assert_eq!(region(&fb, 0, 0, 8, 8), translucent);
+}
+
+// ---- Standard RDP Security: sealed fast-path output ------------------------------------------
+
+use rdpkit::info::{Mac, SEC_ENCRYPT, SEC_SECURE_CHECKSUM, SecurityHeader};
+use rdpkit::security::{EncryptionMethod, Role, SecurityContext};
+
+fn pair(method: EncryptionMethod, salted: bool) -> (SecurityContext, SecurityContext) {
+    let (cr, sr) = ([0x11u8; 32], [0x22u8; 32]);
+    let mut server = SecurityContext::new(Role::Server, method, &cr, &sr).unwrap();
+    let mut client = SecurityContext::new(Role::Client, method, &cr, &sr).unwrap();
+    server.set_salted_mac(salted);
+    client.set_salted_mac(salted);
+    (server, client)
+}
+
+/// The security header a client rebuilds from a Server Fast-Path Update PDU, and the ciphertext.
+fn lift(pdu: &[u8], fips: bool) -> (bool, Vec<u8>) {
+    let (p, used) = OutputPdu::decode(pdu, fips).unwrap();
+    assert_eq!(used, pdu.len());
+    let sig = p.security.signature.expect("FASTPATH_OUTPUT_ENCRYPTED");
+    let mut flags = SEC_ENCRYPT;
+    if p.security.secure_checksum {
+        flags |= SEC_SECURE_CHECKSUM;
+    }
+    assert_eq!(p.security.fips.is_some(), fips);
+    let mac = p.security.fips.map_or(Mac::NonFips(sig), |f| Mac::Fips {
+        version: f.version,
+        pad_len: f.pad_len,
+        data_signature: sig,
+    });
+    let mut wire = Vec::new();
+    SecurityHeader {
+        flags,
+        flags_hi: 0,
+        mac,
+    }
+    .encode_into(&mut wire);
+    wire.extend_from_slice(&p.updates);
+    (p.security.secure_checksum, wire)
+}
+
+/// What a client does with a Server Fast-Path Update PDU: lift the MAC back into a security
+/// header and `unprotect` it. Returns the salted flag the PDU carried and the plaintext updates.
+fn open(client: &mut SecurityContext, pdu: &[u8]) -> (bool, Vec<u8>) {
+    let (secure, wire) = lift(pdu, client.method() == EncryptionMethod::Fips);
+    let (_, plain) = client.unprotect(&wire).unwrap();
+    (secure, plain)
+}
+
+#[test]
+fn sealed_fast_path_pdus_open_with_the_clients_security_context() {
+    for (method, salted) in [
+        (EncryptionMethod::Bit40, false),
+        (EncryptionMethod::Bit56, true),
+        (EncryptionMethod::Bit128, false),
+        (EncryptionMethod::Bit128, true),
+        (EncryptionMethod::Fips, false),
+    ] {
+        let (mut server, mut client) = pair(method, salted);
+        let mut b = FastPathBuilder::new(400)
+            .unwrap()
+            .with_fragmentation(1 << 20)
+            .with_protection(method);
+        let a = compressible(100);
+        let big = compressible(1500);
+        let updates = [
+            (UpdateCode::Bitmap, a.as_slice()),
+            (UpdateCode::Orders, big.as_slice()),
+        ];
+        // Three calls: the RC4 stream and the packet counters run on across them.
+        let mut got: Vec<(UpdateCode, Vec<u8>)> = Vec::new();
+        let mut asm = Reassembler::new(1 << 20);
+        for _ in 0..3 {
+            let pdus = b.build_sealed(&mut server, &updates).unwrap();
+            assert!(pdus.len() > 2, "the big update is fragmented");
+            for pdu in &pdus {
+                assert!(pdu.len() <= 400, "{method:?}: {}", pdu.len());
+                let (secure, plain) = open(&mut client, pdu);
+                assert_eq!(secure, salted, "{method:?}");
+                for u in rdpkit::fastpath::parse_updates(&plain).unwrap() {
+                    if let Some(done) = asm.push(&u).unwrap() {
+                        got.push((done.code, done.data));
+                    }
+                }
+            }
+        }
+        assert_eq!(got.len(), 6, "{method:?}");
+        for two in got.chunks(2) {
+            assert_eq!(two[0], (UpdateCode::Bitmap, a.clone()));
+            assert_eq!(two[1], (UpdateCode::Orders, big.clone()));
+        }
+    }
+}
+
+#[test]
+fn a_sealed_pdu_is_not_the_plain_one_and_a_flipped_octet_fails_the_mac() {
+    let (mut server, mut client) = pair(EncryptionMethod::Bit128, true);
+    let plain = compressible(200);
+    let mut b = FastPathBuilder::new(1000)
+        .unwrap()
+        .with_protection(EncryptionMethod::Bit128);
+    let pdus = b
+        .build_sealed(&mut server, &[(UpdateCode::Bitmap, &plain)])
+        .unwrap();
+    let unsealed = FastPathBuilder::new(1000)
+        .unwrap()
+        .build(&[(UpdateCode::Bitmap, &plain)])
+        .unwrap();
+    // Eight octets of dataSignature more; the header flags are FASTPATH_OUTPUT_SECURE_CHECKSUM
+    // and FASTPATH_OUTPUT_ENCRYPTED (2.2.9.1.2, the two high bits of the first octet); the
+    // ciphertext is not the plaintext.
+    assert_eq!(pdus[0].len(), unsealed[0].len() + 8);
+    assert_eq!(pdus[0][0] >> 6, 0x3);
+    assert_eq!(unsealed[0][0] >> 6, 0);
+    assert!(!pdus[0].windows(32).any(|w| w == &plain[..32]));
+    let (_, mut wire) = lift(&pdus[0], false);
+    let last = wire.len() - 1;
+    wire[last] ^= 1;
+    assert!(client.unprotect(&wire).is_err());
+}
+
+#[test]
+fn the_protection_reserve_keeps_a_sealed_pdu_within_the_bound() {
+    for method in [EncryptionMethod::Bit128, EncryptionMethod::Fips] {
+        // Updates that fill PDUs to the brim, at many lengths near the bound.
+        for n in 60..120usize {
+            let (mut server, _) = pair(method, false);
+            let mut b = FastPathBuilder::new(200)
+                .unwrap()
+                .with_fragmentation(1 << 16)
+                .with_protection(method);
+            let data = vec![7u8; n * 3];
+            let pdus = b
+                .build_sealed(
+                    &mut server,
+                    &[(UpdateCode::Bitmap, &data), (UpdateCode::Bitmap, &data)],
+                )
+                .unwrap();
+            assert!(pdus.iter().all(|p| p.len() <= 200), "{method:?} {n}");
+        }
+    }
+    // Without the reserve a full PDU would grow past the bound when sealed, so the call is
+    // refused (before the cipher moves) rather than sending an oversize PDU.
+    let (mut server, _) = pair(EncryptionMethod::Bit128, false);
+    let mut b = FastPathBuilder::new(200)
+        .unwrap()
+        .with_fragmentation(1 << 16);
+    let data = vec![7u8; 1000];
+    let r = b.build_sealed(&mut server, &[(UpdateCode::Bitmap, &data)]);
+    assert!(matches!(r, Err(Error::TooLong(_))));
+    // FIPS needs more room than RC4: four octets of fipsInformation and up to seven of padding.
+    assert_eq!(OutputPdu::protection_overhead(EncryptionMethod::Bit128), 8);
+    assert_eq!(OutputPdu::protection_overhead(EncryptionMethod::Fips), 19);
+}
+
+#[test]
+fn a_failed_sealed_build_does_not_move_the_cipher() {
+    let (mut server, mut client) = pair(EncryptionMethod::Bit128, false);
+    let mut b = FastPathBuilder::new(300)
+        .unwrap()
+        .with_protection(EncryptionMethod::Bit128);
+    let ok = vec![1u8; 100];
+    let huge = vec![2u8; 5000];
+    // No fragmentation allowed: the second update cannot be built, so nothing is protected.
+    assert!(
+        b.build_sealed(
+            &mut server,
+            &[(UpdateCode::Bitmap, &ok), (UpdateCode::Bitmap, &huge)]
+        )
+        .is_err()
+    );
+    let pdus = b
+        .build_sealed(&mut server, &[(UpdateCode::Bitmap, &ok)])
+        .unwrap();
+    // The client, which saw nothing of the failed call, still opens the next PDU.
+    let (_, plain) = open(&mut client, &pdus[0]);
+    assert_eq!(
+        rdpkit::fastpath::parse_updates(&plain).unwrap()[0].data,
+        &ok[..]
+    );
+}
+
+#[test]
+fn compression_happens_before_the_seal() {
+    // 3.3.5.9.3: compressed first, then MAC and encryption. The client opens the PDU, then
+    // decompresses what is inside.
+    let (mut server, mut client) = pair(EncryptionMethod::Bit128, true);
+    let mut b = FastPathBuilder::new(2000)
+        .unwrap()
+        .with_protection(EncryptionMethod::Bit128)
+        .with_compression(OutputCompression::Mppc(MppcCompressor::new(MppcKind::Rdp5)));
+    let data = compressible(900);
+    let pdus = b
+        .build_sealed(&mut server, &[(UpdateCode::Bitmap, &data)])
+        .unwrap();
+    let (_, plain) = open(&mut client, &pdus[0]);
+    let ups = rdpkit::fastpath::parse_updates(&plain).unwrap();
+    let flags = ups[0].compression_flags.expect("compressed");
+    assert!(ups[0].data.len() < data.len());
+    let mut out = Vec::new();
+    MppcDecompressor::new(MppcKind::Rdp5)
+        .decompress(flags, ups[0].data, &mut out)
+        .unwrap();
+    assert_eq!(out, data);
+}
+
+#[test]
+fn build_arrays_are_what_build_frames() {
+    let mut a = FastPathBuilder::new(300)
+        .unwrap()
+        .with_fragmentation(1 << 16);
+    let mut b = a.clone();
+    let data = compressible(2000);
+    let arrays = a.build_arrays(&[(UpdateCode::Bitmap, &data)]).unwrap();
+    let pdus = b.build(&[(UpdateCode::Bitmap, &data)]).unwrap();
+    assert_eq!(arrays.len(), pdus.len());
+    for (arr, pdu) in arrays.iter().zip(&pdus) {
+        assert_eq!(&parse(pdu).updates, arr);
+    }
+}
+
+// ---- Shutdown Request Denied -----------------------------------------------------------------
+
+#[test]
+fn shutdown_denied_is_the_data_pdu_of_4_2_2() {
+    // MS-RDPBCGR 4.2.2 `TS_SHUTDOWN_DENIED_PDU`, decrypted: 18 octets, `pduType2` 0x25, no body.
+    // The dump's `pad1` is 0xA6 (a sender need not copy it, a receiver ignores it); ours writes
+    // zero. The dump's `streamID` is 2.
+    let dump = hex("12 00 17 00 ea 03 ea 03 02 00 a6 02 12 00 25 00 00 00");
+    let mut expect = dump.clone();
+    expect[10] = 0;
+    let mut sp = SlowPath::new(0x0002_03ea);
+    sp.stream_id = 2;
+    let ours = sp.shutdown_denied().unwrap();
+    assert_eq!(ours, expect);
+    let d = DataPdu::decode(&ours).unwrap();
+    assert_eq!(
+        d.body,
+        DataBody::Other {
+            pdu_type2: 0x25,
+            data: vec![]
+        }
+    );
+}
+
+#[test]
+fn protect_refuses_a_pdu_that_cannot_be_framed_before_the_cipher_moves() {
+    let (mut server, mut client) = pair(EncryptionMethod::Fips, false);
+    // The largest array whose sealed PDU still fits the 15-bit length: the length field is three
+    // octets and FIPS adds twelve of header and up to seven of padding.
+    let most = rdpkit::fastpath::MAX_PDU_LENGTH
+        - 3
+        - OutputPdu::protection_overhead(EncryptionMethod::Fips);
+    assert!(OutputPdu::protect(&mut server, &vec![0u8; most + 1]).is_err());
+    // The refusal changed nothing: the next PDU opens with the client's fresh context.
+    let pdu = OutputPdu::protect(&mut server, &vec![9u8; most]).unwrap();
+    assert!(pdu.len() <= rdpkit::fastpath::MAX_PDU_LENGTH);
+    let (_, plain) = open(&mut client, &pdu);
+    assert_eq!(plain, vec![9u8; most]);
+}
+
+#[test]
+#[ignore = "not implemented: a captured session or a Windows client to settle sealed fast-path output and 32 bpp planar rectangles"]
+fn sealed_output_and_planar_32_bpp_are_confirmed_by_a_real_client() {}
