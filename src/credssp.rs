@@ -19,7 +19,7 @@
 //! SPNEGO wrapping is optional ([`CredSsp::with_spnego`], tokens in [`crate::spnego`]).
 //!
 //! The Kerberos mechanism ([`CredSsp::with_kerberos`], [`KerberosConfig`]) is the client side only:
-//! the caller does the KDC exchanges and builds the AP-REQ. The client side completed a CredSSP
+//! the caller does the KDC exchanges and builds the AP-REQ. The client side completed a `CredSSP`
 //! exchange with a Windows Server 2025 domain controller (KDC and RDP server in one machine) on
 //! 2026-12-05, for AES-256, AES-128 and RC4-HMAC session keys and versions 2 to 6
 //! (`docs/notes/kerberos-live.md`); the server side and the NTLM fallback have met no live peer.
