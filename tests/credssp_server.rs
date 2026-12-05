@@ -1887,3 +1887,89 @@ fn credssp_server_ms_kile_modified_code_is_a_policy() {
     // A code that is not an integrity failure is not rewritten.
     assert_eq!(code(&modified, at(-301), false), KRB_AP_ERR_SKEW);
 }
+
+/// Audit (`docs/notes/audit-conn.md`), mutation: `entries.max(1)` made `min(1)` in
+/// `with_replay_capacity`. A cache of three holds three distinct authenticators (each is new, each
+/// then a replay), refuses a fourth rather than leave it unrecorded, and a capacity of zero is one.
+#[test]
+fn credssp_server_replay_capacity_is_what_was_asked_for() {
+    let etype = ETYPE_AES256_CTS_HMAC_SHA1_96;
+    let k = real_krb(etype, true, |_| {});
+    let alice = PrincipalName::new(name_type::PRINCIPAL, &["alice"]);
+    let mut three = acceptor_for(&k).with_replay_capacity(3);
+    for usec in 1..=3 {
+        assert!(
+            !three.replayed("EXAMPLE.COM", &alice, ktime(), usec),
+            "{usec}"
+        );
+    }
+    for usec in 1..=3 {
+        assert!(
+            three.replayed("EXAMPLE.COM", &alice, ktime(), usec),
+            "{usec} again"
+        );
+    }
+    assert!(
+        three.replayed("EXAMPLE.COM", &alice, ktime(), 4),
+        "a full cache refuses"
+    );
+    let mut zero = acceptor_for(&k).with_replay_capacity(0);
+    assert!(!zero.replayed("EXAMPLE.COM", &alice, ktime(), 1));
+    assert!(zero.replayed("EXAMPLE.COM", &alice, ktime(), 2));
+}
+
+/// Audit (`docs/notes/audit-conn.md`), mutation: the server's `TargetName` assignment deleted.
+/// A client that sets `REQUEST_TARGET` gets the server's NetBIOS computer name, in UTF-16LE, as
+/// `TargetName`, with `TARGET_TYPE_SERVER` (MS-NLMP 2.2.1.2).
+#[test]
+fn credssp_server_challenge_carries_the_target_name_on_request() {
+    let mut s = server(6, Some(ntlm_cfg(None)), None);
+    let mut nc = NtlmClient::new(alice(), "WS", None);
+    let negotiate = nc.negotiate().unwrap();
+    assert_ne!(
+        rdpkit::credssp::NegotiateMessage::decode(&negotiate)
+            .unwrap()
+            .flags
+            & rdpkit::credssp::flag::REQUEST_TARGET,
+        0,
+        "the client asks for the target"
+    );
+    let mut t = TsRequest::new(6);
+    t.nego_tokens = Some(vec![negotiate]);
+    let reply = TsRequest::decode(&s.receive(&t.encode().unwrap()).unwrap().unwrap()).unwrap();
+    let challenge =
+        rdpkit::credssp::ChallengeMessage::decode(&reply.nego_tokens.unwrap()[0]).unwrap();
+    assert_eq!(challenge.target_name, [b'S', 0, b'R', 0, b'V', 0]);
+    assert_ne!(
+        challenge.flags & rdpkit::credssp::flag::TARGET_TYPE_SERVER,
+        0
+    );
+}
+
+/// Audit, mutation: `!auth.encrypted_session_key.is_empty()` negated. Without
+/// `NEGOTIATE_KEY_EXCH` the `EncryptedRandomSessionKey` field MUST be empty (MS-NLMP 3.2.5.1.2);
+/// one that is not is refused.
+#[test]
+fn credssp_server_refuses_a_session_key_without_key_exchange() {
+    let mut s = server(6, Some(ntlm_cfg(None)), None);
+    let mut nc = NtlmClient::new(alice(), "WS", None);
+    let mut t = TsRequest::new(6);
+    t.nego_tokens = Some(vec![nc.negotiate().unwrap()]);
+    let ch = TsRequest::decode(&s.receive(&t.encode().unwrap()).unwrap().unwrap()).unwrap();
+    let challenge = ch.nego_tokens.unwrap().remove(0);
+    let out = nc
+        .authenticate(&challenge, &client_cfg(6, alice()).auth_inputs)
+        .unwrap();
+    let mut auth = AuthenticateMessage::decode(&out.message).unwrap();
+    assert!(
+        !auth.encrypted_session_key.is_empty(),
+        "the fixture negotiates key exchange"
+    );
+    auth.flags &= !rdpkit::credssp::flag::NEGOTIATE_KEY_EXCH;
+    let mut t = TsRequest::new(6);
+    t.nego_tokens = Some(vec![auth.encode().unwrap()]);
+    assert_eq!(
+        s.receive(&t.encode().unwrap()).unwrap_err(),
+        Error::Invalid("EncryptedRandomSessionKey without key exchange")
+    );
+}

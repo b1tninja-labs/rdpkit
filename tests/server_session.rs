@@ -3671,3 +3671,119 @@ fn a_held_licensing_exchange_runs_after_the_release() {
     q.run();
     q.assert_active();
 }
+
+/// Audit (`docs/notes/audit-conn.md`), mutation: `ENC_SALTED_CHECKSUM` changed from 0x0010 to
+/// 0x0011 in the server. The server sends salted MACs (`SEC_SECURE_CHECKSUM`, 0x0800) only when
+/// the General sets of both sides carry `ENC_SALTED_CHECKSUM` (0x0010, 2.2.7.1.1); the
+/// `FASTPATH_OUTPUT_SUPPORTED` bit (0x0001) next to it is not that flag.
+#[test]
+fn the_server_salts_its_macs_only_when_both_general_sets_ask_for_it() {
+    use rdpkit::info::SEC_SECURE_CHECKSUM;
+    use rdpkit::session::McsPdu;
+    let general_with = |salted: bool| {
+        let mut caps = rdpkit::session::default_capabilities(1024, 768);
+        for c in &mut caps {
+            if let CapabilitySet::General(g) = c {
+                g.extra_flags = 0x0001 | if salted { 0x0010 } else { 0 };
+            }
+        }
+        caps
+    };
+    for (server_salted, client_salted) in
+        [(true, true), (true, false), (false, true), (false, false)]
+    {
+        let mut config = client_config(Some(PROTOCOL_RDP), None);
+        config.capabilities = general_with(client_salted);
+        let mut p = Pair::with(
+            config,
+            ServerConfig {
+                standard_security: Some(standard(EncryptionMethod::Bit128, 2)),
+                capabilities: general_with(server_salted),
+                ..ServerConfig::default()
+            },
+        );
+        p.client.provide_client_random(client_random()).unwrap();
+        p.run();
+        p.assert_active();
+        p.server.send_channel("rdpsnd", b"salt me").unwrap();
+        let mut flags = None;
+        let mut sent = Vec::new();
+        while let Some(pk) = p.server.poll_transmit() {
+            sent.push(pk.clone());
+            if let Ok(McsPdu::SendData { user_data, .. }) = McsPdu::decode(&pk[7..]) {
+                flags = Some(u16::from_le_bytes([user_data[0], user_data[1]]));
+            }
+        }
+        let flags = flags.expect("an encrypted channel PDU");
+        assert_ne!(flags & rdpkit::info::SEC_ENCRYPT, 0);
+        assert_eq!(
+            flags & SEC_SECURE_CHECKSUM != 0,
+            server_salted && client_salted,
+            "server {server_salted} client {client_salted}"
+        );
+        // The client reads either form.
+        for pk in &sent {
+            p.client.feed(pk).unwrap();
+        }
+        p.drain_events();
+        assert!(
+            p.client_got(|e| matches!(e, Event::ChannelData { data, .. } if data == b"salt me"))
+        );
+    }
+}
+
+/// Audit, mutation: `target.max_channel_ids >= 4` made `>= 5` in `merge_domain_parameters`
+/// (3.3.5.3.3): a target of exactly four channel ids is taken as it is, a target of three is
+/// raised to four only when the maximum allows four, and three with a maximum of three is refused.
+/// The same boundary holds for user ids with three.
+#[test]
+fn domain_parameter_merge_boundaries_for_channel_and_user_ids() {
+    use rdpkit::server_session::merge_domain_parameters;
+    let p = |channels: u32, users: u32| DomainParameters {
+        max_channel_ids: channels,
+        max_user_ids: users,
+        max_token_ids: 1,
+        num_priorities: 1,
+        min_throughput: 0,
+        max_height: 1,
+        max_mcs_pdu_size: 65528,
+        protocol_version: 2,
+    };
+    let merge =
+        |t: DomainParameters, mx: DomainParameters| merge_domain_parameters(&t, &p(1, 1), &mx);
+    // Channel ids.
+    assert_eq!(merge(p(4, 3), p(3, 3)).map(|m| m.max_channel_ids), Some(4));
+    assert_eq!(merge(p(5, 3), p(3, 3)).map(|m| m.max_channel_ids), Some(5));
+    assert_eq!(merge(p(3, 3), p(4, 3)).map(|m| m.max_channel_ids), Some(4));
+    assert_eq!(merge(p(3, 3), p(3, 3)), None);
+    // User ids.
+    assert_eq!(merge(p(4, 3), p(4, 2)).map(|m| m.max_user_ids), Some(3));
+    assert_eq!(merge(p(4, 4), p(4, 2)).map(|m| m.max_user_ids), Some(4));
+    assert_eq!(merge(p(4, 2), p(4, 3)).map(|m| m.max_user_ids), Some(3));
+    assert_eq!(merge(p(4, 2), p(4, 2)), None);
+}
+
+/// Audit, mutation: `header.flags & SEC_AUTODETECT_RSP != 0` made `|` in the server's message
+/// channel handler. A message channel PDU is an Auto-Detect Response only when the header says so
+/// (2.2.14.4); the same octets under a header without the flag are handed out whole.
+#[test]
+fn message_channel_octets_without_the_autodetect_flag_are_not_an_autodetect_response() {
+    let mut p = message_pair();
+    let body = AutoDetectResponse::RttResponse { sequence_number: 7 }.encode();
+    let mut data = vec![0, 0, 0, 0];
+    data.extend_from_slice(&body);
+    let channel = p.server.message_channel_id();
+    p.client.send_channel_data(channel, data.clone()).unwrap();
+    p.run();
+    assert!(p.server_got(|e| matches!(e, ServerEvent::MessageChannelData(d) if *d == data)));
+    assert!(!p.server_got(|e| matches!(e, ServerEvent::AutoDetectResponse(_))));
+    // With the flag the same body is the response.
+    let mut flagged = vec![0, 0x20, 0, 0];
+    flagged.extend_from_slice(&body);
+    p.client.send_channel_data(channel, flagged).unwrap();
+    p.run();
+    assert!(p.server_got(|e| matches!(
+        e,
+        ServerEvent::AutoDetectResponse(AutoDetectResponse::RttResponse { sequence_number: 7 })
+    )));
+}

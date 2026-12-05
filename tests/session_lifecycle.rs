@@ -1574,3 +1574,96 @@ fn a_start_on_the_tunnel_and_a_stop_on_the_main_connection_agree() {
     quiet.feed(&autodetect(&main_stop(1))).unwrap();
     assert!(quiet.take_lossy_tunnel_datagrams().is_empty());
 }
+
+/// Audit (`docs/notes/audit-conn.md`), mutation: `if self.bw_generation_if_continuous().is_some()`
+/// negated in the fast-path output handler. A continuous bandwidth measurement counts the update
+/// octets after the fast-path header (3.2.5.14, 0x0014 step 3); nothing counts without one.
+#[test]
+fn continuous_bandwidth_counts_fast_path_update_octets() {
+    let mut s = active_session();
+    s.set_autodetect_answers(true);
+    let upd = [0x02, 0x01, 0x04, 0x03];
+    let pdu = fast_path(&[(UpdateCode::PointerPosition, Fragmentation::Single, &upd)]);
+    // Before the start: not counted.
+    s.feed(&pdu).unwrap();
+    s.set_time_ms(1000);
+    s.feed(&autodetect(&AutoDetectRequest::BwStart {
+        sequence_number: 1,
+        kind: BwStartKind::Continuous,
+    }))
+    .unwrap();
+    s.feed(&pdu).unwrap();
+    s.feed(&pdu).unwrap();
+    s.set_time_ms(1200);
+    s.feed(&autodetect(&AutoDetectRequest::BwStop {
+        sequence_number: 2,
+        kind: BwStopKind::Continuous,
+    }))
+    .unwrap();
+    // One update is a three-octet header (code and fragmentation, size) and its data.
+    let one = u32::try_from(3 + upd.len()).unwrap();
+    let (_, out) = drain(&mut s);
+    assert_eq!(
+        out,
+        [answer(&AutoDetectResponse::BwResults {
+            sequence_number: 2,
+            kind: BwResultsKind::Continuous,
+            time_delta: 200,
+            byte_count: 2 * one,
+        })]
+    );
+}
+
+/// Audit (`docs/notes/audit-conn.md`), mutation: the session clock starting at 1 instead of 0. A
+/// measurement started before the caller ever sets the time begins at zero.
+#[test]
+fn the_session_clock_starts_at_zero() {
+    let mut s = answering();
+    s.feed(&autodetect(&AutoDetectRequest::BwStart {
+        sequence_number: 1,
+        kind: BwStartKind::Continuous,
+    }))
+    .unwrap();
+    s.set_time_ms(250);
+    s.feed(&autodetect(&AutoDetectRequest::BwStop {
+        sequence_number: 2,
+        kind: BwStopKind::Continuous,
+    }))
+    .unwrap();
+    assert_eq!(
+        drain(&mut s).1,
+        [answer(&AutoDetectResponse::BwResults {
+            sequence_number: 2,
+            kind: BwResultsKind::Continuous,
+            time_delta: 250,
+            byte_count: 0,
+        })]
+    );
+}
+
+/// Audit (`docs/notes/audit-conn.md`), mutation: `self.check_joined()?` deleted in
+/// `send_static_channel`. The channel ids are known from the Connect Response on, but a message on
+/// a channel that is not joined yet (here: after the Attach User Confirm and the first join) is
+/// refused until the joins are done.
+#[test]
+fn a_known_static_channel_cannot_be_written_before_the_joins_are_done() {
+    let mut s = new_session();
+    for p in &server_packets()[..4] {
+        s.feed(p).unwrap();
+    }
+    assert_ne!(s.state(), State::AwaitDemandActive);
+    let channels = s.static_channels();
+    assert!(
+        !channels.is_empty(),
+        "the ids are known after the Connect Response"
+    );
+    for (_, id) in &channels {
+        assert!(s.send_static_channel(*id, b"early").is_err());
+    }
+    // After the joins the same call goes through.
+    let mut s = joined();
+    let channels = s.static_channels();
+    for (_, id) in &channels {
+        s.send_static_channel(*id, b"late").unwrap();
+    }
+}

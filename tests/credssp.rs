@@ -1827,3 +1827,29 @@ fn gss_channel_bindings_layout_derived_from_rfc4121() {
 #[test]
 #[ignore = "not implemented: Kerberos, SPNEGO server side and fallback, a CredSSP server side"]
 fn kerberos_and_credssp_server_side() {}
+
+/// Audit (`docs/notes/audit-conn.md`), mutation: `a.id == id` changed to `!=` in the NetBIOS-name
+/// check. `c2` only used target infos with zero or one pair, where the mutant fails the same way;
+/// with a timestamp pair next to a single name the check must still refuse (a pair of another id
+/// is not a name).
+#[test]
+fn c2_a_missing_name_is_not_hidden_by_other_pairs() {
+    for (computer, domain) in [(true, false), (false, true), (false, false)] {
+        let challenge = challenge_with(|c| c.target_info = names(computer, domain, true));
+        let mut client = NtlmClient::new(spec_credentials(), "W", None);
+        client.negotiate().unwrap();
+        assert_eq!(
+            client
+                .authenticate(&challenge, &auth_inputs_default_flags())
+                .unwrap_err(),
+            Error::Invalid("NTLM target info lacks MsvAvNbComputerName or MsvAvNbDomainName"),
+            "computer {computer} domain {domain} with a timestamp"
+        );
+    }
+    let ok = challenge_with(|c| c.target_info = names(true, true, true));
+    let mut client = NtlmClient::new(spec_credentials(), "W", None);
+    client.negotiate().unwrap();
+    client
+        .authenticate(&ok, &auth_inputs_default_flags())
+        .unwrap();
+}

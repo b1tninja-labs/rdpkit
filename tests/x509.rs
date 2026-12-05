@@ -1491,3 +1491,175 @@ fn certificate_parse_is_bounded_and_the_duplicate_extension_check_scales() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Audit (`docs/notes/audit-conn.md`): changes to a real certificate's DER, one element at a time.
+// The signature no longer matches, which `Certificate::parse` does not check.
+// ---------------------------------------------------------------------------------------------
+
+fn der_tlv(b: &[u8]) -> (u8, &[u8], usize) {
+    let (len, hdr) = if b[1] < 0x80 {
+        (usize::from(b[1]), 2)
+    } else {
+        let n = usize::from(b[1] & 0x7f);
+        (
+            b[2..2 + n]
+                .iter()
+                .fold(0, |a, &x| (a << 8) | usize::from(x)),
+            2 + n,
+        )
+    };
+    (b[0], &b[hdr..hdr + len], hdr + len)
+}
+
+fn der_put_len(out: &mut Vec<u8>, len: usize) {
+    if len < 0x80 {
+        out.push(u8::try_from(len).unwrap());
+    } else {
+        let bytes: Vec<u8> = len
+            .to_be_bytes()
+            .into_iter()
+            .skip_while(|&x| x == 0)
+            .collect();
+        out.push(0x80 | u8::try_from(bytes.len()).unwrap());
+        out.extend(bytes);
+    }
+}
+
+/// Replace every TLV equal to `old` in the tree of constructed elements of `der` and re-length
+/// every element above a replacement.
+fn replace_tlv(der: &[u8], old: &[u8], new: &[u8]) -> Vec<u8> {
+    if der == old {
+        return new.to_vec();
+    }
+    let (tag, content, total) = der_tlv(der);
+    assert_eq!(total, der.len());
+    if tag & 0x20 == 0 {
+        return der.to_vec();
+    }
+    let mut body = Vec::new();
+    let mut at = 0;
+    while at < content.len() {
+        let (_, _, n) = der_tlv(&content[at..]);
+        body.extend(replace_tlv(&content[at..at + n], old, new));
+        at += n;
+    }
+    let mut out = vec![tag];
+    der_put_len(&mut out, body.len());
+    out.extend(body);
+    out
+}
+
+/// `organizationName` (2.5.4.10) as an OID element, which the root certificate uses in both names.
+const OID_O: [u8; 5] = [0x06, 0x03, 0x55, 0x04, 0x0a];
+
+/// Mutation: `out.push_str(".?")` deleted in the dotted OID printer. An arc that does not fit 64
+/// bits prints as `?` (the certificate parses, because the attribute type is only checked for a
+/// well-formed OID), so the name summary stays readable; an arc that fits prints in full.
+#[test]
+fn name_summary_marks_an_oid_arc_beyond_64_bits() {
+    let root = hex(ROOT);
+    // 2.5 followed by an arc of ten 7-bit groups.
+    let mut big = vec![0x06, 0x0b, 0x55];
+    big.extend_from_slice(&[0xff; 9]);
+    big.push(0x7f);
+    let cert_der = replace_tlv(&root, &OID_O, &big);
+    assert_ne!(cert_der, root);
+    let cert = Certificate::parse(&cert_der).unwrap();
+    assert_eq!(cert.issuer.summary(), "2.5.?=rdpkit test, CN=Test Root");
+    let cert_der = replace_tlv(&root, &OID_O, &[0x06, 0x03, 0x55, 0x04, 0x63]);
+    let cert = Certificate::parse(&cert_der).unwrap();
+    assert_eq!(cert.issuer.summary(), "2.5.4.99=rdpkit test, CN=Test Root");
+}
+
+/// Mutation: `[0x55, 0x04, 5] => "serialNumber"` made 6. Every short attribute label of the name
+/// summary (RFC 5280 4.1.2.4; `id-at` 2.5.4) is the one its arc says.
+#[test]
+fn name_summary_labels_follow_the_id_at_arcs() {
+    let root = hex(ROOT);
+    for (arc, label) in [
+        (3, "CN"),
+        (5, "serialNumber"),
+        (6, "C"),
+        (7, "L"),
+        (8, "ST"),
+        (10, "O"),
+        (11, "OU"),
+    ] {
+        let der = replace_tlv(&root, &OID_O, &[0x06, 0x03, 0x55, 0x04, arc]);
+        let cert = Certificate::parse(&der).unwrap();
+        assert_eq!(
+            cert.issuer.summary(),
+            format!("{label}=rdpkit test, CN=Test Root")
+        );
+    }
+}
+
+/// Mutation: `u32::from_be_bytes([p[0], p[1], p[2], p[3]])` with `p[2]` read as `p[3]`. A
+/// `UniversalString` (UCS-4, big-endian) value prints as its characters.
+#[test]
+fn name_summary_reads_universal_string_values() {
+    let root = hex(ROOT);
+    let old = [
+        0x0c, 0x09, b'T', b'e', b's', b't', b' ', b'R', b'o', b'o', b't',
+    ];
+    // "A", an e with an acute accent, and U+1F600.
+    let new = [
+        0x1c, 0x0c, 0, 0, 0, 0x41, 0, 0, 0, 0xe9, 0, 0x01, 0xf6, 0x00,
+    ];
+    let der = replace_tlv(&root, &old, &new);
+    assert_ne!(der, root);
+    let cert = Certificate::parse(&der).unwrap();
+    assert_eq!(cert.issuer.summary(), "O=rdpkit test, CN=A\u{e9}\u{1f600}");
+}
+
+/// Mutation: `top.finish()?` deleted in `parse_basic_constraints`. An element after the
+/// `BasicConstraints` SEQUENCE inside the extension value is refused.
+#[test]
+fn basic_constraints_with_trailing_octets_is_refused() {
+    let root = hex(ROOT);
+    let old = [0x04, 0x05, 0x30, 0x03, 0x01, 0x01, 0xff];
+    let new = [0x04, 0x07, 0x30, 0x03, 0x01, 0x01, 0xff, 0x05, 0x00];
+    let der = replace_tlv(&root, &old, &new);
+    assert_ne!(der, root);
+    assert!(Certificate::parse(&der).is_err());
+}
+
+/// Mutation: `directory_string(a.tag) && directory_string(b.tag)` made `||`. Only two
+/// `PrintableString` or `UTF8String` values compare ignoring case; an `IA5String` against a
+/// `UTF8String` that differs in case is a different name, whichever side it is on.
+#[test]
+fn names_match_ignoring_case_only_between_directory_strings() {
+    let root_der = hex(ROOT);
+    let root = Certificate::parse(&root_der).unwrap();
+    let old = [
+        0x0c, 0x0b, b'r', b'd', b'p', b'k', b'i', b't', b' ', b't', b'e', b's', b't',
+    ];
+    let mut upper = vec![0x0c, 0x0b];
+    upper.extend_from_slice(b"RDPKIT TEST");
+    let mut ia5 = vec![0x16, 0x0b];
+    ia5.extend_from_slice(b"RDPKIT TEST");
+    let utf8_der = replace_tlv(&root_der, &old, &upper);
+    let ia5_der = replace_tlv(&root_der, &old, &ia5);
+    let utf8_upper = Certificate::parse(&utf8_der).unwrap();
+    let ia5_upper = Certificate::parse(&ia5_der).unwrap();
+    assert!(
+        root.issuer.matches(&utf8_upper.issuer),
+        "UTF8 against UTF8 folds case"
+    );
+    assert!(!root.issuer.matches(&ia5_upper.issuer));
+    assert!(!ia5_upper.issuer.matches(&root.issuer));
+}
+
+/// Mutation: `let mut start = true` made `false` in the OID check. The first octet of an OID
+/// (and of every arc) must not be 0x80 (X.690 8.19.2), so such an attribute type is refused.
+#[test]
+fn an_oid_whose_first_arc_starts_with_0x80_is_refused() {
+    let root = hex(ROOT);
+    let der = replace_tlv(&root, &OID_O, &[0x06, 0x03, 0x80, 0x04, 0x0a]);
+    assert_ne!(der, root);
+    assert_eq!(
+        Certificate::parse(&der).err(),
+        Some(Error::Invalid("attribute type OID"))
+    );
+}

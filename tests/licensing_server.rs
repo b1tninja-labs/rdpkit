@@ -1136,3 +1136,48 @@ fn x509_license_validation_and_issue_for_a_real_client() {
         "a captured client session settles the readings in docs/notes/licensing-server.md"
     );
 }
+
+/// Audit (`docs/notes/audit-conn.md`), mutation: the default `LicenseStore::grace_period_exceeded`
+/// returning `true` instead of `false`. A store that implements only the three required methods
+/// has a grace period that is not over: a client the server could not license is treated as
+/// licensed (Cases 2 and 3 of 3.2.5.5), not aborted.
+#[test]
+fn a_store_without_a_grace_period_override_is_inside_it() {
+    struct Plain(TestStore);
+    impl LicenseStore for Plain {
+        fn check(
+            &mut self,
+            license: &[u8],
+            hardware_id: &ClientHardwareId,
+            product_info: &ProductInfo,
+        ) -> LicenseStatus {
+            self.0.check(license, hardware_id, product_info)
+        }
+        fn issue(&mut self, request: &IssueRequest<'_>) -> Result<NewLicenseInfo, IssueError> {
+            self.0.issue(request)
+        }
+        fn upgrade(
+            &mut self,
+            old: &[u8],
+            request: &IssueRequest<'_>,
+        ) -> Result<NewLicenseInfo, IssueError> {
+            self.0.upgrade(old, request)
+        }
+    }
+    let mut inner = TestStore::new();
+    inner.issue = Err(IssueError::Refused);
+    inner.grace_exceeded = true; // ignored: `Plain` does not forward it
+    let mut server = LicensingServer::new(config(), Plain(inner)).unwrap();
+    let pdu = server.start().unwrap();
+    let LicenseMessage::LicenseRequest(req) = pdu.message().unwrap() else {
+        panic!("not a license request");
+    };
+    let client = Client::new(&req);
+    let out = server.handle(&client.new_license_request(true)).unwrap();
+    let challenge = client.read_challenge(&out[0]);
+    let out = server
+        .handle(&client.response_pdu(client.challenge_response(&challenge)))
+        .unwrap();
+    assert_alert(&out, STATUS_VALID_CLIENT, ST_NO_TRANSITION);
+    assert_eq!(server.outcome(), Some(LicensingOutcome::ValidClient));
+}

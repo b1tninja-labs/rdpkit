@@ -3607,3 +3607,23 @@ fn x509_trust_is_set_before_the_negotiation_and_leaves_the_proprietary_form_alon
             .any(|e| matches!(e, Event::ServerCertificate { .. }))
     );
 }
+
+/// Audit (`docs/notes/audit-conn.md`), mutation: the comparison against `LEVEL_CLIENT_COMPATIBLE`
+/// in the fast-path update handler made strict. At Client Compatible (level 2) and above the
+/// server encrypts fast-path output (2.2.8.1.2); an update in the clear is refused at exactly
+/// level 2 and still accepted at level 1 (Low).
+#[test]
+fn fast_path_update_in_the_clear_is_refused_from_client_compatible_up() {
+    let mut h = Harness::active(2, 2, &[usize::MAX]);
+    let plain = h.srv.fast_pointer(false);
+    assert_eq!(
+        h.deliver(&[plain]),
+        Err(Error::Invalid("fast-path update PDU must be encrypted"))
+    );
+    let mut h = Harness::active(2, 2, &[usize::MAX]);
+    let enc = h.srv.fast_pointer(true);
+    h.deliver(&[enc]).unwrap();
+    let mut h = Harness::active(2, 1, &[usize::MAX]);
+    let plain = h.srv.fast_pointer(false);
+    h.deliver(&[plain]).unwrap();
+}

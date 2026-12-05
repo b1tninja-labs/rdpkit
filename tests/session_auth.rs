@@ -596,3 +596,65 @@ fn rdstls_target_certificate_text_is_checked_when_it_is_set() {
     assert!(s.set_peer_certificate(&CERT).is_err());
     assert!(s.set_rdstls_target_certificate(&field(TARGET_B64)).is_err());
 }
+
+// ---------------------------------------------------------------------------------------------
+// Audit (`docs/notes/audit-conn.md`): the size limits of the target certificate.
+
+/// Base64 (RFC 4648 section 4) of `data`, with padding.
+fn base64(data: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::new();
+    for c in data.chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            if i <= c.len() {
+                s.push(char::from(A[((n >> (18 - 6 * i)) & 63) as usize]));
+            } else {
+                s.push('=');
+            }
+        }
+    }
+    s
+}
+
+/// The `TargetCertificate` field (Base64 of a container with one DER element of `len` octets).
+fn target_of_len(len: usize) -> Vec<u8> {
+    let container = rdpkit::redirect::encode_certificate_container(&[
+        rdpkit::redirect::CertificateMetaElement {
+            element_type: rdpkit::redirect::ELEMENT_TYPE_CERTIFICATE,
+            encoding: rdpkit::redirect::ENCODING_TYPE_ASN1_DER,
+            data: vec![0x30; len],
+        },
+    ])
+    .unwrap();
+    field(&base64(&container))
+}
+
+/// Mutations: `der.is_empty() || der.len() > MAX_CERTIFICATE_DER` with `||` changed to `&&`, and
+/// `MAX_CERTIFICATE_DER` changed from 64 KiB to `64 * 1023`. A certificate of zero octets is
+/// refused, one of exactly 64 KiB is kept and one octet more is refused (the same limit as the
+/// peer certificate).
+#[test]
+fn rdstls_target_certificate_size_limits() {
+    let mut s = session(TLS);
+    s.enable_rdstls(Credential::Password(creds())).unwrap();
+    assert_eq!(
+        s.set_rdstls_target_certificate(&target_of_len(0)),
+        Err(Error::Invalid("TargetCertificate size"))
+    );
+    assert_eq!(
+        s.set_rdstls_target_certificate(&target_of_len(64 * 1024 + 1)),
+        Err(Error::Invalid("TargetCertificate size"))
+    );
+    s.set_rdstls_target_certificate(&target_of_len(64 * 1024))
+        .unwrap();
+    // The kept certificate is compared: a different peer certificate is a mismatch.
+    s.feed(&confirm(PROTOCOL_RDSTLS)).unwrap();
+    s.set_peer_certificate(&CERT).unwrap();
+    assert_eq!(
+        s.security_upgrade_done(),
+        Err(Error::Invalid(RDSTLS_CERTIFICATE_MISMATCH))
+    );
+}
