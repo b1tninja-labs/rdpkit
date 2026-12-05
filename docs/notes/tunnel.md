@@ -104,3 +104,56 @@ Decisions, none stated by the text, all unverified against a peer:
   without an answer and did not see the tunnel.
 - RDP-UDP (MS-RDPEUDP, MS-RDPEUDP2), TLS and DTLS, tunnel creation timing, termination (1.3.3), the server's side.
 - (Done, see `dvc.md`.) Static virtual channel traffic tunnelled over dynamic channels (MS-RDPEDYC 3.1.5.4) and an RDP 8.0 Lite compressor for sent DVC data are built in the DVC manager, with the choices and unverified points listed there.
+
+## The server end (2026-12-04)
+
+`tunnel::TunnelServer` (`src/tunnel.rs`, `tests/tunnel_server.rs`, `tests/server_session_transport.rs`), the mirror of
+`TunnelClient`. Read through `openspecs_read` on 2026-12-04:
+
+| Source | Status | Facts taken |
+| --- | --- | --- |
+| MS-RDPEMT 3.2.1 | read | the Connection Store: the request id and cookie sent in the Initiate Multitransport Request and a reference to the main connection; an incoming Tunnel Create Request is matched on both fields, and on a match the connection is handed to the main one |
+| MS-RDPEMT 3.2.5.1 | read | the server compares `RequestID` and `SecurityCookie` with the stored pair; on a match it MUST send a Create Response with a successful HRESULT; with none it "can either close the connection to the client or send" one with an unsuccessful HRESULT |
+| MS-RDPEMT 3.2.3, 3.2.4, 3.2.6, 3.2.7, 3.1.4 | read | each says "None": no timers, no initialization, no higher-layer events, no local events |
+| MS-RDPEMT 3.1.5.5 | read | the protocol begins with the Create Request from the client; the client MUST NOT send data until it has a successful response, and the server MUST NOT send any until it received the request, processed it and sent the successful response |
+| MS-RDPEMT 1.3.3 | read | there is no termination protocol: both ends drop the transports when the main connection ends |
+| MS-RDPBCGR 3.3.1.14, 3.3.5.15.1, 3.3.5.15.2 | read | the Multitransport Request Data store (id, protocol, cookie) and what the request and the response do (see `server-session.md`) |
+| MS-RDPEUDP | not re-read | `udp::Connection` already has both roles (`Config::client`, `Config::server`; `docs/notes/udp.md`); nothing was added there. The tunnel test runs the tunnel PDUs over both roles, in both modes, with no (D)TLS between |
+
+What is built:
+
+- `MultitransportRequestData` (id, protocol, cookie; the cookie is redacted in `Debug`), `TunnelServer::new(kind, &store)`,
+  `handle(datagram)` returning `TunnelServerOutput` (`events`, `replies`), `encode_data`, `bandwidth_start`,
+  `bandwidth_stop`, `network_characteristics_result`, `is_open`, `request`, and `TunnelServerEvent` (`Opened`, `Refused`,
+  `Data`, `BandwidthResults`).
+- `ServerSession` keeps the store (`multitransport_requests`) and learns of a tunnel (`multitransport_tunnel_opened`).
+
+Decisions, none stated by the text, all unverified against a peer:
+
+- **A match is on the id, the cookie and the kind.** The cookie is compared without an early exit. 3.2.5.1 names only the
+  id and the cookie; a request whose protocol does not belong to the tunnel (a reliable request presented on the lossy
+  tunnel) is refused as well, because the client creates the transport the request named. Refusal is a Create Response with
+  `E_ABORT` (the text asks for "an unsuccessful HRESULT" and names none); the caller closes the transport afterwards, and
+  every later call fails.
+- **Replay.** The tunnel does not remember what the main connection removed: the caller builds a `TunnelServer` from
+  `ServerSession::multitransport_requests()`, which drops a request once `multitransport_tunnel_opened` was called for it
+  or the client answered `E_ABORT`, so a second Tunnel Create Request with the same pair is refused.
+- **The measurement is the mirror of the client's rules** (3.2.5.14 as the client implements it): Bandwidth Measure Start
+  0x0014 on the reliable tunnel and 0x0114 on the lossy one, then data PDUs (the payload the client counts), then the
+  Stop 0x0429 or 0x0629 with the sequence number of the Start (the lossy client answers a Stop only for the number it
+  stored). One sequence counter numbers starts and Network Characteristics Results (from zero, wrapping).
+- **Results.** Results for the measurement in progress become an event with `(byteCount * 8) / timeDelta` kilobits per
+  second (3.3.5.14 step 3; `None` for a zero delta, saturating at `u32::MAX`); results with another sequence number, or
+  with none started, are ignored (a lossy answer can be repeated or late); the connect-time form (`responseType` 0x0003)
+  and an auto-detect request, which only a server sends, are errors. A datagram error does not end the tunnel.
+- **No clock.** Nothing in the server's tunnel needs one: the client measures the time between the Start and the Stop.
+
+Not built: the accept side of the (D)TLS session, the choice of cookies and ids, the hand-off of a tunnel to a DVC server
+manager beyond the payload event, and any test against a Windows client.
+
+Mutation checks (each break made once, the named tests watched fail, then reverted):
+
+The cookie not compared, the id not compared, the kind not compared, the refusal code zero (`a_create_request_that_matches_nothing_is_refused`);
+the rate without `* 8`, results accepted for any sequence number (`a_measurement_over_either_tunnel_ends_in_the_clients_results`,
+`results_for_another_measurement_are_ignored_and_bad_ones_are_errors`, the UDP test); sending before the match
+(`the_server_sends_nothing_before_the_create_request_matched`); the Stop with a wrong sequence number (the measurement tests).

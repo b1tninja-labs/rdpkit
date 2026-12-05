@@ -101,8 +101,8 @@ No specification text is held here. Everything below was read through `openspecs
   average"). A zero `timeDelta` gives no bandwidth. A Network Characteristics Sync sets bandwidth, base and average RTT
   to the values it carries. Payload messages are refused for a continuous measurement (2.2.14.2.2: after the sequence
   the traffic replaces them) and at most 16371 octets, what one MCS Send Data PDU holds beside the headers.
-  Auto-detect requests are allowed from the licensing phase on; the connect-time phase (between the Client Info and
-  the licence, 1.3.1.1 step 4) cannot be held open yet, see below. The requests go out unencrypted under a Basic
+  Auto-detect requests are allowed from the licensing phase on and, with the hold of the third pass below, in the
+  connect-time phase (between the Client Info and the licence, 1.3.1.1 step 4). The requests go out unencrypted under a Basic
   header, which 2.2.14.3 allows at every level when `SEC_ENCRYPT` is absent; the client's responses are accepted
   encrypted or not.
 - **Redirection.** The form follows the security in force: `PROTOCOL_RDP` with keys is the Standard form, always
@@ -115,7 +115,7 @@ No specification text is held here. Everything below was read through `openspecs
   the server's value is 1600 to 16256, else 1600 (3.1.5.2.1, 2.2.7.1.10). The client's value is only tested for
   presence, as the specification says the server ignores it.
 - **Compression.** Off until `set_compression(true)`. The type is the highest of 0, 1 and (once a bit order was chosen)
-  2 not above what the Client Info advertised; RDP 6.1 has no compressor here. One compressor history serves all the
+  2 not above what the Client Info advertised (and, since the third pass, 3, RDP 6.1). One compressor history serves all the
   server's compressed output (channels and slow-path updates), the reading the client driver shares for channels;
   whether slow-path and channel data share one history is not stated. Channel chunks are compressed when the client's
   Virtual Channel set has `VCCAPS_COMPR_SC` and the Client Info a level, whatever the channel's own options. A chunk
@@ -123,8 +123,8 @@ No specification text is held here. Everything below was read through `openspecs
   compressed with `compressedType` set to the type and the flags and `compressedLength` the compressed body plus four,
   as `uncompressedLength` is the body plus four in `DataPdu`; what these two lengths count is unverified (the dumps of
   the client and server disagree, see `docs/notes/share.md`). Only `send_slow_path_update` compresses; the
-  finalization PDUs, Set Error Info and the redirection PDUs are never compressed (3.3.5.7.1, 3.3.5.13.1), and
-  fast-path output is not compressed. Client-to-server chunks must be type 0 (3.1.5.2.1) and are accepted only when
+  finalization PDUs, Set Error Info and the redirection PDUs are never compressed (3.3.5.7.1, 3.3.5.13.1); fast-path
+  output is compressed from the third pass on (`send_fast_path_update`). Client-to-server chunks must be type 0 (3.1.5.2.1) and are accepted only when
   the server's own Virtual Channel set carries `VCCAPS_COMPR_CS_8K`; a compressed chunk otherwise fails the session.
 - **Pre-connection PDU.** Expected only after `expect_preconnection`: the octets of an X.224 Connection Request and a
   pre-connection PDU are not told apart by the session (a `cbSize` of 0x0103 would look like a TPKT start). The PDU
@@ -171,18 +171,17 @@ No specification text is held here. Everything below was read through `openspecs
   not read in the specification pages here). The client driver never sends more than 15 encrypted.
 - **Chunk size.** (First pass, superseded: see the second pass above, where `VCChunkSize` is read back.)
 - **Fast-path output** is refused unless the client's General set carries `FASTPATH_OUTPUT_SUPPORTED`. Fast-path
-  output PDUs are not compressed.
+  output PDUs were not compressed in this pass (see the third pass).
 - **Disconnect.** The server's `disconnect` uses `rn-provider-initiated`.
 
 ## Not built
 
-- A hold on the licensing exchange so that connect-time auto-detect (1.3.1.1 step 4) runs between the Client Info and
-  the licence: the policy runs at once, so a caller can only measure from the licensing phase on.
-- Fast-path output compression, RDP 6.1 output compression (the crate has only the decompressor), compression of
-  Share Data PDUs other than updates, and `CHANNEL_OPTION_COMPRESS` per channel on the server's output.
-- Heartbeat and multitransport initiation helpers (the raw `send_message_channel` carries them), the lossy-tunnel
-  auto-detect messages, X.509 server certificates generated here (the caller supplies certificate bytes).
-- The `#[ignore]` stub `server_session::connect_time_autodetect_holds_the_licensing_exchange` records these.
+- (Built in the third pass, below: the hold on the licensing exchange for connect-time auto-detect, fast-path and
+  RDP 6.1 output compression, the heartbeat and the multitransport initiation helpers; the lossy-tunnel auto-detect
+  messages are `tunnel::TunnelServer`'s, `docs/notes/tunnel.md`.)
+- Compression of Share Data PDUs other than updates, a level-2 stage chained under RDP 6.1, and
+  `CHANNEL_OPTION_COMPRESS` per channel on the server's output.
+- X.509 server certificates generated here (the caller supplies certificate bytes).
 - Nothing here was tried against a Windows client; every end-to-end test has this crate's client as the peer.
 
 ## Tests
@@ -224,3 +223,102 @@ the client's `VCChunkSize` (`the_chunk_size_is_read_back...`); compression witho
 (`the_server_decompresses_the_clients_channel_data...`), type 2 chosen without a bit order
 (`the_server_compresses_only_where...`); the pre-connection PDU drained at 16 octets
 (`the_preconnection_pdu_is_the_octets_of_2_2_1...`, `..._is_read_before_the_connection_request`).
+
+## Third pass (2026-12-04): connect-time hold, multitransport initiation, heartbeat, compressed output
+
+Tests: `tests/server_session.rs` (the hold, three tests) and `tests/server_session_transport.rs` (the rest). The peer is
+this crate's client `Session`, except where stated: the client does not read compressed fast-path updates, so those, and
+the RDP 6.1 slow-path blocks, are decoded by hand with the bulk decompressors.
+
+### Sources (read through `openspecs_read` on 2026-12-04; `openspecs_search` was down, schema version 2 against 1, so sections were reached by reference)
+
+| Source | Status | Facts taken |
+| --- | --- | --- |
+| MS-RDPBCGR 1.3.1.1 (steps 4, 6, 7) | read | the Optional Connect-Time Auto-Detection phase sits between the Client Info and licensing; the Optional Multitransport Bootstrapping step comes after the licensing phase has run to completion and before the Demand Active; the client sends the Multitransport Response when the transport could not be built or when the server advertised soft-sync |
+| MS-RDPBCGR 2.2.15.1, 3.3.5.15.1 | read | the Initiate Multitransport Request: Basic Security Header with `SEC_TRANSPORT_REQ`, `requestId`, `requestedProtocol` (0x01 UDPFECR, 0x02 UDPFECL), reserved zero, 16 octets of cookie; only on the message channel; initiator the server channel, `channelId` the message channel; one request per sideband channel type, so two at most; the server saves id, protocol and cookie in the Multitransport Request Data store |
+| MS-RDPBCGR 2.2.15.2, 3.3.5.15.2, 3.3.1.14 | read | the Multitransport Response: `SEC_TRANSPORT_RSP`, `requestId`, `hrResponse` `E_ABORT` or `S_OK` (S_OK only to a server that advertised `SOFTSYNC_TCP_TO_UDP`); receipt tells the server whether the client could start the channel, and the protocol and cookie are found by looking up the id in the store |
+| MS-RDPBCGR 2.2.1.4.6, 2.2.1.3.8 | read | the `SC_MULTITRANSPORT` and `CS_MULTITRANSPORT` flags (0x01 UDPFECR, 0x04 UDPFECL, 0x100 UDP_PREFERRED, 0x200 SOFTSYNC_TCP_TO_UDP); a server that advertises soft-sync MUST process success responses; the client block is an Extended Client Data Block |
+| MS-RDPBCGR 2.2.16.1 | read | the Server Heartbeat PDU: Basic header with `SEC_HEARTBEAT`, reserved zero, `period` (seconds between heartbeats), `count1` (missed heartbeats for a client warning), `count2` (further ones for a reconnection attempt); only on the message channel; SHOULD be sent only when no other PDU went out in the interval |
+| MS-RDPBCGR 2.2.14.3, 3.3.5.14, 3.3.5.3.11, 3.3.5.3.12 | read | the auto-detect request PDU rules (re-read for the connect-time use); after the Client Info "it can enter the Licensing phase"; after the valid-client licence the Demand Active MUST follow |
+| MS-RDPBCGR 2.2.9.1.2.1, 3.3.5.9.3, 3.1.8 | read | `compressionFlags` are "exactly the same as the flags used in the compressedType field"; each update over 50 octets SHOULD be compressed before the MAC and encryption, with `FASTPATH_OUTPUT_COMPRESSION_USED` and the flags; server-to-client compression applies to fast-path, slow-path and channel data and the server picks a type up to the client's |
+| MS-RDPEGDI 2.2.2.4.1, 3.1.8.2.1, 3.1.8.2.2 | read | `RDP61_COMPRESSED_DATA`: `Level1ComprFlags`, `Level2ComprFlags`, optional `MatchCount`, `MatchDetails`, `Literals`; a 2,000,000 octet zero-filled history, blocks under 16,383 octets, the offset restarts at zero when a block does not fit and the receiver MUST be told (`L1_PACKET_AT_FRONT`), expansion means `L1_NO_COMPRESSION`, matches may refer to data of the same block, stream order, a match costs eight octets and SHOULD be left out when it expands |
+| MS-RDPEGDI 2.2.2.4.1.1 | **not read** | the `RDP61_MATCH_DETAILS` layout (length u16, output offset u16, history offset u32) is taken from this crate's own decoder `Rdp61Level1Decompressor`, which was written from it; the compressor and decompressor agreeing proves nothing about a peer |
+
+### Built
+
+- `hold_for_connect_time_autodetect(on)`, `ServerState::ConnectTimeAutoDetect`, `ServerEvent::ConnectTimeAutoDetectStarted`,
+  `finish_connect_time_autodetect()`. The auto-detect helpers and `set_licensing_policy`'s lock know the new state.
+- `send_multitransport_request(request_id, protocol, cookie)`, `multitransport_requests()` (the store a
+  `tunnel::TunnelServer` is built from), `multitransport_tunnel_opened(id)`, `multitransport_softsync()` and
+  `ServerEvent::MultitransportResponse`.
+- `send_heartbeat(period, count1, count2)`.
+- RDP 6.1 (compression type 3) output through a private level-1 sender in `server_session.rs` (`Rdp61Compressor`), for
+  static channel chunks and slow-path updates; `send_fast_path_update` compresses to the client's level.
+
+### Readings chosen (each unverified unless said otherwise)
+
+- **The hold.** Off by default; set before the Client Info. The `LicensingPolicy` runs at the Client Info as before and its
+  step is kept; the release applies it. Nothing in the specification says the policy decides before or after the phase.
+  With no message channel the hold does nothing (auto-detect needs one). While held, the client's PDUs on the I/O channel
+  are errors, the message channel is read as always, and the server may send every auto-detect message of the
+  `MeasureKind::ConnectTime` family.
+- **Where the multitransport request goes.** 1.3.1.1 puts step 6 after the licensing phase and before the Demand Active.
+  A request made from the Client Info up to the end of licensing (`AwaitClientInfo`, `Licensing`, the hold) is queued and
+  sent after the licensing PDUs and before the Demand Active; from the Demand Active on it goes out at once. With the
+  default licensing policy the licensing phase has no time in which the caller could call, so a caller that wants the
+  step-6 order uses the hold (an empty measurement phase is a hold released at once).
+- **Which requests are allowed.** The Connect Response must have carried an `SC_MULTITRANSPORT` block (the client sent
+  `CS_MULTITRANSPORT` and the server's `multitransport` flags are set) naming the transport type of the protocol: 3.3.5.15.1
+  does not say so, it is this crate's reading of 2.2.1.4.6 ("protocols supported by the server-side multitransport
+  layer"). The client's own flags are not checked. One request per protocol and a unique `requestId`; the id and the
+  cookie are the caller's (no random source here).
+- **The store.** A request stays outstanding until a tunnel matched it (`multitransport_tunnel_opened`) or the client answered
+  `E_ABORT`; a request does not expire (no timer here). A response for an unknown id is an event with no protocol, not an
+  error. `S_OK` from a client when the server did not advertise soft-sync is surfaced, not refused (the MUST is the
+  client's).
+- **Encryption.** The request and the heartbeat go out unencrypted under a Basic header at every level, as the other
+  message-channel PDUs do; the three forms 2.2.15.1 and 2.2.16.1 allow include an unencrypted Basic header at levels 2
+  to 4.
+- **The heartbeat** is sent only when the connection is Active; the interval and the "SHOULD only be sent when no other PDU
+  went out" rule are the caller's timer's. A `period` of zero is not refused (the text does not say).
+- **Compressed fast-path updates.** Each update (or fragment) over 50 octets is compressed with the session's shared
+  history; one that does not get smaller goes out as it is. The octet is whatever the compressor returned (the type, then
+  `PACKET_COMPRESSED`, `PACKET_AT_FRONT`, `PACKET_FLUSHED`). 3.2.5.9.3.1 says every fragment of a sequence shares the
+  update code and compression; the reading here is that every fragment of a multi-fragment update carries the
+  compression field, a fragment that does not shrink with the bare type octet (no `PACKET_COMPRESSED`), which the share
+  data header's `compressedType` semantics allow. The pieces of a compressed update are cut to what the history of the
+  type takes (8191 octets for type 0, 16000 otherwise, 16382 for type 3). Compression runs before the MAC and the
+  encryption, as 3.3.5.9.3 says; no test covers a compressed update under Standard RDP Security.
+- **RDP 6.1.** The sender mirrors the receiver's 2,000,000 octet history, finds matches of 16 octets or more through a hash
+  of four octets (this crate's choice; the specification asks for matches that do not expand and says nothing of the
+  minimum), writes `Level2ComprFlags` zero and never sets `L1_INNER_COMPRESSION`. The outer octet is type 3 with
+  `PACKET_COMPRESSED`. A block of 16,383 octets or more is sent uncompressed. A block that does not shrink is not in
+  the receiver's history (it is sent without `PACKET_COMPRESSED`), so the sender forgets its history and the next block
+  restarts both with `L1_PACKET_AT_FRONT`; the restart at the end of the 2,000,000 octets is the same flag. Whether a
+  Windows receiver takes a flushed outer `PACKET_COMPRESSED`-less packet in its level-1 history that way is unverified.
+- **Type choice.** The highest type not above the Client Info's, up to 3; type 2 still needs the caller's bit order.
+  A client that advertises 3 now gets 3, where before the third pass it got 2.
+
+### Mutation checks of the third pass (each break made once, the named tests watched fail, then reverted)
+
+Each break made once: the hold ignored (`connect_time_autodetect_holds_the_licensing_exchange` and two more); the hold
+state missing from the auto-detect states; the deferred multitransport requests never flushed
+(`a_request_sent_during_the_hold_goes_out_between_the_licence_and_the_demand_active`); the heartbeat flag (`the_heartbeat_is_the_octets_of_2_2_16_1`);
+the heartbeat without `require_active` (survived until the hold test asserted the error there, then killed); the protocol
+to transport-type mapping swapped, one request per type not enforced
+(`a_multitransport_request_is_checked_against_the_connect_response_and_the_store`); `E_ABORT` not removing the request
+(`a_refused_request_is_answered_e_abort...`); the tunnel-opened mark (`a_tunnel_is_set_up_through_the_clients_session_end_to_end`);
+the 50 octet threshold (`fast_path_updates_are_compressed...`); fragments not sharing the compression field
+(`a_fragmented_fast_path_update_shares_one_compression_field`); fast-path compression off; RDP 6.1 without
+`L1_PACKET_AT_FRONT`, with a no-op flush, with type 3 not chosen and with a match offset one off (the RDP 6.1, fast-path
+and static channel tests).
+
+### Not built, or not checked
+
+- A compressed fast-path update through the client `Session`: it refuses compressed fast-path updates (`Unsupported`), so
+  the checks decode by hand. A compressed update under Standard RDP Security (encryption after compression) is not
+  tested.
+- A level-2 (RDP 5.0) stage under RDP 6.1, compression of Share Data PDUs other than updates, `CHANNEL_OPTION_COMPRESS` on
+  the server's output.
+- A heartbeat timer, request expiry and the choice of cookie and id: the caller's.
+- Against a Windows peer: nothing. Every end-to-end test has this crate's client as the peer.

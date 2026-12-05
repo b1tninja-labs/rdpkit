@@ -15,6 +15,13 @@
 //!   0x0014 and 0x0429 on the reliable one. The Bandwidth Measure Results go back in a subheader on
 //!   the same tunnel, which is what 3.2.5.14 requires for these four request types.
 //!
+//! * [`TunnelServer`]: the server end of one tunnel (MS-RDPEMT 3.2). It checks the Tunnel Create
+//!   Request's `RequestID` and `SecurityCookie` against the Initiate Multitransport Requests the
+//!   main connection sent ([`MultitransportRequestData`], the Connection Store of 3.2.1), answers
+//!   with a Create Response, then carries data, sends the bandwidth measurement in subheaders and
+//!   reads the client's Bandwidth Measure Results. It is the mirror of [`TunnelClient`]; the
+//!   RDP-UDP connection under it is [`crate::udp::Connection`], which has a server role already.
+//!
 //! The caller supplies time (`now_ms`, any monotonic millisecond scale) and the octets; the crate
 //! holds no clock. What this does not do: open the UDP transport or the (D)TLS session, send the
 //! Initiate Multitransport Response on the main connection ([`crate::session::Session`] does, from
@@ -30,8 +37,8 @@ use alloc::vec::Vec;
 use crate::Error;
 use crate::dvc::{TUNNELTYPE_UDPFECL, TUNNELTYPE_UDPFECR};
 use crate::redirect::{
-    AutoDetectRequest, AutoDetectResponse, BwResultsKind, BwStartKind, BwStopKind, NetCharForm,
-    SecurityCookie,
+    AutoDetectRequest, AutoDetectResponse, BwResultsKind, BwStartKind, BwStopKind, HR_E_ABORT,
+    HR_S_OK, NetCharForm, RequestedProtocol, SecurityCookie,
 };
 
 /// `RDPTUNNEL_ACTION_CREATEREQUEST`.
@@ -683,5 +690,370 @@ impl TunnelClient {
             .encode()?,
         );
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The server end (MS-RDPEMT 3.2)
+// ---------------------------------------------------------------------------------------------
+
+/// One Initiate Multitransport Request the main connection sent (MS-RDPBCGR 3.3.1.14, the
+/// Multitransport Request Data store; MS-RDPEMT 3.2.1, the Connection Store): the request id, the
+/// requested protocol and the security cookie a later Tunnel Create Request must repeat. The cookie
+/// is redacted in `Debug`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct MultitransportRequestData {
+    /// `requestId`.
+    pub request_id: u32,
+    /// `requestedProtocol`.
+    pub requested_protocol: RequestedProtocol,
+    /// `securityCookie`.
+    pub security_cookie: SecurityCookie,
+}
+
+impl core::fmt::Debug for MultitransportRequestData {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MultitransportRequestData")
+            .field("request_id", &self.request_id)
+            .field("requested_protocol", &self.requested_protocol)
+            .field("security_cookie", &"<redacted>")
+            .finish()
+    }
+}
+
+impl MultitransportRequestData {
+    /// The tunnel this request asks for: the reliable one for `INITITATE_REQUEST_PROTOCOL_UDPFECR`,
+    /// the lossy one for `INITITATE_REQUEST_PROTOCOL_UDPFECL`.
+    #[must_use]
+    pub fn tunnel_kind(&self) -> TunnelKind {
+        match self.requested_protocol {
+            RequestedProtocol::UdpFecReliable => TunnelKind::Reliable,
+            RequestedProtocol::UdpFecLossy => TunnelKind::Lossy,
+        }
+    }
+}
+
+/// The `HrResponse` of a Tunnel Create Response that refuses the tunnel: `E_ABORT`. The
+/// specification asks for "an unsuccessful HRESULT" (MS-RDPEMT 3.2.5.1) and names none, so this is
+/// the crate's choice (`docs/notes/tunnel.md`).
+pub const TUNNEL_REFUSED_HRESULT: i32 = i32::from_le_bytes(HR_E_ABORT.to_le_bytes());
+
+/// What [`TunnelServer::handle`] reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TunnelServerEvent {
+    /// The Tunnel Create Request matched an outstanding request and a successful create response
+    /// is queued: the caller tells the main connection
+    /// (`ServerSession::multitransport_tunnel_opened`) and may now send data.
+    Opened {
+        /// The matched `requestId`.
+        request_id: u32,
+        /// The protocol that request asked for.
+        requested_protocol: RequestedProtocol,
+    },
+    /// The Tunnel Create Request matched nothing: an unsuccessful create response is queued and the
+    /// caller closes the transport (MS-RDPEMT 3.2.5.1 allows either).
+    Refused {
+        /// The `requestId` the client sent.
+        request_id: u32,
+    },
+    /// The `HigherLayerData` of a data PDU: DVC PDUs for the server's DVC manager.
+    Data(Vec<u8>),
+    /// The client's Bandwidth Measure Results for the measurement this tunnel started.
+    BandwidthResults {
+        /// The `sequenceNumber` echoed.
+        sequence_number: u16,
+        /// `timeDelta`, milliseconds.
+        time_delta: u32,
+        /// `byteCount`.
+        byte_count: u32,
+        /// `(byteCount * 8) / timeDelta` in kilobits per second (MS-RDPBCGR 3.3.5.14); `None` for a
+        /// zero `timeDelta`.
+        bandwidth_kbps: Option<u32>,
+    },
+}
+
+/// What one datagram produced on a [`TunnelServer`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TunnelServerOutput {
+    /// Things for the caller, in the order they happened.
+    pub events: Vec<TunnelServerEvent>,
+    /// Complete tunnel PDUs to send back on this tunnel.
+    pub replies: Vec<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServerPhase {
+    AwaitingRequest,
+    Open,
+    Refused,
+}
+
+/// Compare two cookies without stopping at the first differing octet.
+fn cookie_eq(a: &SecurityCookie, b: &SecurityCookie) -> bool {
+    a.0.iter()
+        .zip(b.0.iter())
+        .fold(0u8, |d, (x, y)| d | (x ^ y))
+        == 0
+}
+
+/// The server end of one multitransport tunnel (MS-RDPEMT 3.2). See the module documentation.
+///
+/// It is built from the requests the main connection has outstanding
+/// (`ServerSession::multitransport_requests`), reads the Tunnel Create Request first (3.1.5.5), and
+/// sends nothing but the create response until that request matched.
+#[derive(Debug, Clone)]
+pub struct TunnelServer {
+    kind: TunnelKind,
+    phase: ServerPhase,
+    store: Vec<MultitransportRequestData>,
+    matched: Option<MultitransportRequestData>,
+    next_sequence: u16,
+    measuring: Option<u16>,
+}
+
+impl TunnelServer {
+    /// A tunnel of `kind` that accepts a create request matching one of `store`.
+    #[must_use]
+    pub fn new(kind: TunnelKind, store: &[MultitransportRequestData]) -> Self {
+        Self {
+            kind,
+            phase: ServerPhase::AwaitingRequest,
+            store: store.to_vec(),
+            matched: None,
+            next_sequence: 0,
+            measuring: None,
+        }
+    }
+
+    /// Which tunnel this is.
+    #[must_use]
+    pub fn kind(&self) -> TunnelKind {
+        self.kind
+    }
+
+    /// Whether a create request matched and the successful response is out.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.phase == ServerPhase::Open
+    }
+
+    /// The request this tunnel matched.
+    #[must_use]
+    pub fn request(&self) -> Option<&MultitransportRequestData> {
+        self.matched.as_ref()
+    }
+
+    /// Process one datagram from the client.
+    ///
+    /// The first PDU must be the Tunnel Create Request (3.1.5.5). Its `RequestID` and `SecurityCookie`
+    /// are compared with the store (3.2.5.1); on a match the reply is a Create Response with
+    /// `S_OK`, otherwise one with [`TUNNEL_REFUSED_HRESULT`] and the tunnel is dead. A data PDU
+    /// hands its payload out and applies its subheaders: Bandwidth Measure Results for the
+    /// measurement this tunnel started are an event, any other results are ignored (a lossy
+    /// answer may arrive twice or late), and an auto-detect request, which only a server sends, is
+    /// an error.
+    ///
+    /// # Errors
+    /// Any decode error of [`TunnelPdu::decode`]; [`Error::Invalid`] for a PDU that is not for a
+    /// server in this phase (data before the create request, a second create request, a create
+    /// response, anything after a refusal) or a results message of the connect-time form. The
+    /// tunnel stays usable after an error except once refused.
+    pub fn handle(&mut self, datagram: &[u8]) -> Result<TunnelServerOutput, Error> {
+        let pdu = TunnelPdu::decode(datagram)?;
+        let mut out = TunnelServerOutput::default();
+        match (self.phase, pdu) {
+            (
+                ServerPhase::AwaitingRequest,
+                TunnelPdu::CreateRequest {
+                    request_id,
+                    security_cookie,
+                },
+            ) => {
+                let hit = self.store.iter().find(|r| {
+                    r.request_id == request_id
+                        && cookie_eq(&r.security_cookie, &security_cookie)
+                        && r.tunnel_kind() == self.kind
+                });
+                if let Some(r) = hit.copied() {
+                    self.matched = Some(r);
+                    self.phase = ServerPhase::Open;
+                    out.replies.push(
+                        TunnelPdu::CreateResponse {
+                            hr_response: i32::from_le_bytes(HR_S_OK.to_le_bytes()),
+                        }
+                        .encode()?,
+                    );
+                    out.events.push(TunnelServerEvent::Opened {
+                        request_id,
+                        requested_protocol: r.requested_protocol,
+                    });
+                } else {
+                    self.phase = ServerPhase::Refused;
+                    out.replies.push(
+                        TunnelPdu::CreateResponse {
+                            hr_response: TUNNEL_REFUSED_HRESULT,
+                        }
+                        .encode()?,
+                    );
+                    out.events.push(TunnelServerEvent::Refused { request_id });
+                }
+            }
+            (
+                ServerPhase::Open,
+                TunnelPdu::Data {
+                    subheaders,
+                    payload,
+                },
+            ) => {
+                for s in &subheaders {
+                    self.subheader(s, &mut out)?;
+                }
+                if !payload.is_empty() {
+                    out.events.push(TunnelServerEvent::Data(payload));
+                }
+            }
+            (ServerPhase::Refused, _) => return Err(Error::Invalid("tunnel was refused")),
+            (ServerPhase::AwaitingRequest, _) => {
+                return Err(Error::Invalid("tunnel PDU before the create request"));
+            }
+            (ServerPhase::Open, _) => return Err(Error::Invalid("tunnel PDU not for a server")),
+        }
+        Ok(out)
+    }
+
+    fn subheader(&mut self, s: &Subheader, out: &mut TunnelServerOutput) -> Result<(), Error> {
+        match s {
+            Subheader::AutoDetectRequest(_) => {
+                Err(Error::Invalid("auto-detect request sent to a server"))
+            }
+            Subheader::Unknown { .. } => Ok(()),
+            &Subheader::AutoDetectResponse(AutoDetectResponse::BwResults {
+                sequence_number,
+                kind,
+                time_delta,
+                byte_count,
+            }) => {
+                if kind != BwResultsKind::Continuous {
+                    return Err(Error::Invalid("connect-time results in a tunnel"));
+                }
+                if self.measuring != Some(sequence_number) {
+                    return Ok(());
+                }
+                self.measuring = None;
+                let bandwidth_kbps = (time_delta != 0).then(|| {
+                    u32::try_from(u64::from(byte_count) * 8 / u64::from(time_delta))
+                        .unwrap_or(u32::MAX)
+                });
+                out.events.push(TunnelServerEvent::BandwidthResults {
+                    sequence_number,
+                    time_delta,
+                    byte_count,
+                    bandwidth_kbps,
+                });
+                Ok(())
+            }
+            Subheader::AutoDetectResponse(_) => {
+                Err(Error::Invalid("auto-detect response not for a tunnel"))
+            }
+        }
+    }
+
+    fn require_open(&self) -> Result<(), Error> {
+        if self.phase == ServerPhase::Open {
+            Ok(())
+        } else {
+            // 3.1.5.5: the server MUST NOT send any data before the successful create response.
+            Err(Error::Invalid("tunnel data before the create response"))
+        }
+    }
+
+    fn take_sequence(&mut self) -> u16 {
+        let n = self.next_sequence;
+        self.next_sequence = n.wrapping_add(1);
+        n
+    }
+
+    /// Wrap higher-layer data (DVC PDUs) as an `RDP_TUNNEL_DATA` for this tunnel.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] before the create request matched; [`Error::TooLong`] for a payload over
+    /// 65535 octets.
+    pub fn encode_data(&self, payload: &[u8]) -> Result<Vec<u8>, Error> {
+        self.require_open()?;
+        TunnelPdu::Data {
+            subheaders: Vec::new(),
+            payload: payload.to_vec(),
+        }
+        .encode()
+    }
+
+    /// Begin a bandwidth measurement: a Bandwidth Measure Start in a subheader, `requestType`
+    /// 0x0014 on the reliable tunnel and 0x0114 on the lossy one (MS-RDPBCGR 2.2.14.1.2, 3.2.5.14).
+    /// The data PDUs the caller sends until [`Self::bandwidth_stop`] are what the client counts; a
+    /// new start replaces the measurement in progress.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] before the create request matched.
+    pub fn bandwidth_start(&mut self) -> Result<Vec<u8>, Error> {
+        self.require_open()?;
+        let sequence_number = self.take_sequence();
+        let kind = match self.kind {
+            TunnelKind::Reliable => BwStartKind::Continuous,
+            TunnelKind::Lossy => BwStartKind::LossyUdp,
+        };
+        self.measuring = Some(sequence_number);
+        TunnelPdu::Data {
+            subheaders: alloc::vec![Subheader::AutoDetectRequest(AutoDetectRequest::BwStart {
+                sequence_number,
+                kind,
+            })],
+            payload: Vec::new(),
+        }
+        .encode()
+    }
+
+    /// End the measurement: a Bandwidth Measure Stop, `requestType` 0x0429 on the reliable tunnel
+    /// and 0x0629 on the lossy one, carrying the sequence number of the start (the lossy client
+    /// answers only a stop whose number is the one it stored, 3.2.5.14).
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] before the create request matched or with no measurement started.
+    pub fn bandwidth_stop(&mut self) -> Result<Vec<u8>, Error> {
+        self.require_open()?;
+        let sequence_number = self
+            .measuring
+            .ok_or(Error::Invalid("no bandwidth measurement started"))?;
+        let kind = match self.kind {
+            TunnelKind::Reliable => BwStopKind::Continuous,
+            TunnelKind::Lossy => BwStopKind::LossyUdp,
+        };
+        TunnelPdu::Data {
+            subheaders: alloc::vec![Subheader::AutoDetectRequest(AutoDetectRequest::BwStop {
+                sequence_number,
+                kind,
+            })],
+            payload: Vec::new(),
+        }
+        .encode()
+    }
+
+    /// A Network Characteristics Result in a subheader (MS-RDPBCGR 2.2.14.1.5), for the client's
+    /// DVC manager to read as the tunnel's characteristics.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] before the create request matched.
+    pub fn network_characteristics_result(&mut self, form: NetCharForm) -> Result<Vec<u8>, Error> {
+        self.require_open()?;
+        let sequence_number = self.take_sequence();
+        TunnelPdu::Data {
+            subheaders: alloc::vec![Subheader::AutoDetectRequest(
+                AutoDetectRequest::NetCharResult {
+                    sequence_number,
+                    form,
+                }
+            )],
+            payload: Vec::new(),
+        }
+        .encode()
     }
 }

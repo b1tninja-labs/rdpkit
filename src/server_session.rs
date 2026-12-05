@@ -36,7 +36,10 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::Error;
-use crate::bulk::{MppcCompressor, MppcDecompressor, MppcKind, Rdp6BitOrder, Rdp6Compressor};
+use crate::bulk::{
+    L1_COMPRESSED, L1_HISTORY_SIZE, L1_MAX_BLOCK, L1_NO_COMPRESSION, L1_PACKET_AT_FRONT,
+    MppcCompressor, MppcDecompressor, MppcKind, PACKET_COMPRESSED, Rdp6BitOrder, Rdp6Compressor,
+};
 use crate::caps::CapabilitySet;
 use crate::channel::{
     CHANNEL_CHUNK_LENGTH, CHANNEL_COMPRESSION_TYPE_MASK, CHANNEL_HEADER_LEN,
@@ -63,8 +66,11 @@ use crate::mcs::{ConnectInitial, ConnectResponse, DomainParameters, McsResult};
 use crate::preconnect::{self, PreconnectionPdu};
 use crate::redirect::{
     AutoDetectRequest, AutoDetectResponse, BwStartKind, BwStopKind, DeactivateAll,
-    EnhancedServerRedirection, NetCharForm, RttRequestKind, SEC_AUTODETECT_REQ, SEC_AUTODETECT_RSP,
-    SEC_REDIRECTION_PKT, ServerRedirectionPacket,
+    EnhancedServerRedirection, HeartbeatPdu, InitiateMultitransportRequest,
+    InitiateMultitransportResponse, MultitransportResult, NetCharForm, RequestedProtocol,
+    RttRequestKind, SEC_AUTODETECT_REQ, SEC_AUTODETECT_RSP, SEC_HEARTBEAT, SEC_REDIRECTION_PKT,
+    SEC_TRANSPORT_REQ, SEC_TRANSPORT_RSP, SOFTSYNC_TCP_TO_UDP, SecurityCookie,
+    ServerRedirectionPacket, TRANSPORTTYPE_UDPFECL, TRANSPORTTYPE_UDPFECR,
 };
 use crate::security::{EncryptionMethod, EncryptionPolicy, Role, RsaPrivateKey, SecurityContext};
 use crate::session::{
@@ -75,6 +81,7 @@ use crate::share::{
     Control, ControlAction, DataBody, DataPdu, DemandActive, FontEntries, SERVER_CHANNEL_ID,
     STREAM_LOW, SharePdu, Synchronize,
 };
+use crate::tunnel::MultitransportRequestData;
 use crate::update::{
     ErrorInfo, MonitorDef, MonitorLayout, PDUTYPE2_MONITOR_LAYOUT, PDUTYPE2_REFRESH_RECT,
     PDUTYPE2_SET_ERROR_INFO, PDUTYPE2_SUPPRESS_OUTPUT, PDUTYPE2_UPDATE,
@@ -141,6 +148,8 @@ const PDUTYPE2_PERSISTENT_LIST: u8 = 0x2B;
 /// The largest fast-path update piece [`ServerSession::send_fast_path_update`] writes into one PDU,
 /// below the 16383 octets 2.2.9.1.2 recommends for a whole PDU.
 const FAST_PATH_PIECE: usize = 16_000;
+/// A fast-path update of more than this many octets SHOULD be compressed (3.3.5.9.3).
+const FASTPATH_COMPRESS_THRESHOLD: usize = 50;
 /// `ENCRYPTION_LEVEL_*` (2.2.1.4.3).
 const LEVEL_LOW: u32 = 1;
 const LEVEL_CLIENT_COMPATIBLE: u32 = 2;
@@ -161,6 +170,9 @@ const VC_CHUNK_MIN: u32 = 1600;
 const VC_CHUNK_MAX: u32 = 16256;
 /// The most RTT Measure Requests [`ServerAutoDetect`] keeps unanswered.
 const MAX_PENDING_RTT: usize = 16;
+
+/// The `INFO_COMPRESSION` type of RDP 6.1 (MS-RDPBCGR 2.2.1.11.1.1).
+const COMPRESSION_RDP61: u8 = 3;
 /// The largest bandwidth measure payload [`ServerAutoDetect`] builds: what one MCS Send Data PDU
 /// carries after the 4-octet Basic Security Header and the 8-octet payload header.
 const MAX_BW_PAYLOAD: usize = 16_383 - 4 - 8;
@@ -336,6 +348,11 @@ pub enum ServerState {
     AwaitClientInfo,
     /// The licensing exchange is running ([`LicensingPolicy`]).
     Licensing,
+    /// The Client Info was read and the licensing exchange is held back for the Optional
+    /// Connect-Time Auto-Detection phase (1.3.1.1 step 4,
+    /// [`ServerSession::hold_for_connect_time_autodetect`]): the auto-detect helpers run until
+    /// [`ServerSession::finish_connect_time_autodetect`] lets licensing begin.
+    ConnectTimeAutoDetect,
     /// The Demand Active is out; waiting for the Confirm Active.
     AwaitConfirmActive,
     /// The Confirm Active was read; waiting for the client's Control (Request Control), the
@@ -377,6 +394,20 @@ pub enum ServerEvent {
     /// An Auto-Detect Response from the client (2.2.14.4), already applied to the
     /// [`ServerSession`]'s measurement ([`ServerSession::network_characteristics`]).
     AutoDetectResponse(AutoDetectResponse),
+    /// The licensing exchange is held for the connect-time auto-detect phase
+    /// ([`ServerSession::hold_for_connect_time_autodetect`]); the caller measures and then calls
+    /// [`ServerSession::finish_connect_time_autodetect`].
+    ConnectTimeAutoDetectStarted,
+    /// The client's Initiate Multitransport Response (2.2.15.2), looked up in the store of the
+    /// requests sent (3.3.5.15.2).
+    MultitransportResponse {
+        /// `requestId`.
+        request_id: u32,
+        /// `hrResponse`.
+        result: MultitransportResult,
+        /// The protocol of the request with that id, or `None` for an id nobody sent.
+        requested_protocol: Option<RequestedProtocol>,
+    },
     /// The X.224 Connection Request was read.
     ConnectionRequested {
         /// `requestedProtocols`, `None` when the request carried no negotiation request.
@@ -840,6 +871,7 @@ impl ServerAutoDetect {
 enum Encoder {
     Mppc(MppcCompressor),
     Rdp6(Rdp6Compressor),
+    Rdp61(Box<Rdp61Compressor>),
 }
 
 impl Encoder {
@@ -848,6 +880,7 @@ impl Encoder {
             0 => Some(Self::Mppc(MppcCompressor::new(MppcKind::Rdp4))),
             1 => Some(Self::Mppc(MppcCompressor::new(MppcKind::Rdp5))),
             2 => order.map(|o| Self::Rdp6(Rdp6Compressor::new(o))),
+            COMPRESSION_RDP61 => Some(Self::Rdp61(Box::new(Rdp61Compressor::new()))),
             _ => None,
         }
     }
@@ -856,6 +889,7 @@ impl Encoder {
         match self {
             Self::Mppc(c) => c.compress(data, out),
             Self::Rdp6(c) => c.compress(data, out),
+            Self::Rdp61(c) => c.compress(data, out),
         }
     }
 
@@ -863,6 +897,7 @@ impl Encoder {
         match self {
             Self::Mppc(c) => c.flush(),
             Self::Rdp6(c) => c.flush(),
+            Self::Rdp61(c) => c.flush(),
         }
     }
 }
@@ -871,6 +906,7 @@ impl Encoder {
 fn history_size(kind: u8) -> usize {
     match kind {
         0 => MppcKind::Rdp4.history_size(),
+        COMPRESSION_RDP61 => L1_MAX_BLOCK,
         _ => MppcKind::Rdp5.history_size(),
     }
 }
@@ -928,6 +964,27 @@ pub struct ServerSession {
     decoder: Option<MppcDecompressor>,
     autodetect: ServerAutoDetect,
     now_ms: u64,
+    /// [`ServerSession::hold_for_connect_time_autodetect`].
+    hold_licensing: bool,
+    /// The licensing step the hold keeps back until the caller releases it.
+    held_step: Option<LicensingStep>,
+    /// The `SC_MULTITRANSPORT` block went out in the Connect Response.
+    multitransport_granted: bool,
+    /// Every Initiate Multitransport Request sent (3.3.1.14) and what became of it.
+    multitransport: Vec<TransportRecord>,
+    /// Message-channel PDUs (flags, body) queued before the Demand Active: the licensing phase
+    /// is over when they go out (1.3.1.1 step 6).
+    before_demand_active: Vec<(u16, Vec<u8>)>,
+}
+
+/// One Initiate Multitransport Request the server sent.
+#[derive(Debug, Clone, Copy)]
+struct TransportRecord {
+    data: MultitransportRequestData,
+    /// A tunnel matched it ([`ServerSession::multitransport_tunnel_opened`]).
+    opened: bool,
+    /// The client answered `E_ABORT`.
+    aborted: bool,
 }
 
 impl core::fmt::Debug for ServerSession {
@@ -1015,6 +1072,11 @@ impl ServerSession {
             decoder: None,
             autodetect: ServerAutoDetect::new(),
             now_ms: 0,
+            hold_licensing: false,
+            held_step: None,
+            multitransport_granted: false,
+            multitransport: Vec::new(),
+            before_demand_active: Vec::new(),
         })
     }
 
@@ -1046,6 +1108,7 @@ impl ServerSession {
         if matches!(
             self.state,
             ServerState::Licensing
+                | ServerState::ConnectTimeAutoDetect
                 | ServerState::AwaitConfirmActive
                 | ServerState::Finalizing
                 | ServerState::Active
@@ -1583,6 +1646,7 @@ impl ServerSession {
             self.config.multitransport,
         ) {
             blocks.push(ServerBlock::Multitransport(flags));
+            self.multitransport_granted = true;
         }
         let gcc = ConferenceCreateResponse {
             node_id: SERVER_CHANNEL_ID,
@@ -1710,6 +1774,7 @@ impl ServerSession {
                 ServerState::AwaitSecurityExchange
                 | ServerState::AwaitClientInfo
                 | ServerState::Licensing
+                | ServerState::ConnectTimeAutoDetect
                 | ServerState::AwaitConfirmActive
                 | ServerState::Finalizing
                 | ServerState::Active
@@ -1738,6 +1803,7 @@ impl ServerSession {
                 | ServerState::AwaitSecurityExchange
                 | ServerState::AwaitClientInfo
                 | ServerState::Licensing
+                | ServerState::ConnectTimeAutoDetect
                 | ServerState::AwaitConfirmActive
                 | ServerState::Finalizing
                 | ServerState::Active
@@ -1789,6 +1855,13 @@ impl ServerSession {
                     if let Ok(rsp) = AutoDetectResponse::decode(rest) {
                         self.autodetect.on_response(self.now_ms, &rsp);
                         self.events.push_back(ServerEvent::AutoDetectResponse(rsp));
+                        return Ok(());
+                    }
+                }
+                // 2.2.15.2, 3.3.5.15.2: the response is matched with the request it names.
+                if header.flags & SEC_TRANSPORT_RSP != 0 {
+                    if let Ok(rsp) = InitiateMultitransportResponse::decode(rest) {
+                        self.on_multitransport_response(rsp);
                         return Ok(());
                     }
                 }
@@ -1937,6 +2010,15 @@ impl ServerSession {
         let step = self.licensing.start(&info);
         self.events
             .push_back(ServerEvent::ClientInfo(Box::new(info)));
+        if self.hold_licensing && self.message_channel_id != 0 {
+            // 1.3.1.1 step 4: the connect-time auto-detect phase sits between the Client Info and
+            // the licensing exchange. The policy has decided; its step waits for the caller.
+            self.held_step = Some(step);
+            self.state = ServerState::ConnectTimeAutoDetect;
+            self.events
+                .push_back(ServerEvent::ConnectTimeAutoDetectStarted);
+            return Ok(());
+        }
         self.apply_license_step(step)
     }
 
@@ -1969,6 +2051,10 @@ impl ServerSession {
                     self.queue_license(p)?;
                 }
                 self.events.push_back(ServerEvent::LicensingComplete);
+                // 1.3.1.1 step 6 comes between the licensing and the capability exchange.
+                for (flags, body) in core::mem::take(&mut self.before_demand_active) {
+                    self.queue_message_channel(flags, &body)?;
+                }
                 self.send_demand_active()
             }
             LicensingStep::Reject(pdus) => {
@@ -2515,18 +2601,51 @@ impl ServerSession {
     /// As [`Self::send_fast_path_updates`].
     pub fn send_fast_path_update(&mut self, code: UpdateCode, body: &[u8]) -> Result<(), Error> {
         self.require_active()?;
-        for (fragmentation, piece) in fastpath::fragment(body, FAST_PATH_PIECE)? {
+        if !self.client_fast_path_output {
+            return Err(Error::Invalid("client did not advertise fast-path output"));
+        }
+        // With compression on, a piece is cut to what the history of the type can take.
+        let piece_max = self.compression_type().map_or(FAST_PATH_PIECE, |t| {
+            FAST_PATH_PIECE.min(history_size(t) - 1)
+        });
+        let pieces = fastpath::fragment(body, piece_max)?;
+        let fragmented = pieces.len() > 1;
+        for (fragmentation, piece) in pieces {
+            let (compression_flags, packed) = self.compress_fast_path(piece, fragmented)?;
             let mut array = Vec::with_capacity(piece.len() + 4);
             fastpath::Update {
                 code,
                 fragmentation,
-                compression_flags: None,
-                data: piece,
+                compression_flags,
+                data: packed.as_deref().unwrap_or(piece),
             }
             .encode_into(&mut array)?;
             self.send_fast_path_updates(&array)?;
         }
         Ok(())
+    }
+
+    /// Compress one fast-path update (or fragment) when compression is in force and it is over 50
+    /// octets (3.3.5.9.3: it SHOULD be). The `compressionFlags` octet is what the compressor
+    /// returned. Every fragment of a sequence carries the same compression field (3.2.5.9.3.1), so
+    /// in a fragmented update a piece that does not get smaller is sent as it is with the bare
+    /// type as its flags, no `PACKET_COMPRESSED`.
+    fn compress_fast_path(
+        &mut self,
+        piece: &[u8],
+        fragmented: bool,
+    ) -> Result<(Option<u8>, Option<Vec<u8>>), Error> {
+        let Some(kind) = self.compression_type() else {
+            return Ok((None, None));
+        };
+        if !fragmented && piece.len() <= FASTPATH_COMPRESS_THRESHOLD {
+            return Ok((None, None));
+        }
+        match self.bulk_compress(piece)? {
+            Some((octet, packed)) => Ok((Some(octet), Some(packed))),
+            None if fragmented => Ok((Some(kind), None)),
+            None => Ok((None, None)),
+        }
     }
 
     /// Queue a PDU on the MCS message channel under a Basic security header carrying `flags`
@@ -2572,6 +2691,7 @@ impl ServerSession {
                 | ServerState::AwaitSecurityExchange
                 | ServerState::AwaitClientInfo
                 | ServerState::Licensing
+                | ServerState::ConnectTimeAutoDetect
                 | ServerState::AwaitConfirmActive
                 | ServerState::Finalizing
                 | ServerState::Active
@@ -2827,6 +2947,7 @@ impl ServerSession {
         if !matches!(
             self.state,
             ServerState::Licensing
+                | ServerState::ConnectTimeAutoDetect
                 | ServerState::AwaitConfirmActive
                 | ServerState::Finalizing
                 | ServerState::Active
@@ -2922,11 +3043,12 @@ impl ServerSession {
 
     /// Compress the server's output where the client allows it: static channel data when the
     /// client's Virtual Channel set carries `VCCAPS_COMPR_SC` and its Client Info a compression
-    /// level, and slow-path updates ([`Self::send_slow_path_update`]) when the Client Info does.
-    /// The type is the highest of RDP 4.0 (0), 5.0 (1) and, once [`Self::set_rdp6_bit_order`]
-    /// chose its packing, 6.0 (2) that the client advertised (3.1.8); RDP 6.1 is not compressed
-    /// here. One history serves every compressed output of the session (this crate's reading of
-    /// 3.1.8.1, unverified). Off by default.
+    /// level, slow-path updates ([`Self::send_slow_path_update`]) and fast-path updates
+    /// ([`Self::send_fast_path_update`]) when the Client Info does. The type is the highest of
+    /// RDP 4.0 (0), 5.0 (1), 6.0 (2, once [`Self::set_rdp6_bit_order`] chose its packing) and
+    /// 6.1 (3, level-1 matches without the level-2 stage) that the client advertised (3.1.8). One
+    /// history serves every compressed output of the session (this crate's reading of 3.1.8.1,
+    /// unverified). Off by default.
     pub fn set_compression(&mut self, on: bool) {
         self.compress_out = on;
     }
@@ -2945,7 +3067,7 @@ impl ServerSession {
             return None;
         }
         let max = self.client_compression?;
-        (0..=max.min(2))
+        (0..=max.min(COMPRESSION_RDP61))
             .rev()
             .find(|t| *t != 2 || self.rdp6_order.is_some())
     }
@@ -3019,6 +3141,353 @@ impl ServerSession {
             .get_or_insert_with(|| MppcDecompressor::new(MppcKind::Rdp4))
             .decompress(octet, data, &mut out)?;
         Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Connect-time auto-detect, multitransport initiation and the heartbeat
+// ---------------------------------------------------------------------------------------------
+
+impl ServerSession {
+    // ---- the hold on licensing (1.3.1.1 step 4) -----------------------------------------------
+
+    /// Hold the licensing exchange back for the Optional Connect-Time Auto-Detection phase
+    /// (MS-RDPBCGR 1.3.1.1 step 4, 1.3.9). With the hold on and a message channel granted, the
+    /// Client Info is read as usual (the [`LicensingPolicy`] decides at once) and the session enters
+    /// [`ServerState::ConnectTimeAutoDetect`] instead of sending the licence: the auto-detect
+    /// helpers ([`Self::autodetect_rtt`], [`Self::autodetect_bandwidth_start`] and the rest with
+    /// [`MeasureKind::ConnectTime`]) run and the client's answers arrive as
+    /// [`ServerEvent::AutoDetectResponse`]. [`Self::finish_connect_time_autodetect`] then lets the
+    /// held licensing step go out. Without a message channel the hold does nothing. Off by default.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] once the Client Info was read.
+    pub fn hold_for_connect_time_autodetect(&mut self, on: bool) -> Result<(), Error> {
+        if !matches!(
+            self.state,
+            ServerState::AwaitConnectionRequest
+                | ServerState::AwaitSecurityUpgrade
+                | ServerState::AwaitConnectInitial
+                | ServerState::AwaitErectDomain
+                | ServerState::AwaitAttachUser
+                | ServerState::JoiningChannels
+                | ServerState::AwaitSecurityExchange
+                | ServerState::AwaitClientInfo
+        ) {
+            return Err(Error::Invalid("the Client Info was already read"));
+        }
+        self.hold_licensing = on;
+        Ok(())
+    }
+
+    /// End the connect-time auto-detect phase: the held licensing step is applied, so the licence
+    /// (or the first licensing PDU of the policy) goes out, followed by the Demand Active when
+    /// the policy has nothing more to say.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] unless the session is in [`ServerState::ConnectTimeAutoDetect`].
+    pub fn finish_connect_time_autodetect(&mut self) -> Result<(), Error> {
+        if self.state != ServerState::ConnectTimeAutoDetect {
+            return Err(Error::Invalid(
+                "no connect-time auto-detect phase is running",
+            ));
+        }
+        let step = self
+            .held_step
+            .take()
+            .ok_or(Error::Invalid("no licensing step is held"))?;
+        self.apply_license_step(step)
+    }
+
+    // ---- multitransport initiation (2.2.15.1, 3.3.5.15) ---------------------------------------
+
+    /// Send an Initiate Multitransport Request (MS-RDPBCGR 2.2.15.1): `request_id` and
+    /// `security_cookie` are the caller's (the crate draws no random numbers); the request is
+    /// remembered in the Multitransport Request Data store (3.3.1.14) for the later
+    /// Tunnel Create Request ([`Self::multitransport_requests`]) and Initiate Multitransport
+    /// Response ([`ServerEvent::MultitransportResponse`]).
+    ///
+    /// It goes out under a Basic Security Header carrying `SEC_TRANSPORT_REQ` on the message
+    /// channel, not encrypted. Between the Client Info and the end of licensing it is held and
+    /// sent right after the licensing phase and before the Demand Active (1.3.1.1 step 6); from the
+    /// Demand Active on it goes out at once.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] without a message channel or an `SC_MULTITRANSPORT` block in the Connect
+    /// Response that names the protocol's transport type, before the Client Info, for a second
+    /// request of one protocol (3.3.5.15.1: one request per sideband channel type, so two at most)
+    /// or for a repeated `request_id`.
+    pub fn send_multitransport_request(
+        &mut self,
+        request_id: u32,
+        requested_protocol: RequestedProtocol,
+        security_cookie: SecurityCookie,
+    ) -> Result<(), Error> {
+        if self.message_channel_id == 0 {
+            return Err(Error::Invalid("no message channel was granted"));
+        }
+        let advertised = if self.multitransport_granted {
+            self.config.multitransport.unwrap_or(0)
+        } else {
+            0
+        };
+        let wanted = match requested_protocol {
+            RequestedProtocol::UdpFecReliable => TRANSPORTTYPE_UDPFECR,
+            RequestedProtocol::UdpFecLossy => TRANSPORTTYPE_UDPFECL,
+        };
+        if advertised & wanted == 0 {
+            return Err(Error::Invalid(
+                "the Connect Response did not advertise this multitransport type",
+            ));
+        }
+        let held = match self.state {
+            ServerState::AwaitClientInfo
+            | ServerState::Licensing
+            | ServerState::ConnectTimeAutoDetect => true,
+            ServerState::AwaitConfirmActive
+            | ServerState::Finalizing
+            | ServerState::Active
+            | ServerState::Deactivated => false,
+            _ => {
+                return Err(Error::Invalid(
+                    "multitransport request before the Client Info",
+                ));
+            }
+        };
+        if self.multitransport.iter().any(|r| {
+            r.data.requested_protocol == requested_protocol || r.data.request_id == request_id
+        }) {
+            return Err(Error::Invalid("multitransport request already sent"));
+        }
+        let body = InitiateMultitransportRequest {
+            request_id,
+            requested_protocol,
+            security_cookie,
+        }
+        .encode();
+        if held {
+            self.before_demand_active.push((SEC_TRANSPORT_REQ, body));
+        } else {
+            self.queue_message_channel(SEC_TRANSPORT_REQ, &body)?;
+        }
+        self.multitransport.push(TransportRecord {
+            data: MultitransportRequestData {
+                request_id,
+                requested_protocol,
+                security_cookie,
+            },
+            opened: false,
+            aborted: false,
+        });
+        Ok(())
+    }
+
+    /// The requests a tunnel may still match: sent, not yet opened and not answered `E_ABORT`
+    /// (3.3.1.14, MS-RDPEMT 3.2.1). Hand them to [`crate::tunnel::TunnelServer::new`].
+    #[must_use]
+    pub fn multitransport_requests(&self) -> Vec<MultitransportRequestData> {
+        self.multitransport
+            .iter()
+            .filter(|r| !r.opened && !r.aborted)
+            .map(|r| r.data)
+            .collect()
+    }
+
+    /// Record that a tunnel matched request `request_id` (a
+    /// [`crate::tunnel::TunnelServerEvent::Opened`]): the request no longer matches a second
+    /// tunnel. `false` for an id that is not outstanding.
+    pub fn multitransport_tunnel_opened(&mut self, request_id: u32) -> bool {
+        match self
+            .multitransport
+            .iter_mut()
+            .find(|r| r.data.request_id == request_id && !r.opened && !r.aborted)
+        {
+            Some(r) => {
+                r.opened = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether `SOFTSYNC_TCP_TO_UDP` went out in the Server Multitransport Channel Data, so a
+    /// client may answer `S_OK` (2.2.1.4.6, 2.2.15.2).
+    #[must_use]
+    pub fn multitransport_softsync(&self) -> bool {
+        self.multitransport_granted
+            && self.config.multitransport.unwrap_or(0) & SOFTSYNC_TCP_TO_UDP != 0
+    }
+
+    fn on_multitransport_response(&mut self, rsp: InitiateMultitransportResponse) {
+        let record = self
+            .multitransport
+            .iter_mut()
+            .find(|r| r.data.request_id == rsp.request_id);
+        let requested_protocol = record.as_ref().map(|r| r.data.requested_protocol);
+        if let Some(r) = record {
+            if rsp.result == MultitransportResult::Abort {
+                // The client could not build the transport: no Tunnel Create Request will come.
+                r.aborted = true;
+            }
+        }
+        self.events.push_back(ServerEvent::MultitransportResponse {
+            request_id: rsp.request_id,
+            result: rsp.result,
+            requested_protocol,
+        });
+    }
+
+    // ---- the heartbeat (2.2.16.1) -------------------------------------------------------------
+
+    /// Send a Server Heartbeat PDU (MS-RDPBCGR 2.2.16.1): `period` seconds between heartbeats,
+    /// `count1` missed ones for a client warning and `count2` more for a reconnection attempt. It
+    /// goes on the message channel under a Basic Security Header carrying `SEC_HEARTBEAT`, not
+    /// encrypted. The specification says it SHOULD be sent only when no other PDU went out in the
+    /// interval; the caller's timer decides that.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] before [`ServerState::Active`] or without a message channel.
+    pub fn send_heartbeat(&mut self, period: u8, count1: u8, count2: u8) -> Result<(), Error> {
+        self.require_active()?;
+        self.queue_message_channel(
+            SEC_HEARTBEAT,
+            &HeartbeatPdu {
+                period,
+                count1,
+                count2,
+            }
+            .encode(),
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// RDP 6.1 bulk compression, the sender side (MS-RDPEGDI 3.1.8.2)
+// ---------------------------------------------------------------------------------------------
+
+/// Hash table bits of the level-1 match finder.
+const RDP61_HASH_BITS: u32 = 15;
+/// The shortest match worth its eight octets of `RDP61_MATCH_DETAILS` (2.2.2.4.1.1).
+const RDP61_MIN_MATCH: usize = 16;
+
+/// The level-1 sender of RDP 6.1 bulk compression: a 2,000,000 octet history that mirrors the
+/// receiver's ([`crate::bulk::Rdp61Level1Decompressor`]), a match finder over four-octet hashes
+/// and the `RDP61_COMPRESSED_DATA` writer. No level-2 stage is chained (`L1_INNER_COMPRESSION`
+/// is never set). The history is allocated at the first packet.
+///
+/// MS-RDPEGDI 3.1.8.2.1 asks for the history to restart at offset 0 when a block does not fit
+/// and for the receiver to be told (`L1_PACKET_AT_FRONT`); a block that is not sent compressed
+/// is not in the receiver's history, so the sender forgets its state ([`Self::flush`]) and the
+/// next block restarts both histories.
+struct Rdp61Compressor {
+    history: Vec<u8>,
+    offset: usize,
+    /// One past the highest history octet written: the part a restart has to zero.
+    high: usize,
+    table: Vec<u32>,
+    /// The next block carries `L1_PACKET_AT_FRONT`.
+    front: bool,
+}
+
+impl Rdp61Compressor {
+    fn new() -> Self {
+        Self {
+            history: Vec::new(),
+            offset: 0,
+            high: 0,
+            table: Vec::new(),
+            front: false,
+        }
+    }
+
+    fn flush(&mut self) {
+        self.front = true;
+    }
+
+    fn hash(four: &[u8]) -> usize {
+        let v = u32::from_le_bytes([four[0], four[1], four[2], four[3]]);
+        (v.wrapping_mul(0x9E37_79B1) >> (32 - RDP61_HASH_BITS)) as usize
+    }
+
+    /// Compress one block into `out` as an `RDP61_COMPRESSED_DATA` and return the outer
+    /// compression octet (type 3 and `PACKET_COMPRESSED`). A block without a worthwhile match is
+    /// written as `L1_NO_COMPRESSION`, which is larger than the block: the caller sends the block
+    /// uncompressed and flushes.
+    fn compress(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<u8, Error> {
+        if data.len() >= L1_MAX_BLOCK {
+            return Err(Error::Invalid("level-1 block of 16383 octets or more"));
+        }
+        if self.history.is_empty() {
+            self.history = vec![0; L1_HISTORY_SIZE];
+            self.table = vec![0; 1 << RDP61_HASH_BITS];
+        }
+        let mut l1 = 0u8;
+        if self.front || self.offset + data.len() > L1_HISTORY_SIZE {
+            self.history[..self.high].fill(0);
+            self.high = 0;
+            self.table.fill(0);
+            self.offset = 0;
+            self.front = false;
+            l1 |= L1_PACKET_AT_FRONT;
+        }
+        let base = self.offset;
+        self.history[base..base + data.len()].copy_from_slice(data);
+        self.high = self.high.max(base + data.len());
+        // (length, position in the block, position in the history)
+        let mut matches: Vec<(usize, usize, usize)> = Vec::new();
+        let mut i = 0;
+        while i < data.len() {
+            if i + 4 > data.len() {
+                break;
+            }
+            let cur = base + i;
+            let h = Self::hash(&data[i..i + 4]);
+            let cand = self.table[h] as usize;
+            self.table[h] = u32::try_from(cur + 1).unwrap_or(0);
+            if cand != 0 {
+                let p = cand - 1;
+                // A source before the current position; a replicating copy may overlap it.
+                let mut n = 0;
+                while i + n < data.len() && self.history[p + n] == data[i + n] {
+                    n += 1;
+                }
+                if n >= RDP61_MIN_MATCH {
+                    matches.push((n, i, p));
+                    i += n;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        // Positions of the block that the matches do not cover are literals, in order.
+        let mut literals = Vec::with_capacity(data.len());
+        let mut at = 0;
+        for &(n, pos, _) in &matches {
+            literals.extend_from_slice(&data[at..pos]);
+            at = pos + n;
+        }
+        literals.extend_from_slice(&data[at..]);
+        if matches.is_empty() || matches.len() > usize::from(u16::MAX) {
+            out.push(l1 | L1_NO_COMPRESSION);
+            out.push(0);
+            out.extend_from_slice(data);
+        } else {
+            out.push(l1 | L1_COMPRESSED);
+            out.push(0);
+            let count = u16::try_from(matches.len()).unwrap_or(u16::MAX);
+            out.extend_from_slice(&count.to_le_bytes());
+            for &(n, pos, p) in &matches {
+                let n = u16::try_from(n).map_err(|_| Error::TooLong("level-1 match"))?;
+                let pos = u16::try_from(pos).map_err(|_| Error::TooLong("level-1 match"))?;
+                let p = u32::try_from(p).map_err(|_| Error::TooLong("level-1 match"))?;
+                out.extend_from_slice(&n.to_le_bytes());
+                out.extend_from_slice(&pos.to_le_bytes());
+                out.extend_from_slice(&p.to_le_bytes());
+            }
+            out.extend_from_slice(&literals);
+        }
+        self.offset = base + data.len();
+        Ok(COMPRESSION_RDP61 | PACKET_COMPRESSED)
     }
 }
 

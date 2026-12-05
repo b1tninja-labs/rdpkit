@@ -3333,7 +3333,7 @@ fn got_message(p: &Pair, msg: &[u8]) -> usize {
 
 #[test]
 fn static_channel_data_is_compressed_to_the_clients_level_and_decompressed_by_it() {
-    for t in 0..=2u8 {
+    for t in 0..=3u8 {
         let mut p = compression_pair(Some(t), true, true);
         assert_eq!(p.server.compression_type(), Some(t));
         let msg = text(3000);
@@ -3401,8 +3401,8 @@ fn the_server_compresses_only_where_the_client_allows_it() {
     p.run();
     assert_eq!(compressed_chunks(&p.server_packets, from), 0);
     assert_eq!(got_message(&p, &msg), 1);
-    // RDP 6.1 (3) is not compressed here: the highest type the server supports is used (3.1.8),
-    // and RDP 6.0 needs the bit order chosen first: without it type 1 is used for a type 2 client.
+    // The highest type the server supports is used (3.1.8), and RDP 6.0 needs the bit order
+    // chosen first: without it type 1 is used for a type 2 client.
     let mut r = compression_pair_with(Some(2), true, false, false);
     assert_eq!(r.server.compression_type(), Some(1));
     let from = r.server_packets.len();
@@ -3411,7 +3411,7 @@ fn the_server_compresses_only_where_the_client_allows_it() {
     assert!(compressed_chunks(&r.server_packets, from) > 0);
     assert_eq!(got_message(&r, &msg), 1);
     let mut p = compression_pair(Some(3), true, false);
-    assert_eq!(p.server.compression_type(), Some(2));
+    assert_eq!(p.server.compression_type(), Some(3));
     let mut q = ServerSession::new(enhanced_config()).unwrap();
     assert_eq!(q.compression_type(), None);
     q.set_compression(true);
@@ -3532,8 +3532,142 @@ fn compressed_slow_path_updates_carry_compressed_type_and_decompress() {
     }
 }
 
+/// A pair with the message channel, the client answering auto-detect and the server holding the
+/// licensing exchange for the connect-time phase.
+fn held_pair() -> Pair {
+    let gcc = edited_gcc(|blocks| blocks.push(ClientBlock::MessageChannel));
+    let mut p = Pair::with(
+        client_config(Some(PROTOCOL_SSL), Some(gcc)),
+        enhanced_config(),
+    );
+    p.client.set_autodetect_answers(true);
+    p.server.hold_for_connect_time_autodetect(true).unwrap();
+    p.through_security_upgrade();
+    p
+}
+
 #[test]
-#[ignore = "not implemented: a hold on the licensing exchange for the connect-time auto-detect phase (MS-RDPBCGR 1.3.1.1 step 4), fast-path and RDP 6.1 output compression, heartbeat and multitransport initiation"]
 fn connect_time_autodetect_holds_the_licensing_exchange() {
-    unimplemented!();
+    let mut p = held_pair();
+    // The Client Info was read and nothing else happened: no licence, no Demand Active.
+    assert_eq!(p.server.state(), ServerState::ConnectTimeAutoDetect);
+    assert!(p.server_got(|e| matches!(e, ServerEvent::ClientInfo(_))));
+    assert!(p.server_got(|e| matches!(e, ServerEvent::ConnectTimeAutoDetectStarted)));
+    assert!(!p.server_got(|e| matches!(e, ServerEvent::LicensingComplete)));
+    assert!(!p.client_got(|e| matches!(e, Event::LicensingComplete)));
+    assert!(!p.client_got(|e| matches!(e, Event::DemandActive { .. })));
+    // The policy cannot change once the Client Info started it.
+    assert!(
+        p.server
+            .set_licensing_policy(Box::new(ValidClientLicensing))
+            .is_err()
+    );
+    assert!(p.server.hold_for_connect_time_autodetect(false).is_err());
+    // The connect-time round trip: the client answers before it has seen the licence.
+    p.server.set_time_ms(1000);
+    p.server.autodetect_rtt(MeasureKind::ConnectTime).unwrap();
+    exchange(&mut p, 1037);
+    assert!(p.server_got(|e| matches!(
+        e,
+        ServerEvent::AutoDetectResponse(AutoDetectResponse::RttResponse { sequence_number: 0 })
+    )));
+    assert!(p.client_got(|e| matches!(
+        e,
+        Event::AutoDetect(AutoDetectRequest::RttRequest {
+            kind: rdpkit::redirect::RttRequestKind::ConnectTime,
+            ..
+        })
+    )));
+    // The connect-time bandwidth measurement: start, payloads, stop with its payload.
+    p.server.set_time_ms(2000);
+    p.server
+        .autodetect_bandwidth_start(MeasureKind::ConnectTime)
+        .unwrap();
+    exchange(&mut p, 2000);
+    for _ in 0..3 {
+        p.server
+            .autodetect_bandwidth_payload(vec![0x5A; 1000])
+            .unwrap();
+    }
+    exchange(&mut p, 2050);
+    p.server.autodetect_bandwidth_stop(vec![7; 100]).unwrap();
+    exchange(&mut p, 2100);
+    let n = p.server.network_characteristics();
+    assert_eq!(n.base_rtt, Some(37));
+    // (3 * 1008 + 108) octets * 8 / 100 ms.
+    assert_eq!(n.bandwidth_kbps, Some(250));
+    assert_eq!(p.server.state(), ServerState::ConnectTimeAutoDetect);
+    assert!(!p.client_got(|e| matches!(e, Event::LicensingComplete)));
+    // The result of the phase goes to the client too, then licensing and the rest follow.
+    assert!(p.server.autodetect_send_result().unwrap());
+    p.server.finish_connect_time_autodetect().unwrap();
+    assert!(p.server.finish_connect_time_autodetect().is_err());
+    p.run();
+    p.assert_active();
+    // The order on the client: the auto-detect messages, then the licence, then the Demand Active.
+    let tag = |e: &Event| match e {
+        Event::AutoDetect(_) => Some("autodetect"),
+        Event::LicensingComplete => Some("licence"),
+        Event::DemandActive { .. } => Some("demand"),
+        _ => None,
+    };
+    let tags: Vec<&str> = p.client_events.iter().filter_map(tag).collect();
+    let first_licence = tags.iter().position(|t| *t == "licence").unwrap();
+    assert!(first_licence > 0);
+    assert!(tags[..first_licence].iter().all(|t| *t == "autodetect"));
+    assert_eq!(tags[first_licence..], ["licence", "demand"]);
+    // Seven messages: the RTT request, the start, three payloads, the stop and the result.
+    assert_eq!(tags.iter().filter(|t| **t == "autodetect").count(), 7);
+}
+
+#[test]
+fn the_hold_needs_a_message_channel_and_is_off_by_default() {
+    // No message channel granted: the hold does nothing and the connection runs through.
+    let mut p = Pair::new(Some(PROTOCOL_SSL), enhanced_config());
+    p.server.hold_for_connect_time_autodetect(true).unwrap();
+    p.through_security_upgrade();
+    p.assert_active();
+    assert!(!p.server_got(|e| matches!(e, ServerEvent::ConnectTimeAutoDetectStarted)));
+    // Off by default: with a message channel the connection also runs through.
+    let mut q = message_pair();
+    assert!(!q.server_got(|e| matches!(e, ServerEvent::ConnectTimeAutoDetectStarted)));
+    // Nothing to release outside the phase.
+    assert!(q.server.finish_connect_time_autodetect().is_err());
+    // The hold cannot be switched once the Client Info was read.
+    assert!(q.server.hold_for_connect_time_autodetect(true).is_err());
+    q.server.set_time_ms(0);
+}
+
+#[test]
+fn a_held_licensing_exchange_runs_after_the_release() {
+    // The held step is the policy's: a licensing exchange goes out only at the release.
+    let gcc = edited_gcc(|blocks| blocks.push(ClientBlock::MessageChannel));
+    let mut q = Pair::with(
+        client_config(Some(PROTOCOL_SSL), Some(gcc)),
+        enhanced_config(),
+    );
+    q.server
+        .set_licensing_policy(Box::new(Challenge { saw: 0 }))
+        .unwrap();
+    q.server.hold_for_connect_time_autodetect(true).unwrap();
+    q.through_security_upgrade();
+    assert_eq!(q.server.state(), ServerState::ConnectTimeAutoDetect);
+    assert!(!q.client_got(
+        |e| matches!(e, Event::License(l) if l.msg_type == rdpkit::info::LICENSE_REQUEST)
+    ));
+    q.server.finish_connect_time_autodetect().unwrap();
+    q.run();
+    assert_eq!(q.server.state(), ServerState::Licensing);
+    assert!(q.client_got(
+        |e| matches!(e, Event::License(l) if l.msg_type == rdpkit::info::LICENSE_REQUEST)
+    ));
+    q.client
+        .send_license_pdu(LicensePdu {
+            msg_type: rdpkit::info::NEW_LICENSE_REQUEST,
+            flags: rdpkit::info::PREAMBLE_VERSION_3_0,
+            body: vec![9, 9],
+        })
+        .unwrap();
+    q.run();
+    q.assert_active();
 }
