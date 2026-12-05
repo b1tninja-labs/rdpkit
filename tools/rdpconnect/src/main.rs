@@ -41,6 +41,7 @@ fn load_script(cli: &mut cli::Cli) -> Result<Script, String> {
     Ok(Some((steps, cli.out.clone())))
 }
 
+#[allow(clippy::too_many_lines)] // one flat pass over the options
 fn real_main() -> Result<ExitCode, String> {
     let cli = cli::parse(std::env::args().skip(1))?;
     let credentials = match cli.credentials {
