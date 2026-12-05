@@ -37,7 +37,7 @@ The list grows with the matrix; the crate documentation in `src/lib.rs` is the m
 server driver against the client `Session`, `tests/session_channels.rs` for static channels and the channel host
 through the session, `tests/server_channel_host.rs` for the server channel host against the client's,
 `tests/gcc_blocks.rs`, `tests/input_extra.rs` and `tests/kerberos_credssp.rs` for parts of a module that outgrew its
-file, `tests/second_reader.rs` and `tests/second_reader_2.rs` to `tests/second_reader_11.rs`
+file, `tests/second_reader.rs` and `tests/second_reader_2.rs` to `tests/second_reader_13.rs`
 (`docs/notes/second-reader.md`), `tests/roadmap_rows.rs` (`docs/notes/roadmap-rows.md`), and the robustness sweeps:
 `tests/robustness.rs` over every public decoder, `tests/robustness_2.rs` over the stateful modules,
 `tests/robustness_3.rs` over the channel drivers, transports and gateway clients added after it, and
