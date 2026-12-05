@@ -1281,6 +1281,11 @@ fn icon_orders_follow_suppression_size_limits_and_the_negotiated_caches() {
         s.window_order(&icon_order(7, icon(0xFF, 0, 2))),
         Err(RailError::Unexpected("no such window"))
     );
+    // Mutation audit (rail_server.rs 940): the same for a Cached Icon of a cache entry that does exist.
+    assert_eq!(
+        s.window_order(&cached_order(7, 2, 11)),
+        Err(RailError::Unexpected("no such window"))
+    );
     // The client's table accepts what the server sent (its icon caches are the same size).
     c.set_window_caps(&wl(window_level::SUPPORTED_EX, 3, 12));
     for o in [

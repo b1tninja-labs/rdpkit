@@ -1149,6 +1149,109 @@ fn sample_and_queue_bounds() {
 }
 
 #[test]
+fn the_outgoing_queue_is_bounded() {
+    let limits = CameraLimits {
+        max_pending_samples: 2,
+        max_outgoing: 1,
+        ..CameraLimits::default()
+    };
+    let client = CameraClient::with_limits(2, limits).unwrap();
+    let log = Rc::new(RefCell::new(Log::default()));
+    let mut manager = DvcManager::new(DvcLimits::default());
+    manager
+        .register(ENUMERATOR_CHANNEL_NAME, client.enumerator_handler())
+        .unwrap();
+    manager
+        .handle(&DvcPdu::CapsRequest(CapsRequest::V1).encode().unwrap())
+        .unwrap();
+    manager
+        .handle(
+            &DvcPdu::CreateRequest {
+                channel_id: ENUM,
+                priority: 0,
+                name: ENUMERATOR_CHANNEL_NAME.to_vec(),
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+    let h = client
+        .add_device(device(CH), Box::new(Mock(Rc::clone(&log))))
+        .unwrap();
+    manager.register(CH.as_bytes(), h).unwrap();
+    manager
+        .handle(
+            &DvcPdu::Data {
+                channel_id: ENUM,
+                data: hex("0204"),
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+    manager
+        .handle(
+            &DvcPdu::CreateRequest {
+                channel_id: DEV,
+                priority: 0,
+                name: CH.as_bytes().to_vec(),
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+    let mut ask = |p: Pdu| -> Option<Pdu> {
+        let raw = Message { version: 2, pdu: p }.encode().unwrap();
+        let out = manager
+            .handle(
+                &DvcPdu::Data {
+                    channel_id: DEV,
+                    data: raw,
+                }
+                .encode()
+                .unwrap(),
+            )
+            .unwrap();
+        out.first()
+            .and_then(|d| data_of(d))
+            .map(|d| Message::decode(&d).unwrap().pdu)
+    };
+    ask(Pdu::ActivateDevice);
+    ask(start_1080(0));
+    assert_eq!(ask(Pdu::SampleRequest { stream_index: 0 }), None);
+    assert_eq!(ask(Pdu::SampleRequest { stream_index: 0 }), None);
+    // Mutation audit (camera.rs 1712): with one message queued for the channel the next sample is held back and
+    // its request stays held; once the queue is drained it goes out.
+    assert_eq!(client.push_sample(CH, 0, vec![1]), Ok(true));
+    assert_eq!(client.push_sample(CH, 0, vec![2]), Ok(false), "queue full");
+    assert_eq!(client.take_outgoing(CH).len(), 1);
+    assert_eq!(client.push_sample(CH, 0, vec![2]), Ok(true));
+    assert_eq!(client.take_outgoing(CH).len(), 1);
+}
+
+#[test]
+fn a_second_enumeration_channel_is_refused() {
+    // Mutation audit (camera.rs 1091): the enumerator accepts one channel at a time.
+    let (mut r, _) = Rig::new(2);
+    let rsp = r
+        .manager
+        .handle(
+            &DvcPdu::CreateRequest {
+                channel_id: ENUM + 1,
+                priority: 0,
+                name: ENUMERATOR_CHANNEL_NAME.to_vec(),
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+    assert!(matches!(
+        DvcPdu::decode(&rsp[0], Sender::Client).unwrap(),
+        DvcPdu::CreateResponse { status, .. } if status != 0
+    ));
+}
+
+#[test]
 fn properties_are_version_2_and_checked_against_the_description() {
     let mut r = Rig::ready();
     r.ask(2, Pdu::ActivateDevice);
@@ -1406,3 +1509,21 @@ fn a_camera_client_is_read_back_from_a_registered_handler() {
 #[test]
 #[ignore = "not implemented: no live-peer capture of the camera channels; every vector is a specification dump or derived"]
 fn live_server_exchange() {}
+
+#[test]
+fn a_started_stream_is_listed_as_selected() {
+    // Mutation audit (camera.rs 1416): Start Streams marks the stream selected in the description the Stream
+    // List Response reports.
+    let mut r = Rig::ready();
+    r.ask(2, Pdu::ActivateDevice);
+    let before = r.ask(2, Pdu::StreamListRequest);
+    let Some(Pdu::StreamListResponse(l)) = before else {
+        panic!()
+    };
+    assert!(!l[1].selected);
+    assert_eq!(r.ask(2, start_1080(1)), Some(Pdu::Success));
+    let Some(Pdu::StreamListResponse(l)) = r.ask(2, Pdu::StreamListRequest) else {
+        panic!()
+    };
+    assert!(l[1].selected);
+}

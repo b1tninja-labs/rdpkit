@@ -870,3 +870,18 @@ fn wire_conventions_against_a_live_peer() {}
 #[test]
 #[ignore = "not implemented: MS-RDPEUDP2 names a congestion controller and a delay-based rate algorithm only in passing (MS-RDPEUDP 1.7); nothing readable specifies one"]
 fn congestion_control_for_rdp_udp2() {}
+
+#[test]
+fn an_ack_gap_of_255_microseconds_needs_no_scale() {
+    // Mutation audit (udp2.rs 161): 255 fits an octet at scale 0, 256 needs scale 1.
+    let a = Ack::from_receive_times(1, &[0, 255], 255).unwrap();
+    assert_eq!(
+        (a.delay_ack_time_scale, a.delay_ack_time_additions),
+        (0, vec![255])
+    );
+    let b = Ack::from_receive_times(1, &[0, 256], 256).unwrap();
+    assert_eq!(
+        (b.delay_ack_time_scale, b.delay_ack_time_additions),
+        (1, vec![128])
+    );
+}

@@ -46,7 +46,7 @@ file, `tests/second_reader.rs` and `tests/second_reader_2.rs` to `tests/second_r
 (reactivation, monitor layout, compression, redirection, the pre-connection PDU), the dynamic channel and `RDPDR` device
 servers and the RAIL window table added after that (`docs/notes/robustness-5.md`), and `tests/robustness_6.rs` over the
 server's multitransport initiation, connect-time hold, heartbeat, tunnel and compressed output, and the client's readers
-of compressed slow-path and fast-path output (`docs/notes/robustness-6.md`); `tests/audit_codecs.rs` (with `tests/audit_codecs/corpus.rs`), the tests that the mutation audit of the codecs added for the mutants no earlier test killed (`docs/notes/audit-codecs.md`). `tests/audit_conn.rs` holds the tests written for the mutants of the connection, security and authentication modules that the existing suites let survive (`docs/notes/audit-conn.md`); some were added to the module test files instead. `tests/audit_conn.rs` holds the tests written for the mutants of the connection, security and authentication modules that the existing suites let survive (`docs/notes/audit-conn.md`); some were added to the module test files instead.
+of compressed slow-path and fast-path output (`docs/notes/robustness-6.md`); `tests/audit_codecs.rs` (with `tests/audit_codecs/corpus.rs`), the tests that the mutation audit of the codecs added for the mutants no earlier test killed (`docs/notes/audit-codecs.md`). `tests/audit_conn.rs` holds the tests written for the mutants of the connection, security and authentication modules that the existing suites let survive (`docs/notes/audit-conn.md`); some were added to the module test files instead. `tests/audit_conn.rs` holds the tests written for the mutants of the connection, security and authentication modules that the existing suites let survive (`docs/notes/audit-conn.md`); some were added to the module test files instead. that kill the mutants the channel-driver mutation audit found alive (`docs/notes/audit-chan.md`); the audit's other new tests sit in the module test files they extend. `tests/audit_chan.rs` holds the tests that kill the mutants the channel-driver mutation audit found alive (`docs/notes/audit-chan.md`); the audit's other new tests sit in the module test files they extend.
 
 ## The test-only helper crate
 
@@ -67,6 +67,7 @@ notes file is added):
 
 - `audit-codecs.md`: the mutation audit of the codec modules (`nscodec`, `planar`, `clearcodec`, `rfx`, `progressive`, `bulk`, `display`, `egfx`): method, counts, the tests it added and the mutants that are equivalent.
 - `audit-conn.md`: the mutation audit of the connection, security and authentication modules (`tests/audit_conn.rs` and the additions to the module test files).
+- `audit-chan.md`: the mutation audit of the channel drivers and transports: method, counts, equivalent mutants, tests added.
 - `bulk.md`: bulk compression beyond RDP 8.0 (MPPC, NCRUSH, RDP 6.1) and the EGFX wiring.
 - `camera.md`: video capture device redirection, the MS-RDPECAM PDUs and the client driver (`camera`).
 - `camera-server.md`: the video capture server driver, the MS-RDPECAM 3.3 rules the text states and which are chosen (`camera_server`).

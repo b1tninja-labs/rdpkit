@@ -2025,3 +2025,44 @@ fn windows_capture_vectors() {
         "the vectors in this file are hand-derived from the IDL and MS-RPCE, not captured"
     );
 }
+
+#[test]
+fn a_group_list_over_the_multistring_bound_is_not_encoded() {
+    // Mutation audit (scard.rs 1751): the encoded multi-string of ListReaders holds at most 65536 octets.
+    let call = |n: usize| Call::ListReaders {
+        charset: Charset::Ascii,
+        context: ctx(),
+        groups: vec!["a".repeat(n)],
+        readers_is_null: false,
+        cch_readers: 0,
+    };
+    // n characters, a terminator, and the final empty string: n + 2 octets.
+    assert!(call(65_534).encode().is_ok());
+    assert!(call(65_535).encode().is_err());
+}
+
+#[test]
+fn a_handle_token_holds_at_most_sixteen_octets() {
+    // Mutation audit (scard.rs 240): range(0,16) of cbHandle.
+    assert!(ScardHandle::new(ctx(), &[7; 16]).is_ok());
+    assert!(ScardHandle::new(ctx(), &[7; 17]).is_err());
+}
+
+#[test]
+fn locate_cards_by_atr_encodes_at_most_a_thousand_masks() {
+    // Mutation audit (scard.rs 1815): the same bound the decoder applies.
+    let call = |n: usize| Call::LocateCardsByAtr {
+        charset: Charset::Unicode,
+        context: ctx(),
+        atr_masks: vec![
+            AtrMask {
+                atr: Bytes::default(),
+                mask: Bytes::default(),
+            };
+            n
+        ],
+        readers: vec![],
+    };
+    assert!(call(1000).encode().is_ok());
+    assert!(call(1001).encode().is_err());
+}

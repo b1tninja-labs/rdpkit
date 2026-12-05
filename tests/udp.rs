@@ -495,6 +495,10 @@ fn handshake_negotiates_version_mode_and_mtu() {
     assert_eq!(ns.correlation_id, Some([0x42; 16]));
     assert!(matches!(c.poll_event(), Some(Event::Connected(_))));
     assert!(matches!(s.poll_event(), Some(Event::Connected(_))));
+    // Mutation audit (udp.rs 87): a datagram holds the negotiated MTU less 92 octets of possible headers
+    // (8 fixed, 62 vector, 4 ACK-of-ACKs, 12 FEC header, 2 length, rounded up), in each direction.
+    assert_eq!(c.max_payload(), 1150 - 92);
+    assert_eq!(s.max_payload(), 1180 - 92);
 }
 
 #[test]
@@ -1036,6 +1040,31 @@ fn an_ack_of_acks_goes_out_after_twenty_source_packets() {
     assert_eq!(drain(&mut s).len(), 60);
 }
 
+#[test]
+fn the_first_ack_of_acks_follows_exactly_twenty_source_packets() {
+    // Mutation audit (udp.rs 92): 2.2.2.6 "SHOULD be sent after every 20 packets": the 20th and the 40th source packet
+    // carry one.
+    let (mut c, mut s) = pair_with(Config::client(0), Config::server(0));
+    let mut with_aoa = Vec::new();
+    for i in 0..45u32 {
+        c.send(&[0; 10]).unwrap();
+        while let Some(d) = c.poll_transmit(i.into()) {
+            if Datagram::decode(&d).unwrap().ack_of_acks.is_some() {
+                with_aoa.push(i);
+            }
+            s.handle_datagram(i.into(), &d).unwrap();
+        }
+        while let Some(d) = s.poll_transmit(i.into()) {
+            c.handle_datagram(i.into(), &d).unwrap();
+        }
+    }
+    assert_eq!(
+        with_aoa,
+        vec![19, 39],
+        "every 20th source packet carries one"
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // FEC in a connection
 // ---------------------------------------------------------------------------------------------
@@ -1205,3 +1234,27 @@ fn ack_vector_anchoring_against_a_live_peer() {}
 #[test]
 #[ignore = "not implemented: the congestion window constants, the out-of-order timer of the best-effort mode and the ACK budget are this crate's choices; the text gives no values (needs a live peer to tune)"]
 fn congestion_and_timer_constants_against_a_live_peer() {}
+
+#[test]
+fn three_later_acknowledgements_declare_a_datagram_lost_before_the_timer() {
+    // Mutation audit (udp.rs 1733): 3.1.1.4.1, a datagram is lost once three with higher numbers are
+    // acknowledged, so the first of five is resent long before any retransmission timer could fire.
+    let (mut c, mut s) = pair_with(Config::client(0), Config::server(0));
+    for i in 0..5u8 {
+        c.send(&[i; 10]).unwrap();
+    }
+    let mut first = true;
+    let mut lose_first_data = |from_client: bool, d: &[u8]| {
+        // The first data datagram from the client (the one carrying 0s) is lost once.
+        if from_client && first && d.windows(10).any(|w| w == [0u8; 10]) {
+            first = false;
+            return true;
+        }
+        false
+    };
+    for now in 0..40u64 {
+        exchange(&mut c, &mut s, now, &mut lose_first_data);
+    }
+    assert!(c.stats().retransmits >= 1, "resent within 40 ms");
+    assert_eq!(stream(&mut s).len(), 50);
+}

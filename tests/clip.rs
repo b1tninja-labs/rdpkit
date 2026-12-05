@@ -684,3 +684,20 @@ fn metafile_and_palette_payloads() {
     assert_eq!(encode_palette(&entries), pal);
     assert!(decode_palette(&pal[..5]).is_err());
 }
+
+#[test]
+fn an_unknown_capability_set_keeps_its_data_on_the_wire() {
+    // Mutation audit (clip.rs 748): the set type, the length (data plus the 4 octet header) and the data.
+    let pdu = ClipPdu::Capabilities(ClipCaps {
+        sets: vec![CapabilitySet::Unknown {
+            set_type: 0x0077,
+            data: vec![0xAA, 0xBB, 0xCC, 0xDD],
+        }],
+    });
+    let bytes = pdu.encode().unwrap();
+    assert_eq!(
+        &bytes[bytes.len() - 8..],
+        &[0x77, 0x00, 0x08, 0x00, 0xAA, 0xBB, 0xCC, 0xDD]
+    );
+    assert_eq!(ClipPdu::decode(&bytes, false).unwrap(), pdu);
+}

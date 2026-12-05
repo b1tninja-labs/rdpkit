@@ -169,6 +169,23 @@ fn client_without_server_caps_sends_none_and_uses_short_names() {
 }
 
 #[test]
+fn a_short_format_name_keeps_fifteen_characters_and_a_terminator() {
+    // Mutation audit (clip_session.rs 358): the 32 octet name field holds 15 UTF-16 units and a terminator.
+    let mut p = policy(ALL);
+    p.initial_formats = vec![fmt(0xc004, "ABCDEFGHIJKLMNOPQRST")];
+    let mut c = ClipSession::new(Role::Client, p).unwrap();
+    let out = c.receive(ClipPdu::MonitorReady).unwrap();
+    let ClipPdu::FormatList(FormatList::Short { formats, .. }) = &out.send[0] else {
+        panic!()
+    };
+    let mut want = [0u8; 32];
+    for (i, u) in "ABCDEFGHIJKLMNO".encode_utf16().enumerate() {
+        want[i * 2..i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+    }
+    assert_eq!(formats[0].name, want);
+}
+
+#[test]
 fn copy_and_paste_both_ways() {
     let (mut client, mut server) = connected(ALL, ALL);
     // Client copies, server pastes.
@@ -1038,4 +1055,14 @@ fn no_file_paths_flag_is_applied_to_descriptors() {
     deliver(&mut server, [req]);
     let resp = server.respond_data(0xc001, Some(vec![1, 2, 3])).unwrap();
     assert!(matches!(client.receive(resp), Err(ClipError::Codec(_))));
+}
+
+#[test]
+fn a_file_contents_request_needs_a_remote_format_list() {
+    // Mutation audit (clip_session.rs 1082): until the peer has sent a Format List nothing can be requested.
+    let (mut client, _server) = connected(ALL, ALL);
+    assert!(matches!(
+        client.request_file_contents(range(1, 4, None)),
+        Err(ClipError::NotAvailable(_))
+    ));
 }

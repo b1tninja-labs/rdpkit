@@ -1730,3 +1730,50 @@ fn the_initial_handler_advertises_and_asks_for_the_close() {
     );
     assert!(!manager.is_open(CHANNEL));
 }
+
+#[test]
+fn deleting_a_surface_keeps_the_codec_contexts_of_the_others() {
+    // Mutation audit (egfx_client.rs 1009): with one context allowed, the one on surface 1 still counts after
+    // surface 2 is deleted, so a context on surface 3 is refused.
+    let limits = EgfxLimits {
+        max_codec_contexts: 1,
+        ..EgfxLimits::default()
+    };
+    let mut r = ready(config().with_limits(limits));
+    r.serve_pdus(&[create(1, 128, 64), create(2, 128, 64), create(3, 128, 64)]);
+    let stream = pstream(&[pregion(&[[0, 0, 128, 64]], &[ptile_first(0, 0, 255)])]);
+    r.serve_pdus(&[wire2(1, 1, stream.clone())]);
+    let _ = r.client.take_events();
+    r.serve_pdus(&[Pdu::DeleteSurface { surface_id: 2 }]);
+    r.serve_pdus(&[wire2(3, 1, stream)]);
+    assert!(
+        r.client
+            .take_events()
+            .contains(&Event::Dropped("too many codec contexts"))
+    );
+}
+
+#[test]
+fn a_map_of_an_unknown_surface_is_dropped_and_a_persistent_entry_needs_pixels() {
+    // Mutation audit (egfx_client.rs 1233 and 245).
+    let mut r = ready(config());
+    r.serve_pdus(&[Pdu::MapSurfaceToScaledOutput {
+        surface_id: 99,
+        output_origin_x: 0,
+        output_origin_y: 0,
+        target_width: 4,
+        target_height: 4,
+    }]);
+    assert!(
+        r.client
+            .take_events()
+            .contains(&Event::Dropped("map of an unknown surface"))
+    );
+    let empty = PersistentEntry {
+        key: 1,
+        width: 0,
+        height: 5,
+        bgra: Vec::new(),
+    };
+    assert!(config().with_persistent_cache(vec![empty]).is_err());
+}

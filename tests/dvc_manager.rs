@@ -600,6 +600,11 @@ fn a_channel_or_tunnel_in_two_lists_is_refused() {
         ],
         vec![(TUNNELTYPE_UDPFECR, &[3][..]), (TUNNELTYPE_UDPFECR, &[4])],
         vec![(TUNNELTYPE_UDPFECR, &[3, 3][..])],
+        // Mutation audit (dvc_manager.rs 765): a repeat that is not next to its twin as sent.
+        vec![
+            (TUNNELTYPE_UDPFECR, &[3, 5][..]),
+            (TUNNELTYPE_UDPFECL, &[4, 3]),
+        ],
     ] {
         let (mut m, _) = with_channels(CapsRequest::V3(CHARGES));
         m.tunnel_ready(TUNNELTYPE_UDPFECR).unwrap();

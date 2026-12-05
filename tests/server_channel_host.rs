@@ -1276,3 +1276,29 @@ fn server_output_uses_the_servers_chunk_size_when_the_client_sent_one_too() {
         assert_eq!(rec.got.last().unwrap(), &message);
     }
 }
+
+#[test]
+fn closing_a_dynamic_channel_from_the_server_reaches_the_client() {
+    // Mutation audit (server_channel_host.rs 1026): the Close PDU the manager returns is sent.
+    let mut r = connected_rig();
+    assert!(
+        r.chost
+            .endpoint::<DvcChannel>("drdynvc")
+            .unwrap()
+            .manager()
+            .is_open(1)
+    );
+    r.shost
+        .endpoint_mut::<DvcServerChannel>("drdynvc")
+        .unwrap()
+        .close(1)
+        .unwrap();
+    r.pump_server();
+    assert!(
+        !r.chost
+            .endpoint::<DvcChannel>("drdynvc")
+            .unwrap()
+            .manager()
+            .is_open(1)
+    );
+}

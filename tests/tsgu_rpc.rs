@@ -1295,3 +1295,44 @@ fn calls_out_of_sequence_and_protocol_violations() {
 #[test]
 #[ignore = "not implemented: needs a capture from a Windows RD Gateway to settle the NDR layouts (C706 chapter 14 is not in the store) and the pipe stub byte order"]
 fn windows_capture_vectors() {}
+
+#[test]
+fn a_refused_channel_close_drops_the_handle_and_the_tunnel_close_follows() {
+    // Mutation audit: a CloseChannel that returns an error still drops the handle, so the next request of the
+    // shutdown is the tunnel close and not a second channel close.
+    let (mut c, mut s) = up();
+    authorized(&mut c, &mut s, 0);
+    let b = c.create_channel(endpoint()).unwrap();
+    let (id, _) = one(&mut s, &b);
+    c.feed(&reply(
+        id,
+        &Return::CreateChannel {
+            channel: handle(2),
+            channel_id: 1,
+            result: 0,
+        },
+    ))
+    .unwrap();
+    let b = c.shutdown().unwrap();
+    let (close_id, call) = one(&mut s, &b);
+    assert_eq!(call, Call::CloseChannel { channel: handle(2) });
+    let o = c
+        .feed(&reply(
+            close_id,
+            &Return::Close {
+                opnum: 6,
+                handle: ContextHandle([0; 20]),
+                result: 0x8007_59DA,
+            },
+        ))
+        .unwrap();
+    assert_eq!(
+        o.events,
+        vec![Event::Refused {
+            op: Op::CloseChannel,
+            result: 0x8007_59DA
+        }]
+    );
+    let (_, call) = one(&mut s, &o.send);
+    assert_eq!(call, Call::CloseTunnel { tunnel: handle(1) });
+}
