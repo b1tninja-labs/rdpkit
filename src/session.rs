@@ -3159,6 +3159,10 @@ impl Session {
 
     /// Queue a slow-path input PDU.
     ///
+    /// The session has no clock for input and does not pace it. A Windows Server 2025 lost, repeated and reordered keyboard
+    /// events sent in a burst of hundreds (`docs/notes/live-input.md`) and kept all of them with 5 ms between PDUs of 16 events:
+    /// a caller that types a long string should space its PDUs.
+    ///
     /// # Errors
     /// [`Error::Invalid`] before the Confirm Active has been sent; encoding errors.
     pub fn send_input(&mut self, input: InputPduData) -> Result<(), Error> {
@@ -4990,7 +4994,10 @@ impl Session {
 
     fn confirm_and_finalize(&mut self) -> Result<(), Error> {
         let mut capabilities = if self.config.capabilities.is_empty() {
-            default_capabilities(1024, 768)
+            // 2.2.7.1.2: the Bitmap set names "the desktop in the session", which is the size of the Demand Active
+            // just answered (`on_demand_active` stored it), not a fixed one.
+            let (w, h) = self.desktop.unwrap_or((1024, 768));
+            default_capabilities(w, h)
         } else {
             self.config.capabilities.clone()
         };

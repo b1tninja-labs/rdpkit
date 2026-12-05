@@ -67,6 +67,8 @@ pub struct ChannelOptions {
     /// Extra `earlyCapabilityFlags` for the Client Core Data (`--early-flags`, diagnostics: bisecting what a server
     /// objects to).
     pub early_flags: u16,
+    /// Register the Display Control endpoint on `drdynvc` (set by a `--script` that resizes).
+    pub disp: bool,
 }
 
 impl ChannelOptions {
@@ -78,6 +80,7 @@ impl ChannelOptions {
             || self.share_dir.is_some()
             || self.audio
             || self.egfx
+            || self.disp
     }
 }
 
@@ -196,6 +199,7 @@ pub struct Channels {
     static_ids: Vec<u16>,
     dvc_names: Vec<(u32, String)>,
     dvc_pending: Vec<(u32, u64)>,
+    disp: Option<crate::script::DispShared>,
     share_stats: Option<Rc<Cell<ShareStats>>>,
     clip_in: Option<String>,
     clip_out: Option<PathBuf>,
@@ -318,6 +322,24 @@ impl Channels {
                 .map_err(|e| endpoint_text(&e))?;
             egfx = Some(client);
         }
+        let mut disp = None;
+        if opts.disp {
+            let state = crate::script::DispShared::default();
+            let handler = Box::new(crate::script::DispHandler(Rc::clone(&state)));
+            if let Some(dvc) = host.endpoint_mut::<DvcChannel>(DvcChannel::NAME) {
+                dvc.manager_mut()
+                    .register(rdpkit::disp::CHANNEL_NAME.as_bytes(), handler)
+                    .map_err(|e| format!("display control registration: {e}"))?;
+            } else {
+                let mut manager = DvcManager::new(DvcLimits::default());
+                manager
+                    .register(rdpkit::disp::CHANNEL_NAME.as_bytes(), handler)
+                    .map_err(|e| format!("display control registration: {e}"))?;
+                host.attach(DvcChannel::NAME, Box::new(DvcChannel::new(manager)))
+                    .map_err(|e| endpoint_text(&e))?;
+            }
+            disp = Some(state);
+        }
         report.requested = host.requests().into_iter().map(|(n, _)| n).collect();
         Ok(Some(Self {
             host,
@@ -326,6 +348,7 @@ impl Channels {
             static_ids: Vec::new(),
             dvc_names: Vec::new(),
             dvc_pending: Vec::new(),
+            disp,
             share_stats,
             clip_in,
             clip_out: opts.clipboard_out.clone(),
@@ -462,6 +485,37 @@ impl Channels {
         format!(" gfx={}", ids.join(","))
     }
 
+    /// The Display Control state, when it is hosted.
+    #[must_use]
+    pub fn disp_state(&self) -> Option<crate::script::DispShared> {
+        self.disp.clone()
+    }
+
+    /// Sends what the script queued on the Display Control channel.
+    fn service_disp(&mut self) {
+        let Some(state) = self.disp.clone() else {
+            return;
+        };
+        let (channel, out) = {
+            let mut s = state.borrow_mut();
+            (s.channel, std::mem::take(&mut s.outgoing))
+        };
+        let Some(id) = channel else {
+            return;
+        };
+        let mut errors = Vec::new();
+        if let Some(dvc) = self.host.endpoint_mut::<DvcChannel>(DvcChannel::NAME) {
+            for m in out {
+                if let Err(e) = dvc.queue_message(id, &m) {
+                    errors.push(format!("{e}"));
+                }
+            }
+        }
+        for e in errors {
+            self.refuse(&e);
+        }
+    }
+
     fn refuse(&mut self, why: &str) {
         if self.report.errors.len() < 32 {
             self.report.errors.push(why.to_string());
@@ -476,6 +530,7 @@ impl Channels {
         self.service_clipboard();
         self.service_audio(session, now_ms);
         self.service_drive();
+        self.service_disp();
         let errors = self.service_egfx(screen);
         if let Err(e) = self.host.pump(session) {
             self.refuse(&endpoint_text(&e));

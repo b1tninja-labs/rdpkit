@@ -811,7 +811,8 @@ fn assert_active_over(version: TlsVersion, expect_name: &str) {
     // Output files: written once, a PNG that reads back, no credential anywhere in them.
     let dir = temp_dir(expect_name);
     let files = write_outputs(&out, &dir, ScreenFormat::Both).unwrap();
-    assert_eq!(files.len(), 5);
+    // trace.txt, trace.json, summary.txt, events.txt, screen.png and screen.ppm.
+    assert_eq!(files.len(), 6);
     assert!(write_outputs(&out, &dir, ScreenFormat::Both).is_err());
     let png = std::fs::read(dir.join("screen.png")).unwrap();
     assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);

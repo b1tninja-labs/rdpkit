@@ -45,6 +45,8 @@ options:
   --tls-max 1.2             offer TLS 1.2 at most (default: 1.3)
   --tls-compat              TLS 1.3 middlebox compatibility mode (legacy session id, dummy ChangeCipherSpec)
   --no-tls-tickets          do not ask for session tickets (no psk_key_exchange_modes; Windows Server 2025 refuses that)
+  --large-pointer 96|384    advertise large pointer shapes (Large Pointer capability set) so the server may send them
+  --script FILE             run scripted input, resize and disconnect steps once active (see src/script.rs); writes events.txt
   --allow-inside-repo       permit an output directory (and a --clipboard-out file) inside a git repository
 
 channels (each is off unless its flag is given; none of them is logged beyond counts and lengths):
@@ -123,6 +125,10 @@ pub struct Cli {
     pub churn: u32,
     /// Refresh Rect PDUs to send once active (`--refresh`).
     pub refreshes: u32,
+    /// The script file (`--script`).
+    pub script: Option<PathBuf>,
+    /// `--large-pointer`.
+    pub large_pointer: Option<rdpkit::session::LargePointerSize>,
 }
 
 fn parse_encryption(list: &str) -> Result<u32, String> {
@@ -201,6 +207,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
         allow_weak_keys: false,
         churn: 0,
         refreshes: 0,
+        script: None,
+        large_pointer: None,
     };
     while let Some(a) = args.next() {
         let mut value = |name: &str| {
@@ -261,6 +269,14 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
                 cli.hold =
                     Duration::from_secs(value("--hold-s")?.parse().map_err(|_| "bad --hold-s")?);
             }
+            "--large-pointer" => {
+                cli.large_pointer = Some(match value("--large-pointer")?.as_str() {
+                    "96" => rdpkit::session::LargePointerSize::Up96,
+                    "384" => rdpkit::session::LargePointerSize::Up384,
+                    _ => return Err("--large-pointer takes 96 or 384".into()),
+                });
+            }
+            "--script" => cli.script = Some(PathBuf::from(value("--script")?)),
             "--allow-inside-repo" => cli.allow_inside_repo = true,
             "--wire-trace" => cli.wire_trace = true,
             "--tls-max" => match value("--tls-max")?.as_str() {

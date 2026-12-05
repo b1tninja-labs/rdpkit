@@ -32,6 +32,7 @@ pub mod nla;
 pub mod output;
 pub mod png;
 pub mod rng;
+pub mod script;
 pub mod share;
 pub mod tlschan;
 pub mod trust;

@@ -25,6 +25,22 @@ fn main() -> ExitCode {
     }
 }
 
+type Script = Option<(Vec<rdpconnect::script::Step>, std::path::PathBuf)>;
+
+/// Reads `--script`; a resize step needs the Display Control endpoint on drdynvc, which this asks for.
+fn load_script(cli: &mut cli::Cli) -> Result<Script, String> {
+    let Some(path) = &cli.script else {
+        return Ok(None);
+    };
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("--script: cannot read the file: {}", e.kind()))?;
+    let steps = rdpconnect::script::parse(&text).map_err(|e| format!("--script: {e}"))?;
+    cli.channels.disp = steps
+        .iter()
+        .any(|s| matches!(s, rdpconnect::script::Step::Resize(..)));
+    Ok(Some((steps, cli.out.clone())))
+}
+
 fn real_main() -> Result<ExitCode, String> {
     let cli = cli::parse(std::env::args().skip(1))?;
     let credentials = match cli.credentials {
@@ -73,6 +89,8 @@ fn real_main() -> Result<ExitCode, String> {
             .map_err(|e| format!("connect: {}", e.kind()))?;
 
     let rng = SharedRng::os();
+    let mut cli = cli;
+    let script = load_script(&mut cli)?;
 
     let mut opts = Options::new(credentials);
     opts.width = cli.width;
@@ -96,6 +114,8 @@ fn real_main() -> Result<ExitCode, String> {
     opts.allow_weak_keys = cli.allow_weak_keys;
     opts.churn = cli.churn;
     opts.refreshes = cli.refreshes;
+    opts.script = script;
+    opts.large_pointer = cli.large_pointer;
 
     let mut now = monotonic_ms();
     let outcome = run(stream, &opts, &rng, &mut now);

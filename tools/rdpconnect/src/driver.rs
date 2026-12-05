@@ -98,6 +98,10 @@ pub struct Options {
     /// After the churn, send this many Refresh Rect PDUs for the whole desktop, each of which makes the server send
     /// the screen again: the server-to-client traffic that passes the 4,096-packet key update (`--refresh`).
     pub refreshes: u32,
+    /// The scripted input and its screenshot directory (`--script`).
+    pub script: Option<(Vec<crate::script::Step>, std::path::PathBuf)>,
+    /// Advertise large pointer shapes (`--large-pointer 96|384`); the default capability sets say nothing of them.
+    pub large_pointer: Option<rdpkit::session::LargePointerSize>,
 }
 
 impl Options {
@@ -128,6 +132,8 @@ impl Options {
             allow_weak_keys: false,
             churn: 0,
             refreshes: 0,
+            script: None,
+            large_pointer: None,
         }
     }
 }
@@ -277,7 +283,15 @@ pub fn config(opts: &Options) -> Config {
                 METHODS_ALL
             },
         ),
-        capabilities: Vec::new(),
+        capabilities: opts
+            .large_pointer
+            .and_then(|size| {
+                rdpkit::session::CapabilityProfile::bitmap_only()
+                    .with_large_pointer(size)
+                    .build(opts.width, opts.height)
+                    .ok()
+            })
+            .unwrap_or_default(),
         source_descriptor: b"RDPCONNECT\0".to_vec(),
     }
 }
@@ -318,6 +332,8 @@ pub struct Outcome {
     pub encryption: Option<String>,
     /// Under Standard RDP Security: `proprietary` or `x509`, the form of the server certificate.
     pub certificate_form: Option<&'static str>,
+    /// Lifecycle and pointer events and script steps, one line each, no contents (`events.txt`).
+    pub events: Vec<String>,
     /// The user channel, I/O channel and share identifiers, for the PDUs this driver builds itself.
     ids: Ids,
 }
@@ -525,6 +541,9 @@ fn drain_events(
     while let Some(ev) = session.poll_event() {
         out.trace.set_tick(now_ms());
         out.trace.record_event(&ev);
+        if let Some(line) = crate::script::describe(&ev) {
+            out.events.push(format!("t={} event {line}", now_ms()));
+        }
         if let Event::ConnectionConfirmed { selected_protocol } = &ev {
             out.selected_protocol = Some(*selected_protocol);
         }
@@ -591,14 +610,17 @@ pub fn run(
         encryption: None,
         certificate_form: None,
         ids: Ids::default(),
+        events: Vec::new(),
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(
-        if opts.churn > 0 || opts.refreshes > 0 {
-            30
-        } else {
-            100
-        },
-    )));
+    // A script paces its input in milliseconds, so the read must not hold the loop for 100.
+    let poll = if opts.script.is_some() {
+        5
+    } else if opts.churn > 0 || opts.refreshes > 0 {
+        30
+    } else {
+        100
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(poll)));
     let mut churn_left = opts.churn;
     let mut refresh_left = opts.refreshes;
     let _ = stream.set_nodelay(true);
@@ -631,6 +653,11 @@ pub fn run(
     let mut link = Link::Plain(stream);
     let mut last_state: Option<State> = None;
     let mut active_at: Option<u64> = None;
+    let mut runner = opts
+        .script
+        .as_ref()
+        .map(|(steps, dir)| crate::script::Runner::new(steps.clone(), dir));
+    let mut script_done_at: Option<u64> = None;
     let mut buf = vec![0u8; 16 * 1024];
     loop {
         session.set_time_ms(now_ms());
@@ -674,7 +701,26 @@ pub fn run(
             active_at = Some(now_ms());
             out.reached_active = true;
         }
+        if state == State::Active {
+            if let Some(r) = runner.as_mut() {
+                let disp = channels.as_ref().and_then(Channels::disp_state);
+                let p = r.advance(&mut session, now_ms(), &out.screen, disp.as_ref());
+                out.events.append(&mut r.log);
+                if let Err(e) = flush(&mut session, &mut link, &mut out, now_ms) {
+                    out.error = Some(e);
+                    break;
+                }
+                match p {
+                    crate::script::Progress::Done => {
+                        script_done_at.get_or_insert_with(&mut *now_ms);
+                    }
+                    crate::script::Progress::Close => break,
+                    crate::script::Progress::Running => {}
+                }
+            }
+        }
         match state {
+            State::Disconnected => break,
             State::Failed => {
                 out.error.get_or_insert_with(|| "session failed".into());
                 break;
@@ -773,10 +819,16 @@ pub fn run(
             refresh_left -= 1;
         }
         let now = now_ms();
-        let over = match active_at {
+        let hold_from = if runner.is_some() {
+            script_done_at
+        } else {
+            active_at
+        };
+        let over = match hold_from {
             _ if churn_left > 0 || refresh_left > 0 => false,
             Some(t) => now.saturating_sub(t) >= millis(opts.hold),
-            None => now >= deadline,
+            // The connect deadline ends the wait for the active state, not a script that is still running.
+            None => active_at.is_none() && now >= deadline,
         };
         if over {
             if active_at.is_none() {
@@ -786,6 +838,8 @@ pub fn run(
         }
         match link.read(&mut buf) {
             Ok(Read1::Closed) => {
+                out.events
+                    .push(format!("t={} link closed by the peer", now_ms()));
                 out.closed_by_peer = true;
                 if !out.reached_active {
                     out.error = Some("the server closed the connection".into());
@@ -804,6 +858,7 @@ pub fn run(
             }
             Ok(Read1::Idle) => {}
             Err(e) => {
+                out.events.push(format!("t={} link error: {e}", now_ms()));
                 out.closed_by_peer = true;
                 if !out.reached_active {
                     out.error = Some(e);

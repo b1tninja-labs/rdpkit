@@ -618,7 +618,8 @@ fn assembled_connection_runs_to_active_and_reactivates() {
         .collect();
     assert_eq!(confirms.len(), 2);
     for c in &confirms {
-        assert_eq!(c.capabilities, default_capabilities(1024, 768));
+        // The Bitmap set names the desktop of the Demand Active (MS-RDPBCGR 2.2.7.1.2): 1280 by 1024 here.
+        assert_eq!(c.capabilities, default_capabilities(1280, 1024));
         assert_eq!(c.share_id, SHARE_ID);
         assert_eq!(c.source_descriptor, b"MSTSC\0");
     }
@@ -1658,7 +1659,8 @@ fn standard_security_runs_the_whole_sequence_for_every_method_and_split() {
                 let SharePdu::ConfirmActive(c) = shares[0] else {
                     panic!()
                 };
-                assert_eq!(c.capabilities, default_capabilities(1024, 768));
+                // The Bitmap set names the desktop of the Demand Active (MS-RDPBCGR 2.2.7.1.2): 1280 by 1024 here.
+                assert_eq!(c.capabilities, default_capabilities(1280, 1024));
 
                 // Server traffic after Active.
                 let mut packets = vec![h.srv.pointer_slow()];

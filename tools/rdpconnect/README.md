@@ -55,6 +55,19 @@ keeps the session open for N seconds once active.
 lines): never clipboard text, a file name, a file's contents or an audio octet. A driver refusal is listed as a
 `channel_error` with the library's static text. Clipboard text goes to `--clipboard-out` and nowhere else.
 
+## Scripted input (`--script FILE`)
+
+Opt-in. Once the session is active the tool runs the steps of a text file: `wait`, `key`, `keys` (US-layout ASCII as
+scancodes), `text` (Unicode events), `move`, `click`, `down`, `up`, `xclick`, `wheel`, `hwheel`, `sync`, `resize WxH`
+(Display Control on `drdynvc`, which the script asks for), `screenshot NAME`, `pause NAME`, `shutdown`, `disconnect`
+(an MCS Disconnect Provider Ultimatum) and `close` (the socket only). The full table and the `pace` and `path` settings are
+in `src/script.rs`. Input PDUs are spaced 5 ms apart by default: a Windows Server 2025 lost and repeated input sent in a
+burst (`docs/notes/live-input.md`). Screenshots go to the output directory; `pause NAME` creates `at-NAME` there and
+waits for `go-NAME`, so another program can inspect the guest meanwhile. Every run writes `events.txt`: lifecycle events
+(licensing alert, Demand Active, Deactivate All, desktop resize, Error Info code, disconnect, session info kind), pointer
+update kinds with sizes and the script steps, never typed text, cookie bytes or names. `--large-pointer 96|384` advertises
+large pointer shapes.
+
 ## Where tlskit is found
 
 `Cargo.toml` says `tlskit = { path = "../../../tlskit" }`: from the main checkout `D:\code\rdpkit\tools\rdpconnect` that

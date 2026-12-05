@@ -1667,3 +1667,10 @@ fn a_known_static_channel_cannot_be_written_before_the_joins_are_done() {
         s.send_static_channel(*id, b"late").unwrap();
     }
 }
+
+/// Open row: what `docs/notes/live-input.md` lists as not verified against a real server (extended mouse buttons, the
+/// horizontal wheel, Color, Position and Large pointer updates, an auto-reconnect with the cookie, a licence request, a
+/// user-initiated logoff's Error Info). Fill in with a captured exchange when one exists; never delete.
+#[test]
+#[ignore = "not implemented: needs a live peer that sends these (docs/notes/live-input.md); the verified part of the live run is in that note"]
+fn live_interactive_open_points_need_a_real_server() {}

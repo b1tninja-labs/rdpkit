@@ -269,6 +269,17 @@ pub fn write_outputs(out: &Outcome, dir: &Path, format: ScreenFormat) -> io::Res
                 .into_bytes(),
         ));
     }
+    if !out.events.is_empty() {
+        files.push((
+            "events.txt",
+            out.events
+                .join(
+                    "
+",
+                )
+                .into_bytes(),
+        ));
+    }
     if matches!(format, ScreenFormat::Png | ScreenFormat::Both) {
         if let Some(bytes) = screen_png(&out.screen) {
             files.push(("screen.png", bytes));

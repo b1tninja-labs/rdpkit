@@ -451,6 +451,36 @@ fn resizes(events: &[Event]) -> Vec<(u16, u16, u16)> {
         .collect()
 }
 
+/// The Bitmap capability set of the client's Confirm Active, as the server read it.
+fn confirmed_desktop(p: &Pair) -> (u16, u16) {
+    p.server
+        .client_capabilities()
+        .expect("the server read a Confirm Active")
+        .iter()
+        .find_map(|c| match c {
+            rdpkit::caps::CapabilitySet::Bitmap(b) => Some((b.desktop_width, b.desktop_height)),
+            _ => None,
+        })
+        .expect("the Confirm Active has a Bitmap set")
+}
+
+/// MS-RDPBCGR 2.2.7.1.2: `desktopWidth` and `desktopHeight` are "the width of the desktop in the session". After a
+/// Deactivation-Reactivation Sequence that changed the size, the client's Confirm Active has to say the new size. The
+/// default capability list used to say 1024 by 768 whatever the Demand Active said; a Windows Server 2025 accepted
+/// that (captured 2026-12-05, `docs/notes/live-input.md`), so this is the specification's reading, not a server's
+/// complaint.
+#[test]
+fn the_confirm_active_after_a_resize_names_the_session_desktop_size() {
+    let mut p = Pair::active(None, false, None);
+    p.server.resize_desktop(1280, 720, None).unwrap();
+    p.run();
+    assert_eq!(p.client.state(), State::Active);
+    assert_eq!(confirmed_desktop(&p), (1280, 720));
+    p.server.resize_desktop(800, 600, None).unwrap();
+    p.run();
+    assert_eq!(confirmed_desktop(&p), (800, 600));
+}
+
 #[test]
 fn a_reactivation_with_a_new_desktop_size_is_an_event_and_resizes_the_screen() {
     let mut screen = Screen::new();
