@@ -278,6 +278,16 @@ matches the session sending an expanding chunk plain and flushing. The RDP 6.0 b
 ## Update 2026-12-05: what a real server said
 
 MPPC (RDP 4.0 and 5.0) match sources wrap around the history; RDP 6.0 length-of-match codes 28 and 29 carry 14 extra bits on
-a base of 2; the RDP 6.0 stream is read least significant bit first. The RDP 6.0 slide-back of `PACKET_AT_FRONT` is not
-settled: the packet decodes to the right length and wrong content under the rule this decoder implements and under every
-write offset tried. Details and numbers in `docs/notes/live-pixels.md`.
+a base of 2; the RDP 6.0 stream is read least significant bit first. Details and numbers in `docs/notes/live-pixels.md`.
+
+### The RDP 6.0 slide-back (same day, second pass)
+
+The "Also unresolved" item above (what `PACKET_AT_FRONT` does to the RDP 6.0 history) is answered by the capture: the lower
+half becomes the 32,768 octets that END AT THE WRITE OFFSET (`history[offset - 32768 .. offset]`), not the upper half of
+the buffer, and the offset becomes 32,768. The two differ by the unwritten tail of the buffer (3,277 octets at the first
+at-front packet), which the first reading carries down as a zero gap. The offset cache is kept across the slide (the
+captured run needs it). The decoder and the compressor (`slide_back` in `src/bulk.rs`) apply it, and a slide at an offset
+below 32,768 (which a sender has no reason to send) puts zeros in front of what was written. Why only a capture shows it:
+the text says "slides back by half" and a test that fills the history to its last octet cannot tell the readings apart,
+which is what the earlier tests did. The three rules of the earlier list that stood the live test unchanged: copy distance
+(`base + bits - 1`), the cache (miss inserts at the head, hit swaps with it), LSB-first bits.

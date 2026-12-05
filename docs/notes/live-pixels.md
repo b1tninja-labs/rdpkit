@@ -34,7 +34,7 @@ Every row is a live run compared with the capture. "Exact" is bit-exact over the
 | same at 32 bpp | MemBlt 3,343, ScrBlt 1, Cache Bitmap Rev 2 1,944 (planar compressed cells) | exact (in one run 11,520 pixels at the one ScrBlt the renderer skips, over 64 KB as an update, differed; the next run was exact) |
 | RDP 5.0 bulk compression (MPPC 64K), Client Info type 1 | 161 to 168 compressed fast-path updates a run (541,872 to 1,177,356 octets, 569,432 to 1,237,521) | exact, after the fix below |
 | RDP 6.1 (level 1 and 2), type 3 | 165 to 168 compressed updates a run (451,034 to 1,281,421 octets) | exact |
-| RDP 6.0 (NCRUSH), type 2 | `PACKET_AT_FRONT` every second or third packet | first seven packets of a run decode; the first at-front packet does not (below) |
+| RDP 6.0 (NCRUSH), type 2 | `PACKET_AT_FRONT` every second or third packet | every packet decodes after fault 5 (the slide keeps the octets that end at the write offset); a 70 second run at 16 bpp matched the real desktop within the 565 quantisation |
 | Graphics pipeline, default quality | ClearCodec, RemoteFX Progressive (`WIRE_TO_SURFACE_PDU_2`), SolidFill, SurfaceToCache, CacheToSurface | ClearCodec, solid fills and cache copies: exact over 616,960 pixels (the Progressive tiles painted magenta in a diagnostic run and excluded); Progressive: see below |
 | Graphics pipeline, policy "image quality: lossless" | planar only, 477 rectangles | exact over 716,800 pixels once the rows are read top-down |
 
@@ -73,6 +73,27 @@ this server cannot supply one without a vGPU. The default colour depth of the gu
 4. **NCRUSH length-of-match codes 28 and 29** (`bulk.rs`). Table 6 lists them with 14 extra bits and a base of 2; the
    decoder refused codes 28 to 31 and ended the session on the second packet. They are decoded as base plus 14 bits
    now (`live_pixels::two_windows_rdp6_packets_decode_to_the_updates`, two captured packets); 30 and 31 stay refused.
+5. **NCRUSH slide-back keeps the octets that end at the write offset** (`bulk.rs`, `slide_back`). The first
+   `PACKET_AT_FRONT` packet (the sixth of the run, after 62,259 octets of output) decoded to exactly the length of
+   the update the server sends uncompressed (14,136 octets) and to the wrong octets, whatever write offset 0 to
+   65,535 was tried. Method: the compressed updates of a run were dumped (`tools/rdpconnect/src/rawdump.rs`, nine
+   updates, 44,087 octets, `tests/data/ncrush_win2025_20261205.bin`), tokenised with an independent Python decoder
+   (the length tables and the canonical codes, LSB first, scratch) and replayed under variants of the history rule,
+   with one oracle: the output of every packet must chain-parse as a Bitmap Update (16 bpp, rectangle headers, the
+   `length` of each rectangle) and consume the update exactly. Under "copy the upper half of the buffer down, offset
+   32,768" packets 1 to 5 parse (192, 20, 23, 10 and 15 rectangles) and 6, 8 and 9 do not (the sixth begins `00 00`:
+   its first match, distance 34, reads the zero gap of 3,277 octets between the end of the written data at 62,259 and
+   the end of the buffer). Under "the 32,768 octets that end at the write offset become the lower half, offset
+   32,768" every packet parses and consumes exactly (11, 13, 3 and 4 rectangles in packets 6 to 9, the second
+   slide at offset 60,145 included). Nothing else changed: the bit order, the cache rule (a miss inserts at the
+   head, a hit swaps with it, the codes 289 to 292), the copy distance (`base + bits - 1`) and the 14 extra bits of
+   the length codes 28 and 29 stood as before. A live run of 70 seconds at 16 bpp (40 compressed units in a
+   shorter run and the session Active to the end) compared with the real session desktop, taken inside the guest
+   with `sessionshot` (716,800 pixels outside the taskbar rows): maximum difference 7 (the 565 quantisation),
+   0 pixels differing by more than 8. The compressor's slide now follows the same rule. Tests
+   `live_pixels::rdp6_at_front_packets_of_a_real_server_decode_to_bitmap_updates` (the nine captured updates) and
+   `bulk::ncrush_slide_back_keeps_the_octets_that_end_at_the_write_offset` (hand-built, two slides); each fails
+   with the upper-half rule restored. MS-RDPEGDI 3.1.8.1.1 is silent on which half: the evidence is the capture.
 
 ## Progressive pixels: what the numbers say
 
@@ -87,14 +108,10 @@ The ROADMAP rows keep the lifting-rounding and colour-conversion questions `[ope
 
 ## What stays open
 
-- **RDP 6.0 slide-back.** The first `PACKET_AT_FRONT` packet (after about 62 KB of output) decodes to exactly the
-  length of the update the server sends uncompressed (14,136 octets, the same in an uncompressed run), so the token
-  stream is read correctly, but its content is wrong from the first byte: the first token is a match of distance about
-  41 into the history just before the write position, which under the specification's rule (copy the upper half to the
-  lower, write offset 32,768) lands in the zero gap left by the copy. A search over every write offset from 0 to
-  65,535 after the copy (with and without the copy, with and without clearing the OffsetCache, with a wrapping
-  source) found none that makes the packet parse. So the sender's history at that point is not what the text describes
-  or what this decoder holds; not resolved. The captures are scratch outside the repository.
+- **RDP 6.0, what the slide-back fix does not cover.** `PACKET_FLUSHED` and an uncompressed packet inside a compressed
+  run were not seen from this server; length-of-match codes 30 and 31 have no row in Table 6 and stay refused; the
+  most significant bit first packing fails on the first packet and was not tried further. RDP 4.0 (type 0) was not
+  re-run. One server, one desktop (wallpaper), 16 bpp.
 - NSCodec and classic RemoteFX: no real stream (above).
 - The classic Progressive question (lifting rounding, 12.4 fixed point): bounded, not decided.
 - Slow-path compressed Share Data PDUs: the server sent fast-path output only.

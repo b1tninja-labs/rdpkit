@@ -1374,6 +1374,25 @@ impl Reader<'_> {
     }
 }
 
+/// The slide-back of `PACKET_AT_FRONT`: the most recent half of the history (the 32,768 octets that
+/// end at `offset`) becomes the lower half and the write offset becomes 32,768.
+///
+/// MS-RDPEGDI 3.1.8.1.1 says only that the history "slides back by half"; moving the upper half down,
+/// the first reading, is wrong whenever the history is not full to its end. A Windows Server 2025 sent
+/// `PACKET_AT_FRONT` at offset 62,259 and its matches only resolve against the 32,768 octets that
+/// ended there (every later packet of the capture is a valid Bitmap Update; under the upper-half
+/// reading none is). An `offset` below 32,768 puts zeros in front of what was written.
+fn slide_back(history: &mut [u8], offset: usize) {
+    let half = RDP6_HISTORY_SIZE / 2;
+    let offset = offset.min(history.len());
+    if offset >= half {
+        history.copy_within(offset - half..offset, 0);
+    } else {
+        history.copy_within(0..offset, half - offset);
+        history[..half - offset].fill(0);
+    }
+}
+
 /// The RDP 6.0 bulk decompressor (MS-RDPEGDI 3.1.8.1).
 ///
 /// Built from the code tables, the two lookup tables and Figures 8 and 9 (the read of the flow charts
@@ -1388,11 +1407,14 @@ impl Reader<'_> {
 ///   a cache code is followed by a length-of-match like any other copy;
 /// - the stream ends at code 256 (end of stream);
 /// - `PACKET_FLUSHED` zeroes the history, sets the offset to 0 and empties the cache; `PACKET_AT_FRONT`
-///   slides the history back by half and sets the offset to 32768 (3.1.8.1.1, 3.1.8.1.3).
+///   keeps the 32,768 octets that end at the write offset as the lower half (not the upper half of
+///   the buffer: see `slide_back`) and sets the offset to 32768 (3.1.8.1.1, 3.1.8.1.3);
+/// - length-of-match codes 28 and 29 carry 14 extra bits on a base of 2 (Table 6); 30 and 31 have no
+///   row and are refused with [`Error::Unsupported`].
 ///
-/// Not settled by the specification pages: the bit packing ([`Rdp6BitOrder`]), what slide back does to
-/// the cache (it is kept), and length-of-match codes 28 to 31 (the table of 3.1.8.1.4.2 lists 28 and
-/// 29 as 14 bits on base 2 and no row for 30 and 31); they are refused with [`Error::Unsupported`].
+/// Settled by a Windows Server 2025 (`docs/notes/live-pixels.md`): the bit packing is
+/// [`Rdp6BitOrder::LsbFirst`], the slide, the cache update and the copy distance. What slide back does
+/// to the cache (it is kept) held for every packet of the capture.
 #[derive(Debug, Clone)]
 pub struct Rdp6Decompressor {
     order: Rdp6BitOrder,
@@ -1446,9 +1468,8 @@ impl Rdp6Decompressor {
             self.cache = [0; 4];
         }
         if flags & PACKET_AT_FRONT != 0 {
-            let half = RDP6_HISTORY_SIZE / 2;
-            self.history.copy_within(half.., 0);
-            self.offset = half;
+            slide_back(&mut self.history, self.offset);
+            self.offset = RDP6_HISTORY_SIZE / 2;
         }
         if flags & PACKET_COMPRESSED == 0 {
             out.extend_from_slice(data);
@@ -1716,12 +1737,15 @@ impl Rdp6Compressor {
             self.cache = [0; 4];
             flags |= PACKET_FLUSHED;
         } else if self.offset + data.len() > RDP6_HISTORY_SIZE {
-            self.history.copy_within(half.., 0);
+            // The octets that end at the offset become the lower half (see `slide_back`); here the
+            // offset is above `half`, since the packet is at most `half` long and does not fit.
+            let shift = self.offset - half;
+            slide_back(&mut self.history, self.offset);
             for e in &mut self.table {
                 let e0 = *e as usize;
-                // Entry `p + 1` for a position `p` of the upper half moves down by `half`.
-                *e = if e0 > half {
-                    u32::try_from(e0 - half).unwrap_or(0)
+                // Entry `p + 1` for a position `p` at or above `shift` moves down by `shift`.
+                *e = if e0 > shift {
+                    u32::try_from(e0 - shift).unwrap_or(0)
                 } else {
                     0
                 };

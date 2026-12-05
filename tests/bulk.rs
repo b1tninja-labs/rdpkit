@@ -1165,6 +1165,72 @@ fn ncrush_flags_flush_slide_back_and_uncompressed() {
     assert_eq!(d.offset_cache(), [1, 0, 0, 0]);
 }
 
+/// The slide-back keeps the 32,768 octets that END AT THE WRITE OFFSET, not the upper half of the buffer.
+/// The two differ whenever the history is not full to its end, which is the normal case: a Windows Server 2025
+/// sent `PACKET_AT_FRONT` at offset 62,259 (captured 2026-12-05, `tests/live_pixels.rs`), and only this reading
+/// decodes its packets. Here 62,000 octets are written, then a packet reaches back 100 and 32,768 octets from
+/// the new offset 32,768: under the upper-half reading the first lands in the zero gap and the second on
+/// octets 3,536 further on than the sender meant.
+#[test]
+fn ncrush_slide_back_keeps_the_octets_that_end_at_the_write_offset() {
+    let data = text(62_000);
+    let mut first = Enc::default();
+    first.lits(&data);
+    first.eos();
+    let mut dec = Rdp6Decompressor::new(Rdp6BitOrder::LsbFirst);
+    let mut out = Vec::new();
+    dec.decompress(RDP6_FLAGS, &first.pack(Rdp6BitOrder::LsbFirst), &mut out)
+        .unwrap();
+    assert_eq!(dec.history_offset(), 62_000);
+    let mut jump = Enc::default();
+    jump.copy(100, 50, true);
+    jump.copy(32_768, 30, true);
+    jump.eos();
+    let mut out2 = Vec::new();
+    dec.decompress(
+        RDP6_FLAGS | PACKET_AT_FRONT,
+        &jump.pack(Rdp6BitOrder::LsbFirst),
+        &mut out2,
+    )
+    .unwrap();
+    assert_eq!(out2.len(), 80);
+    assert_eq!(out2[..50], data[61_900..61_950]);
+    // The second match starts at the new position 50 and reads 32,768 back: logical index 62,000 - 32,768 + 50.
+    assert_eq!(out2[50..], data[29_282..29_312]);
+    assert_eq!(dec.history_offset(), 32_848);
+    // A second slide, at write offset 52,848, keeps the 32,768 octets that end there.
+    let more = text(20_000);
+    let mut more_enc = Enc::default();
+    more_enc.lits(&more);
+    more_enc.eos();
+    let mut out3 = Vec::new();
+    dec.decompress(
+        RDP6_FLAGS,
+        &more_enc.pack(Rdp6BitOrder::LsbFirst),
+        &mut out3,
+    )
+    .unwrap();
+    assert_eq!(dec.history_offset(), 52_848);
+    let mut again = Enc::default();
+    again.copy(32_000, 10, true);
+    again.eos();
+    let mut out4 = Vec::new();
+    dec.decompress(
+        RDP6_FLAGS | PACKET_AT_FRONT,
+        &again.pack(Rdp6BitOrder::LsbFirst),
+        &mut out4,
+    )
+    .unwrap();
+    // The octets in order of writing: the first packet, then what the slides left appended.
+    let mut stream = data.clone();
+    stream.extend_from_slice(&out2);
+    stream.extend_from_slice(&out3);
+    // New position 32,768 - 32,000 = 768 is the logical index len - 32,768 + 768.
+    let at = stream.len() - 32_768 + 768;
+    assert_eq!(out4, stream[at..at + 10]);
+    assert_eq!(dec.history_offset(), 32_778);
+}
+
 #[test]
 fn ncrush_rejects_invalid_streams() {
     let run = |f: &dyn Fn(&mut Enc), flags: u8| {

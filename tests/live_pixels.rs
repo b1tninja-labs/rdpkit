@@ -131,3 +131,64 @@ fn an_at_front_match_may_name_the_end_of_the_history() {
             .is_err()
     );
 }
+
+/// A run of consecutive RDP 6.0 fast-path updates from Windows Server 2025, 2026-12-05 (wallpaper only), in the
+/// format of `tools/rdpconnect/src/rawdump.rs`: `RDPCDUMP1`, then `u8 header, u8 compression flags, u32 LE length,
+/// data` per update. Record 0 is an empty update (header 0x86) that never compressed anything. Records 1 to 9
+/// carry flags 0x22 or, at records 6 and 8, 0x62 (`PACKET_AT_FRONT`): 44,087 octets in all.
+const NCRUSH_RUN: &[u8] = include_bytes!("data/ncrush_win2025_20261205.bin");
+
+fn ncrush_run() -> Vec<(u8, Vec<u8>)> {
+    assert_eq!(&NCRUSH_RUN[..9], b"RDPCDUMP1");
+    let mut at = 9;
+    let mut records = Vec::new();
+    while at < NCRUSH_RUN.len() {
+        let flags = NCRUSH_RUN[at + 1];
+        let len = u32::from_le_bytes(NCRUSH_RUN[at + 2..at + 6].try_into().unwrap()) as usize;
+        records.push((flags, NCRUSH_RUN[at + 6..at + 6 + len].to_vec()));
+        at += 6 + len;
+    }
+    records
+}
+
+/// The slide-back of `PACKET_AT_FRONT` in RDP 6.0. The packets of a real server that carry it (the sixth of this run,
+/// at write offset 62,259, and the eighth, at 60,145) decode to the sizes the server sends uncompressed and to Bitmap
+/// Updates whose every rectangle parses and applies, when the lower half of the history is the 32,768 octets that
+/// ended at the write offset. MS-RDPEGDI 3.1.8.1.1 says only that the history "slides back by half"; moving the upper
+/// half of the buffer down (the first reading) left a zero gap of 3,277 octets in front of the write offset, and the
+/// sixth packet decoded to the right length and the wrong octets (its first match landed in the gap); so did every
+/// write offset from 0 to 65,535 tried then.
+#[test]
+fn rdp6_at_front_packets_of_a_real_server_decode_to_bitmap_updates() {
+    let records = ncrush_run();
+    assert_eq!(records.len(), 10);
+    let mut d = Rdp6Decompressor::new(Rdp6BitOrder::LsbFirst);
+    let mut fb = Framebuffer::new(1024, 768, 16).unwrap();
+    // Output length and rectangle count of records 1 to 9.
+    let expect = [
+        (7876, 192),
+        (14206, 20),
+        (13992, 23),
+        (13612, 10),
+        (12573, 15),
+        (14136, 11),
+        (13241, 13),
+        (10362, 3),
+        (14147, 4),
+    ];
+    for (i, (len, rects)) in expect.into_iter().enumerate() {
+        let (flags, data) = &records[i + 1];
+        assert_eq!(*flags & 0x20, 0x20);
+        assert_eq!(*flags & 0x40 != 0, i == 5 || i == 7, "update {}", i + 1);
+        let mut out = Vec::new();
+        d.decompress(*flags, data, &mut out).unwrap();
+        assert_eq!(out.len(), len, "update {}", i + 1);
+        assert_eq!(
+            parse_bitmap_update(&out).unwrap().len(),
+            rects,
+            "update {}",
+            i + 1
+        );
+        assert_eq!(fb.apply_bitmap_update(&out).unwrap(), rects);
+    }
+}
