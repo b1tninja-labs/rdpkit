@@ -1,7 +1,11 @@
 # Publishing to crates.io
 
-Nothing here has been run. The crate is not published, `publish = false` is still set in `Cargo.toml`, and ROADMAP D1
-(the name) is the owner's decision. This page prepares the setup so that a release is a tag push.
+**State, 2026-12-05:** `rdpkit` 0.1.0 is published on crates.io (crates.io's own record: version 0.1.0 created 2026-12-05T20:43Z, crate size
+1,059,927 octets; `publish = false` was removed in commit `17aa6cd`). A published version cannot be replaced or deleted, only yanked. The sections
+below were written before that; steps 1 to 4 of the one-time setup are done, steps 5 to 7 (Trusted Publishing, the `release`
+environment, revoking the first token) are the owner's and were not checked from this repository. The next release is 0.1.1
+(`CHANGELOG.md` holds its notes under "Unreleased"; the version string in `Cargo.toml` is still 0.1.0 until the owner bumps it).
+Before a release, run `cargo package --list` and `cargo package` with a scratch `CARGO_TARGET_DIR` and compare with the list below.
 
 Source for the Trusted Publishing facts below: the crates.io page <https://crates.io/docs/trusted-publishing>, read
 2026-12-05 (RFC 3691 is the design). Re-read it before relying on a detail, since crates.io changes.
@@ -30,9 +34,9 @@ repository owner, the repository name, the workflow file name and, optionally, a
    first (rdpkit has no runtime dependency; its one path dependency is a dev-dependency, which `cargo publish` leaves
    out).
 3. `cargo package --list` from the crate directory: look at every file that would ship. `Cargo.toml` carries an `include`
-   list (`src/**/*.rs`, `README.md`, `LICENSE`, `Cargo.toml`, the same as the sibling crates), so the tests, the docs and
+   list (`src/**/*.rs`, `examples/**/*.rs`, and `/README.md`, `/CHANGELOG.md`, `/LICENSE`, `/Cargo.toml` at the root only), so the tests, the docs and
    `tests/data/ncrush_win2025_20261205.bin` (a compressed Windows wallpaper from a live capture) are not in the package;
-   they stay in the GitHub repository. Measured 2026-12-05: `cargo package` packages 93 files, 4.5 MiB (1.0 MiB
+   they stay in the GitHub repository. Measured 2026-12-05 for 0.1.0: 93 files, 4.5 MiB (1.0 MiB
    compressed), and verifies by building from the packaged files alone. `cargo publish --dry-run` refuses while
    `publish = false` is set, so use `cargo package`, which uploads nothing. Whether the fixture may stay in the public
    repository is still the owner's decision.

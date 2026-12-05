@@ -21,7 +21,7 @@ their Anchor or Test cell, or whose Test cell is a test path of the module (`mod
 row. `partly`: both. `open`: no `[ok]` row. "Partly" is mostly "no live-peer check yet": the `[open]` rows of the driver
 modules are almost all "against a real peer". The column is a count of rows, not a statement about live evidence: a `built` module may be one that only
 this crate's own peer has exercised, and the live runs of 2026-12-05 covered the client side against one Windows Server 2025 only
-(`README.md`, "Against a real Windows server"; `live-testing.md`). **Rows** is `ok / open`.
+(`README.md`, "What has been checked against a real server"; `live-testing.md`). **Rows** is `ok / open`.
 
 | Module | What it is | Specification | Role | Status | Rows | Notes |
 |---|---|---|---|---|---|---|
@@ -126,6 +126,9 @@ whole matrix at 2026-12-05, `1400d0b`: 367 `[ok]` and 68 `[open]` rows, 435 in a
 | Lab server on `ServerSession` | `tools/rdpserve`, [`notes/rdpserve.md`](notes/rdpserve.md) |
 | Running against a Windows server: the lab, a flag per scenario, specification text against the observed server, what was not tested | [`live-testing.md`](live-testing.md) |
 | Publishing to crates.io with Trusted Publishing: the one-time setup, a release by tag, the family order | [`publishing.md`](publishing.md) |
+| Status by layer, the caveats and the 2026-12-02 review (moved out of the README for crates.io) | [`status.md`](status.md) |
+| Offline examples (`cargo run --example <name>`), run by `tests/examples_smoke.rs` | `examples/` ([`../README.md`](../README.md)) |
+| Release history | [`../CHANGELOG.md`](../CHANGELOG.md) |
 | The live findings by commit, 2026-12-05 | [`history.md`](history.md) |
 | Per-run live notes | [`notes/live-nla.md`](notes/live-nla.md), [`notes/live-dvc.md`](notes/live-dvc.md), [`notes/live-dvc2.md`](notes/live-dvc2.md), [`notes/live-input.md`](notes/live-input.md), [`notes/live-channels.md`](notes/live-channels.md), [`notes/live-std-security.md`](notes/live-std-security.md), [`notes/live-pixels.md`](notes/live-pixels.md) |
 | Scripts that reproduce embedded tables and vectors | `tools/provenance/` (see its `README.md`) |

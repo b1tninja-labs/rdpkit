@@ -3,14 +3,14 @@ name = "rdpkit"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "Offline RDP codec built from the published specifications: X.224, MCS, MS-RDPBCGR PDUs."
+description = "Sans-I/O, no_std RDP (Remote Desktop Protocol) codec and client and server session drivers, built from the Microsoft Open Specifications; the client paths were tested against Windows Server 2025."
 license = "Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/b1tninja-labs/rdpkit"
 keywords = ["rdp", "remote-desktop", "protocol", "codec", "no-std"]
-categories = ["network-programming", "parser-implementations", "no-std"]
-include = ["src/**/*.rs", "README.md", "LICENSE", "Cargo.toml"]
-# The name `rdpkit` was free on crates.io on 2026-12-05; the owner decided to publish on 2026-12-05.
+categories = ["network-programming", "parser-implementations", "encoding", "no-std"]
+include = ["src/**/*.rs", "examples/**/*.rs", "/README.md", "/CHANGELOG.md", "/LICENSE", "/Cargo.toml"]
+# 0.1.0 was published to crates.io on 2026-12-05 (`docs/publishing.md`).
 
 [lints.rust]
 unsafe_code = "forbid"

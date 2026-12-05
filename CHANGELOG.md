@@ -1,0 +1,86 @@
+# Changelog
+
+All notable changes to `rdpkit` are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the crate is `0.x`, so any release may change the public API.
+The evidence behind a "live" entry is a note under [`docs/notes/`](https://github.com/b1tninja-labs/rdpkit/tree/main/docs/notes)
+in the repository; every live run was against one Windows Server 2025 build (26100) and settles nothing about another server.
+
+## Unreleased
+
+Metadata and documentation only; no change under `src/` other than the crate-level documentation.
+
+- The crates.io description, which still said "Offline RDP codec ... X.224, MCS, MS-RDPBCGR PDUs", now says what the crate is.
+- README rewritten for crates.io: what has and has not met a real server, a minimal example, the module map by area, the safety
+  and privacy rules. The longer status tables moved to `docs/status.md`.
+- `examples/`: five offline examples (X.224 negotiation, a client `Session` against a `ServerSession` to Active, a fast-path
+  update painted into `Screen`, a clipboard paste, a dynamic channel echo), run by `tests/examples_smoke.rs`. They and this
+  file are in the package.
+- Category `encoding` added.
+
+## 0.1.0 - 2026-12-05
+
+The first release, published to crates.io on 2026-12-05 (20:43 UTC, from `main` at `17aa6cd`).
+
+- A sans-I/O, `no_std` plus `alloc` codec for the Remote Desktop Protocol with no dependencies and no `unsafe`, built from the
+  Microsoft Open Specifications (and the X.224, T.12x, X.690 and RFC texts they cite): transport framing, connection PDUs,
+  Standard RDP Security, fast-path and slow-path updates, drawing orders, the bitmap codecs, virtual and dynamic channels and the
+  channel protocols built on them, CredSSP with NTLM and Kerberos, RDP-UDP, and the Remote Desktop Gateway packets.
+- Client and server connection drivers (`session`, `server_session`) as state machines, client drivers for the channels, and
+  server counterparts for test peers.
+- The client paths were run against Windows Server 2025 and the server side against the Windows client engine once
+  (`docs/live-testing.md`, `README.md`); the gateway transports, the Hyper-V socket transport and most redirections had met
+  only this crate's own peer.
+
+Changes since the state of 2026-12-04 (`83f83f4`) that a user of the library can see. Entries that name a note were found by
+running the crate against a real Windows peer.
+
+### Added
+
+- `Session::set_reconnect_cookie` and `info::arc_security_verifier` / `ArcCsPrivate::derive`: automatic reconnection with the
+  auto-reconnect cookie (MS-RDPBCGR 5.5). Live: a second connection came back to the same logged-on session
+  (`docs/notes/live-reconnect.md`).
+- Kerberos under CredSSP against a real domain controller: AES-256, AES-128 and RC4-HMAC session keys, `PROTOCOL_HYBRID` and
+  `PROTOCOL_HYBRID_EX`, a KDC clock-skew retry (`docs/notes/kerberos-live.md`).
+- `rdpeeco`, the ECHO dynamic channel client driver (live: answered).
+- Server side: connect-time auto-detect hold, multitransport initiation, heartbeat, fast-path and RDP 6.1 compressed output,
+  `TunnelServer`, fast-path output sealed under Standard RDP Security (`OutputPdu::protect`, `FastPathBuilder::with_protection`,
+  `build_arrays`, `build_sealed`), RDP 6.0 planar bitmap compression at 32 bpp, `SlowPath::shutdown_denied`.
+- `ServerChannelHost` tunnels static channels over dynamic channels (MS-RDPEDYC 3.1.5.4) when both Multitransport Channel Data
+  blocks allow it, and ends the started drivers when the session disconnects or fails. `DvcServerManager` gains
+  `enable_static_channel_tunnelling`, `create_static_channel` and `DvcServerHandler::chunk`.
+- RAIL client: Server Move/Size End moves the local window (`LocalWindows::move_size_end`) and desktop hit testing across the
+  Z-order list (`hit_test_desktop`).
+- `channel::encode_chunks_with`, `Session::bulk_stats`, `ExtendedInfo::reserved1` and `reserved2`.
+
+### Fixed (each found against a real Windows peer unless marked)
+
+- Standard RDP Security FIPS packet path: CBC is chained across packets and `padlen` may be 8 (`docs/notes/live-std-security.md`).
+- Static channel chunks: the client session now sets `CHANNEL_FLAG_SHOW_PROTOCOL` on every chunk of a channel requested with
+  `CHANNEL_OPTION_SHOW_PROTOCOL` and on none otherwise; the server closed the drive channel and ignored the clipboard channel
+  otherwise. Redirected drive names go out as 8-bit octets when ASCII. `FileAttributeTagInformation` is answered
+  (`docs/notes/live-channels.md`).
+- Pixel decoders (`docs/notes/live-pixels.md`): MPPC match sources wrap around the history; graphics pipeline planar rows are
+  top-down; a Progressive codec context made after another was deleted starts from its tile state; RDP 6.0 length-of-match
+  codes 28 and 29 are accepted; the NCRUSH slide-back keeps the octets that end at the write offset (NCRUSH beyond the first
+  packets is still open).
+- Kerberos CredSSP: the GSS framing OID is always the standard one, and the sealed Wrap token uses EC 0 and RRC 28
+  (`docs/notes/kerberos-live.md`).
+- Smart card calls are served on a file nobody created, and a length-only list call is answered with the data; the serial
+  `GET_CHARS` and `SET_CHARS` codes were swapped against the table (`docs/notes/live-devices.md`).
+- RDP-UDP: a Source Packet filled to the MTU was refused; an ACK vector element is the run length less one, newest run first;
+  the server retransmits a datagram lost on purpose. The DVC manager answers create and close PDUs that arrive on a tunnel
+  (`docs/notes/live-udp.md`).
+- Dynamic geometry channels: several may be open at once, as the server creates them two at a time.
+- Save Session Info Logon Info v2 followed by zero octets is accepted; the Confirm Active names the session's desktop size.
+- Server side against the real Windows client: the Client Info tail may end after `reserved2`, the Bitmap capability set says
+  32 bpp when the graphics pipeline is offered, and one rectangle goes in each Bitmap Update without the compression header
+  (`docs/notes/live-server.md`).
+- Found by review, not by a live peer: Progressive state of deleted codec contexts was kept for every surface and copied for
+  every new context, and is now bounded by `max_codec_contexts`; `build_sealed` left the compressor ahead of the peer when it
+  refused a PDU (`docs/notes/robustness-7.md`). Default capability sets and the RDP 6.1 level-1 restart were pinned against the
+  field tables.
+
+### Documentation and tests
+
+- `docs/live-testing.md` and `docs/history.md` record the live runs; mutation audits of the codec, connection, security,
+  authentication and channel modules added tests only.

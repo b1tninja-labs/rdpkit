@@ -1,13 +1,20 @@
-//! Offline RDP codec built from the published specifications: X.224, MCS, MS-RDPBCGR PDUs and
-//! the extensions around them.
+//! A sans-I/O, `no_std` Remote Desktop Protocol codec and client and server session drivers,
+//! built from the Microsoft Open Specifications: X.224, MCS, MS-RDPBCGR PDUs and the extensions
+//! around them.
 //!
-//! `rdpkit` is a *sans-I/O* codec for the Remote Desktop Protocol. It encodes and decodes PDUs
-//! and owns no socket, timer or thread: the caller moves the octets. Transport (including the
-//! Hyper-V socket route, which no official document describes), TLS and the `CredSSP` exchange
-//! with the network stay outside the core. The crate is `no_std` with `alloc`, has no
-//! dependencies, forbids `unsafe` through the lint table, and is `publish = false` (the name is
-//! not cleared; `ROADMAP.md`, D1). Every layout is read from the specification through
-//! `primarysource` and recorded in `docs/sources.md`; no specification text is held here.
+//! `rdpkit` is a *sans-I/O* library for the Remote Desktop Protocol. It encodes and decodes PDUs,
+//! runs both ends of the connection sequence and the channel protocols as state machines, and
+//! owns no socket, timer, thread, clock or random number generator: the caller moves the octets
+//! and supplies time and random bytes. Transport (including the Hyper-V socket route, which no
+//! official document describes), TLS and the network side of the `CredSSP` exchange stay outside
+//! the core. The crate is `no_std` with `alloc`, has no dependencies and forbids `unsafe`
+//! through the lint table. Every layout is read from the specification and recorded in
+//! `docs/sources.md` of the repository; no specification text is held here.
+//!
+//! The client paths were run against one Windows Server 2025 build and the server side against
+//! the Windows client engine once; the repository's `README.md` and `docs/live-testing.md` say
+//! what ran and what did not. A passing test elsewhere in the crate means agreement with the
+//! specification as read, not acceptance by a server.
 //!
 //! # Layers
 //!
@@ -65,8 +72,13 @@
 //!
 //! The module list grows as `ROADMAP.md` rows are built; each module's own documentation names
 //! the sections it was checked against and `docs/notes/` says what was read and what was not.
-//! Vectors in the tests are the specifications' own dumps or are derived from the layouts; none
-//! was captured from a real server.
+//! Vectors in the tests are the specifications' own dumps or are derived from the layouts; the
+//! only octets taken from a real server are two RDP 6.0 packets in `tests/live_pixels.rs`.
+//!
+//! The repository's `examples/` directory holds five offline programs that run a connection
+//! between a [`session::Session`] and a [`server_session::ServerSession`], paint an update into a
+//! [`screen::Screen`], and exchange clipboard and dynamic channel messages
+//! (`cargo run --example session_loopback` in a checkout).
 //!
 //! # Module map
 //!
