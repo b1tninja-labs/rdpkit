@@ -269,6 +269,7 @@ impl Channels {
     /// # Errors
     /// A message (naming the option, never the path) when the `--clipboard-in` file or the `--share-dir` directory
     /// cannot be used, or a driver refuses its configuration.
+    #[allow(clippy::too_many_lines)] // one flat list of the opt-in channels
     pub fn new(opts: &ChannelOptions) -> Result<Option<Self>, String> {
         if !opts.any() {
             return Ok(None);
