@@ -649,3 +649,21 @@ step and the Connect Initial. What was read and decided is in `docs/notes/channe
   `RDSTLS_CERTIFICATE_MISMATCH`, `RDSTLS_PEER_CERTIFICATE_MISSING` (the `Error::Invalid` texts, so a caller can match them)
   and `MAX_CERTIFICATE_DER`. `security_upgrade_done` compares the certificates before `AwaitRdstls`; `abort` drops them.
   Details, sources and the unverified readings are in `docs/notes/rdstls.md`.
+
+## Compressed server output and desktop resize (2026-12-04)
+
+- A slow-path Data PDU with a nonzero `compressedType` (MS-RDPBCGR 2.2.8.1.1.1.2) is decompressed in
+  `Session::inflate_share_data` before the Share PDU is decoded, and a fast-path update with `compressionFlags`
+  (2.2.9.1.2.1) before it reaches the fragment reassembler. Both go through `bulk_inflate`, the routine the static
+  channels already used, so MPPC 8K and 64K, RDP 6.0 (the caller's `set_rdp6_bit_order`) and RDP 6.1 are all read.
+- Both need the Client Info to have advertised compression (`INFO_COMPRESSION`): otherwise `Error::Unsupported`
+  (`compressed share data PDU`, `compressed fast-path update`), as before. A type above the advertised one is
+  `Error::Invalid`. `share::DataPdu::decode` and `fastpath::Reassembler` are unchanged and still refuse compression
+  on their own; the session hands them a rebuilt, uncompressed PDU.
+- Readings, unverified: one history per type serves channel data, slow-path PDUs and fast-path updates (3.1.8 says
+  one type is used, not one buffer); `compressedLength` is not checked; each fast-path fragment is decompressed on
+  its own; RDP 6.1 outer history flags are refused as for a channel chunk.
+- New `Event::DesktopResize { width, height, bits_per_pixel }`, queued after `ServerCapabilities` when a Demand Active's
+  Bitmap set has a size different from the last one seen. `Screen` already resized on `ServerCapabilities` and is
+  unchanged. Nothing is sent in answer: no reply to a changed size was found, which is unverified.
+- Heartbeat, Redirection, Monitor Layout, Set Error Info and Shutdown Denied were already events.

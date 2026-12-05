@@ -57,9 +57,16 @@
 //! ([`Session::finish_multitransport`] sends the response); a tunnel runs on the session's auto-detect stores
 //! ([`Session::handle_tunnel_datagram`]). No socket, DTLS or UDP is here.
 //!
+//! Bulk compression of the server's output is read when the Client Info advertised a compression
+//! level ([`Session::set_client_info`] with `INFO_COMPRESSION`): a slow-path Share Data PDU whose
+//! `compressedType` is nonzero (MS-RDPBCGR 2.2.8.1.1.1.2) and a fast-path update with
+//! `compressionFlags` (2.2.9.1.2.1) are decompressed with the one history per compression type
+//! that the static channels share, then handled as if they had arrived plain. Without the
+//! advertisement they are [`Error::Unsupported`]. A Demand Active that changes the desktop size
+//! of the Bitmap capability set is an [`Event::DesktopResize`] after the capabilities.
+//!
 //! Out of scope, stated as such: the Persistent Key List, heartbeat and licensing
-//! requests (surfaced as events), compressed Data PDUs and compressed fast-path updates (refused,
-//! [`Error::Unsupported`]).
+//! requests (surfaced as events).
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -83,8 +90,8 @@ use crate::display::{UPDATETYPE_BITMAP, UPDATETYPE_PALETTE, parse_bitmap_update}
 use crate::dvc::{DvcPdu, DvcReassembler, Sender as DvcSender};
 use crate::fastpath::{
     DEFAULT_MAX_REASSEMBLED, FipsInfo, InputPdu as FastInputPdu, OutputPdu,
-    Reassembler as FastReassembler, Security as FastSecurity, TSFIPS_VERSION1, UpdateCode,
-    bitmap_rects, parse_updates as parse_fast_updates,
+    Reassembler as FastReassembler, Security as FastSecurity, TSFIPS_VERSION1,
+    Update as FastUpdate, UpdateCode, bitmap_rects, parse_updates as parse_fast_updates,
 };
 use crate::gcc::{
     ChannelDef, ClientBlock, ClientNetworkData, ConferenceCreateRequest, ConferenceCreateResponse,
@@ -1706,6 +1713,19 @@ pub enum Event {
         /// The `shareID`.
         share_id: u32,
     },
+    /// A Demand Active after a Deactivate All changed the desktop size of the Bitmap capability
+    /// set (2.2.7.1.2): the frame buffer the caller keeps must be replaced by one of this size.
+    /// Queued after [`Event::ServerCapabilities`] of the same Demand Active; the first
+    /// activation of a session is not a resize. Nothing is sent in answer (3.2.5.3.1 asks for
+    /// no reply to a changed size, as read here, unverified).
+    DesktopResize {
+        /// `desktopWidth`.
+        width: u16,
+        /// `desktopHeight`.
+        height: u16,
+        /// `preferredBitsPerPixel`.
+        bits_per_pixel: u16,
+    },
     /// The server's capability sets from the Demand Active, typed, and its `sessionId`.
     ServerCapabilities {
         /// `capabilitySets`.
@@ -1892,6 +1912,8 @@ pub struct Session {
     /// Static channel bulk compression ([`Session::set_channel_headers`],
     /// [`Session::set_rdp6_bit_order`], and what the server's Virtual Channel set allows).
     chan_bulk: ChannelBulk,
+    /// The desktop size of the Bitmap capability set of the last Demand Active.
+    desktop: Option<(u16, u16)>,
     /// The RDSTLS client, from [`Session::enable_rdstls`] until it ends.
     rdstls: Option<crate::rdstls::Client>,
     /// The DER certificate of the redirection packet's `TargetCertificate`
@@ -2046,6 +2068,7 @@ impl Session {
             server_window_list: None,
             channels_suspended: false,
             chan_bulk: ChannelBulk::default(),
+            desktop: None,
             rdstls: None,
             rdstls_target_cert: None,
             peer_cert: None,
@@ -3907,20 +3930,36 @@ impl Session {
     /// type is the `CompressionTypeMask` of the chunk's own flags; one history per type is kept
     /// for all static channels.
     fn decompress_chunk(&mut self, flags: u32, data: &[u8]) -> Result<Vec<u8>, Error> {
-        let Some(max) = self.chan_bulk.max_type else {
-            return Err(Error::Unsupported("compressed channel chunk"));
-        };
-        if self.own_vc_flags() & VCCAPS_COMPR_SC == 0 {
+        if self.chan_bulk.max_type.is_none() || self.own_vc_flags() & VCCAPS_COMPR_SC == 0 {
             return Err(Error::Unsupported("compressed channel chunk"));
         }
-        let kind = u8::try_from((flags & CHANNEL_COMPRESSION_TYPE_MASK) >> 16).unwrap_or(u8::MAX);
+        // The compression flags octet of bulk: the type, then 0x20, 0x40 and 0x80.
+        let octet = u8::try_from((flags >> 16) & 0xEF).unwrap_or(0);
+        self.bulk_inflate(octet, data, "compressed channel chunk")
+    }
+
+    /// Decompress `data` under the compression flags octet `octet` (type in the low four bits,
+    /// then `PACKET_COMPRESSED`, `PACKET_AT_FRONT`, `PACKET_FLUSHED`), the same octet in a Channel
+    /// PDU Header, a Share Data Header and a fast-path update (3.1.8.3). One history per type is
+    /// kept for static channel data, slow-path Data PDUs and fast-path updates together, because
+    /// the server selects one type for all of its output (3.1.8). `what` names the data in the
+    /// error for a client that never advertised compression.
+    fn bulk_inflate(
+        &mut self,
+        octet: u8,
+        data: &[u8],
+        what: &'static str,
+    ) -> Result<Vec<u8>, Error> {
+        let Some(max) = self.chan_bulk.max_type else {
+            return Err(Error::Unsupported(what));
+        };
+        let kind = octet & 0x0F;
         if kind > max {
             return Err(Error::Invalid(
                 "channel compression type above the one advertised",
             ));
         }
-        // The compression flags octet of bulk: the type, then 0x20, 0x40 and 0x80.
-        let octet = kind | u8::try_from((flags >> 16) & 0xE0).unwrap_or(0);
+        let octet = octet & 0xEF;
         let mut out = Vec::new();
         match kind {
             0 => self
@@ -4563,7 +4602,32 @@ impl Session {
         }
     }
 
+    /// A Data PDU whose Share Data Header carries a nonzero `compressedType` (2.2.8.1.1.1.2): the
+    /// body is decompressed and the PDU rebuilt without compression, so everything after reads
+    /// it as a plain one. The `compressedLength` is not checked against the data (peers disagree
+    /// about what it counts, unverified); the body is everything after the 18 octets of the two
+    /// headers.
+    fn inflate_share_data(&mut self, mut data: Vec<u8>) -> Result<Vec<u8>, Error> {
+        const HEADERS: usize = 18;
+        let is_data = data.get(2).is_some_and(|t| t & 0x0F == PDUTYPE_DATAPDU);
+        let octet = match data.get(15) {
+            Some(&o) if is_data && data.len() >= HEADERS && o != 0 => o,
+            _ => return Ok(data),
+        };
+        let body = self.bulk_inflate(octet, &data[HEADERS..], "compressed share data PDU")?;
+        let total = u16::try_from(HEADERS + body.len())
+            .map_err(|_| Error::TooLong("decompressed share data PDU"))?;
+        data.truncate(HEADERS);
+        data[0..2].copy_from_slice(&total.to_le_bytes());
+        data[15] = 0;
+        data[16] = 0;
+        data[17] = 0;
+        data.extend_from_slice(&body);
+        Ok(data)
+    }
+
     fn on_share(&mut self, data: Vec<u8>) -> Result<(), Error> {
+        let data = self.inflate_share_data(data)?;
         if self.state == State::AwaitDemandActive {
             if let Ok(SharePdu::DemandActive(d)) = SharePdu::decode(&data) {
                 return self.on_demand_active(d);
@@ -4654,6 +4718,10 @@ impl Session {
             ctx.set_salted_mac(salted);
         }
         self.read_server_channel_caps(&d.capabilities);
+        let bitmap = d.capabilities.iter().find_map(|c| match c {
+            CapabilitySet::Bitmap(b) => Some(*b),
+            _ => None,
+        });
         self.events.push_back(Event::DemandActive {
             share_id: d.share_id,
         });
@@ -4661,6 +4729,17 @@ impl Session {
             capabilities: d.capabilities,
             session_id: d.session_id,
         });
+        if let Some(b) = bitmap {
+            let size = (b.desktop_width, b.desktop_height);
+            if self.desktop.is_some_and(|old| old != size) {
+                self.events.push_back(Event::DesktopResize {
+                    width: b.desktop_width,
+                    height: b.desktop_height,
+                    bits_per_pixel: b.preferred_bits_per_pixel,
+                });
+            }
+            self.desktop = Some(size);
+        }
         self.confirm_and_finalize()
     }
 
@@ -4828,6 +4907,21 @@ impl Session {
             self.count_octets(plain.len());
         }
         for u in parse_fast_updates(&plain)? {
+            // 2.2.9.1.2.1: `compressionFlags` are those of the Share Data Header; `size` counts
+            // the compressed data. Each update is decompressed before reassembly (that
+            // compression applies per fragment is this crate's reading, unverified).
+            let inflated;
+            let u = match u.compression_flags {
+                Some(flags) => {
+                    inflated = self.bulk_inflate(flags, u.data, "compressed fast-path update")?;
+                    FastUpdate {
+                        compression_flags: None,
+                        data: &inflated,
+                        ..u
+                    }
+                }
+                None => u,
+            };
             if let Some(done) = self.fast_rx.push(&u)? {
                 self.on_fast_update(done.code, done.data)?;
             }
