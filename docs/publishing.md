@@ -29,10 +29,13 @@ repository owner, the repository name, the workflow file name and, optionally, a
    owner says to publish. Path dependencies must become version dependencies, with the dependency crates published
    first (rdpkit has no runtime dependency; its one path dependency is a dev-dependency, which `cargo publish` leaves
    out).
-3. `cargo package --list` and `cargo publish --dry-run` from the crate directory: look at every file that would ship.
-   Nothing from `D:\hyperv`, no capture, no credential, no specification text (AGENTS.md invariant 3). Decide about
-   `tests/data/ncrush_win2025_20261205.bin`, a compressed Windows wallpaper from a live capture: exclude it with
-   `exclude = [...]` in `Cargo.toml`, or replace the test with a synthetic stream, before the first publish.
+3. `cargo package --list` from the crate directory: look at every file that would ship. `Cargo.toml` carries an `include`
+   list (`src/**/*.rs`, `README.md`, `LICENSE`, `Cargo.toml`, the same as the sibling crates), so the tests, the docs and
+   `tests/data/ncrush_win2025_20261205.bin` (a compressed Windows wallpaper from a live capture) are not in the package;
+   they stay in the GitHub repository. Measured 2026-12-05: `cargo package` packages 93 files, 4.5 MiB (1.0 MiB
+   compressed), and verifies by building from the packaged files alone. `cargo publish --dry-run` refuses while
+   `publish = false` is set, so use `cargo package`, which uploads nothing. Whether the fixture may stay in the public
+   repository is still the owner's decision.
 4. The owner publishes version 0.1.0 once with an API token (`cargo login`, then `cargo publish`).
 5. On crates.io: the crate's Settings, Trusted Publishing, Add, GitHub: repository owner `b1tninja-labs`, repository
    name, workflow filename `release.yml`, environment `release`.
