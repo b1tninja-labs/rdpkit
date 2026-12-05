@@ -89,6 +89,35 @@ Window Activation sets are now pinned, the rest of the function (General, Bitmap
 covered only by the independent encoders in `tests/second_reader_4.rs` for the sets as types, not for the choices
 the client makes. That is the largest remaining gap this audit saw.
 
+### Follow-up, 2026-12-04: the default capability sets are pinned
+
+`tests/audit_caps.rs` (10 tests) writes out every set of `default_capabilities` from the field tables, not from the
+code: MS-RDPBCGR 2.2.7.1.1 (General), 2.2.7.1.2 (Bitmap), 2.2.7.1.3 (Order), 2.2.7.1.5 (Pointer), 2.2.7.1.6 (Input),
+2.2.7.1.7 (Brush), 2.2.7.1.10 (Virtual Channel), 2.2.7.1.11 (Sound), 2.2.7.2.4 (Share), 2.2.7.2.5 (Font) and MS-RDPEGDI
+2.2.1.1 (Color Table Cache), read by reference with `openspecs_read`; Control and Window Activation were already pinned
+above. Each value is the MUST or SHOULD of its table (protocol version 0x0200, the Bitmap `MUST` TRUE fields, the Order
+flags `NEGOTIATEORDERSUPPORT`, `ZEROBOUNDSDELTASSUPPORT` and `COLORINDEXSUPPORT` with an all-zero `orderSupport`, the
+Input flags 0x35 with `INPUT_FLAG_SCANCODES` required, `colorTableCacheSize` 6, `fontSupportFlags` 1), a test names the
+set list and its order (13 sets), and one test encodes the whole list and compares it octet by octet with a layout built
+by hand from the tables (`numberCapabilities` 13, each `capabilitySetType` and `lengthCapability`).
+
+Choices that are the crate's and not the specification's, pinned as such: the Windows NT platform (1 and 3, the
+specification lists them without saying which to send), `preferredBitsPerPixel` 24 (the table says the client SHOULD
+send the depth it asked for in the Client Core Data, which the caller sets, so the two can disagree), the pointer cache
+sizes 20 and 21, the US keyboard layout 0x0409, type 4 and 12 function keys (the table says they SHOULD match the Client
+Core Data, which the caller also sets), and `BRUSH_COLOR_8x8`.
+
+Mutation check: the 46 lines of `default_capabilities` that carry a literal or an operator each got one randomly chosen
+one-token change (an integer or hexadecimal literal moved by one, a comparison or arithmetic operator flipped), applied in
+a byte-exact copy of the tree outside the repository (hash-checked after every mutant) and run against
+`tests/audit_caps.rs` alone: 46 killed, none survived, none failed to compile. Twelve more hand-made mutants (each
+`INPUT_FLAG_*` replaced by 0 or by the RDP 5.0 flag, `Some(21)`, `Some(1)` and `None` swapped, an all-ones
+`orderSupport` and `imeFileName`, a fourteenth set) were all killed. One more, swapping the order of two
+shorthand fields in the `Bitmap { desktop_width, desktop_height }` literal, is not a mutation (field order in a struct
+literal does not matter) and survives for that reason; the test `bitmap_set_follows_the_requested_desktop` kills the
+real one (`desktop_width: desktop_height`). The gap is closed for the literals; the unpinned part is whether a server
+accepts these sets, which no test here can say.
+
 ## Equivalent mutants (12)
 
 | Id | Site | Why no test can tell |

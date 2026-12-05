@@ -16,6 +16,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use rdpkit::Error;
 use rdpkit::bulk::Rdp8LiteCompressor;
 use rdpkit::channel::{CHANNEL_FLAG_FIRST, CHANNEL_FLAG_LAST};
 use rdpkit::dvc::{
@@ -512,6 +513,71 @@ fn a_message_over_the_cap_closes_the_channel_and_keeps_the_manager() {
     let out = p.server.send(b, b"still here").unwrap();
     pump(&mut p, out);
     assert_eq!(b_probe.0.borrow().received, vec![b"still here".to_vec()]);
+}
+
+/// Mutations (resample, `dvc_server.rs` 144 and 145): the default `max_message` of 4 MiB made
+/// `4 * 1025 * 1024`, and the default `max_channels` of 64 made 65. These are the crate's own
+/// defaults, documented on `DvcServerLimits`, not specification values, so the test pins them by
+/// what they do: the 64th channel is created and the 65th refused; a message announced as exactly
+/// 4 MiB is accepted and one octet more closes the channel.
+#[test]
+fn default_limits_are_64_channels_and_a_4_mib_message() {
+    let mut p = pair(DvcServerLimits::default(), DvcLimits::default(), &[]);
+    let d = DvcServerLimits::default();
+    assert_eq!((d.max_channels, d.max_message), (64, 4 * 1024 * 1024));
+    start(&mut p);
+    for i in 0..64 {
+        assert!(
+            p.server
+                .create_channel(b"c", 0, Box::new(Probe::default()))
+                .is_ok(),
+            "channel {i}"
+        );
+    }
+    assert!(
+        p.server
+            .create_channel(b"c", 0, Box::new(Probe::default()))
+            .is_err()
+    );
+
+    let mut p = pair(DvcServerLimits::default(), DvcLimits::default(), &[b"a"]);
+    start(&mut p);
+    let (a, _probe) = open_channel(&mut p, b"a");
+    let announce = |total_length: u32| {
+        DvcPdu::DataFirst {
+            channel_id: a,
+            total_length,
+            data: message(1500),
+        }
+        .encode()
+        .unwrap()
+    };
+    // Exactly 4 MiB announced: accepted, nothing to answer.
+    assert!(
+        p.server
+            .handle(&announce(4 * 1024 * 1024))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(p.server.is_open(a));
+    // One octet more: refused with a Close, as a message over any other cap.
+    let mut p = pair(DvcServerLimits::default(), DvcLimits::default(), &[b"a"]);
+    start(&mut p);
+    let (a, probe) = open_channel(&mut p, b"a");
+    let over = DvcPdu::DataFirst {
+        channel_id: a,
+        total_length: 4 * 1024 * 1024 + 1,
+        data: message(1500),
+    }
+    .encode()
+    .unwrap();
+    let replies = p.server.handle(&over).unwrap();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+        DvcPdu::decode(&replies[0], Sender::Server).unwrap(),
+        DvcPdu::Close { channel_id: a }
+    );
+    assert_eq!(probe.0.borrow().closed, vec![a]);
 }
 
 #[test]
@@ -1421,6 +1487,108 @@ fn a_tunnelled_static_channel_takes_a_reliable_tunnel_and_refuses_the_lossy_one(
     .unwrap();
     assert!(p.server.handle(&stray).is_err());
     assert!(p.server.is_dead());
+}
+
+/// Mutation (resample, `dvc_server.rs` 552): `if tunnel == TUNNELTYPE_UDPFECL` negated in the
+/// handling of a compressed PDU from a tunnel. MS-RDPEDYC 2.2.3.3 and 2.2.3.4: compressed data is for
+/// reliable transports only, so a compressed PDU on the lossy tunnel is refused with that reason
+/// (and the manager lives), and on the reliable tunnel it is not refused for that reason.
+#[test]
+fn a_compressed_pdu_on_the_lossy_tunnel_is_refused_as_such_and_not_on_the_reliable_one() {
+    let mut p = pair(DvcServerLimits::default(), DvcLimits::default(), &[b"echo"]);
+    start(&mut p);
+    let (reliable, _) = open_channel(&mut p, b"echo");
+    let (lossy, _) = open_channel(&mut p, b"echo");
+    for t in [TUNNELTYPE_UDPFECR, TUNNELTYPE_UDPFECL] {
+        p.server.tunnel_ready(t).unwrap();
+        p.client.tunnel_ready(t).unwrap();
+    }
+    let req = p
+        .server
+        .soft_sync_request(vec![
+            SoftSyncChannelList {
+                tunnel_type: TUNNELTYPE_UDPFECR,
+                dvc_ids: vec![reliable],
+            },
+            SoftSyncChannelList {
+                tunnel_type: TUNNELTYPE_UDPFECL,
+                dvc_ids: vec![lossy],
+            },
+        ])
+        .unwrap();
+    let rsp = p.client.handle(&req).unwrap();
+    p.server.handle(&rsp[0]).unwrap();
+    let compressed = |channel_id: u32| {
+        DvcPdu::DataCompressed {
+            channel_id,
+            data: vec![0x00],
+        }
+        .encode()
+        .unwrap()
+    };
+    let refused = Err(Error::Invalid("compressed DVC data on the lossy tunnel"));
+    assert_eq!(
+        p.server
+            .handle_routed(Route::Tunnel(TUNNELTYPE_UDPFECL), &compressed(lossy))
+            .map(|_| ()),
+        refused
+    );
+    assert!(!p.server.is_dead());
+    assert_ne!(
+        p.server
+            .handle_routed(Route::Tunnel(TUNNELTYPE_UDPFECR), &compressed(reliable))
+            .map(|_| ()),
+        refused
+    );
+    assert!(!p.server.is_dead());
+}
+
+/// Mutation (resample, `dvc_server.rs` 741, 735): `ids.sort_unstable()` and `types.sort_unstable()`
+/// deleted in `soft_sync_request`. A channel id (or tunnel type) repeated across lists is refused
+/// (2.2.5.1.1) even when the repeats are not next to each other as listed; the refusal leaves the
+/// manager able to send a good request afterwards.
+#[test]
+fn soft_sync_lists_repeating_a_value_apart_from_each_other_are_refused() {
+    let mut p = pair(DvcServerLimits::default(), DvcLimits::default(), &[b"echo"]);
+    start(&mut p);
+    let (a, _) = open_channel(&mut p, b"echo");
+    let (b, _) = open_channel(&mut p, b"echo");
+    let (c, _) = open_channel(&mut p, b"echo");
+    for t in [TUNNELTYPE_UDPFECR, TUNNELTYPE_UDPFECL] {
+        p.server.tunnel_ready(t).unwrap();
+    }
+    let list = |tunnel_type: u32, dvc_ids: Vec<u32>| SoftSyncChannelList {
+        tunnel_type,
+        dvc_ids,
+    };
+    // Channel ids flatten to [b, c, a, b]: the repeat of b is not adjacent until sorted.
+    assert!(
+        p.server
+            .soft_sync_request(vec![
+                list(TUNNELTYPE_UDPFECR, vec![b, c]),
+                list(TUNNELTYPE_UDPFECL, vec![a, b]),
+            ])
+            .is_err()
+    );
+    // Tunnel types [R, L, R]: the repeat of R is not adjacent until sorted.
+    assert!(
+        p.server
+            .soft_sync_request(vec![
+                list(TUNNELTYPE_UDPFECR, vec![a]),
+                list(TUNNELTYPE_UDPFECL, vec![b]),
+                list(TUNNELTYPE_UDPFECR, vec![c]),
+            ])
+            .is_err()
+    );
+    assert!(!p.server.is_dead());
+    assert!(
+        p.server
+            .soft_sync_request(vec![
+                list(TUNNELTYPE_UDPFECR, vec![a, b]),
+                list(TUNNELTYPE_UDPFECL, vec![c]),
+            ])
+            .is_ok()
+    );
 }
 
 #[test]

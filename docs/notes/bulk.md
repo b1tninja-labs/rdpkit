@@ -36,6 +36,19 @@ whoever updates `docs/sources.md` and `ROADMAP.md`; neither was edited.
   is `Invalid`. Offsets and the output are bounded before any copy.
 - **No wrap.** The specification resets the offset only through `L1_PACKET_AT_FRONT`; a block that would run past the
   end of the history without it is `Invalid`.
+- **The restart clears what was written, not the whole buffer (2026-12-04).** 3.1.8.2.3 says `L1_PACKET_AT_FRONT`
+  means the history "MUST be reinitialized (by filling it with zeros)", and 3.1.8.2.1 that the whole buffer is regarded
+  as valid afterwards, so a match may name any octet of the 2,000,000 and read a zero. The decompressor used to
+  `fill(0)` all 2,000,000 octets for every such packet (a constant cost, some 30,000 times a 64-octet packet:
+  `docs/notes/robustness-6.md`). It now clears `history[..offset]`. That is observably the same buffer: every write is
+  `history[offset] = c` followed by `offset += 1`, `offset` returns to 0 only in this clear, and the buffer starts all
+  zero, so from `offset` to the end it is always zero already, after an error as well (the offset advances with each
+  octet written, before a later check can fail). `tests/audit_bulk.rs` proves it against the earlier behaviour kept as a
+  reference in the test: a match over the octets a first fill wrote reads zeros after the restart, over six runs of 700
+  random packets (restarts, errors, matches into written history, the unwritten rest and the last octet) the result,
+  the output and `HistoryOffset` are equal after every packet, and 400 restarts of a 48-octet packet cost under a
+  quarter of 400 full fills of the same buffer. The sender's restart (`server_session`) already cleared only up to its
+  high-water mark.
 - **ClearCodec byte order.** Output stays B, G, R, A (A = 0xFF). Reason: all wire colours are B, G, R, and reading
   `PIXEL_FORMAT_XRGB_8888` / `ARGB_8888` as a little-endian 32-bit word (the convention of `RDPGFX_COLOR32`) gives
   B, G, R, X/A in memory. 2.2.1.4 does not state the octet order of the names: unverified. `clearcodec::bgra_to_rgba`

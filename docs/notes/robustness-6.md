@@ -82,7 +82,9 @@ Measurements, none a finding:
   sends: a constant cost that does not grow with the input but is some 30,000 times a 64 octet packet. It is within the
   specification (3.1.8.2.2.2: the flag means the history "MUST be reinitialized (by filling it with zeros)") and was not turned
   into a finding; a high-water mark like the sender's would make the cost follow what was written. No loop of such packets
-  was timed.
+  was timed. Done since (2026-12-04, `docs/notes/bulk.md`, `tests/audit_bulk.rs`): the restart now clears
+  `history[..offset]`, which is the same buffer (everything from the offset on is still zero), proved equal to the full
+  fill over random packets and bounded in cost by a test.
 - The slowest storm case, 70,000 measurements on a lossy tunnel so that the sequence number wraps, took 1.4 s in a debug
   build.
 

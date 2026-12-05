@@ -88,6 +88,29 @@ fn create_request_and_response_match_the_dumps() {
     );
 }
 
+/// Mutation (resample, `tunnel.rs` 302): `payload[1]` read as `payload[2]` in the create request's
+/// `RequestId`. The dumps of MS-RDPEMT 4.1 and 4.2 carry a request id of 7 and an `HrResponse` of 0,
+/// which cannot tell the four octets apart, so these values are DERIVED from the field tables
+/// (2.2.2.1: `RequestID` 4 octets then `Reserved` 4 then the 16-octet `SecurityCookie`; 2.2.2.2:
+/// `HrResponse` 4 octets), little-endian, with a different value in each octet.
+#[test]
+fn create_request_id_and_response_code_use_all_four_octets_in_order() {
+    let req = TunnelPdu::CreateRequest {
+        request_id: 0x0403_0201,
+        security_cookie: SecurityCookie(COOKIE),
+    };
+    let mut want = CREATE_REQUEST;
+    want[4..8].copy_from_slice(&[0x01, 0x02, 0x03, 0x04]);
+    assert_eq!(req.encode().unwrap(), want);
+    assert_eq!(TunnelPdu::decode(&want).unwrap(), req);
+    let rsp = TunnelPdu::CreateResponse {
+        hr_response: i32::from_le_bytes([0x57, 0x00, 0x07, 0x80]),
+    };
+    let want = [0x01, 0x04, 0x00, 0x04, 0x57, 0x00, 0x07, 0x80];
+    assert_eq!(rsp.encode().unwrap(), want);
+    assert_eq!(TunnelPdu::decode(&want).unwrap(), rsp);
+}
+
 #[test]
 fn data_pdu_carries_subheaders_before_the_payload() {
     let pdu = data(vec![start(1, BwStartKind::LossyUdp)], b"abc");
@@ -182,6 +205,30 @@ fn subheaders_that_cannot_exist_are_refused() {
         .encode(),
         Err(Error::TooLong(_))
     ));
+}
+
+/// Mutation (resample, `tunnel.rs` 132): `len != buf.len() || len < 2` made `&&`. A subheader whose
+/// `SubHeaderLength` is not the number of octets it fills is refused for that reason (MS-RDPEMT
+/// 2.2.1.1.1), whichever way it is wrong and whatever its type says; a length under 2 as well.
+#[test]
+fn a_subheader_length_that_differs_from_its_octets_is_refused_as_such() {
+    let want = Err(Error::Invalid("tunnel SubHeaderLength"));
+    // A good Bandwidth Measure Start (length 6) and then the length octet one over and one under.
+    let good = [0x06u8, 0x00, 0x01, 0x00, 0x14, 0x01];
+    assert!(Subheader::decode(&good).is_ok());
+    for len in [0x05u8, 0x07, 0x40] {
+        let mut b = good;
+        b[0] = len;
+        assert_eq!(Subheader::decode(&b), want, "length octet {len}");
+    }
+    // Longer buffer than its length, shorter, and lengths 0 and 1 over two octets.
+    assert_eq!(
+        Subheader::decode(&[0x06, 0x00, 1, 0, 0x14, 0x01, 0x00]),
+        want
+    );
+    assert_eq!(Subheader::decode(&[0x02, 0x00, 0x00]), want);
+    assert_eq!(Subheader::decode(&[0x00, 0x09]), want);
+    assert_eq!(Subheader::decode(&[0x01, 0x09]), want);
 }
 
 #[test]

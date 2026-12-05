@@ -83,6 +83,101 @@ fn caps_rejects_bad_input() {
     ));
 }
 
+/// Mutation (resample, `dvc.rs` 181): the accepted range `1..=3` of a capabilities response made
+/// `1..=4`. MS-RDPEDYC 2.2.1.2: `Version` is 0x0001, 0x0002 or 0x0003 and nothing else.
+#[test]
+fn capabilities_response_version_is_one_to_three_only() {
+    for v in [1u16, 2, 3] {
+        let bytes = DvcPdu::CapsResponse { version: v }.encode().unwrap();
+        assert_eq!(bytes, [0x50, 0, u8::try_from(v).unwrap(), 0]);
+    }
+    for v in [0u16, 4, 5, 0x0100, u16::MAX] {
+        assert!(
+            matches!(
+                DvcPdu::CapsResponse { version: v }.encode(),
+                Err(Error::Invalid(_))
+            ),
+            "version {v}"
+        );
+    }
+}
+
+/// Mutation (resample, `dvc.rs` 422): `r.finish()?` deleted after the version of a client's
+/// capabilities response. The PDU is four octets (MS-RDPEDYC 2.2.1.2); an octet after it is refused.
+#[test]
+fn capabilities_response_with_a_trailing_octet_is_refused() {
+    assert_eq!(
+        DvcPdu::decode(&[0x50, 0, 2, 0], Sender::Client).unwrap(),
+        DvcPdu::CapsResponse { version: 2 }
+    );
+    assert!(matches!(
+        DvcPdu::decode(&[0x50, 0, 2, 0, 0], Sender::Client),
+        Err(Error::Invalid(_))
+    ));
+}
+
+/// Mutation (resample, `dvc.rs` 291): `r.finish()?` deleted after a client's Create Response, which
+/// is `CreationStatus` and nothing more (MS-RDPEDYC 2.2.2.2); an octet after it is refused. Only a
+/// robustness sweep elsewhere caught this one.
+#[test]
+fn create_response_with_a_trailing_octet_is_refused() {
+    assert!(DvcPdu::decode(&CREATE_RSP, Sender::Client).is_ok());
+    let mut long = CREATE_RSP.to_vec();
+    long.push(0);
+    assert!(matches!(
+        DvcPdu::decode(&long, Sender::Client),
+        Err(Error::Invalid(_))
+    ));
+}
+
+/// Mutation (resample, `dvc.rs` 438): `r.finish()?` deleted after a server's capabilities request.
+/// Versions 1, 2 and 3 are 4, 12 and 12 octets (MS-RDPEDYC 2.2.1.1, 4.1.1); one more is refused.
+#[test]
+fn capabilities_request_with_a_trailing_octet_is_refused() {
+    let v1 = [0x50, 0, 1, 0];
+    assert_eq!(
+        DvcPdu::decode(&v1, Sender::Server).unwrap(),
+        DvcPdu::CapsRequest(CapsRequest::V1)
+    );
+    let mut v1_long = v1.to_vec();
+    v1_long.push(0);
+    assert!(matches!(
+        DvcPdu::decode(&v1_long, Sender::Server),
+        Err(Error::Invalid(_))
+    ));
+    assert!(DvcPdu::decode(&CAPS_V2, Sender::Server).is_ok());
+    let mut v2_long = CAPS_V2.to_vec();
+    v2_long.push(0);
+    assert!(matches!(
+        DvcPdu::decode(&v2_long, Sender::Server),
+        Err(Error::Invalid(_))
+    ));
+}
+
+/// Mutation (resample, `dvc.rs` 632): `data.len() > total` made `>=` in the Data First arm of
+/// `DvcReassembler`. A Data First whose data is the whole announced message completes it
+/// (MS-RDPEDYC 3.1.5.2.2); one octet more than announced is refused.
+#[test]
+fn a_data_first_holding_the_whole_message_completes_it_and_one_more_octet_does_not() {
+    let first = |total_length: u32, data: &[u8]| DvcPdu::DataFirst {
+        channel_id: 3,
+        total_length,
+        data: data.to_vec(),
+    };
+    assert_eq!(
+        DvcReassembler::new(3, 100).push(&first(5, b"abcde")),
+        Ok(Some(b"abcde".to_vec()))
+    );
+    assert_eq!(
+        DvcReassembler::new(3, 100).push(&first(5, b"abcdef")),
+        Err(Error::Invalid("data longer than total length"))
+    );
+    assert_eq!(
+        DvcReassembler::new(3, 100).push(&first(5, b"abcd")),
+        Ok(None)
+    );
+}
+
 #[test]
 fn create_request_and_response() {
     let req = DvcPdu::decode(&CREATE_REQ, Sender::Server).unwrap();

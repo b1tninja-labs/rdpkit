@@ -706,7 +706,12 @@ impl Rdp61Level1Decompressor {
     /// short. After an error the history is unspecified.
     pub fn decompress(&mut self, flags: u8, data: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
         if flags & L1_PACKET_AT_FRONT != 0 {
-            self.history.fill(0);
+            // "Filling it with zeros" (3.1.8.2.3), with the whole buffer valid afterwards: the
+            // buffer is zero from `offset` to the end, because every write goes to `history[offset]`
+            // and then advances `offset`, and `offset` only goes back to 0 here, after this clear. So
+            // clearing `..offset` leaves exactly the bytes a full fill would, and the cost follows
+            // what was written, not the 2,000,000 octets (`docs/notes/robustness-6.md`).
+            self.history[..self.offset].fill(0);
             self.offset = 0;
         }
         let start = out.len();

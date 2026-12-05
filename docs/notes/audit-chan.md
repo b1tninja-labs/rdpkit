@@ -25,7 +25,7 @@ Mutants per module (run): camera 14, channel_host 7, clip 12, clip_session 14, d
 egfx_client 14, egfx_server 10, rail 30, rail_server 12, rdgudp 9, rdpdr 39, rdpdr_server 10, rdpsnd 15, rpce 18, scard 31,
 server_channel_host 8, tsgu 15, tsgu_rpc 24, tunnel 2, udp 12, udp2 9, update_server 11. The sample is proportional to file
 size, so `rdpdr`, `rail`, `scard` and `tsgu_rpc` carry the most; `dvc`, `tunnel` and `dvc_server` are thin and should be
-sampled again before anyone claims them audited.
+sampled again before anyone claims them audited (done: "Re-sample of `dvc`, `tunnel` and `dvc_server`" at the end).
 
 No surviving mutant revealed a bug in `src/`; no `#[ignore]` test and no ROADMAP row were added.
 
@@ -105,3 +105,64 @@ index was out of date that day): `TF_PROFILETYPE_KEYBOARDLAYOUT` 0x0002 and `GUI
 - Operators that change several lines, reorder arguments or replace whole expressions were not applied.
 - Hangs and timeouts count as kills; a mutant killed only by a timeout (for example one `rail` mutant) shows the module is
   under test, not that a precise assertion exists.
+
+## Re-sample of `dvc`, `tunnel` and `dvc_server`, 2026-12-04
+
+The first round sampled these three in proportion to their length and ran 4, 2 and 5 mutants of them, which the counts
+above say is too few to call them audited. This round ran against commit ef8b2b8 with the same operators and the same
+rule (one change of one token on one line, one random line per mutant), at 40 to 60 mutants each.
+
+Differences from the method above: the mutants were built in four byte-exact copies of the tree outside the repository
+(each file hashed against the original when the copy was made, each mutated file restored from its saved bytes and
+hashed again after every mutant, the worktree's `src/` never touched while the runs went), one copy for each module so
+that the runs went in parallel; the `<` and `>` operators were only applied between spaces after a first batch spent a
+quarter of its mutants on generics (`Vec<u8>`), which do not compile; the first batch of each module was 40 lines and a
+second batch with new seeds topped up the modules whose first batch lost too many to compile errors. Pass 1 ran the
+module's own targets (`dvc`: `dvc`, `dvc_manager`; `tunnel`: `tunnel`, `tunnel_server`; `dvc_server`: `dvc_server`,
+`audit_chan`); a survivor went to pass 2, a wider list of targets that import the module. For `dvc`: `audit_chan`,
+`session_channels`, `session_flow`, `session_lifecycle`, `robustness_2` to `robustness_5`, `second_reader_11`,
+`egfx_client`, `egfx_server`, `rdpsnd`, `screen`, `dvc_server`. For `tunnel`: `robustness_2`, `robustness_5`,
+`robustness_6`, `second_reader_14`, `server_session_transport`, `session_lifecycle`. For `dvc_server`: `robustness_4`,
+`robustness_5`, `second_reader_11`, `second_reader_12`, `server_channel_host`, `camera_server`, `rdpeai_server`,
+`rdpegt_server`, `rdpepnp_server`, `rdpev_server`, `rdpevor_server`, `rdpexps_server`, `dvc_manager`, `dvc`. (The
+second `dvc` batch of 16 had no pass 2.)
+
+| | `dvc` | `tunnel` | `dvc_server` | All |
+| --- | ---: | ---: | ---: | ---: |
+| Distinct mutants run | 54 | 53 | 58 | 165 |
+| Not valid (did not compile) | 9 | 10 | 14 | 33 |
+| Valid | 45 | 43 | 44 | 132 |
+| Killed by the module's own targets | 39 | 41 | 40 | 120 |
+| Killed only by the wider list | 1 | 1 | 0 | 2 |
+| Survived every existing test | 5 | 1 | 4 | 10 |
+| of these, killed by a new test | 4 | 1 | 4 | 9 |
+| of these, equivalent | 1 | 0 | 0 | 1 |
+| of these, left open | 0 | 0 | 0 | 0 |
+
+The two killed only by the wider list are counted again below, because the module's own targets did not catch them and
+a test now does. No bug in `src/` was found; no `#[ignore]` test and no ROADMAP row were added.
+
+Tests added (the mutant, then the test that kills it; each was run against its mutant in the copy and failed, and passes
+on the clean source):
+
+| Mutant | Test |
+| --- | --- |
+| `dvc` 181, version range `1..=3` of a capabilities response made `1..=4` | `tests/dvc.rs`: `capabilities_response_version_is_one_to_three_only` (MS-RDPEDYC 2.2.1.2: 1, 2, 3 only) |
+| `dvc` 422, `finish()` deleted after a capabilities response | `tests/dvc.rs`: `capabilities_response_with_a_trailing_octet_is_refused` |
+| `dvc` 438, `finish()` deleted after a capabilities request | `tests/dvc.rs`: `capabilities_request_with_a_trailing_octet_is_refused` |
+| `dvc` 291, `finish()` deleted after a create response (killed before only by a robustness sweep) | `tests/dvc.rs`: `create_response_with_a_trailing_octet_is_refused` |
+| `dvc` 632, `data.len() > total` made `>=` in the Data First arm of the reassembler | `tests/dvc.rs`: `a_data_first_holding_the_whole_message_completes_it_and_one_more_octet_does_not` |
+| `tunnel` 302, `payload[1]` read as `payload[2]` in the create request id (the specification's dumps use request id 7 and `HrResponse` 0, which cannot tell the octets apart; killed before only by a wider sweep) | `tests/tunnel.rs`: `create_request_id_and_response_code_use_all_four_octets_in_order` (MS-RDPEMT 2.2.2.1, 2.2.2.2) |
+| `tunnel` 132, `\|\|` made `&&` in `Subheader::decode`'s length check | `tests/tunnel.rs`: `a_subheader_length_that_differs_from_its_octets_is_refused_as_such` (exact error) |
+| `dvc_server` 144 and 145, default `max_message` 4 MiB made 4,100 KiB and default `max_channels` 64 made 65 | `tests/dvc_server.rs`: `default_limits_are_64_channels_and_a_4_mib_message` (the crate's defaults, pinned by what they do) |
+| `dvc_server` 552, `tunnel == TUNNELTYPE_UDPFECL` negated for a compressed PDU | `tests/dvc_server.rs`: `a_compressed_pdu_on_the_lossy_tunnel_is_refused_as_such_and_not_on_the_reliable_one` (MS-RDPEDYC 2.2.3.3, 2.2.3.4) |
+| `dvc_server` 741, `ids.sort_unstable()` deleted (the twin deletion of `types.sort_unstable()` was applied by hand and the same test kills it) | `tests/dvc_server.rs`: `soft_sync_lists_repeating_a_value_apart_from_each_other_are_refused` |
+
+Equivalent: `dvc.rs` 24, `MAX_PREALLOC` 64 KiB made 65 KiB: a reservation bound for a buffer that grows with the data
+whatever its first size; nothing observable.
+
+Not covered: 132 valid mutants of three modules is a sample, not a census (`dvc` has about 750 lines, `tunnel` 1,060 and
+`dvc_server` 1,080); the survivors of the wider pass are those of the targets listed, not of the whole suite; the
+second `dvc` batch had no wider pass, so its one survivor (24) is judged on reading, as equivalent. Every other
+survivor, and the two killed only by the wider list, was applied again in the copy with the new tests and run against
+the module's own targets: all were killed.
