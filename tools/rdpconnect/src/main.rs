@@ -87,6 +87,10 @@ fn real_main() -> Result<ExitCode, String> {
     opts.strict_ntlm = cli.strict_ntlm;
     opts.allow_no_extended_main_secret = cli.allow_no_ems;
     opts.channels = cli.channels.clone();
+    opts.wire_trace = cli.wire_trace;
+    opts.tls12_only = cli.tls12_only;
+    opts.tls_compat = cli.tls_compat;
+    opts.request_tickets = cli.request_tickets;
 
     let mut now = monotonic_ms();
     let outcome = run(stream, &opts, &rng, &mut now);

@@ -2,8 +2,8 @@
 
 Connects `rdpkit` to an RDP server over TCP with TLS (by `tlskit`) and CredSSP/NTLM, drives `Session` to the active
 state, writes a redacted trace and, on request, the screen as PNG or PPM. Standalone crate, empty `[workspace]`,
-`publish = false`, std only apart from the two path dependencies. **Nothing here has talked to a real Windows server**
-(`docs/unverified.md`).
+`publish = false`, std only apart from the two path dependencies. One run has reached the active state against a
+Windows Server 2025 lab guest (`../../docs/notes/live-nla.md`); everything else is still unverified (`docs/unverified.md`).
 
 ## Run
 
@@ -21,6 +21,11 @@ fingerprint. Check it out of band, then:
 arguments: environment (`RDP_USER`, `RDP_DOMAIN`, `RDP_PASSWORD` or `--password-env NAME`) or `--credentials prompt`
 (three lines on standard input; a terminal echoes the password, so pipe it). `--out` must be outside a git repository
 and must not already hold the output files. `cargo run -- --help` style usage is printed on a bad command line.
+
+Diagnostics: `--wire-trace` also writes `wire-trace.txt` (TLS record types, versions and lengths in both directions and the
+DER skeleton of every CredSSP `TSRequest` with contents elided: no NTLM response, key, nonce, sealed value or password);
+`--tls-max 1.2` offers TLS 1.2 at most; `--tls-compat` turns on TLS 1.3 middlebox compatibility; `--no-tls-tickets` leaves
+`psk_key_exchange_modes` out of the TLS 1.3 hello (Windows Server 2025 then ends the connection after the handshake).
 
 Output: `trace.txt`, `trace.json`, `summary.txt` (state, TLS version and suite, certificate fingerprints, CredSSP
 version; no host, address or credential) and with `--screen png|ppm|both` the picture.

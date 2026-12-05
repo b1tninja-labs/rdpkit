@@ -454,6 +454,9 @@ struct Plan {
     sign_with_other_key: bool,
     /// Answer the `ClientHello` with this fatal alert description instead of a handshake (a plaintext record).
     alert_to_hello: Option<u8>,
+    /// After the first `CredSSP` request, make the server's own record layer fail (a record it cannot decrypt is fed
+    /// to it) so that it sends a fatal alert in the middle of `CredSSP`, as Windows Server 2025 does.
+    alert_in_credssp: bool,
 }
 
 impl Plan {
@@ -464,6 +467,7 @@ impl Plan {
             early_auth: None,
             sign_with_other_key: false,
             alert_to_hello: None,
+            alert_in_credssp: false,
         }
     }
 }
@@ -656,6 +660,18 @@ fn serve(
                 continue;
             };
             let request: Vec<u8> = plain.drain(..n).collect();
+            if plan.alert_in_credssp {
+                // An application_data record with a body that is no AEAD output: the engine fails and queues an alert.
+                let _ = tls.feed(
+                    &[
+                        23, 3, 3, 0, 24, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
+                        18, 19, 20, 21, 22, 23, 24,
+                    ][..],
+                );
+                let _ = conn.write_all(&tls.take_output());
+                thread::sleep(Duration::from_millis(300));
+                return report;
+            }
             match cs.receive(&request) {
                 Ok(Some(reply)) => {
                     tls.send(&reply);
@@ -1117,4 +1133,108 @@ fn a_server_that_closes_at_once_is_a_recorded_failure() {
     assert!(!out.reached_active);
     assert!(out.error.is_some());
     assert_eq!(out.final_state, State::AwaitConnectionConfirm);
+}
+
+#[test]
+fn an_alert_that_ends_credssp_is_in_the_outcome_and_the_summary() {
+    // Windows Server 2025 ended a TLS 1.3 connection with InternalError in the middle of CredSSP; the summary said
+    // `tls_alert_received: none` because the alerts were read once, before CredSSP.
+    let mut plan = Plan::new(TlsVersion::V13, 2);
+    plan.alert_in_credssp = true;
+    let server = spawn_server(plan);
+    let pin = server.cert_fingerprint;
+    let out = go(
+        &server,
+        &options(TrustPolicy::Pin(vec![pin]), HYBRID_PROTOCOLS),
+    );
+    let _ = server.handle.join().unwrap();
+    assert!(!out.reached_active);
+    let received = out.tls_alerts.received.expect("the alert is recorded");
+    let err = out.error.as_deref().unwrap();
+    assert!(err.contains("the server sent the TLS alert"), "{err}");
+    let text = rdpconnect::summary(&out);
+    assert!(
+        text.contains(&format!(
+            "tls_alert_received: {received:?} ({})",
+            received.to_u8()
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("tls_alert_received: none"), "{text}");
+}
+
+/// The extension code points of the `ClientHello` the tool sends, read from a socket that answers the Connection
+/// Request with a Connection Confirm selecting `PROTOCOL_HYBRID` and then keeps the first TLS record.
+fn client_hello_extensions(configure: impl FnOnce(&mut Options)) -> Vec<(u16, Vec<u8>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let t = thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut buf = [0u8; 512];
+        let _ = conn.read(&mut buf).unwrap();
+        let confirm = ConnectionConfirm::with_neg_data(
+            0,
+            0x1234,
+            NegData::Response {
+                flags: 0,
+                selected_protocol: 2,
+            },
+        )
+        .encode()
+        .unwrap();
+        conn.write_all(&confirm).unwrap();
+        let mut rec = Vec::new();
+        while rec.len() < 5 || rec.len() < 5 + usize::from(u16::from_be_bytes([rec[3], rec[4]])) {
+            let n = conn.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            rec.extend_from_slice(&buf[..n]);
+        }
+        rec
+    });
+    let mut opts = options(TrustPolicy::InsecureAny, HYBRID_PROTOCOLS);
+    opts.connect_timeout = Duration::from_secs(3);
+    configure(&mut opts);
+    let stream = TcpStream::connect(addr).unwrap();
+    let rng = SharedRng::os();
+    let mut now = monotonic_ms();
+    let _ = run(stream, &opts, &rng, &mut now);
+    let rec = t.join().unwrap();
+    // record header (5), handshake header (4), legacy_version (2), random (32), session id, suites, compression.
+    assert_eq!(rec[0], 22, "a handshake record");
+    let hs = &rec[5..];
+    let mut p = 4 + 2 + 32;
+    p += 1 + usize::from(hs[p]);
+    p += 2 + usize::from(u16::from_be_bytes([hs[p], hs[p + 1]]));
+    p += 1 + usize::from(hs[p]);
+    let total = usize::from(u16::from_be_bytes([hs[p], hs[p + 1]]));
+    let mut ext = &hs[p + 2..p + 2 + total];
+    let mut out = Vec::new();
+    while !ext.is_empty() {
+        let typ = u16::from_be_bytes([ext[0], ext[1]]);
+        let len = usize::from(u16::from_be_bytes([ext[2], ext[3]]));
+        out.push((typ, ext[4..4 + len].to_vec()));
+        ext = &ext[4 + len..];
+    }
+    out
+}
+
+#[test]
+fn the_tls13_client_hello_offers_psk_dhe_ke_because_windows_server_2025_requires_it() {
+    // RFC 8446 4.2: psk_key_exchange_modes is extension 45; 4.2.9: ke_modes<1..255>, psk_dhe_ke is 1. A Windows
+    // Server 2025 Schannel server completed the handshake of a hello without it and then sent InternalError on the
+    // first CredSSP record (docs/notes/live-nla.md); with it the same exchange ran to the active state.
+    let with = client_hello_extensions(|_| {});
+    let modes: Vec<_> = with.iter().filter(|(t, _)| *t == 45).collect();
+    assert_eq!(modes.len(), 1, "{with:?}");
+    assert_eq!(modes[0].1, vec![1, 1], "one mode, psk_dhe_ke");
+    // No server name was set, so no `server_name` goes out for the placeholder name (an IP literal).
+    assert!(with.iter().all(|(t, _)| *t != 0), "{with:?}");
+    // The switch and TLS 1.2 leave it out.
+    let off = client_hello_extensions(|o| o.request_tickets = false);
+    assert!(off.iter().all(|(t, _)| *t != 45), "{off:?}");
+    let t12 = client_hello_extensions(|o| o.tls12_only = true);
+    assert!(t12.iter().all(|(t, _)| *t != 45), "{t12:?}");
 }

@@ -241,6 +241,17 @@ pub fn write_outputs(out: &Outcome, dir: &Path, format: ScreenFormat) -> io::Res
         ("trace.json", out.trace.render_json().into_bytes()),
         ("summary.txt", summary(out).into_bytes()),
     ];
+    if !out.wire_trace.is_empty() {
+        files.push((
+            "wire-trace.txt",
+            out.wire_trace
+                .join(
+                    "
+",
+                )
+                .into_bytes(),
+        ));
+    }
     if matches!(format, ScreenFormat::Png | ScreenFormat::Both) {
         if let Some(bytes) = screen_png(&out.screen) {
             files.push(("screen.png", bytes));

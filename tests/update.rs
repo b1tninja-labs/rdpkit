@@ -614,8 +614,14 @@ fn save_session_info_logon_v2_errors() {
     let mut huge = body.clone();
     huge[14..18].copy_from_slice(&0x7FFF_FFF0u32.to_le_bytes());
     assert_eq!(SaveSessionInfo::decode(&huge), Err(Error::Truncated));
-    // Trailing octets are not part of the structure.
-    assert!(SaveSessionInfo::decode(&cat(&[&body, &[0]])).is_err());
+    // Trailing octets are not part of the structure; zeros are tolerated (Windows Server 2025 sends 562 of them
+    // after UserName, seen live), anything else is refused.
+    assert_eq!(
+        SaveSessionInfo::decode(&cat(&[&body, &zeros(562)])),
+        SaveSessionInfo::decode(&body)
+    );
+    assert!(SaveSessionInfo::decode(&cat(&[&body, &[0, 1]])).is_err());
+    assert!(SaveSessionInfo::decode(&cat(&[&body, &[1]])).is_err());
     // An odd size cannot be UTF-16.
     let mut odd = body.clone();
     odd[14] = 0x0d;

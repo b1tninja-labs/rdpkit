@@ -33,6 +33,10 @@ options:
   --width N --height N      desktop size (default 1024x768)
   --connect-timeout-s N     time to reach the active state (default 30)
   --hold-s N                time to keep reading once active (default 5)
+  --wire-trace              also write wire-trace.txt: TLS record framing and CredSSP structure, contents elided
+  --tls-max 1.2             offer TLS 1.2 at most (default: 1.3)
+  --tls-compat              TLS 1.3 middlebox compatibility mode (legacy session id, dummy ChangeCipherSpec)
+  --no-tls-tickets          do not ask for session tickets (no psk_key_exchange_modes; Windows Server 2025 refuses that)
   --allow-inside-repo       permit an output directory (and a --clipboard-out file) inside a git repository
 
 channels (each is off unless its flag is given; none of them is logged beyond counts and lengths):
@@ -89,6 +93,14 @@ pub struct Cli {
     pub hold: Duration,
     /// Permit an output directory inside a repository.
     pub allow_inside_repo: bool,
+    /// Write the redacted wire trace.
+    pub wire_trace: bool,
+    /// Offer TLS 1.2 at most.
+    pub tls12_only: bool,
+    /// TLS 1.3 middlebox compatibility mode.
+    pub tls_compat: bool,
+    /// Ask for session tickets (the default).
+    pub request_tickets: bool,
     /// The channels to host; the default hosts none.
     pub channels: ChannelOptions,
 }
@@ -113,6 +125,7 @@ fn parse_protocols(list: &str) -> Result<u32, String> {
 ///
 /// # Errors
 /// A message naming the problem, followed by the usage text for a missing or unknown option.
+#[allow(clippy::too_many_lines)] // one arm per option
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
     let mut args = args.into_iter();
     let mut host = None;
@@ -137,6 +150,10 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
         connect_timeout: Duration::from_secs(30),
         hold: Duration::from_secs(5),
         allow_inside_repo: false,
+        wire_trace: false,
+        tls12_only: false,
+        tls_compat: false,
+        request_tickets: true,
         channels: ChannelOptions::default(),
     };
     while let Some(a) = args.next() {
@@ -184,6 +201,14 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
                     Duration::from_secs(value("--hold-s")?.parse().map_err(|_| "bad --hold-s")?);
             }
             "--allow-inside-repo" => cli.allow_inside_repo = true,
+            "--wire-trace" => cli.wire_trace = true,
+            "--tls-max" => match value("--tls-max")?.as_str() {
+                "1.2" => cli.tls12_only = true,
+                "1.3" => cli.tls12_only = false,
+                _ => return Err("--tls-max takes 1.2 or 1.3".into()),
+            },
+            "--tls-compat" => cli.tls_compat = true,
+            "--no-tls-tickets" => cli.request_tickets = false,
             "--clipboard-out" => {
                 cli.channels.clipboard_out = Some(PathBuf::from(value("--clipboard-out")?));
             }

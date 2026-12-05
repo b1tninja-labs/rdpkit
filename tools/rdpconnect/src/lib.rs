@@ -14,13 +14,15 @@
 //!    [`png`] (no image crate).
 //!
 //! Std only apart from the two path dependencies, `rdpkit` and `tlskit`; `unsafe` is forbidden. The library stays
-//! sans-I/O and never depends on this crate. **Nothing here has talked to a real Windows server**; the loopback tests
-//! run the whole path against an in-process server built from tlskit's server test peers and rdpkit's own
-//! `CredSSP` server (`docs/unverified.md`, `docs/tlskit-gaps.md`).
+//! sans-I/O and never depends on this crate. One run against a Windows Server 2025 lab guest reached the active state
+//! and drew its desktop (`docs/notes/live-nla.md`); that is one server and one account. The loopback tests run the
+//! whole path against an in-process server built from tlskit's server test peers and rdpkit's own `CredSSP` server
+//! (`docs/unverified.md`, `docs/tlskit-gaps.md`).
 //!
 //! Secrets: [`nla::Credentials`] is redacted in `Debug`, comes from the environment or a prompt (never the command
 //! line), and is passed to nothing but the `CredSSP` client and the Client Info builder. The trace stores no payload
-//! octet, the `CredSSP` messages and TLS records are not traced, and every error string is built from static text
+//! octet, the `CredSSP` messages and TLS records are traced only by `--wire-trace` and then as a skeleton (lengths, small
+//! integers, never contents: [`wiretrace`]), and every error string is built from static text
 //! and `io::ErrorKind`.
 
 pub mod channels;
@@ -33,6 +35,7 @@ pub mod rng;
 pub mod share;
 pub mod tlschan;
 pub mod trust;
+pub mod wiretrace;
 
 pub use driver::{Options, Outcome, fingerprint_report, monotonic_ms, run};
 pub use nla::Credentials;

@@ -19,7 +19,8 @@ use rdpkit::screen::Screen;
 use rdpkit::session::{Config, Event, SecurityPolicy, Session, State, client_info};
 use rdpkit::trace::{Trace, TraceConfig};
 use rdpkit::x224::{ConnectionRequest, NegReq};
-use tlskit::tls::{ConfigBuilder, ExtendedMainSecret, ProtocolVersion};
+use tlskit::resume::{MemorySessionStore, Policy12};
+use tlskit::tls::{ConfigBuilder, ExtendedMainSecret, ProtocolVersion, SessionStoreHandle};
 
 use crate::channels::{ChannelOptions, ChannelReport, Channels};
 use crate::nla::{Credentials, NlaParams, run_credssp};
@@ -35,6 +36,7 @@ pub const PROTOCOL_HYBRID: u32 = 0x0000_0002;
 pub const PROTOCOL_HYBRID_EX: u32 = 0x0000_0008;
 
 /// What the caller decides.
+#[allow(clippy::struct_excessive_bools)] // independent switches
 #[derive(Clone)]
 pub struct Options {
     /// The account. Its `Debug` is redacted.
@@ -65,6 +67,16 @@ pub struct Options {
     pub allow_no_extended_main_secret: bool,
     /// The static and dynamic channels to host. The default hosts none and requests none.
     pub channels: ChannelOptions,
+    /// Record the redacted wire trace (record framing and `TSRequest` skeletons, never contents).
+    pub wire_trace: bool,
+    /// Offer TLS 1.2 at most (`--tls-max 1.2`).
+    pub tls12_only: bool,
+    /// TLS 1.3 middlebox compatibility mode: a legacy session id and the dummy `ChangeCipherSpec` (`--tls-compat`).
+    pub tls_compat: bool,
+    /// Ask for session tickets, which puts `psk_key_exchange_modes` in the TLS 1.3 `ClientHello`. **On by default
+    /// because a Windows Server 2025 Schannel server ends a TLS 1.3 connection whose `ClientHello` lacks it**
+    /// (`docs/notes/live-nla.md`); the tool keeps no ticket (the store holds none), so nothing resumes.
+    pub request_tickets: bool,
 }
 
 impl Options {
@@ -86,6 +98,10 @@ impl Options {
             strict_ntlm: true,
             allow_no_extended_main_secret: false,
             channels: ChannelOptions::default(),
+            wire_trace: false,
+            tls12_only: false,
+            tls_compat: false,
+            request_tickets: true,
         }
     }
 }
@@ -229,6 +245,8 @@ pub struct Outcome {
     pub credssp_version: Option<u32>,
     /// What the hosted channels did (counts and lengths only); empty when none was asked for.
     pub channels: ChannelReport,
+    /// The redacted wire trace, when `Options::wire_trace` was set; empty otherwise.
+    pub wire_trace: Vec<String>,
 }
 
 fn millis(d: Duration) -> u64 {
@@ -297,6 +315,25 @@ fn tls_config(opts: &Options) -> Result<tlskit::tls::Config, String> {
     let mut b = ConfigBuilder::default();
     b.server_name.clone_from(&opts.server_name);
     b.floor = ProtocolVersion::Tls12;
+    if opts.tls12_only {
+        b.ceiling = ProtocolVersion::Tls12;
+        // The TLS 1.3 suites (0x13xx) are refused below a TLS 1.3 ceiling.
+        b.cipher_suites.retain(|c| c >> 8 != 0x13);
+    }
+    b.middlebox_compatibility = opts.tls_compat;
+    if opts.request_tickets && !opts.tls12_only {
+        // tlskit offers `psk_key_exchange_modes` only when resumption is configured, which needs a store and a name.
+        // The store holds no entry (a bound of zero stores nothing), so a ticket the server issues is dropped and
+        // no connection resumes: CredSSP must not resume. An IP literal as the name sends no `server_name`.
+        b.session_store = Some(SessionStoreHandle::new(MemorySessionStore::new(
+            0,
+            Policy12::default(),
+        )));
+        b.resumption = true;
+        if b.server_name.is_none() {
+            b.server_name = Some("0.0.0.0".into());
+        }
+    }
     if opts.allow_no_extended_main_secret {
         b.extended_main_secret = ExtendedMainSecret::OfferedAndTolerated;
     }
@@ -320,6 +357,9 @@ fn upgrade(
     let (auth, observed) = PinAuthenticator::new(u.opts.trust.clone());
     let cfg = tls_config(u.opts)?;
     let mut chan = TlsChannel::start(stream, cfg, Box::new(u.rng.clone()), auth)?;
+    if u.opts.wire_trace {
+        chan.enable_wire_log();
+    }
     let r = chan.establish(u.expired);
     out.observed = observed.borrow().clone();
     out.tls = Some(chan.info());
@@ -350,7 +390,14 @@ fn upgrade(
             server_public_key: out.observed.leaf_public_key.clone(),
             workstation: "RDPCONNECT",
         };
-        out.credssp_version = Some(run_credssp(&mut chan, &params, u.rng, u.expired)?);
+        let r = run_credssp(&mut chan, &params, u.rng, u.expired);
+        // The alerts and the wire trace are read after the exchange, so that an alert that ended CredSSP (the
+        // server's `InternalError`, say) is in the summary and not only in the error text.
+        out.tls_alerts = chan.alerts();
+        out.wire_trace = chan.wire_lines();
+        out.credssp_version = Some(r?);
+    } else {
+        out.wire_trace = chan.wire_lines();
     }
     Ok(Box::new(chan))
 }
@@ -445,6 +492,7 @@ pub fn run(
         tls_alerts: TlsAlerts::default(),
         credssp_version: None,
         channels: ChannelReport::default(),
+        wire_trace: Vec::new(),
     };
     let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
     let _ = stream.set_nodelay(true);

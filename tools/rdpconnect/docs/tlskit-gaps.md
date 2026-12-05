@@ -38,3 +38,12 @@ fallible `Random` adapters, legacy-TLS decision row) and `6a1ba1e` (workspace wi
    `summary.txt` as `tls_alert_received` and `tls_alert_sent` (name and wire code). Tests:
    `an_alert_from_the_server_is_typed_in_the_error_and_the_summary` (both versions, codes 40 and 21) and the alert
    assertions in the two refusal tests.
+7. **A TLS 1.3 `ClientHello` without `psk_key_exchange_modes` is ended by Windows Server 2025 after the handshake.**
+   OPEN in tlskit, WORKED AROUND here (2026-12-04, found live, `docs/notes/live-nla.md`). tlskit offers extension 45 only
+   when resumption is configured; the default hello has none. Schannel completes the handshake (its event 36880) and
+   answers the first application record with a fatal `InternalError` (80), its security layer logging 0x80090308. The
+   same bytes sent through OpenSSL's TLS 1.3 client are answered with a CredSSP challenge. The tool now configures
+   resumption with a store that holds nothing (`MemorySessionStore::new(0, ..)`), so the hello carries the extension and
+   no ticket is kept; `--no-tls-tickets` turns it off. What tlskit could do instead is offer `psk_dhe_ke` always in a
+   TLS 1.3 hello (RFC 8446 4.2.9 allows a client to send it without a `pre_shared_key`), or take a config switch. Not
+   edited here.

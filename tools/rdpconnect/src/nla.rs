@@ -204,7 +204,8 @@ fn read_ts_request<S: io::Read + io::Write>(
 
 /// Runs the whole `CredSSP` exchange as the client. Returns the negotiated `CredSSP` version.
 ///
-/// The messages are never logged or traced. A failure is described without any octet of them; a server
+/// The messages are never logged or traced in full; with the wire trace on, [`crate::wiretrace`] records their
+/// skeleton (lengths, small integers, no content). A failure is described without any octet of them; a server
 /// `errorCode` is reported (it is a status, not a secret).
 ///
 /// # Errors
@@ -242,11 +243,16 @@ pub fn run_credssp<S: io::Read + io::Write>(
         cs = cs.with_ntlm_policy(NtlmPolicy::strict());
     }
     let first = cs.start().map_err(|e| format!("CredSSP start: {e}"))?;
+    chan.wire_ts_request(true, &first);
     chan.send(&first)?;
     while !cs.is_complete() {
         let request = read_ts_request(chan, expired)?;
+        chan.wire_ts_request(false, &request);
         match cs.receive(&request) {
-            Ok(reply) => chan.send(&reply)?,
+            Ok(reply) => {
+                chan.wire_ts_request(true, &reply);
+                chan.send(&reply)?;
+            }
             Err(e) => {
                 return Err(match cs.server_error() {
                     Some(code) => format!("CredSSP failed: the server sent errorCode {code:#010x}"),

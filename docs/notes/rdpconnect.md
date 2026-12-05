@@ -2,8 +2,9 @@
 
 Written 2026-12-04, on the owner's direction to build the complete set of native first-party tools with no third-party
 dependency. This is the sibling of `tools/labrun` (`docs/notes/lab-runner.md`) for a server that wants TLS and
-CredSSP, which is every current Windows server. **No real server has been run.** The loopback tests are the only
-evidence, and both ends of every protocol in them are written in this portfolio.
+CredSSP, which is every current Windows server. **One real server has been run (2026-12-04, `docs/notes/live-nla.md`):
+Windows Server 2025, to the active state.** Apart from that the loopback tests are the only evidence, and both ends of every
+protocol in them are written in this portfolio.
 
 ## What it is
 

@@ -15,6 +15,7 @@ use tlskit::auth::Verdict;
 use tlskit::tls::{Client, Config, Event, ProtocolVersion, Random};
 
 use crate::trust::PinAuthenticator;
+use crate::wiretrace::WireLog;
 
 /// What one read of the stream produced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +62,7 @@ pub struct TlsChannel<S: Read + Write> {
     ended: bool,
     scratch: Vec<u8>,
     alerts: TlsAlerts,
+    wire: Option<WireLog>,
 }
 
 fn is_timeout(e: &io::Error) -> bool {
@@ -82,7 +84,7 @@ impl<S: Read + Write> TlsChannel<S> {
         rng: Box<dyn Random>,
         auth: PinAuthenticator,
     ) -> Result<Self, String> {
-        let client = Client::new(config, rng, auth).map_err(|e| format!("TLS start: {e}"))?;
+        let client = Client::new_at(config, rng, auth, 0).map_err(|e| format!("TLS start: {e}"))?;
         let mut me = Self {
             stream,
             client,
@@ -91,6 +93,7 @@ impl<S: Read + Write> TlsChannel<S> {
             ended: false,
             scratch: vec![0u8; 16 * 1024],
             alerts: TlsAlerts::default(),
+            wire: None,
         };
         me.flush_out()?;
         Ok(me)
@@ -100,6 +103,9 @@ impl<S: Read + Write> TlsChannel<S> {
         let out = self.client.take_output();
         if out.is_empty() {
             return Ok(());
+        }
+        if let Some(w) = self.wire.as_mut() {
+            w.bytes(false, &out);
         }
         self.stream
             .write_all(&out)
@@ -115,6 +121,9 @@ impl<S: Read + Write> TlsChannel<S> {
                 Event::PeerClosed | Event::TruncatedClose => self.ended = true,
                 Event::AlertReceived(a) => {
                     self.alerts.received = Some(a);
+                    if let Some(w) = self.wire.as_mut() {
+                        w.note(&format!("<- TLS alert event {}", alert_text(a)));
+                    }
                     return Err(format!("the server sent the TLS alert {}", alert_text(a)));
                 }
                 Event::AuthenticationNeeded => {
@@ -139,12 +148,18 @@ impl<S: Read + Write> TlsChannel<S> {
         self.flush_out()?;
         match self.stream.read(&mut self.scratch) {
             Ok(0) => {
+                if let Some(w) = self.wire.as_mut() {
+                    w.note("<- socket closed by the peer");
+                }
                 self.client.transport_closed();
                 self.drain_events()?;
                 self.ended = true;
                 Ok(Step::Ended)
             }
             Ok(n) => {
+                if let Some(w) = self.wire.as_mut() {
+                    w.bytes(true, &self.scratch[..n]);
+                }
                 let r = self.client.handle_input(&self.scratch[..n]);
                 // A fatal alert queued by the engine goes out before the error is reported.
                 let wrote = self.flush_out();
@@ -176,6 +191,39 @@ impl<S: Read + Write> TlsChannel<S> {
             Some(a) => format!("TLS: {e}; this side sent the alert {}", alert_text(a)),
             None => format!("TLS: {e}"),
         }
+    }
+
+    /// Starts recording the redacted wire trace (`--wire-trace`); see [`crate::wiretrace`].
+    pub fn enable_wire_log(&mut self) {
+        self.wire.get_or_insert_with(WireLog::new);
+    }
+
+    /// Whether the wire trace is being recorded.
+    #[must_use]
+    pub fn wire_log_enabled(&self) -> bool {
+        self.wire.is_some()
+    }
+
+    /// Adds a `TSRequest` skeleton to the wire trace, if one is being recorded.
+    pub fn wire_ts_request(&mut self, sent: bool, der: &[u8]) {
+        if let Some(w) = self.wire.as_mut() {
+            w.ts_request(sent, der);
+        }
+    }
+
+    /// Adds a line to the wire trace, if one is being recorded.
+    pub fn wire_note(&mut self, text: &str) {
+        if let Some(w) = self.wire.as_mut() {
+            w.note(text);
+        }
+    }
+
+    /// The wire trace lines so far (empty when it is off).
+    #[must_use]
+    pub fn wire_lines(&self) -> Vec<String> {
+        self.wire
+            .as_ref()
+            .map_or_else(Vec::new, |w| w.lines().to_vec())
     }
 
     /// The alerts seen so far.

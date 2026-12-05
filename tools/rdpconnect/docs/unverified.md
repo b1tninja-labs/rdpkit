@@ -1,13 +1,18 @@
 # What is unverified
 
-Nothing in this tool has talked to a real Windows server. Every test peer (tlskit's `Server`, rdpkit's `CredSspServer`,
+One run (2026-12-04) reached the active state against a Windows Server 2025 lab guest, over TLS 1.3 (0x1302) and
+CredSSP version 6 under SPNEGO with NTLM, its self-signed certificate and one local Administrator account
+(`docs/notes/live-nla.md`). That is the only server; the paragraph below describes what the loopback proves. Every test peer (tlskit's `Server`, rdpkit's `CredSspServer`,
 the scripted RDP stream) was written in this portfolio from the same specifications, so a shared misreading passes.
 
-- **Windows interoperability of every layer**: the X.224 request, TLS 1.2 and 1.3 with a Windows server (record version
+- **Windows interoperability of every layer** (settled for the one guest above only; TLS 1.2 reached NLA success on it once, before
+  the Save Session Info fix, and was not re-run to the end; other Windows versions, domain accounts, Kerberos,
+  HYBRID_EX and a licence exchange are untried): the X.224 request, TLS 1.2 and 1.3 with a Windows server (record version
   strictness, extended main secret, the single-record last flight), CredSSP version 6 under SPNEGO, NTLM `strict` policy
   against a real challenge, MIC, and the public-key binding. `docs/notes/credssp.md` of the library records the open
   reading of "SubjectPublicKey" (the BIT STRING contents, first octet 0x30 for RSA); only a live peer settles it.
-- **RSA certificates end to end** (see `tlskit-gaps.md` item 4). Windows self-signed RDP certificates are RSA; the
+- **RSA certificates end to end** (see `tlskit-gaps.md` item 4): the live guest's handshake signature verified (its key type
+  was not recorded, so this does not yet count as an RSA run); the loopback still has none. Windows self-signed RDP certificates are RSA; the
   signature check against an RSA key through `tlskit::sigverify` has not run in a handshake here.
 - **`Certificate::parse` on a real Windows certificate**: the library's strict parser may refuse a certificate that
   Windows issues; the run then fails closed with "could not be used".

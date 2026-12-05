@@ -1437,7 +1437,11 @@ impl SaveSessionInfo {
         r.take(LOGON_V2_PAD_LEN)?;
         let domain = read_utf16_field(r.take(cb_domain)?, cb_domain, "cbDomain")?;
         let user_name = read_utf16_field(r.take(cb_user)?, cb_user, "cbUserName")?;
-        r.finish("octets after the logon info")?;
+        // The specification ends the structure at `UserName`. Windows Server 2025 follows it with zero octets (562 of
+        // them in a live capture, `docs/notes/live-nla.md`); zeros are accepted, anything else is refused.
+        if r.0.iter().any(|&b| b != 0) {
+            return Err(Error::Invalid("octets after the logon info"));
+        }
         Ok(Self::LogonLong(LogonInfoV2 {
             session_id,
             domain,
