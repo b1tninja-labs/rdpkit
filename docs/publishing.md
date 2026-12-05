@@ -49,10 +49,52 @@ repository owner, the repository name, the workflow file name and, optionally, a
 
 ## A release
 
-Bump `version` in `Cargo.toml`, commit, tag `v<version>` and push the tag. `.github/workflows/release.yml` checks that
-the tag matches the version, runs the same checks as `ci`, waits for the `release` environment approval, takes a
-short-lived token from `rust-lang/crates-io-auth-action` and runs `cargo publish`. A published version cannot be deleted
-from crates.io, only yanked, so the dry run and the approval are the safety.
+One tag publishes up to three crates, in this order: `rdpkit` (the root), `rdpconnect` (`tools/rdpconnect`), `rdpserve`
+(`tools/rdpserve`). The tools are standalone packages (an empty `[workspace]` in each), not members of a workspace.
+
+**The lockstep rule.** The tag must be `v<version>`, and a crate is published only when its own `version` in its own
+`Cargo.toml` equals that version. A crate whose version differs is skipped with a message (`SKIP rdpconnect: version ...
+differs from the tag ...`) and the others go on; a tag that matches none of the three fails the `verify` job. A crate whose
+version is already on crates.io (looked up in the sparse index) is also skipped, so a re-run does not fail. So to release
+only a tool, bump only its version, and tag with that version; to release all three, give them the same version. A tag
+cannot name two different versions, so crates that are released at different versions need separate tags.
+
+Steps: bump `version` in the `Cargo.toml` of each crate to release, commit, tag `v<version>` and push the tag.
+`.github/workflows/release.yml`:
+
+1. `verify`: at least one crate matches the tag; `cargo fmt --check`, `clippy -D warnings`, `cargo test`, `cargo doc` and
+   `cargo package --list` for the root; then, for each tool, the same checks. The tools name `tlskit` and its siblings by
+   path and by version (`version = "0.1.0", path = "../../../tlskit"`, a local checkout beside this one); the runner has
+   only this repository, so the job drops the path part with `sed` and builds against the published crates. `rdpserve`'s
+   `tests/loopback.rs` reads PEM files from a tlskit checkout, so the job runs the other rdpserve tests only (`--lib --bins
+   --test channels --test interop`); the full suite runs locally.
+2. `publish` waits for the `release` environment approval, takes a short-lived token from
+   `rust-lang/crates-io-auth-action`, and for each crate that matches runs `cargo publish` from its directory (which
+   verifies the extracted package builds). After `rdpkit` it waits, at most five minutes (30 tries, 10 s apart), until the
+   new version is in the crates.io index before it packages the tools, which resolve it from the registry.
+
+A published version cannot be deleted from crates.io, only yanked, so `cargo package` and the approval are the safety.
+
+### Tool crates: owner steps
+
+`rdpconnect` and `rdpserve` are crates of their own. Each has `publish = false` set until the owner removes it (the coordinator
+does that at publish time), carries its own `LICENSE`, `README.md` and `CHANGELOG.md`, and an `include` list (`src`,
+README, CHANGELOG, LICENSE, manifest); their tests, which need files outside the package, and their `docs/` stay in the
+repository (the READMEs link to them on GitHub). Measured 2026-12-05 with `cargo package` (it builds the extracted package
+against crates.io): `rdpconnect` 29 files, 465.7 KiB (124.5 KiB compressed); `rdpserve` 20 files, 203.7 KiB (57.2 KiB
+compressed). Their dependencies, `rdpkit`, `tlskit`, `tlskit-io`, `tlskit-pki`, `pemkit` and `x509kit`, are all `0.1.0` on
+crates.io (`rdpserve`'s dev-dependency on `rdpconnect` is by path only and is left out of the package).
+
+For each of the two crates, in order:
+
+1. First publish with an API token made by the owner (`cargo login`, then `cargo publish` from `tools/rdpconnect` and
+   `tools/rdpserve`, after `rdpkit` 0.1.0 is up, which it is). Trusted Publishing cannot make a crate's first release.
+   A later `v0.1.0` tag then skips all three, which are already on crates.io; use a new version for the first workflow release.
+2. On crates.io, for **each** of `rdpconnect` and `rdpserve`: the crate's Settings, Trusted Publishing, Add, GitHub:
+   repository owner `b1tninja-labs`, repository `rdpkit`, workflow filename `release.yml`, environment `release`.
+   `rdpkit` itself has its own entry with the same four values.
+3. The GitHub `release` environment only allows tags matching `v*`, which is why one `v<version>` tag serves all three.
+4. Revoke the first API token once Trusted Publishing works.
 
 ## Pinned actions
 
@@ -65,5 +107,4 @@ re-read the action's change log. `ci.yml` still uses floating tags; pin them the
 Every sibling crate needs its own copy of the workflow with `release.yml` as the workflow filename. A crate in a
 workspace publishes with `cargo publish -p <member>`, and members publish in dependency order (the leaves first).
 Planned order for the TLS and PKI family, from the path dependencies (unconfirmed, the owning session lists it):
-`berkit`, `pemkit`, `x509kit`, `tlskit` and its members, `certpath`. `rdpkit`'s tools (`rdpconnect`, `rdpserve`) stay
-unpublished: they depend on siblings by path and are lab tools.
+`berkit`, `pemkit`, `x509kit`, `tlskit` and its members, `certpath`. The tools of this repository (`rdpconnect`, `rdpserve`) are published from this repository's workflow, as described above.

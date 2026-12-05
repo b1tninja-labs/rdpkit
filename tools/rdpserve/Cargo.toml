@@ -3,8 +3,13 @@ name = "rdpserve"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "A lab RDP server: serves a synthetic desktop to a real client over TCP with TLS (tlskit), CredSSP/NTLM and rdpkit's server drivers. Not part of the library, not for exposure to a network."
+description = "A lab RDP server for rdpkit: serves a synthetic desktop over TLS and CredSSP/NTLM to a real client; not for exposure to a network"
 license = "Apache-2.0"
+repository = "https://github.com/b1tninja-labs/rdpkit"
+readme = "README.md"
+keywords = ["rdp", "remote-desktop", "lab", "testing", "tls"]
+categories = ["command-line-utilities", "network-programming"]
+include = ["src/**/*.rs", "README.md", "CHANGELOG.md", "LICENSE", "Cargo.toml"]
 publish = false
 
 # Standalone: not a member of any workspace, so `cargo test` in the repository root never builds it and the
@@ -13,18 +18,18 @@ publish = false
 
 [dependencies]
 # The library under test, by path.
-rdpkit = { path = "../.." }
+rdpkit = { version = "0.1.0", path = "../.." }
 # The portfolio's native TLS library and its first-party members, by path only (owner direction 2026-12-04: no
 # third-party dependency, ever). `tlskit-io` is the operating-system entropy source and the blocking TCP driver (the
 # only `unsafe` is inside it, not in this crate); `tlskit-pki` is PEM and private-key loading, the certificate key and
 # the SHA-256 pins, over the first-party `pemkit` and `x509kit` (named here for the PEM encoder, the object identifier
 # octets and the certificate reader the unit tests use). Those two need `berkit` beside them (see README.md, "Where
 # tlskit is found").
-tlskit = { path = "../../../tlskit" }
-tlskit-io = { path = "../../../tlskit/tlskit-io" }
-tlskit-pki = { path = "../../../tlskit/tlskit-pki" }
-pemkit = { path = "../../../pemkit" }
-x509kit = { path = "../../../x509kit" }
+tlskit = { version = "0.1.0", path = "../../../tlskit" }
+tlskit-io = { version = "0.1.0", path = "../../../tlskit/tlskit-io" }
+tlskit-pki = { version = "0.1.0", path = "../../../tlskit/tlskit-pki" }
+pemkit = { version = "0.1.0", path = "../../../pemkit" }
+x509kit = { version = "0.1.0", path = "../../../x509kit" }
 
 
 [dev-dependencies]

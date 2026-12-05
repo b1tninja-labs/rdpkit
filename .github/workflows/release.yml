@@ -1,8 +1,11 @@
 name: release
 # Publishes to crates.io with Trusted Publishing (OIDC): no API token is stored in this repository.
+# One `v<version>` tag publishes, in order, rdpkit (the root crate), rdpconnect and rdpserve (tools/), each only when the
+# tag equals that crate's own version in its Cargo.toml and only when that version is not on crates.io yet. A crate
+# whose version differs from the tag is skipped with a message; it does not fail the others.
 # It runs only when a version tag is pushed, and only after the same checks as `ci` pass.
-# See docs/publishing.md for the one-time setup on crates.io and GitHub. Until `publish = false` is removed from
-# Cargo.toml, the last step refuses to publish, which is the intended safety.
+# See docs/publishing.md for the one-time setup on crates.io and GitHub. While `publish = false` is set in a crate's
+# Cargo.toml, `cargo publish` refuses for that crate, which is the intended safety.
 on:
   push:
     tags: ['v*']
@@ -16,10 +19,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
-      - name: The tag names the crate version
+      - name: The tag names at least one crate version
         run: |
-          version="$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -n 1)"
-          test "refs/tags/v${version}" = "${GITHUB_REF}"
+          tag="${GITHUB_REF_NAME}"
+          found=0
+          for dir in . tools/rdpconnect tools/rdpserve; do
+            version="$(sed -n 's/^version *= *"\(.*\)"/\1/p' "${dir}/Cargo.toml" | head -n 1)"
+            if test "v${version}" = "${tag}"; then
+              echo "${dir}: version ${version} matches ${tag}"
+              found=1
+            else
+              echo "${dir}: version ${version} differs from ${tag}: it will be skipped"
+            fi
+          done
+          test "${found}" = 1
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
@@ -27,6 +40,26 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
       - run: cargo package --list
+      # The tools name tlskit and its siblings by path (a checkout beside this one) and by version. This runner has
+      # only this repository, so the path part of those dependencies is dropped and the published versions are used,
+      # which is also what the published package builds against. rdpkit stays the checked-out one.
+      - name: Use the published tlskit family for the tools
+        run: sed -i -E 's/, path = "\.\.\/\.\.\/\.\.\/[^"]*"//' tools/rdpconnect/Cargo.toml tools/rdpserve/Cargo.toml
+      - name: rdpconnect
+        working-directory: tools/rdpconnect
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+      # tests/loopback.rs of rdpserve reads PEM files from a tlskit checkout, which this runner does not have.
+      - name: rdpserve
+        working-directory: tools/rdpserve
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test --lib --bins --test channels --test interop
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
   publish:
     needs: verify
     runs-on: ubuntu-latest
@@ -38,6 +71,57 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth
-      - run: cargo publish
+      - name: Publish rdpkit, then rdpconnect, then rdpserve
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          set -eu
+          tag="${GITHUB_REF_NAME}"
+
+          # Is name@version in the sparse index? (0 yes, 1 no)
+          in_index() {
+            name="$1"; version="$2"
+            path="${name:0:2}/${name:2:2}/${name}"
+            curl -fsS "https://index.crates.io/${path}" 2>/dev/null | grep -q "\"vers\":\"${version}\""
+          }
+
+          # publish DIR NAME: only when the tag is v<its version> and that version is not on crates.io yet.
+          publish() {
+            dir="$1"; name="$2"
+            version="$(sed -n 's/^version *= *"\(.*\)"/\1/p' "${dir}/Cargo.toml" | head -n 1)"
+            if test "v${version}" != "${tag}"; then
+              echo "SKIP ${name}: version ${version} differs from the tag ${tag}"
+              return 0
+            fi
+            if in_index "${name}" "${version}"; then
+              echo "SKIP ${name}: ${version} is already on crates.io"
+              return 0
+            fi
+            echo "PUBLISH ${name} ${version}"
+            (cd "${dir}" && cargo publish)
+            published="${published} ${name}"
+          }
+
+          # Wait (at most 5 minutes) until rdpkit's new version can be resolved by the tools.
+          wait_for_rdpkit() {
+            version="$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+            for i in $(seq 1 30); do
+              if in_index rdpkit "${version}"; then
+                echo "rdpkit ${version} is in the index"
+                return 0
+              fi
+              echo "waiting for rdpkit ${version} in the index (${i}/30)"
+              sleep 10
+            done
+            echo "rdpkit ${version} did not appear in the index" >&2
+            return 1
+          }
+
+          published=""
+          publish . rdpkit
+          case "${published}" in
+            *rdpkit*) wait_for_rdpkit ;;
+          esac
+          publish tools/rdpconnect rdpconnect
+          publish tools/rdpserve rdpserve
+          echo "published:${published:- nothing}"
