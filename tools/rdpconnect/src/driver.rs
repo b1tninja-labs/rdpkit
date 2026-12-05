@@ -14,10 +14,13 @@ use rdpkit::gcc::{
     ClientBlock, ClientCoreData, ClientCoreOptional, ClientSecurityData, ConferenceCreateRequest,
 };
 use rdpkit::info::Password;
+use rdpkit::input::{FastPathEvent, PointerEvent};
 use rdpkit::mcs::{ConnectInitial, DomainParameters};
 use rdpkit::screen::Screen;
-use rdpkit::session::{Config, Event, SecurityPolicy, Session, State, client_info};
+use rdpkit::session::{Config, Event, SecurityPolicy, Session, State, X509Trust, client_info};
+use rdpkit::share::{DataBody, DataPdu, STREAM_LOW};
 use rdpkit::trace::{Trace, TraceConfig};
+use rdpkit::update::{InclusiveRect, PDUTYPE2_REFRESH_RECT, RefreshRect};
 use rdpkit::x224::{ConnectionRequest, NegReq};
 use tlskit::resume::{MemorySessionStore, Policy12};
 use tlskit::tls::{ConfigBuilder, ExtendedMainSecret, ProtocolVersion};
@@ -28,6 +31,10 @@ use crate::rng::SharedRng;
 use crate::tlschan::{Step, TlsAlerts, TlsChannel, TlsInfo};
 use crate::trust::{Fingerprint, Observed, PinAuthenticator, TrustPolicy};
 
+/// `PROTOCOL_RDP`, Standard RDP Security (MS-RDPBCGR 2.2.1.1.1): no TLS, the session encrypts.
+pub const PROTOCOL_RDP: u32 = 0x0000_0000;
+/// The encryption methods offered by default: 40-bit, 128-bit, 56-bit and FIPS (2.2.1.3.2).
+pub const METHODS_ALL: u32 = 0x1b;
 /// `PROTOCOL_SSL` (MS-RDPBCGR 2.2.1.1.1).
 pub const PROTOCOL_SSL: u32 = 0x0000_0001;
 /// `PROTOCOL_HYBRID` (MS-RDPBCGR 2.2.1.1.1).
@@ -77,6 +84,20 @@ pub struct Options {
     /// because a Windows Server 2025 Schannel server ends a TLS 1.3 connection whose `ClientHello` lacks it**
     /// (`docs/notes/live-nla.md`); the tool keeps no ticket (the store holds none), so nothing resumes.
     pub request_tickets: bool,
+    /// Standard RDP Security (`--security rdp`): `requestedProtocols` is zero and a server that selects it is
+    /// followed (Security Exchange, encrypted Client Info) instead of refused. Off by default.
+    pub standard_security: bool,
+    /// The `encryptionMethods` of the Client Security Data (2.2.1.3.2); only read under Standard RDP Security.
+    pub encryption_methods: u32,
+    /// Accept a server that selects the 40-bit or 56-bit method (`--allow-weak-keys`); refused by default.
+    pub allow_weak_keys: bool,
+    /// After the active state, send this many fast-path input PDUs (a character typed and erased in the focused
+    /// field), each of which makes the server redraw a little: enough traffic to pass the 4,096-packet key update
+    /// of Standard RDP Security in both directions (`--churn`). Zero sends nothing.
+    pub churn: u32,
+    /// After the churn, send this many Refresh Rect PDUs for the whole desktop, each of which makes the server send
+    /// the screen again: the server-to-client traffic that passes the 4,096-packet key update (`--refresh`).
+    pub refreshes: u32,
 }
 
 impl Options {
@@ -102,6 +123,11 @@ impl Options {
             tls12_only: false,
             tls_compat: false,
             request_tickets: true,
+            standard_security: false,
+            encryption_methods: METHODS_ALL,
+            allow_weak_keys: false,
+            churn: 0,
+            refreshes: 0,
         }
     }
 }
@@ -132,7 +158,7 @@ impl std::fmt::Debug for Options {
 /// Never: the GCC encoding of these fixed blocks does not fail.
 #[must_use]
 pub fn connect_initial(width: u16, height: u16) -> ConnectInitial {
-    connect_initial_with(width, height, 0)
+    connect_initial_with(width, height, 0, METHODS_ALL)
 }
 
 /// [`connect_initial`] with `early_flags` OR-ed into the Client Core Data `earlyCapabilityFlags`
@@ -141,7 +167,12 @@ pub fn connect_initial(width: u16, height: u16) -> ConnectInitial {
 /// # Panics
 /// Never: the GCC encoding of these fixed blocks does not fail.
 #[must_use]
-pub fn connect_initial_with(width: u16, height: u16, early_flags: u16) -> ConnectInitial {
+pub fn connect_initial_with(
+    width: u16,
+    height: u16,
+    early_flags: u16,
+    encryption_methods: u32,
+) -> ConnectInitial {
     let mut client_name = [0u8; 32];
     for (i, u) in "RDPCONNECT".encode_utf16().enumerate() {
         client_name[i * 2..i * 2 + 2].copy_from_slice(&u.to_le_bytes());
@@ -189,7 +220,7 @@ pub fn connect_initial_with(width: u16, height: u16, early_flags: u16) -> Connec
         blocks: vec![
             ClientBlock::Core(core),
             ClientBlock::Security(ClientSecurityData {
-                encryption_methods: 0x1b,
+                encryption_methods,
                 ext_encryption_methods: 0,
             }),
         ],
@@ -240,6 +271,11 @@ pub fn config(opts: &Options) -> Config {
                 } else {
                     0
                 },
+            if opts.standard_security {
+                opts.encryption_methods
+            } else {
+                METHODS_ALL
+            },
         ),
         capabilities: Vec::new(),
         source_descriptor: b"RDPCONNECT\0".to_vec(),
@@ -278,6 +314,19 @@ pub struct Outcome {
     pub channels: ChannelReport,
     /// The redacted wire trace, when `Options::wire_trace` was set; empty otherwise.
     pub wire_trace: Vec<String>,
+    /// Under Standard RDP Security: the method and level the session derived keys for.
+    pub encryption: Option<String>,
+    /// Under Standard RDP Security: `proprietary` or `x509`, the form of the server certificate.
+    pub certificate_form: Option<&'static str>,
+    /// The user channel, I/O channel and share identifiers, for the PDUs this driver builds itself.
+    ids: Ids,
+}
+
+#[derive(Default)]
+struct Ids {
+    user: u16,
+    io: u16,
+    share: u32,
 }
 
 fn millis(d: Duration) -> u64 {
@@ -437,9 +486,13 @@ fn new_session(opts: &Options) -> Result<Session, rdpkit::Error> {
     let mut session = Session::new(config(opts))?;
     session.set_security_policy(SecurityPolicy {
         require_encryption: true,
-        allow_weak_keys: false,
+        allow_weak_keys: opts.allow_weak_keys,
         require_requested_protocol: true,
     })?;
+    if opts.standard_security && matches!(opts.trust, TrustPolicy::InsecureAny) {
+        // The chain of an X.509 server certificate is not validated: `--insecure-trust-any` says so.
+        session.set_x509_trust(X509Trust::AcceptUnverified)?;
+    }
     let c = &opts.credentials;
     session.set_client_info(client_info(
         c.domain(),
@@ -474,6 +527,17 @@ fn drain_events(
         out.trace.record_event(&ev);
         if let Event::ConnectionConfirmed { selected_protocol } = &ev {
             out.selected_protocol = Some(*selected_protocol);
+        }
+        match &ev {
+            Event::ServerCertificate { .. } => out.certificate_form = Some("x509"),
+            Event::UserAttached { user_id } => out.ids.user = *user_id,
+            Event::BasicSettingsExchanged { io_channel_id, .. } => out.ids.io = *io_channel_id,
+            Event::DemandActive { share_id } => out.ids.share = *share_id,
+            Event::EncryptionEstablished { method, level } => {
+                out.encryption = Some(format!("{method:?} level {level}"));
+                out.certificate_form.get_or_insert("proprietary");
+            }
+            _ => {}
         }
         if matches!(ev, Event::License(_)) {
             out.license_pdu_seen = true;
@@ -524,8 +588,19 @@ pub fn run(
         credssp_version: None,
         channels: ChannelReport::default(),
         wire_trace: Vec::new(),
+        encryption: None,
+        certificate_form: None,
+        ids: Ids::default(),
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(
+        if opts.churn > 0 || opts.refreshes > 0 {
+            30
+        } else {
+            100
+        },
+    )));
+    let mut churn_left = opts.churn;
+    let mut refresh_left = opts.refreshes;
     let _ = stream.set_nodelay(true);
     let mut session = match new_session(opts) {
         Ok(s) => s,
@@ -562,7 +637,7 @@ pub fn run(
         drain_events(&mut session, &mut out, &mut channels, now_ms);
         // Checked before anything more is sent: the Connect Initial and, later, the Client Info must not go out in
         // the clear because the server chose Standard RDP Security.
-        if out.selected_protocol == Some(0) {
+        if out.selected_protocol == Some(0) && !opts.standard_security {
             out.error = Some(
                 "the server selected Standard RDP Security (no TLS); this tool does not speak it, use labrun".into(),
             );
@@ -571,6 +646,23 @@ pub fn run(
         if let Err(e) = flush(&mut session, &mut link, &mut out, now_ms) {
             out.error = Some(e);
             break;
+        }
+        if session.state() == State::AwaitClientRandom {
+            // 5.3.4: a fresh random per connection, from the operating system; the session wipes its copy.
+            match rng.array::<32>() {
+                Ok(mut random) => {
+                    if let Err(e) = session.provide_client_random_wiping(&mut random) {
+                        out.trace.record_error(&e);
+                        out.error = Some(format!("client random: {e}"));
+                        break;
+                    }
+                }
+                Err(e) => {
+                    out.error = Some(format!("client random: {}", e.kind()));
+                    break;
+                }
+            }
+            continue;
         }
         let state = session.state();
         if last_state != Some(state) {
@@ -636,8 +728,53 @@ pub fn run(
             }
             _ => {}
         }
+        if churn_left > 0 && state == State::Active {
+            // PTRFLAGS_MOVE; the position walks along a row so that no two PDUs are alike.
+            let x = u16::try_from(churn_left % 1000).unwrap_or(0);
+            let mv = FastPathEvent::Mouse(PointerEvent {
+                flags: 0x0800,
+                x,
+                y: 10,
+            });
+            if let Err(e) = session.send_fast_path_input(&[mv]) {
+                out.trace.record_error(&e);
+                out.error = Some(format!("churn: {e}"));
+                break;
+            }
+            churn_left -= 1;
+        } else if refresh_left > 0 && state == State::Active {
+            let body = RefreshRect {
+                areas: vec![InclusiveRect {
+                    left: 0,
+                    top: 0,
+                    right: opts.width.saturating_sub(1),
+                    bottom: opts.height.saturating_sub(1),
+                }],
+            };
+            let pdu = DataPdu {
+                pdu_source: out.ids.user,
+                share_id: out.ids.share,
+                pad1: 0,
+                stream_id: STREAM_LOW,
+                uncompressed_length: None,
+                body: DataBody::Other {
+                    pdu_type2: PDUTYPE2_REFRESH_RECT,
+                    data: body.encode().unwrap_or_default(),
+                },
+            };
+            let sent = pdu
+                .encode()
+                .and_then(|b| session.send_protected(out.ids.io, 0, &b));
+            if let Err(e) = sent {
+                out.trace.record_error(&e);
+                out.error = Some(format!("refresh: {e}"));
+                break;
+            }
+            refresh_left -= 1;
+        }
         let now = now_ms();
         let over = match active_at {
+            _ if churn_left > 0 || refresh_left > 0 => false,
             Some(t) => now.saturating_sub(t) >= millis(opts.hold),
             None => now >= deadline,
         };
@@ -711,7 +848,7 @@ mod tests {
     use rdpkit::channel_host::RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL as GFX;
 
     fn core(early: u16) -> ClientCoreData {
-        let ci = connect_initial_with(800, 600, early);
+        let ci = connect_initial_with(800, 600, early, METHODS_ALL);
         let req = ConferenceCreateRequest::decode(&ci.user_data).unwrap();
         req.blocks
             .into_iter()

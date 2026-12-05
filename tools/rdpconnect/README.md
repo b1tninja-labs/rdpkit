@@ -72,6 +72,17 @@ place to the real one instead, outside any repository:
 `Remove-Item` on the link; that does not touch the target. The same link serves the second path dependency, `tlskit-io` (`../../../tlskit/tlskit-io`, the operating-system
 entropy source). tlskit moves: pin the commit you tested in the run notes.
 
+## Standard RDP Security (no TLS)
+
+`--security rdp` requests `PROTOCOL_RDP`; the session does the Security Exchange, the encrypted Client Info, licensing and the
+encrypted active phase, with the client random from the operating system generator. `--encryption LIST` is what the client
+offers (`40`, `56`, `128`, `fips`, `low`, `compat`, `high`, `all`; default all); the level itself is the server's setting.
+`--allow-weak-keys` accepts a server that selects 40-bit or 56-bit; `--insecure-trust-any` is needed for an X.509 server
+certificate (its chain is then not validated; the proprietary certificate is always checked against the published key).
+`--churn N` (fast-path mouse moves) and `--refresh N` (Refresh Rect for the whole desktop) make enough traffic to pass the 4,096-packet
+key update in both directions. `summary.txt` gains `standard_security:` and `standard_security_certificate:` lines. Run against a
+Windows Server 2025 on 2026-12-05 at levels 1 to 4: `../../docs/notes/live-std-security.md`.
+
 ## Gates
 
 From this directory: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (the loopback runs

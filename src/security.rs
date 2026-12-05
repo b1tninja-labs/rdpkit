@@ -10,8 +10,11 @@
 //! checked against the SP 800-20 known-answer tests), the key derivation ([`derive_fips_keys`],
 //! [`expand_fips_key`]), the signature ([`fips_signature`]) and the packet path of MS-RDPBCGR
 //! 5.3.6.2 behind [`SecurityContext::new`] with [`EncryptionMethod::Fips`]. What the text leaves
-//! open (the padding octet, `padlen` of a block-aligned payload, the first `EncryptionCount`,
-//! whether the IV restarts per packet) is listed in `docs/notes/security.md` as unverified.
+//! open is listed in `docs/notes/security.md`. A Windows Server 2025 settled two of the questions
+//! (`docs/notes/live-std-security.md`, 2026-12-05): the CBC state is **chained across packets** (the fixed IV
+//! starts only the first packet of a direction; the text reads as a restart per packet), and `padlen` of an aligned
+//! payload may be 8 (accepted on receipt, the server also accepts 0, which this side sends). Padding octets are
+//! zero for 1 to 7; their values for 8 are not checked.
 //!
 //! Key material never appears in `Debug` output or in an [`Error`]; it is overwritten on drop
 //! (best effort: temporaries inside the hash computations are not). The big-integer arithmetic has
@@ -1416,6 +1419,12 @@ struct FipsState {
     send: TripleDes,
     recv: TripleDes,
     hmac: [u8; 20],
+    /// The CBC chaining value of the next packet sent: the fixed IV for the first, then the last ciphertext
+    /// block of the previous one. A Windows Server 2025 chains across packets (`docs/notes/live-std-security.md`);
+    /// the text of 5.3.6.2 reads as a restart per packet and is wrong about it.
+    send_iv: [u8; 8],
+    /// As `send_iv`, for the packets received.
+    recv_iv: [u8; 8],
 }
 
 impl Drop for FipsState {
@@ -1521,6 +1530,8 @@ impl SecurityContext {
                     send: TripleDes::new(send),
                     recv: TripleDes::new(recv),
                     hmac: keys.hmac,
+                    send_iv: FIPS_IV,
+                    recv_iv: FIPS_IV,
                 }),
             });
         }
@@ -1629,11 +1640,12 @@ impl SecurityContext {
     /// The FIPS form of [`SecurityContext::protect`] (5.3.6.2): the signature is
     /// `First64Bits(HMAC-SHA1(HMACKey, Data + EncryptionCount))` over the unpadded data, the data is
     /// padded with zero octets to a multiple of 8 (nothing when it already is one, so `padlen` is
-    /// 0; the specification does not say, so this reading is unverified) and encrypted with
-    /// Triple DES in CBC mode under the fixed IV, restarted for every packet.
+    /// 0; the specification does not say, a Windows Server 2025 accepted 0 and itself sends 8) and encrypted with
+    /// Triple DES in CBC mode, chained: the fixed IV starts the first packet of the direction and the last
+    /// ciphertext block of a packet is the IV of the next (observed on a Windows Server 2025).
     /// `EncryptionCount` is the number of packets sent before this one.
     fn protect_fips(&mut self, flags: u16, payload: &[u8]) -> Result<Vec<u8>, Error> {
-        let Some(f) = self.fips.as_ref() else {
+        let Some(f) = self.fips.as_mut() else {
             return Err(Error::Invalid("no FIPS state"));
         };
         let flags = flags | SEC_ENCRYPT;
@@ -1642,7 +1654,10 @@ impl SecurityContext {
         let mut padded = Wiped::with_capacity(payload.len() + pad);
         padded.extend_from_slice(payload);
         padded.resize(payload.len() + pad, 0);
-        let cipher = f.send.cbc_encrypt(FIPS_IV, &padded)?;
+        let cipher = f.send.cbc_encrypt(f.send_iv, &padded)?;
+        if let Some(last) = cipher.last_chunk::<8>() {
+            f.send_iv = *last;
+        }
         self.send.advance(self.method, false);
         let header = SecurityHeader {
             flags,
@@ -1660,12 +1675,13 @@ impl SecurityContext {
     }
 
     /// The FIPS form of [`SecurityContext::unprotect_expecting`] for a packet that is encrypted.
-    /// `version` is not checked (the text says SHOULD); `padlen` must be at most 7 and not longer
-    /// than the data, the ciphertext a multiple of 8. A packet that fails any check, or whose
+    /// `version` is not checked (the text says SHOULD); `padlen` must be at most 8 (a Windows server
+    /// sends a full block for aligned data) and not longer than the data, the ciphertext a multiple of 8. The CBC
+    /// chain moves on only for a packet that verifies. A packet that fails any check, or whose
     /// signature does not match, changes nothing in the context, so a forged or replayed packet
     /// does not cost the connection its count.
     fn unprotect_fips(&mut self, data: &[u8]) -> Result<(SecurityHeader, Vec<u8>), Error> {
-        let Some(f) = self.fips.as_ref() else {
+        let Some(f) = self.fips.as_mut() else {
             return Err(Error::Invalid("no FIPS state"));
         };
         let (header, rest) = SecurityHeader::decode(data, HeaderForm::Fips)?;
@@ -1678,11 +1694,11 @@ impl SecurityContext {
             return Err(Error::Invalid("security header form"));
         };
         let pad = usize::from(pad_len);
-        if pad > 7 || pad > rest.len() {
+        if pad > 8 || pad > rest.len() {
             return Err(Error::Invalid("FIPS padlen"));
         }
         let mut plain = Wiped::with_capacity(rest.len());
-        f.recv.cbc_decrypt_into(FIPS_IV, rest, &mut plain)?;
+        f.recv.cbc_decrypt_into(f.recv_iv, rest, &mut plain)?;
         plain.truncate(rest.len() - pad);
         let expect = fips_signature(&f.hmac, &plain, self.recv.total);
         let diff = expect
@@ -1691,6 +1707,9 @@ impl SecurityContext {
             .fold(0u8, |a, (x, y)| a | (x ^ y));
         if diff != 0 {
             return Err(Error::Invalid("MAC signature"));
+        }
+        if let Some(last) = rest.last_chunk::<8>() {
+            f.recv_iv = *last;
         }
         self.recv.advance(self.method, false);
         Ok((header, core::mem::take(&mut *plain)))

@@ -91,6 +91,11 @@ fn real_main() -> Result<ExitCode, String> {
     opts.tls12_only = cli.tls12_only;
     opts.tls_compat = cli.tls_compat;
     opts.request_tickets = cli.request_tickets;
+    opts.standard_security = cli.standard_security;
+    opts.encryption_methods = cli.encryption_methods;
+    opts.allow_weak_keys = cli.allow_weak_keys;
+    opts.churn = cli.churn;
+    opts.refreshes = cli.refreshes;
 
     let mut now = monotonic_ms();
     let outcome = run(stream, &opts, &rng, &mut now);

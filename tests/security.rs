@@ -1646,21 +1646,25 @@ fn fips_pair() -> (SecurityContext, SecurityContext) {
     )
 }
 
-/// The octets 5.3.6.2 prescribes for the first packet of a direction, built from the pieces: the
-/// signature over the unpadded data and the count, zero padding to 8, TDEA-CBC under the fixed IV.
-fn expected_fips_packet(
+/// The fixed IV of 5.3.6.2: the chaining value of the first packet of a direction.
+const TEST_FIPS_IV: [u8; 8] = [0x12, 0x34, 0x56, 0x78, 0x90, 0xAB, 0xCD, 0xEF];
+
+/// The octets 5.3.6.2 prescribes for a packet of a direction, built from the pieces: the signature over
+/// the unpadded data and the count, zero padding to 8, TDEA-CBC under `iv`. The IV is the fixed one for the
+/// first packet of a direction and the last ciphertext block of the previous packet after that (a Windows
+/// Server 2025 chains: `docs/notes/live-std-security.md`).
+fn expected_fips_packet_iv(
     key: &[u8; 24],
     hmac: &[u8; 20],
     flags: u16,
     data: &[u8],
     count: u32,
+    iv: [u8; 8],
 ) -> Vec<u8> {
     let pad = (8 - data.len() % 8) % 8;
     let mut padded = data.to_vec();
     padded.resize(data.len() + pad, 0);
-    let cipher = TripleDes::new(key)
-        .cbc_encrypt([0x12, 0x34, 0x56, 0x78, 0x90, 0xAB, 0xCD, 0xEF], &padded)
-        .unwrap();
+    let cipher = TripleDes::new(key).cbc_encrypt(iv, &padded).unwrap();
     let mut out = Vec::new();
     out.extend_from_slice(&(flags | SEC_ENCRYPT).to_le_bytes());
     out.extend_from_slice(&[0, 0, 0x10, 0, 1, pad as u8]);
@@ -1669,27 +1673,44 @@ fn expected_fips_packet(
     out
 }
 
+/// [`expected_fips_packet_iv`] for the first packet of a direction.
+fn expected_fips_packet(
+    key: &[u8; 24],
+    hmac: &[u8; 20],
+    flags: u16,
+    data: &[u8],
+    count: u32,
+) -> Vec<u8> {
+    expected_fips_packet_iv(key, hmac, flags, data, count, TEST_FIPS_IV)
+}
+
 #[test]
 fn fips_packets_have_the_5_3_6_2_layout() {
     let (cr, sr) = (arr32(CLIENT_RANDOM), arr32(SERVER_RANDOM));
     let keys = derive_fips_keys(&cr, &sr);
     let (mut client, mut server) = fips_pair();
     assert_eq!(client.method(), EncryptionMethod::Fips);
+    let mut iv = TEST_FIPS_IV;
     for n in 0..=17usize {
         let data: Vec<u8> = (0..n as u8).map(|i| i ^ 0x5a).collect();
         let wire = client.protect(SEC_INFO_PKT, &data).unwrap();
-        // The client's packet number n (EncryptionCount n) under the client-to-server key.
+        // The client's packet number n (EncryptionCount n) under the client-to-server key, chained
+        // from the previous packet's last ciphertext block.
         assert_eq!(
             wire,
-            expected_fips_packet(
+            expected_fips_packet_iv(
                 &keys.client_to_server,
                 &keys.hmac,
                 SEC_INFO_PKT,
                 &data,
-                n as u32
+                n as u32,
+                iv
             ),
             "length {n}"
         );
+        if let Some(last) = wire[16..].last_chunk::<8>() {
+            iv = *last;
+        }
         // length 0x0010, version 1, padlen = octets to the next multiple of 8 (0 when aligned).
         assert_eq!(&wire[4..6], &[0x10, 0]);
         assert_eq!(wire[6], 1);
@@ -1707,6 +1728,7 @@ fn fips_round_trips_both_ways_and_the_directions_use_their_own_keys() {
     let (cr, sr) = (arr32(CLIENT_RANDOM), arr32(SERVER_RANDOM));
     let keys = derive_fips_keys(&cr, &sr);
     let (mut client, mut server) = fips_pair();
+    let mut down_iv = TEST_FIPS_IV;
     for i in 0..5u8 {
         let up = vec![i; 11 + usize::from(i)];
         let down = vec![i.wrapping_mul(3); 8 * usize::from(i)];
@@ -1715,8 +1737,18 @@ fn fips_round_trips_both_ways_and_the_directions_use_their_own_keys() {
         let w = server.protect(0, &down).unwrap();
         assert_eq!(
             w,
-            expected_fips_packet(&keys.server_to_client, &keys.hmac, 0, &down, u32::from(i))
+            expected_fips_packet_iv(
+                &keys.server_to_client,
+                &keys.hmac,
+                0,
+                &down,
+                u32::from(i),
+                down_iv
+            )
         );
+        if let Some(last) = w[16..].last_chunk::<8>() {
+            down_iv = *last;
+        }
         assert_eq!(client.unprotect(&w).unwrap().1, down);
     }
     // A packet fed back to its own sender is refused (other direction's key).
@@ -1725,15 +1757,89 @@ fn fips_round_trips_both_ways_and_the_directions_use_their_own_keys() {
 }
 
 #[test]
-fn fips_same_payload_gives_the_same_cipher_and_a_new_signature() {
-    // The IV is configured "prior to performing an encryption or decryption operation" (5.3.6.2):
-    // read here as per packet, so equal payloads give equal ciphertext and only the count, which
-    // enters the signature, tells the packets apart. Unverified against a real peer.
+fn fips_same_payload_gives_a_new_cipher_and_a_new_signature() {
+    // The text of 5.3.6.2 ("prior to performing an encryption or decryption operation") reads as an IV
+    // per packet, which a Windows Server 2025 does not do: it chains CBC across packets
+    // (`docs/notes/live-std-security.md`). Equal payloads therefore differ in the ciphertext as well as in the
+    // signature (which carries the count).
     let (mut client, _) = fips_pair();
     let a = client.protect(0, b"same payload!!!!").unwrap();
     let b = client.protect(0, b"same payload!!!!").unwrap();
-    assert_eq!(a[16..], b[16..]);
+    assert_ne!(a[16..], b[16..]);
     assert_ne!(a[8..16], b[8..16]);
+}
+
+#[test]
+fn fips_chains_cbc_across_packets_and_a_per_packet_iv_is_refused() {
+    // What the Windows Server 2025 lab guest does (2026-12-05): the first packet of a direction starts
+    // from the fixed IV, the next from the last ciphertext block of the one before. A peer built the
+    // other way (the IV restarted for every packet) is refused at its second packet. Keys are the test
+    // randoms of this file, not a captured session.
+    let (cr, sr) = (arr32(CLIENT_RANDOM), arr32(SERVER_RANDOM));
+    let keys = derive_fips_keys(&cr, &sr);
+    let first = expected_fips_packet(&keys.server_to_client, &keys.hmac, 0, b"first", 0);
+    let chained_iv: [u8; 8] = first[16..].last_chunk::<8>().copied().unwrap();
+    let second = expected_fips_packet_iv(
+        &keys.server_to_client,
+        &keys.hmac,
+        0,
+        b"second",
+        1,
+        chained_iv,
+    );
+    let restarted = expected_fips_packet(&keys.server_to_client, &keys.hmac, 0, b"second", 1);
+    assert_ne!(second, restarted);
+    let (mut client, _) = fips_pair();
+    assert_eq!(client.unprotect(&first).unwrap().1, b"first");
+    assert_eq!(
+        client.unprotect(&restarted).unwrap_err(),
+        Error::Invalid("MAC signature")
+    );
+    assert_eq!(client.unprotect(&second).unwrap().1, b"second");
+    // The same holds for what this side sends.
+    let (mut c, _) = fips_pair();
+    let w1 = c.protect(0, b"first").unwrap();
+    let w2 = c.protect(0, b"second").unwrap();
+    assert_eq!(
+        w1,
+        expected_fips_packet(&keys.client_to_server, &keys.hmac, 0, b"first", 0)
+    );
+    let iv: [u8; 8] = w1[16..].last_chunk::<8>().copied().unwrap();
+    assert_eq!(
+        w2,
+        expected_fips_packet_iv(&keys.client_to_server, &keys.hmac, 0, b"second", 1, iv)
+    );
+}
+
+#[test]
+fn fips_accepts_a_full_block_of_padding_on_aligned_data() {
+    // A Windows Server 2025 sends `padlen` 8 for a payload that is already a multiple of 8 (its 16-octet
+    // licensing PDU came as 24 octets of ciphertext, MAC over the 16 data octets). The text of 5.3.6.2 does not
+    // say; this side sends 0 for aligned data, and the lab server accepted both. The padding octets
+    // the server sent were not all equal, so their values are not checked. Test keys and test padding.
+    let (cr, sr) = (arr32(CLIENT_RANDOM), arr32(SERVER_RANDOM));
+    let keys = derive_fips_keys(&cr, &sr);
+    let data = [0x5au8; 16];
+    let mut padded = data.to_vec();
+    padded.extend_from_slice(&[7, 1, 4, 1, 5, 9, 2, 6]);
+    let cipher = TripleDes::new(&keys.server_to_client)
+        .cbc_encrypt(TEST_FIPS_IV, &padded)
+        .unwrap();
+    let mut wire = Vec::new();
+    wire.extend_from_slice(&SEC_ENCRYPT.to_le_bytes());
+    wire.extend_from_slice(&[0, 0, 0x10, 0, 1, 8]);
+    wire.extend_from_slice(&fips_signature(&keys.hmac, &data, 0));
+    wire.extend_from_slice(&cipher);
+    let (mut client, _) = fips_pair();
+    assert_eq!(client.unprotect(&wire).unwrap().1, data);
+    // More than a block of padding is still refused.
+    let mut bad = wire.clone();
+    bad[7] = 9;
+    let (mut client, _) = fips_pair();
+    assert_eq!(
+        client.unprotect(&bad).unwrap_err(),
+        Error::Invalid("FIPS padlen")
+    );
 }
 
 #[test]
@@ -1759,7 +1865,7 @@ fn fips_tampering_replay_and_reordering_are_refused() {
     );
     // padlen that is out of range or longer than the data
     let next = c.protect(0, b"x").unwrap();
-    for pad in [8u8, 9, 255] {
+    for pad in [9u8, 255] {
         let mut bad = next.clone();
         bad[7] = pad;
         assert_eq!(
@@ -1767,6 +1873,13 @@ fn fips_tampering_replay_and_reordering_are_refused() {
             Error::Invalid("FIPS padlen")
         );
     }
+    // 8 is a full block (as a Windows server sends for aligned data): in range, but not what was signed here.
+    let mut bad = next.clone();
+    bad[7] = 8;
+    assert_eq!(
+        s.unprotect(&bad).unwrap_err(),
+        Error::Invalid("MAC signature")
+    );
     // length field other than 0x0010
     let mut bad = next.clone();
     bad[4] = 0x0c;
@@ -1816,14 +1929,16 @@ fn fips_does_not_update_its_keys_after_4096_packets() {
     let (cr, sr) = (arr32(CLIENT_RANDOM), arr32(SERVER_RANDOM));
     let keys = derive_fips_keys(&cr, &sr);
     let (mut c, mut s) = fips_pair();
+    let mut iv = TEST_FIPS_IV;
     for _ in 0..4096 {
         let w = c.protect(0, b"k").unwrap();
+        iv = w[16..].last_chunk::<8>().copied().unwrap();
         s.unprotect(&w).unwrap();
     }
     let w = c.protect(0, b"after").unwrap();
     assert_eq!(
         w,
-        expected_fips_packet(&keys.client_to_server, &keys.hmac, 0, b"after", 4096)
+        expected_fips_packet_iv(&keys.client_to_server, &keys.hmac, 0, b"after", 4096, iv)
     );
     assert_eq!(s.unprotect(&w).unwrap().1, b"after");
 }
@@ -1878,3 +1993,7 @@ fn rsa_public_exponents_must_be_odd() {
         assert!(RsaPublicKey::new(&modulus, e).is_ok(), "e = {e}");
     }
 }
+
+#[test]
+#[ignore = "not implemented: other servers or settings (X.509 certificate form, salted MAC count, FIPS padding values) to settle the open readings of docs/notes/live-std-security.md"]
+fn standard_security_against_other_servers_is_confirmed() {}

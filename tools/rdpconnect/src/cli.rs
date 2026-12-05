@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::channels::ChannelOptions;
-use crate::driver::{PROTOCOL_HYBRID, PROTOCOL_HYBRID_EX, PROTOCOL_SSL};
+use crate::driver::{METHODS_ALL, PROTOCOL_HYBRID, PROTOCOL_HYBRID_EX, PROTOCOL_SSL};
 use crate::output::ScreenFormat;
 use crate::trust::{Fingerprint, TrustPolicy};
 
@@ -24,6 +24,14 @@ credentials (never on the command line):
 
 options:
   --protocols LIST          comma list of ssl, hybrid, hybrid-ex (default ssl,hybrid)
+  --security rdp|tls|nla    rdp: Standard RDP Security (no TLS; with --insecure-trust-any an X.509 certificate chain is
+                            used unvalidated); tls: ssl only; nla: hybrid only (default: --protocols)
+  --encryption LIST         with --security rdp, the methods offered: comma list of 40, 56, 128, fips, or one of
+                            low (40,56), compat (40,56,128), high (128), all (default all)
+  --allow-weak-keys         with --security rdp, accept a server that selects 40-bit or 56-bit keys
+  --churn N                 once active, send N fast-path mouse-move PDUs (client-to-server traffic)
+  --refresh N               then send N Refresh Rect PDUs for the whole desktop (server-to-client traffic); the
+                            4,096-packet key update of Standard RDP Security needs both
   --server-name NAME        TLS server_name (SNI) to send (none for an IP literal)
   --credssp-version N       CredSSP version to offer, 2 to 6 (default 6)
   --no-spnego               send NTLM bare in negoTokens instead of inside SPNEGO
@@ -105,6 +113,37 @@ pub struct Cli {
     pub request_tickets: bool,
     /// The channels to host; the default hosts none.
     pub channels: ChannelOptions,
+    /// Standard RDP Security (`--security rdp`).
+    pub standard_security: bool,
+    /// The `encryptionMethods` offered under Standard RDP Security.
+    pub encryption_methods: u32,
+    /// Accept a 40-bit or 56-bit server (`--allow-weak-keys`).
+    pub allow_weak_keys: bool,
+    /// Fast-path input PDUs to send once active (`--churn`).
+    pub churn: u32,
+    /// Refresh Rect PDUs to send once active (`--refresh`).
+    pub refreshes: u32,
+}
+
+fn parse_encryption(list: &str) -> Result<u32, String> {
+    let mut bits = 0;
+    for item in list.split(',') {
+        bits |= match item.trim() {
+            "40" => 0x01,
+            "128" | "high" => 0x02,
+            "56" => 0x08,
+            "fips" => 0x10,
+            "low" => 0x09,
+            "compat" => 0x0b,
+            "all" => METHODS_ALL,
+            _ => {
+                return Err(
+                    "--encryption takes 40, 56, 128, fips, low, compat, high or all".into(),
+                );
+            }
+        };
+    }
+    Ok(bits)
 }
 
 fn parse_protocols(list: &str) -> Result<u32, String> {
@@ -157,6 +196,11 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
         tls_compat: false,
         request_tickets: true,
         channels: ChannelOptions::default(),
+        standard_security: false,
+        encryption_methods: METHODS_ALL,
+        allow_weak_keys: false,
+        churn: 0,
+        refreshes: 0,
     };
     while let Some(a) = args.next() {
         let mut value = |name: &str| {
@@ -177,6 +221,21 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
             }
             "--password-env" => cli.password_env = value("--password-env")?,
             "--protocols" => cli.protocols = parse_protocols(&value("--protocols")?)?,
+            "--security" => match value("--security")?.as_str() {
+                "rdp" => {
+                    cli.standard_security = true;
+                    cli.protocols = 0;
+                }
+                "tls" => cli.protocols = PROTOCOL_SSL,
+                "nla" => cli.protocols = PROTOCOL_HYBRID,
+                _ => return Err("--security takes rdp, tls or nla".into()),
+            },
+            "--churn" => cli.churn = value("--churn")?.parse().map_err(|_| "bad --churn")?,
+            "--refresh" => {
+                cli.refreshes = value("--refresh")?.parse().map_err(|_| "bad --refresh")?;
+            }
+            "--allow-weak-keys" => cli.allow_weak_keys = true,
+            "--encryption" => cli.encryption_methods = parse_encryption(&value("--encryption")?)?,
             "--server-name" => cli.server_name = Some(value("--server-name")?),
             "--credssp-version" => {
                 cli.credssp_version = value("--credssp-version")?
@@ -304,6 +363,30 @@ mod tests {
         assert!(p(&["--host", "h", "--out", "o", "--protocols", "rdp"]).is_err());
         assert!(p(&["--host", "h", "--out", "o", "--credssp-version", "7"]).is_err());
         assert!(p(&["--host", "h", "--out", "o", "--credssp-version", "1"]).is_err());
+    }
+
+    #[test]
+    fn security_rdp_asks_for_standard_security_and_encryption_picks_the_offer() {
+        let c = p(&["--host", "h", "--out", "o"]).unwrap();
+        assert!(!c.standard_security && c.encryption_methods == 0x1b && !c.allow_weak_keys);
+        let c = p(&["--host", "h", "--out", "o", "--security", "rdp"]).unwrap();
+        assert!(c.standard_security);
+        assert_eq!(c.protocols, 0);
+        let c = p(&["--host", "h", "--out", "o", "--security", "nla"]).unwrap();
+        assert!(!c.standard_security);
+        assert_eq!(c.protocols, PROTOCOL_HYBRID);
+        let enc = |v: &str| {
+            p(&["--host", "h", "--out", "o", "--encryption", v])
+                .unwrap()
+                .encryption_methods
+        };
+        assert_eq!(enc("low"), 0x09);
+        assert_eq!(enc("compat"), 0x0b);
+        assert_eq!(enc("high"), 0x02);
+        assert_eq!(enc("fips"), 0x10);
+        assert_eq!(enc("40,fips"), 0x11);
+        assert!(p(&["--host", "h", "--out", "o", "--encryption", "des"]).is_err());
+        assert!(p(&["--host", "h", "--out", "o", "--security", "plain"]).is_err());
     }
 
     #[test]

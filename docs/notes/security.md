@@ -66,16 +66,23 @@ ciphertext. Chaining beyond one block is checked against `encrypt_block` compose
 under the fixed IV `12 34 56 78 90 AB CD EF`, the 16-octet FIPS header (`length` 0x0010, `version` 1, `padlen`, signature), with the
 keys of 5.3.5.2. No key update (5.3.7). The specification has no FIPS dump, so the packet tests recompute the expected octets from
 the pieces (`derive_fips_keys`, `fips_signature`, `TripleDes`) and pin the structure, not a published vector. Readings where the text is
-silent, **all unverified against a real peer**:
+silent. **Settled by a Windows Server 2025 on 2026-12-05 (`docs/notes/live-std-security.md`): the IV reading below was wrong, the
+padding reading is half right, the count and the signature input were right.** The bullets keep the original readings, each
+marked:
 
 - The padding octet is zero, and a payload that is already a multiple of 8 gets no padding (`padlen` 0). The text says only that
-  the data "is padded to be a multiple of the block size" and that `padlen` counts the bytes appended.
+  the data "is padded to be a multiple of the block size" and that `padlen` counts the bytes appended. **Live:** zero for 1 to 7
+  octets (seen); for an aligned payload the server sent `padlen` 8 (a full block, values not constant) and accepts our 0 and our 8.
+  Receipt now accepts 0 to 8; this side still sends 0.
 - The IV is configured "prior to performing an encryption or decryption operation", read as: restarted for every packet, so equal
   payloads give equal ciphertext and only the count tells packets apart. Chaining across packets is the alternative reading.
+  **Live: wrong. The server chains** (the last ciphertext block of a packet is the IV of the next in that direction), and it
+  accepts our chained packets. Fixed in `SecurityContext` (`send_iv`, `recv_iv`).
 - `EncryptionCount` is the number of packets already sent (or received) in that direction, so the first packet has 0, as for the
-  salted non-FIPS MAC; every packet counts. The `SaltedCountMode` choice does not apply under FIPS.
-- The signature is over the unpadded data. `SEC_SECURE_CHECKSUM` is not set by `protect` under FIPS (the header has no use for it).
-- On receipt `version` is not checked (the text says SHOULD), `padlen` above 7 or above the data length is refused, and the
+  salted non-FIPS MAC; every packet counts. The `SaltedCountMode` choice does not apply under FIPS. **Live: confirmed** (the licensing PDU is count 0, the
+  next packet count 1, and the licensing PDU counts).
+- The signature is over the unpadded data. **Live: confirmed** (also for the aligned `padlen` 8 packet). `SEC_SECURE_CHECKSUM` is not set by `protect` under FIPS (the header has no use for it).
+- On receipt `version` is not checked (the text says SHOULD), `padlen` above 8 (was 7 before the live run) or above the data length is refused, and the
   ciphertext must be a whole number of blocks. A packet that fails any check, including the signature, changes nothing in the context
   (the count does not advance), unlike the non-FIPS path where the RC4 stream has already moved.
 - FIPS pairs with level 4 only in the session (5.3.6 pairs level 4 with FIPS; a FIPS method at another level is refused as this

@@ -91,6 +91,14 @@ pub fn summary(out: &Outcome) -> String {
             let _ = writeln!(s, "selected_protocol: none");
         }
     }
+    if let Some(e) = &out.encryption {
+        let _ = writeln!(s, "standard_security: {e}");
+        let _ = writeln!(
+            s,
+            "standard_security_certificate: {}",
+            out.certificate_form.unwrap_or("none")
+        );
+    }
     match out.tls {
         Some(t) => {
             let _ = writeln!(s, "tls_version: {}", tls_version_name(t.version));
