@@ -10,7 +10,7 @@ repository = "https://github.com/b1tninja-labs/rdpkit"
 keywords = ["rdp", "remote-desktop", "protocol", "codec", "no-std"]
 categories = ["network-programming", "parser-implementations", "no-std"]
 include = ["src/**/*.rs", "README.md", "LICENSE", "Cargo.toml"]
-publish = false # remove once the name is confirmed free: python names.py --crates rdpkit
+# The name `rdpkit` was free on crates.io on 2026-12-05; the owner decided to publish on 2026-12-05.
 
 [lints.rust]
 unsafe_code = "forbid"
