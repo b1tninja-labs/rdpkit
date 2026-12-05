@@ -21,6 +21,7 @@ use rdpkit::trace::{Trace, TraceConfig};
 use rdpkit::x224::{ConnectionRequest, NegReq};
 use tlskit::tls::{ConfigBuilder, ExtendedMainSecret, ProtocolVersion};
 
+use crate::channels::{ChannelOptions, ChannelReport, Channels};
 use crate::nla::{Credentials, NlaParams, run_credssp};
 use crate::rng::SharedRng;
 use crate::tlschan::{Step, TlsAlerts, TlsChannel, TlsInfo};
@@ -62,6 +63,8 @@ pub struct Options {
     pub strict_ntlm: bool,
     /// Accept a TLS 1.2 server that does not do the extended main secret (RFC 7627). Off by default.
     pub allow_no_extended_main_secret: bool,
+    /// The static and dynamic channels to host. The default hosts none and requests none.
+    pub channels: ChannelOptions,
 }
 
 impl Options {
@@ -82,6 +85,7 @@ impl Options {
             spnego: true,
             strict_ntlm: true,
             allow_no_extended_main_secret: false,
+            channels: ChannelOptions::default(),
         }
     }
 }
@@ -99,6 +103,7 @@ impl std::fmt::Debug for Options {
             .field("credssp_version", &self.credssp_version)
             .field("spnego", &self.spnego)
             .field("strict_ntlm", &self.strict_ntlm)
+            .field("channels", &self.channels)
             .finish_non_exhaustive()
     }
 }
@@ -222,6 +227,8 @@ pub struct Outcome {
     pub tls_alerts: TlsAlerts,
     /// The `CredSSP` version in force, when `CredSSP` ran to the end.
     pub credssp_version: Option<u32>,
+    /// What the hosted channels did (counts and lengths only); empty when none was asked for.
+    pub channels: ChannelReport,
 }
 
 fn millis(d: Duration) -> u64 {
@@ -378,7 +385,12 @@ fn flush(
     Ok(())
 }
 
-fn drain_events(session: &mut Session, out: &mut Outcome, now_ms: &mut dyn FnMut() -> u64) {
+fn drain_events(
+    session: &mut Session,
+    out: &mut Outcome,
+    channels: &mut Option<Channels>,
+    now_ms: &mut dyn FnMut() -> u64,
+) {
     while let Some(ev) = session.poll_event() {
         out.trace.set_tick(now_ms());
         out.trace.record_event(&ev);
@@ -388,10 +400,20 @@ fn drain_events(session: &mut Session, out: &mut Outcome, now_ms: &mut dyn FnMut
         if matches!(ev, Event::License(_)) {
             out.license_pdu_seen = true;
         }
+        // A hosted channel consumes the data of its own channel; the screen sees the rest.
+        if let Some(ch) = channels.as_mut() {
+            if ch.handle_event(session, now_ms(), &ev) {
+                continue;
+            }
+        }
         if let Err(e) = out.screen.on_event(&ev) {
             out.screen_errors += 1;
             out.trace.record_error(&e);
         }
+    }
+    if let Some(ch) = channels.as_mut() {
+        out.screen_errors += ch.service(session, now_ms(), &mut out.screen);
+        out.channels = ch.report.clone();
     }
 }
 
@@ -422,6 +444,7 @@ pub fn run(
         observed: Observed::default(),
         tls_alerts: TlsAlerts::default(),
         credssp_version: None,
+        channels: ChannelReport::default(),
     };
     let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
     let _ = stream.set_nodelay(true);
@@ -434,6 +457,21 @@ pub fn run(
         }
     };
 
+    let mut channels = match Channels::new(&opts.channels) {
+        Ok(c) => c,
+        Err(e) => {
+            out.error = Some(e);
+            return out;
+        }
+    };
+    if let Some(ch) = &channels {
+        if let Err(e) = ch.configure(&mut session) {
+            out.trace.record_error(&e);
+            out.error = Some(format!("channel configuration: {e}"));
+            return out;
+        }
+    }
+
     let start = now_ms();
     let deadline = start.saturating_add(millis(opts.connect_timeout));
     let mut link = Link::Plain(stream);
@@ -442,7 +480,7 @@ pub fn run(
     let mut buf = vec![0u8; 16 * 1024];
     loop {
         session.set_time_ms(now_ms());
-        drain_events(&mut session, &mut out, now_ms);
+        drain_events(&mut session, &mut out, &mut channels, now_ms);
         // Checked before anything more is sent: the Connect Initial and, later, the Client Info must not go out in
         // the clear because the server chose Standard RDP Security.
         if out.selected_protocol == Some(0) {
@@ -504,7 +542,7 @@ pub fn run(
                             out.trace.record_rx(&early);
                             if let Err(e) = session.feed(&early) {
                                 out.trace.record_error(&e);
-                                drain_events(&mut session, &mut out, now_ms);
+                                drain_events(&mut session, &mut out, &mut channels, now_ms);
                                 out.error = Some(format!("session error: {e}"));
                                 break;
                             }
@@ -543,7 +581,7 @@ pub fn run(
                 out.trace.record_rx(&bytes);
                 if let Err(e) = session.feed(&bytes) {
                     out.trace.record_error(&e);
-                    drain_events(&mut session, &mut out, now_ms);
+                    drain_events(&mut session, &mut out, &mut channels, now_ms);
                     out.error = Some(format!("session error: {e}"));
                     break;
                 }
@@ -561,6 +599,8 @@ pub fn run(
     if let Link::Tls(c) = &mut link {
         c.close();
     }
+    // Whatever the last reads brought to the hosted channels.
+    drain_events(&mut session, &mut out, &mut channels, now_ms);
     out.final_state = session.state();
     out.trace.set_tick(now_ms());
     out.trace.record_state(out.final_state);

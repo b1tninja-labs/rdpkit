@@ -17,9 +17,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rdpconnect::trust::Fingerprint;
-use rdpconnect::{
-    Credentials, Entropy, Options, Outcome, SharedRng, TrustPolicy, monotonic_ms, run,
-};
+use rdpconnect::{Credentials, Options, Outcome, SharedRng, TrustPolicy, monotonic_ms, run};
 use rdpserve::cert::{self, GenerateParams};
 use rdpserve::{Account, Log, Report, Security, ServeOptions, pattern, serve_connection};
 use tlskit::tls::ProtocolVersion;
@@ -94,7 +92,7 @@ fn client(addr: SocketAddr, tweak: impl FnOnce(&mut Options)) -> Outcome {
     opts.hold = Duration::from_secs(8);
     opts.connect_timeout = Duration::from_secs(40);
     tweak(&mut opts);
-    let rng = SharedRng::new(Entropy::os());
+    let rng = SharedRng::os();
     let stream = TcpStream::connect(addr).unwrap();
     let mut now = monotonic_ms();
     run(stream, &opts, &rng, &mut now)

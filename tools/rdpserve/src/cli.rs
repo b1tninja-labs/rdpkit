@@ -38,6 +38,9 @@ usage: rdpserve [options]
   --egfx-codec uncompressed|clear
                            wire-to-surface coding of graphics pipeline frames (default clear)
   --no-clipboard           do not serve the clipboard channel
+  --audio-tone             send a generated 440 Hz tone (five 100 ms blocks) on the audio output channel (off by default)
+  --share                  list the drives the client redirects (off by default; names only)
+  --share-read PATH        implies --share: read PATH on the first drive and print its length and checksum, never its contents
   --computer-name NAME     computer name in the NTLM challenge (default RDPSERVE)
   --once                   serve one connection, then exit
   --quiet                  no log lines on standard error
@@ -104,6 +107,12 @@ pub struct Cli {
     pub egfx_codec: EgfxCodec,
     /// Serve the clipboard.
     pub clipboard: bool,
+    /// Send the tone.
+    pub audio_tone: bool,
+    /// List the client's drives.
+    pub share: bool,
+    /// Read this file of the first drive.
+    pub share_read: Option<String>,
     /// Computer name.
     pub computer_name: String,
     /// One connection only.
@@ -160,6 +169,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Cli>, Stri
         egfx: true,
         egfx_codec: EgfxCodec::Clear,
         clipboard: true,
+        audio_tone: false,
+        share: false,
+        share_read: None,
         computer_name: "RDPSERVE".into(),
         once: false,
         quiet: false,
@@ -225,6 +237,12 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Cli>, Stri
                 };
             }
             "--no-clipboard" => cli.clipboard = false,
+            "--audio-tone" => cli.audio_tone = true,
+            "--share" => cli.share = true,
+            "--share-read" => {
+                cli.share_read = Some(value("--share-read")?);
+                cli.share = true;
+            }
             "--computer-name" => cli.computer_name = value("--computer-name")?,
             "--once" => cli.once = true,
             "--quiet" => cli.quiet = true,
@@ -378,6 +396,21 @@ mod tests {
         assert!(p(&["--generate-cert", "--frobnicate"]).is_err());
         assert!(p(&["--generate-cert", "--frames"]).is_err());
         assert!(p(&["--help"]).unwrap().is_none());
+    }
+
+    #[test]
+    fn the_new_channels_are_off_by_default_and_each_flag_turns_on_its_own() {
+        let c = p(&["--generate-cert"]).unwrap().unwrap();
+        assert!(!c.audio_tone && !c.share && c.share_read.is_none());
+        let c = p(&["--generate-cert", "--audio-tone"]).unwrap().unwrap();
+        assert!(c.audio_tone && !c.share);
+        let c = p(&["--generate-cert", "--share"]).unwrap().unwrap();
+        assert!(c.share && c.share_read.is_none() && !c.audio_tone);
+        let c = p(&["--generate-cert", "--share-read", "a.txt"])
+            .unwrap()
+            .unwrap();
+        assert!(c.share && c.share_read.as_deref() == Some("a.txt"));
+        assert!(p(&["--generate-cert", "--share-read"]).is_err());
     }
 
     #[test]

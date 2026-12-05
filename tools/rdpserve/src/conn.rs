@@ -20,11 +20,16 @@ use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use rdpkit::caps::CapabilitySet;
-use rdpkit::dvc_manager::Route;
+use rdpkit::channel_host::HostError;
 use rdpkit::dvc_server::{DvcServerLimits, DvcServerManager};
 use rdpkit::egfx;
 use rdpkit::fastpath::UpdateCode;
 use rdpkit::input::{FastPathEvent, InputEvent};
+use rdpkit::rdpdr_server::{self, Server as DriveServer};
+use rdpkit::rdpsnd::{self, SndServer};
+use rdpkit::server_channel_host::{
+    DriveServerChannel, DvcServerChannel, ServerChannelHost, SndServerChannel,
+};
 use rdpkit::server_session::{
     PROTOCOL_HYBRID, PROTOCOL_HYBRID_EX, PROTOCOL_SSL, ServerConfig, ServerEvent, ServerSession,
     ServerState,
@@ -36,7 +41,10 @@ use tlskit_io::tcp::TcpDriver;
 
 use crate::auth::{self, Account};
 use crate::cert::Identity;
-use crate::clipboard::{ClipStats, Clipboard};
+use crate::channels::{
+    AudioStats, ClipboardEndpoint, ShareProbe, ShareReport, ToneState, tone_format,
+};
+use crate::clipboard::ClipStats;
 use crate::display::{self, EgfxChannel, EgfxCodec, Painter};
 use crate::log::Log;
 use crate::tlsserver::{self, Engine, TlsSetup, Versions};
@@ -91,6 +99,12 @@ pub struct ServeOptions {
     pub egfx_wait: Duration,
     /// Serve the clipboard channel.
     pub clipboard: bool,
+    /// Send a generated tone on the audio output channel (`RDPSND`) when the client requests it. Off by default.
+    pub audio_tone: bool,
+    /// List the drives the client redirects (`RDPDR`) when it requests the channel. Off by default.
+    pub share: bool,
+    /// With `share`: read this file of the first drive and report its length and checksum. Implies `share`.
+    pub share_read: Option<String>,
     /// The longest the connection may take to reach the Active state.
     pub connect_timeout: Duration,
     /// The computer name in the NTLM challenge.
@@ -113,6 +127,9 @@ impl ServeOptions {
             egfx_codec: EgfxCodec::Clear,
             egfx_wait: Duration::from_millis(2500),
             clipboard: true,
+            audio_tone: false,
+            share: false,
+            share_read: None,
             connect_timeout: Duration::from_secs(30),
             computer_name: "RDPSERVE".into(),
         }
@@ -171,6 +188,10 @@ pub struct Report {
     pub shutdown_requested: bool,
     /// Clipboard counters.
     pub clip: ClipStats,
+    /// The tone: what was sent and confirmed.
+    pub audio: AudioStats,
+    /// The client's drives and the file read, if one was asked for.
+    pub share: ShareReport,
     /// Why the connection ended early, `None` for a clean end.
     pub error: Option<String>,
 }
@@ -318,12 +339,16 @@ struct Conn<'a> {
     painter: Painter,
     fast_path: bool,
     // channels
-    dvc: Option<DvcServerManager>,
+    host: ServerChannelHost,
+    t0: Instant,
     dvc_since: Option<Instant>,
     egfx_id: Option<u32>,
-    drdynvc_channel: Option<u16>,
-    clip_channel: Option<u16>,
-    clip: Option<Clipboard>,
+    dvc_name: Option<String>,
+    clip_name: Option<String>,
+    snd_name: Option<String>,
+    drive_name: Option<String>,
+    tone: ToneState,
+    probe: ShareProbe,
     // pacing
     suppressed: bool,
     use_egfx: bool,
@@ -357,94 +382,139 @@ impl Conn<'_> {
         Ok(())
     }
 
-    fn send_on(&mut self, channel: u16, msgs: &[Vec<u8>]) {
-        for m in msgs {
-            if let Err(e) = self.session.send_static_channel(channel, m) {
-                self.fail(format!("channel send: {e}"));
-                return;
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.t0.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Hands one session event to the channel host. `true` when a hosted channel consumed it.
+    fn host_event(&mut self, ev: &ServerEvent) -> bool {
+        let now = self.now_ms();
+        match self.host.handle_event(&mut self.session, now, ev) {
+            Ok(consumed) => consumed,
+            Err(e) => {
+                // The text names the channel and the library's static reason, never content.
+                self.log.line(&format!("{e}"));
+                if self.dvc_dead() {
+                    self.log.line("dynamic channels ended");
+                }
+                matches!(e, HostError::Endpoint { .. })
             }
         }
     }
 
-    fn pump_dvc(&mut self) {
-        let (Some(dvc), Some(ch)) = (self.dvc.as_mut(), self.drdynvc_channel) else {
-            return;
-        };
-        match dvc.poll() {
-            Ok(out) => {
-                let msgs: Vec<Vec<u8>> = out
-                    .into_iter()
-                    .filter(|o| o.route == Route::Static)
-                    .map(|o| o.pdu)
-                    .collect();
-                self.send_on(ch, &msgs);
-            }
-            Err(e) => {
-                self.log.line(&format!("dynamic channels ended: {e}"));
-                self.dvc = None;
-            }
+    /// Sends what the hosted drivers have queued.
+    fn pump_host(&mut self) {
+        if let Err(e) = self.host.pump(&mut self.session) {
+            self.log.line(&format!("{e}"));
         }
+    }
+
+    fn dvc_channel(&mut self) -> Option<&mut DvcServerChannel> {
+        let name = self.dvc_name.clone()?;
+        self.host.endpoint_mut::<DvcServerChannel>(&name)
+    }
+
+    fn dvc_dead(&mut self) -> bool {
+        self.dvc_channel().is_some_and(|d| d.manager().is_dead())
+    }
+
+    /// Whether the dynamic channel transport is attached and not ended.
+    fn dvc_alive(&mut self) -> bool {
+        self.dvc_channel().is_some_and(|d| !d.manager().is_dead())
     }
 
     fn egfx_state(&mut self) -> Option<&mut EgfxChannel> {
         let id = self.egfx_id?;
-        self.dvc.as_mut()?.handler_as_mut::<EgfxChannel>(id)
+        self.dvc_channel()?
+            .manager_mut()
+            .handler_as_mut::<EgfxChannel>(id)
     }
 
-    fn start_channels(&mut self) {
-        if let (true, Some(ch)) = (self.opts.clipboard, self.clip_channel) {
-            let mut clip = Clipboard::new();
-            match clip.start() {
-                Ok(msgs) => {
-                    self.send_on(ch, &msgs);
-                    self.clip = Some(clip);
-                    self.log.line("clipboard channel started");
+    /// Attaches the drivers for the channels the client was granted and this run enables. Called with the granted
+    /// names when the basic settings are exchanged; the host starts each one when the session is active.
+    fn attach_channels(&mut self, granted: &[(String, u16)]) {
+        let opts = self.opts;
+        for (name, _) in granted {
+            let attached = if name.eq_ignore_ascii_case("drdynvc") && opts.egfx {
+                let mut dvc =
+                    DvcServerChannel::new(DvcServerManager::new(DvcServerLimits::default()));
+                let handler = EgfxChannel::new(opts.width, opts.height, opts.egfx_codec);
+                match dvc.create_channel(egfx::CHANNEL_NAME, 0, Box::new(handler)) {
+                    Ok(id) => {
+                        self.egfx_id = Some(id);
+                        self.dvc_name = Some(name.clone());
+                        self.host
+                            .attach(name, Box::new(dvc))
+                            .map_err(|e| e.to_string())
+                    }
+                    Err(e) => Err(e.to_string()),
                 }
-                Err(e) => self
-                    .log
-                    .line(&format!("clipboard channel not started: {e}")),
-            }
-        }
-        if let (true, Some(ch)) = (self.opts.egfx, self.drdynvc_channel) {
-            let mut dvc = DvcServerManager::new(DvcServerLimits::default());
-            let started = dvc.start().and_then(|caps| {
-                let handler =
-                    EgfxChannel::new(self.opts.width, self.opts.height, self.opts.egfx_codec);
-                let (id, msgs) = dvc.create_channel(egfx::CHANNEL_NAME, 0, Box::new(handler))?;
-                Ok((caps, id, msgs))
-            });
-            match started {
-                Ok((caps, id, msgs)) => {
-                    self.send_on(ch, &[caps]);
-                    self.send_on(ch, &msgs);
-                    self.egfx_id = Some(id);
-                    self.dvc = Some(dvc);
-                    self.dvc_since = Some(Instant::now());
-                    self.log
-                        .line("dynamic channel transport started, graphics pipeline requested");
-                }
-                Err(e) => self.log.line(&format!("dynamic channels not started: {e}")),
+            } else if name.eq_ignore_ascii_case("cliprdr") && opts.clipboard {
+                self.clip_name = Some(name.clone());
+                self.host
+                    .attach(name, Box::new(ClipboardEndpoint::new()))
+                    .map_err(|e| e.to_string())
+            } else if name.eq_ignore_ascii_case("rdpsnd") && opts.audio_tone {
+                self.snd_name = Some(name.clone());
+                SndServer::new(rdpsnd::ServerPolicy {
+                    formats: vec![tone_format()],
+                    ..rdpsnd::ServerPolicy::default()
+                })
+                .map_err(|e| e.to_string())
+                .and_then(|server| {
+                    self.host
+                        .attach(name, Box::new(SndServerChannel::new(server)))
+                        .map_err(|e| e.to_string())
+                })
+            } else if name.eq_ignore_ascii_case("rdpdr")
+                && (opts.share || opts.share_read.is_some())
+            {
+                self.drive_name = Some(name.clone());
+                DriveServer::new(rdpdr_server::ServerPolicy::default())
+                    .map_err(|e| e.to_string())
+                    .and_then(|server| {
+                        self.host
+                            .attach(name, Box::new(DriveServerChannel::new(server)))
+                            .map_err(|e| e.to_string())
+                    })
+            } else {
+                continue;
+            };
+            if let Err(e) = attached {
+                self.log.line(&format!("channel not attached: {e}"));
             }
         }
     }
 
-    fn on_drdynvc(&mut self, data: &[u8]) {
-        let Some(dvc) = self.dvc.as_mut() else {
-            return;
-        };
-        let Some(ch) = self.drdynvc_channel else {
-            return;
-        };
-        match dvc.handle(data) {
-            Ok(msgs) => self.send_on(ch, &msgs),
-            Err(e) => {
-                self.log.line(&format!("dynamic channels ended: {e}"));
-                self.dvc = None;
-                return;
+    /// Runs the tone and the drive probe on what the channels reported.
+    fn service_channels(&mut self) {
+        let now = self.now_ms();
+        let mut lines = Vec::new();
+        if let Some(name) = self.snd_name.clone() {
+            if self.host.is_started(&name) {
+                if let Some(snd) = self.host.endpoint_mut::<SndServerChannel>(&name) {
+                    lines.extend(self.tone.service(snd, now));
+                }
+                self.report.audio = self.tone.stats;
             }
         }
-        self.dvc_since = None;
-        self.check_egfx();
+        if let Some(name) = self.drive_name.clone() {
+            if self.host.is_started(&name) {
+                if let Some(drive) = self.host.endpoint_mut::<DriveServerChannel>(&name) {
+                    lines.extend(self.probe.service(drive, now));
+                }
+                self.report.share = self.probe.report.clone();
+            }
+        }
+        for l in lines {
+            self.log.line(&l);
+        }
+        self.pump_host();
+    }
+
+    /// Whether a requested tone or file read is still going.
+    fn channels_pending(&self) -> bool {
+        self.tone.pending() || self.probe.pending()
     }
 
     /// When the graphics pipeline is confirmed and has no surface yet, create it.
@@ -475,20 +545,7 @@ impl Conn<'_> {
             // The new surface is empty: the next frame carries every tile.
             self.painter.forget();
         }
-        self.pump_dvc();
-    }
-
-    fn on_clip(&mut self, data: &[u8]) {
-        let (Some(clip), Some(ch)) = (self.clip.as_mut(), self.clip_channel) else {
-            return;
-        };
-        match clip.on_message(data) {
-            Ok(msgs) => {
-                self.report.clip = clip.stats();
-                self.send_on(ch, &msgs);
-            }
-            Err(e) => self.log.line(&format!("clipboard PDU refused: {e}")),
-        }
+        self.pump_host();
     }
 
     fn count_slow(&mut self, events: &[rdpkit::input::SlowPathEvent]) {
@@ -524,7 +581,7 @@ impl Conn<'_> {
             };
             g.send_frame(tiles)
                 .map_err(|e| format!("graphics pipeline frame: {e}"))?;
-            self.pump_dvc();
+            self.pump_host();
             return Ok(());
         }
         let bodies = display::bitmap_bodies(tiles, self.opts.depth)
@@ -566,25 +623,23 @@ impl Conn<'_> {
             ServerEvent::BasicSettingsExchanged {
                 static_channels, ..
             } => {
-                for (name, id) in &static_channels {
-                    if name.eq_ignore_ascii_case("drdynvc") {
-                        self.drdynvc_channel = Some(*id);
-                    } else if name.eq_ignore_ascii_case("cliprdr") {
-                        self.clip_channel = Some(*id);
-                    }
-                }
+                self.attach_channels(&static_channels);
                 self.log.line(&format!(
                     "{} static channel(s) granted",
                     static_channels.len()
                 ));
             }
             ServerEvent::ClientInfo(_) => {
+                self.host_event(&ev);
                 self.report.client_info = true;
                 self.log.line("client info received (contents not logged)");
             }
             ServerEvent::LicensingComplete => self.log.line("licensing complete (valid client)"),
             ServerEvent::LicensingRejected => self.fail("licensing rejected"),
-            ServerEvent::ClientCapabilities { capabilities, .. } => {
+            ServerEvent::ClientCapabilities {
+                ref capabilities, ..
+            } => {
+                self.host_event(&ev);
                 self.fast_path = capabilities.iter().any(|c| {
                     matches!(c, CapabilitySet::General(g) if g.extra_flags & FASTPATH_OUTPUT_SUPPORTED != 0)
                 });
@@ -599,7 +654,21 @@ impl Conn<'_> {
                 self.active_at = Some(Instant::now());
                 self.next_tick = Instant::now();
                 self.log.line("active");
-                self.start_channels();
+                self.host_event(&ServerEvent::Active);
+                for (label, name) in [
+                    ("clipboard", &self.clip_name),
+                    ("audio", &self.snd_name),
+                    ("drive redirection", &self.drive_name),
+                ] {
+                    if name.as_ref().is_some_and(|n| self.host.is_started(n)) {
+                        self.log.line(&format!("{label} channel started"));
+                    }
+                }
+                if self.egfx_id.is_some() {
+                    self.dvc_since = Some(Instant::now());
+                    self.log
+                        .line("dynamic channel transport started, graphics pipeline requested");
+                }
             }
             ServerEvent::SlowPathInput(d) => self.count_slow(&d.events),
             ServerEvent::FastPathInput(events) => self.count_fast(&events),
@@ -640,14 +709,15 @@ impl Conn<'_> {
                 }
                 self.finish_at = Some(Instant::now());
             }
-            ServerEvent::ChannelData {
-                channel_id, data, ..
-            } => {
-                if Some(channel_id) == self.drdynvc_channel {
-                    self.on_drdynvc(&data);
-                } else if Some(channel_id) == self.clip_channel {
-                    self.on_clip(&data);
+            ServerEvent::ChannelData { ref name, .. } => {
+                let is_dvc = self.dvc_name.as_deref() == Some(name.as_str());
+                if self.host_event(&ev) && is_dvc {
+                    self.dvc_since = None;
+                    self.check_egfx();
                 }
+            }
+            ServerEvent::ChannelsConnected => {
+                self.host_event(&ev);
             }
             ServerEvent::Disconnected { .. } => {
                 self.log.line("the client disconnected");
@@ -817,7 +887,7 @@ impl Conn<'_> {
             return;
         }
         // With the graphics pipeline requested, give it a moment before falling back to Bitmap Updates.
-        if self.egfx_id.is_some() && !self.use_egfx && self.dvc.is_some() {
+        if self.egfx_id.is_some() && !self.use_egfx && self.dvc_alive() {
             let waiting = Instant::now().duration_since(active_at) < self.opts.egfx_wait;
             let alive = self.egfx_state().is_some_and(|g| !g.egfx.is_failed());
             if waiting && alive {
@@ -827,7 +897,6 @@ impl Conn<'_> {
                 self.log
                     .line("graphics pipeline not available: using Bitmap Updates");
                 self.egfx_id = None;
-                self.dvc = None;
             }
         }
         if self.use_egfx && !self.egfx_state().is_some_and(|g| g.can_send_frame()) {
@@ -864,7 +933,7 @@ impl Conn<'_> {
         let acked_all = self.egfx_state().is_none_or(|g| {
             let (sent, acked) = g.counts();
             sent == acked
-        });
+        }) && !self.channels_pending();
         if acked_all || Instant::now().duration_since(since) >= self.opts.linger {
             if let Err(e) = self.session.disconnect() {
                 self.log.line(&format!("disconnect: {e}"));
@@ -873,25 +942,39 @@ impl Conn<'_> {
         }
     }
 
+    /// When the protocol was selected and the session waits for the security upgrade: flush the Connection Confirm
+    /// (it must be on the wire before the client starts TLS) and run the upgrade. `false` when the connection is over.
+    fn upgrade_if_due(&mut self) -> bool {
+        if self.session.state() == ServerState::AwaitSecurityUpgrade
+            && self.report.selected_protocol.is_some()
+            && !self.done
+        {
+            if let Err(e) = self.flush() {
+                self.fail(e);
+            }
+            if !self.done && !self.upgrade() {
+                return false;
+            }
+        }
+        true
+    }
+
     fn run(&mut self) {
         let start = Instant::now();
         loop {
-            if self.session.state() == ServerState::AwaitSecurityUpgrade
-                && self.report.selected_protocol.is_some()
-                && !self.done
-            {
-                // The Connection Confirm must be on the wire before the client starts TLS.
-                if let Err(e) = self.flush() {
-                    self.fail(e);
-                }
-                if !self.done && !self.upgrade() {
-                    break;
-                }
+            if !self.upgrade_if_due() {
+                break;
             }
             self.drain_events();
+            // The Connection Request was fed in the last read: its events are only now drained, and the client
+            // starts TLS as soon as it has the Connection Confirm, so the upgrade must not wait for the next loop.
+            if !self.upgrade_if_due() {
+                break;
+            }
             if self.egfx_id.is_some() {
                 self.check_egfx();
             }
+            self.service_channels();
             if !self.done {
                 self.tick();
             }
@@ -917,8 +1000,8 @@ impl Conn<'_> {
             }
             if let Some(t) = self.dvc_since {
                 if t.elapsed() >= DVC_CAPS_TIMEOUT {
-                    if let Some(d) = self.dvc.as_mut() {
-                        d.capabilities_timeout();
+                    if let Some(d) = self.dvc_channel() {
+                        d.manager_mut().capabilities_timeout();
                     }
                     self.dvc_since = None;
                     self.log
@@ -960,9 +1043,12 @@ impl Conn<'_> {
             self.report.egfx_frames = sent;
             self.report.egfx_acked = acked;
         }
-        if let Some(c) = &self.clip {
-            self.report.clip = c.stats();
+        if let Some(name) = self.clip_name.clone() {
+            if let Some(c) = self.host.endpoint::<ClipboardEndpoint>(&name) {
+                self.report.clip = c.stats();
+            }
         }
+        self.service_channels();
         self.link.close();
     }
 }
@@ -1006,12 +1092,16 @@ pub fn serve_connection(stream: TcpStream, opts: &ServeOptions, log: &Log) -> Re
         report,
         painter,
         fast_path: false,
-        dvc: None,
+        host: ServerChannelHost::new(),
+        t0: Instant::now(),
         dvc_since: None,
         egfx_id: None,
-        drdynvc_channel: None,
-        clip_channel: None,
-        clip: None,
+        dvc_name: None,
+        clip_name: None,
+        snd_name: None,
+        drive_name: None,
+        tone: ToneState::default(),
+        probe: ShareProbe::new(opts.share_read.as_deref()),
         suppressed: false,
         use_egfx: false,
         active_at: None,

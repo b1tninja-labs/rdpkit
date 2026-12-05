@@ -445,6 +445,11 @@ and suite, certificate fingerprints, CredSSP version) and the picture. Nothing h
 (`tools/rdpconnect/docs/unverified.md`, `docs/notes/rdpconnect.md`). Its `cargo test` takes about a minute because every case
 runs a TLS handshake and an NTLM exchange.
 
+**Channels.** Each is an opt-in and none is on by default: `--clipboard-out FILE` / `--clipboard-in FILE` (the clipboard, as
+text), `--share-dir DIR` (one read-only drive, path traversal refused), `--audio` (samples counted and dropped) and `--egfx` (the
+graphics pipeline, painted into the screenshot with `Screen::apply_egfx_client`). They are hosted by `ChannelHost`; the summary
+holds counts and lengths only, never clipboard text or file contents.
+
 ### `tools/rdpserve`: a lab server
 
 What it is: a lab RDP server built from `ServerSession`, `credssp_server`, `egfx_server` and `clip_session` with tlskit's server
@@ -463,7 +468,9 @@ tool's README is the authority for its options. Nothing has been tried against m
 - `--generate-cert` makes a self-signed ECDSA P-256 certificate and prints its SHA-256 fingerprint at start, which is what
   `rdpconnect --trust-fingerprint` takes. `--cert chain.pem --key key.pem` serves your own.
 - Other options: `--tls-min`/`--tls-max`, `--size WxH`, `--depth`, `--fps`, `--frames`, `--no-egfx`, `--egfx-codec`,
-  `--no-clipboard`, `--once`, `--quiet`.
+  `--no-clipboard`, `--audio-tone` (a generated tone on `RDPSND`), `--share` and `--share-read PATH` (list the client's drives
+  and print the length and checksum of one file, never its contents), `--once`, `--quiet`. Its channels are hosted by
+  `ServerChannelHost`; only a channel the client requested and this run enables is attached.
 - Nothing was tried against a real Windows client or FreeRDP: the only peer in its tests is this repository's own client.
 
 ## 10. Where to go next

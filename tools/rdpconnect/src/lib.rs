@@ -23,12 +23,14 @@
 //! octet, the `CredSSP` messages and TLS records are not traced, and every error string is built from static text
 //! and `io::ErrorKind`.
 
+pub mod channels;
 pub mod cli;
 pub mod driver;
 pub mod nla;
 pub mod output;
 pub mod png;
 pub mod rng;
+pub mod share;
 pub mod tlschan;
 pub mod trust;
 

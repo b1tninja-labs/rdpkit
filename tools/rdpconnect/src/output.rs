@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use rdpkit::screen::Screen;
 use tlskit::tls::ProtocolVersion;
 
+use crate::channels::ChannelReport;
 use crate::driver::Outcome;
 use crate::png;
 use crate::tlschan::alert_text;
@@ -142,9 +143,80 @@ pub fn summary(out: &Outcome) -> String {
             let _ = writeln!(s, "screen: none");
         }
     }
+    s.push_str(&channel_lines(&out.channels));
     let _ = writeln!(s, "checkpoint: {}", out.trace.checkpoint());
     for (kind, n) in out.screen.unsupported() {
         let _ = writeln!(s, "unsupported: {kind:?} {n}");
+    }
+    s
+}
+
+/// The lines of the hosted channels: which were requested and what each did, as counts and lengths only (never a
+/// file name, clipboard text or audio octet). `channels: none` when none was asked for.
+#[must_use]
+pub fn channel_lines(c: &ChannelReport) -> String {
+    let mut s = String::new();
+    if c.requested.is_empty() {
+        let _ = writeln!(s, "channels: none");
+        return s;
+    }
+    let _ = writeln!(s, "channels: {}", c.requested.join(","));
+    for name in &c.requested {
+        match name.as_str() {
+            "CLIPRDR" => {
+                let k = &c.clipboard;
+                let _ = writeln!(
+                    s,
+                    "clipboard: active {} format_lists {} received {} received_len {} written {} announced {} served {} served_len {}",
+                    k.active,
+                    k.format_lists,
+                    k.received,
+                    k.received_len,
+                    k.written,
+                    k.announced,
+                    k.served,
+                    k.served_len
+                );
+            }
+            "RDPDR" => {
+                let d = &c.drive;
+                let _ = writeln!(
+                    s,
+                    "drive: announced {} accepted {} opens {} refused {} reads {} read_bytes {} write_attempts {}",
+                    d.announced,
+                    d.accepted,
+                    d.stats.opens,
+                    d.stats.refused,
+                    d.stats.reads,
+                    d.stats.read_bytes,
+                    d.stats.write_attempts
+                );
+            }
+            "RDPSND" => {
+                let a = &c.audio;
+                let _ = writeln!(
+                    s,
+                    "audio: negotiated {} trained {} samples {} bytes {} closed {}",
+                    a.negotiated, a.trained, a.samples, a.bytes, a.closed
+                );
+            }
+            "drdynvc" => {
+                let g = &c.egfx;
+                let _ = writeln!(
+                    s,
+                    "egfx: confirmed {} frames_decoded {} output {}",
+                    g.confirmed,
+                    g.frames_decoded,
+                    g.output
+                        .map_or_else(|| "none".to_string(), |(w, h)| format!("{w}x{h}"))
+                );
+            }
+            _ => {}
+        }
+    }
+    let _ = writeln!(s, "channel_errors: {}", c.errors.len());
+    for e in &c.errors {
+        let _ = writeln!(s, "channel_error: {e}");
     }
     s
 }
@@ -201,6 +273,30 @@ mod tests {
         assert_eq!(ScreenFormat::parse("png"), Ok(ScreenFormat::Png));
         assert_eq!(ScreenFormat::parse("both"), Ok(ScreenFormat::Both));
         assert!(ScreenFormat::parse("gif").is_err());
+    }
+
+    #[test]
+    fn the_channel_lines_say_none_without_channels_and_hold_counts_only() {
+        assert_eq!(
+            channel_lines(&ChannelReport::default()),
+            "channels: none
+"
+        );
+        let mut c = ChannelReport {
+            requested: vec!["RDPSND".into()],
+            ..ChannelReport::default()
+        };
+        c.audio.samples = 3;
+        c.audio.bytes = 100;
+        let t = channel_lines(&c);
+        assert!(
+            t.contains("channels: RDPSND") && t.contains("samples 3 bytes 100"),
+            "{t}"
+        );
+        assert!(
+            !t.contains("clipboard:"),
+            "only a requested channel is reported: {t}"
+        );
     }
 
     #[test]

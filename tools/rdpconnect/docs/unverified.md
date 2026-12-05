@@ -17,3 +17,7 @@ the scripted RDP stream) was written in this portfolio from the same specificati
 - **Licensing**: the session leaves licensing PDUs to the caller and this tool answers none; a server that requires a
   licence exchange will not reach the active state.
 - Clock use: the NTLM fallback timestamp and the session's `set_time_ms` come from `SystemTime` and `Instant`.
+- **Hosted channels** (`--clipboard-in/-out`, `--share-dir`, `--audio`, `--egfx`): only tried against `rdpserve`. A Windows
+  server's clipboard formats, directory queries, volume queries and graphics codecs (AVC is never claimed; progressive and
+  planar content the library decodes) are untested. The clipboard format ids 1 and 13 are the Windows API's, not read from a
+  specification page.

@@ -43,6 +43,17 @@ fn real_main() -> Result<ExitCode, String> {
                 .into(),
         );
     }
+    if let Some(f) = &cli.channels.clipboard_out {
+        // Clipboard text may be private: the file gets the same guard as the output directory.
+        let dir = f.parent().filter(|p| !p.as_os_str().is_empty());
+        let dir = dir.unwrap_or_else(|| std::path::Path::new("."));
+        if !cli.allow_inside_repo && inside_git_repo(dir) {
+            return Err(
+                "the --clipboard-out file would be inside a git repository; choose a place outside it                  (or pass --allow-inside-repo for a throwaway)"
+                    .into(),
+            );
+        }
+    }
     if cli.trust == TrustPolicy::InsecureAny {
         eprintln!("rdpconnect: --insecure-trust-any: the server's identity is NOT checked");
     }
@@ -75,6 +86,7 @@ fn real_main() -> Result<ExitCode, String> {
     opts.spnego = cli.spnego;
     opts.strict_ntlm = cli.strict_ntlm;
     opts.allow_no_extended_main_secret = cli.allow_no_ems;
+    opts.channels = cli.channels.clone();
 
     let mut now = monotonic_ms();
     let outcome = run(stream, &opts, &rng, &mut now);
@@ -85,6 +97,9 @@ fn real_main() -> Result<ExitCode, String> {
     }
     if let Some(report) = fingerprint_report(&outcome.observed) {
         println!("{report}");
+    }
+    if !outcome.channels.requested.is_empty() {
+        print!("{}", rdpconnect::output::channel_lines(&outcome.channels));
     }
     println!(
         "final state {:?}, active {}",

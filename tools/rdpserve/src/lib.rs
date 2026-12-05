@@ -40,6 +40,7 @@
 
 pub mod auth;
 pub mod cert;
+pub mod channels;
 pub mod cli;
 pub mod clipboard;
 pub mod conn;

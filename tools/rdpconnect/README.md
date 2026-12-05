@@ -25,6 +25,23 @@ and must not already hold the output files. `cargo run -- --help` style usage is
 Output: `trace.txt`, `trace.json`, `summary.txt` (state, TLS version and suite, certificate fingerprints, CredSSP
 version; no host, address or credential) and with `--screen png|ppm|both` the picture.
 
+## Channels (each an opt-in; none is on by default)
+
+With no channel flag the run requests no static channel, as before. Each flag below attaches one driver to
+`rdpkit::channel_host::ChannelHost`, which requests the channel through `Session::set_static_channels`:
+
+| Flag | Channel | What it does |
+| --- | --- | --- |
+| `--clipboard-out FILE` | `CLIPRDR` | asks for the text the server copies and writes it to `FILE` (a file that exists is never overwritten; `FILE` must be outside a git repository unless `--allow-inside-repo`) |
+| `--clipboard-in FILE` | `CLIPRDR` | announces the UTF-8 text of `FILE` (at most 1 MiB) as the clipboard and serves it when the server asks |
+| `--share-dir DIR` | `RDPDR` | redirects `DIR` as one read-only drive named `rdpshare`; the library refuses `..`, `/`, `:` and device names before the backend is asked and the backend re-checks that every path stays under the canonical root once links are resolved; nothing is written or deleted |
+| `--audio` | `RDPSND` | accepts the server's samples, counts and confirms them, drops them (offers four PCM formats) |
+| `--egfx` | `drdynvc` | opens the graphics pipeline (`EgfxClient`, versions 10, 8.1 and 8, AVC never claimed) and paints its output surface on the screen with `Screen::apply_egfx_client`, so `--screen png` shows what the pipeline drew, not only Bitmap Updates |
+
+`summary.txt` and standard output carry counts and lengths only (`channels:`, `clipboard:`, `drive:`, `audio:`, `egfx:`
+lines): never clipboard text, a file name, a file's contents or an audio octet. A driver refusal is listed as a
+`channel_error` with the library's static text. Clipboard text goes to `--clipboard-out` and nowhere else.
+
 ## Where tlskit is found
 
 `Cargo.toml` says `tlskit = { path = "../../../tlskit" }`: from the main checkout `D:\code\rdpkit\tools\rdpconnect` that

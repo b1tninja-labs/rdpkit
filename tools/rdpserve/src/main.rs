@@ -102,6 +102,9 @@ fn real_main() -> Result<(), String> {
     opts.egfx = cli.egfx;
     opts.egfx_codec = cli.egfx_codec;
     opts.clipboard = cli.clipboard;
+    opts.audio_tone = cli.audio_tone;
+    opts.share = cli.share;
+    opts.share_read.clone_from(&cli.share_read);
     opts.computer_name.clone_from(&cli.computer_name);
     opts.linger = cli.linger;
 
@@ -146,6 +149,33 @@ fn real_main() -> Result<(), String> {
             report.input.other,
             report.error.as_deref().unwrap_or("none")
         ));
+        if cli.share {
+            // The summary goes to standard output: drive names, a length and a checksum, never file contents.
+            println!("share: {} drive(s) announced", report.share.drives.len());
+            for d in &report.share.drives {
+                println!("share: drive {d}");
+            }
+            if let Some(r) = &report.share.read {
+                println!(
+                    "share: read {} octet(s), fnv1a {:016x}, {}{}",
+                    r.len,
+                    r.fnv1a,
+                    if r.complete {
+                        "to the end"
+                    } else {
+                        "incomplete"
+                    },
+                    r.failed_status
+                        .map_or_else(String::new, |s| format!(", status {s:#010x}"))
+                );
+            }
+        }
+        if cli.audio_tone {
+            println!(
+                "audio: {} block(s) sent, {} octet(s), {} confirmed",
+                report.audio.samples_sent, report.audio.bytes_sent, report.audio.confirmed
+            );
+        }
         if cli.once {
             return report.error.map_or(Ok(()), |e| {
                 Err(format!("the connection ended with an error: {e}"))

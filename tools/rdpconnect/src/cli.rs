@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::channels::ChannelOptions;
 use crate::driver::{PROTOCOL_HYBRID, PROTOCOL_HYBRID_EX, PROTOCOL_SSL};
 use crate::output::ScreenFormat;
 use crate::trust::{Fingerprint, TrustPolicy};
@@ -32,7 +33,14 @@ options:
   --width N --height N      desktop size (default 1024x768)
   --connect-timeout-s N     time to reach the active state (default 30)
   --hold-s N                time to keep reading once active (default 5)
-  --allow-inside-repo       permit an output directory inside a git repository";
+  --allow-inside-repo       permit an output directory (and a --clipboard-out file) inside a git repository
+
+channels (each is off unless its flag is given; none of them is logged beyond counts and lengths):
+  --clipboard-out FILE      host the clipboard; write the text the server copies to FILE (never overwrites a file)
+  --clipboard-in FILE       host the clipboard; announce the UTF-8 text of FILE as the clipboard and serve it
+  --share-dir DIR           redirect DIR as one read-only drive (paths that leave it are refused)
+  --audio                   host audio output: accept, count, confirm and drop the samples
+  --egfx                    open the graphics pipeline and paint its output on the screen";
 
 /// Where the account comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +89,8 @@ pub struct Cli {
     pub hold: Duration,
     /// Permit an output directory inside a repository.
     pub allow_inside_repo: bool,
+    /// The channels to host; the default hosts none.
+    pub channels: ChannelOptions,
 }
 
 fn parse_protocols(list: &str) -> Result<u32, String> {
@@ -127,6 +137,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
         connect_timeout: Duration::from_secs(30),
         hold: Duration::from_secs(5),
         allow_inside_repo: false,
+        channels: ChannelOptions::default(),
     };
     while let Some(a) = args.next() {
         let mut value = |name: &str| {
@@ -173,6 +184,15 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
                     Duration::from_secs(value("--hold-s")?.parse().map_err(|_| "bad --hold-s")?);
             }
             "--allow-inside-repo" => cli.allow_inside_repo = true,
+            "--clipboard-out" => {
+                cli.channels.clipboard_out = Some(PathBuf::from(value("--clipboard-out")?));
+            }
+            "--clipboard-in" => {
+                cli.channels.clipboard_in = Some(PathBuf::from(value("--clipboard-in")?));
+            }
+            "--share-dir" => cli.channels.share_dir = Some(PathBuf::from(value("--share-dir")?)),
+            "--audio" => cli.channels.audio = true,
+            "--egfx" => cli.channels.egfx = true,
             _ => return Err(format!("unknown argument\n{USAGE}")),
         }
     }
@@ -251,6 +271,36 @@ mod tests {
         assert!(p(&["--host", "h", "--out", "o", "--protocols", "rdp"]).is_err());
         assert!(p(&["--host", "h", "--out", "o", "--credssp-version", "7"]).is_err());
         assert!(p(&["--host", "h", "--out", "o", "--credssp-version", "1"]).is_err());
+    }
+
+    #[test]
+    fn no_channel_is_hosted_by_default() {
+        let c = p(&["--host", "h", "--out", "o"]).unwrap();
+        assert_eq!(c.channels, ChannelOptions::default());
+        assert!(!c.channels.any());
+    }
+
+    #[test]
+    fn each_channel_flag_turns_on_its_channel_only() {
+        let on = |flag: &[&str]| {
+            let mut a = vec!["--host", "h", "--out", "o"];
+            a.extend_from_slice(flag);
+            p(&a).unwrap().channels
+        };
+        let c = on(&["--audio"]);
+        assert!(c.audio && !c.egfx && c.clipboard_out.is_none() && c.share_dir.is_none());
+        let c = on(&["--egfx"]);
+        assert!(c.egfx && !c.audio);
+        let c = on(&["--clipboard-out", "f"]);
+        assert_eq!(c.clipboard_out.as_deref(), Some(std::path::Path::new("f")));
+        assert!(c.clipboard_in.is_none() && !c.audio);
+        let c = on(&["--clipboard-in", "g"]);
+        assert_eq!(c.clipboard_in.as_deref(), Some(std::path::Path::new("g")));
+        assert!(c.clipboard_out.is_none());
+        let c = on(&["--share-dir", "d"]);
+        assert_eq!(c.share_dir.as_deref(), Some(std::path::Path::new("d")));
+        assert!(!c.egfx);
+        assert!(p(&["--host", "h", "--out", "o", "--share-dir"]).is_err());
     }
 
     #[test]

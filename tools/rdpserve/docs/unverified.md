@@ -30,3 +30,7 @@ was written here from the same specifications, so a shared misreading passes.
   nobody here.
 - **Clock**: the NTLM timestamp and the certificate validity use `SystemTime`.
 - **Concurrency**: one connection at a time; a second client waits in the listen backlog.
+- **`--audio-tone`, `--share`, `--share-read`**: only tried against `rdpconnect`. The `FILE_READ_DATA | FILE_READ_ATTRIBUTES` access
+  mask (0x81) of the file open was not read from MS-SMB2 (the specification index was unusable); a Windows client may answer
+  differently, as it may to the directory and volume queries `rdpconnect`'s backend answers. The format number of a Wave is the index
+  into the client's list; Windows clients' lists were not seen.

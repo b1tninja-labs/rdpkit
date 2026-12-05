@@ -108,3 +108,27 @@ their stubs, when the owner allows a change under `tests/`:
 | MS-RDPBCGR 3.2.5.3.4 as implemented in `Session` | not re-read | the server's Core Data echoes `clientRequestedProtocols`; the loopback script sets it (the first run failed without it) |
 | tlskit `docs/usage.md` section 3, `src/auth.rs`, `src/sigverify.rs`, `src/tls.rs` | read | the `Authenticator` contract and that the caller verifies the signature; the facade API |
 | tlskit `docs/notes/apigaps.md`, `docs/usage.md` sections 2 and 5, `tlskit-io/src` | read 2026-12-04 | `ServerAuth::version`, `Client::peer_certificates`, typed received alerts (the event, because `Error::Alert` also carries the alert the engine must send), `tlskit_io::os::fill_random` |
+
+## Hosted channels (2026-12-04)
+
+Owner direction: native first-party code only; the tool becomes useful for interop against a real Windows peer by hosting
+channel drivers of the library. `src/channels.rs` builds a `ChannelHost` from `ChannelOptions` (all off by default: with
+no flag `Channels::new` returns `None` and the session's Connect Initial is untouched), `Channels::configure` is
+`Session::set_static_channels` through the host (and `set_raw_dvc` for `drdynvc`), `driver::drain_events` passes each
+event to the host first (a hosted channel consumes its own `ChannelData`) and then to the trace and the screen, and after
+each batch `Channels::service` runs what the drivers' events ask for.
+
+| Flag | Driver | Policy chosen here |
+| --- | --- | --- |
+| `--clipboard-out`, `--clipboard-in` | `ClipChannel` (client role) | text only: `CF_UNICODETEXT` (13) preferred, `CF_TEXT` (1) as UTF-8 with replacement; the ids are the Windows API's (unverified, `docs/notes/rdpserve.md` says the same); a request is only made when `--clipboard-out` is set; the output file is created new, then rewritten by the same run |
+| `--share-dir` | `DriveChannel` over `src/share.rs` | one drive, `DeviceId` 1, name `rdpshare`, `read_only`; the backend answers open (`FILE_OPEN` only), read, directory queries, basic and standard information and the volume queries; a `FILE_DELETE_ON_CLOSE` close and every write are refused |
+| `--audio` | `SndChannel` | four PCM formats; every sample is confirmed at once and dropped |
+| `--egfx` | `DvcChannel` with `EgfxClient::handler_with_initial_messages` | capability sets 10, 8.1 (small cache) and 8, each without AVC; the screen is updated with `apply_egfx_client` and `count_egfx_events` after each batch |
+
+What is verified: `cargo test` here (unit tests for the options, the backend and the report) and `tools/rdpserve/tests/interop.rs`,
+which runs this client against `rdpserve` over a real TCP socket (clipboard both ways, a 200,000-octet file read through the
+drive, five audio blocks counted, 60 EGFX frames rendered equal to the pattern, and the off-by-default cases). What is not: any
+Windows server. The access mask `rdpserve` opens files with, the clipboard format ids, the 8.3 volume answers (`FAT32`, 512-octet
+sectors, zero free space) and the capability sets offered are this tool's choices, unverified against a real server.
+
+Mutation checks of the hosted channels are recorded in `docs/notes/rdpserve.md` (they run through `tools/rdpserve/tests/interop.rs`).

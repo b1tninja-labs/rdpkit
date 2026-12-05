@@ -37,7 +37,8 @@ negotiation failure.
 
 Other options: `--tls-min/--tls-max 1.2|1.3`, `--size WxH`, `--depth 16|24` (Bitmap Update depth), `--fps N`,
 `--frames N` (stop after N frames and disconnect; 0 is until the client leaves), `--no-egfx`, `--egfx-codec
-uncompressed|clear`, `--no-clipboard`, `--computer-name`, `--once`, `--quiet`. `--help` prints them all.
+uncompressed|clear`, `--no-clipboard`, `--audio-tone`, `--share`, `--share-read PATH`, `--computer-name`, `--once`,
+`--quiet`. `--help` prints them all.
 
 ## What it serves
 
@@ -52,6 +53,23 @@ uncompressed|clear`, `--no-clipboard`, `--computer-name`, `--once`, `--quiet`. `
 - Input is counted by kind and never logged. Clipboard text the client copies is requested and announced back
   (echo), contents never logged. Refresh Rect repaints, Suppress Output pauses and resumes frames, a Shutdown Request is
   answered with a disconnect.
+
+## Channels
+
+The channels are hosted by `rdpkit::server_channel_host::ServerChannelHost`: only a channel the client requested **and**
+this run enables is attached, and each is started when the session is active. The clipboard echo (`--no-clipboard` turns
+it off) is the tool's own endpoint over the host; the graphics pipeline is the tool's `EgfxChannel` created on the host's
+`DvcServerChannel`. Two more are off unless asked for:
+
+- `--audio-tone`: when the client requests `RDPSND` and lists 44.1 kHz stereo 16-bit PCM, five 100 ms blocks of a 440 Hz sine
+  are sent (the connection waits for their confirms before it closes after `--frames`). Standard output ends with
+  `audio: N block(s) sent, ...`.
+- `--share`: the drives the client redirects are listed (names, on standard output). `--share-read PATH` (implies `--share`)
+  also opens `PATH` on the first drive, reads it to the end (at most 16 MiB) and prints its **length and an FNV-1a checksum,
+  never its contents**. `PATH` is a path on the client's drive; a path the client's library refuses (for example with `..`)
+  is reported as a failed status.
+
+Clipboard text, file contents and audio are never logged.
 
 ## Where tlskit is found
 

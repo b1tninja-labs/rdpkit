@@ -121,3 +121,60 @@ under `tests/` (an `[open]` row needs an `#[ignore = "not implemented: ..."]` st
 | MS-RDPECLIP | searched (`openspecs_search`) | no page gives the Windows ids of `CF_TEXT` and `CF_UNICODETEXT`; 1 and 13 are the Windows API's values |
 | `docs/notes/server-session.md`, `egfx-server.md`, `update-server.md`, `credssp-server.md`, `dvc-server.md` | read (`licensing-server.md` not read: the default valid-client policy is used) | the library's own readings; this tool adds no layout |
 | tlskit `docs/usage.md`, `tlskit-io`, `tlskit-cli/src/listen.rs`, `tlskit-der` | read | the engine and driver APIs, the `ClientHello` peek, key loading |
+
+## Hosted channels (2026-12-04)
+
+The hand-wired channel code of `conn.rs` (the `send_static_channel` calls, the DVC polling and the clipboard routing by
+channel id) is replaced by `rdpkit::server_channel_host::ServerChannelHost`. At `BasicSettingsExchanged` the granted channel
+names (matched ignoring case, as before, and attached under the name the client used, because the host matches exactly) are
+looked at and only those this run enables are attached: `drdynvc` with a `DvcServerChannel` whose `EgfxChannel` handler is
+created before the start (the Create Request waits for the capability response, as in the library's host test),
+`cliprdr` with `channels::ClipboardEndpoint` (the existing echo policy wrapped as a `ServerChannelEndpoint`), `rdpsnd` with
+`SndServerChannel` only for `--audio-tone`, and `rdpdr` with `DriveServerChannel` only for `--share` or `--share-read`. The host
+starts them when the channels are joined and the session is active and is pumped after every event and every tick. Behaviour kept:
+the EGFX fallback to Bitmap Updates after `egfx_wait`, the ten-second capability timeout, the acknowledgement wait before a
+disconnect, the clipboard echo cap. `finish_check` now also waits (up to `linger`) for the tone to be confirmed and the file read to
+end.
+
+`--audio-tone`: the format is 44.1 kHz stereo 16-bit PCM, the tone is a 440 Hz sine at amplitude 8000, five blocks of 4410 frames;
+the format number sent is the position of that format in the client's list (the list is the client's reply, MS-RDPEA); no tone is sent
+when the client lists none. `--share`, `--share-read`: the probe lists announced file system devices, then Create (`FILE_OPEN`,
+`FILE_NON_DIRECTORY_FILE`, access `FILE_READ_DATA | FILE_READ_ATTRIBUTES` = 0x81), Read in 64 KiB requests until a short or empty answer,
+Close; it keeps the length and an FNV-1a checksum. The access mask is read from memory of MS-SMB2 2.2.13.1.1 and **unverified**: the
+`openspecs` index was unusable on 2026-12-04 (schema version mismatch) and the library's own test uses 0x80, which a real client may
+refuse for reads.
+
+Tests: `tests/interop.rs` (this server against `rdpconnect` with its channels, over TCP and TLS 1.2/1.3 by what the client offers),
+`src/channels.rs` unit tests (tone, checksum, paths), the existing `loopback.rs` and `channels.rs` unchanged. Mutation checks done:
+see the section below.
+
+Two repairs made to existing code in the same change, both found because the suite was run against the current siblings:
+
+- `tests/loopback.rs`, `tests/channels.rs` referred to `rdpconnect::Entropy` and `SharedRng::new(Entropy::os())`, which no longer
+  exist; they use `SharedRng::os()`.
+- `conn.rs` ran the TLS upgrade only at the top of its loop, so a client that starts TLS the moment it has the Connection Confirm
+  could have its first octets fed to the session while it still awaited the upgrade ("invalid octets before the security upgrade
+  was reported done"; every TLS loopback failed on 2026-12-04). The upgrade check now also runs right after the events of a read
+  are drained (`upgrade_if_due`).
+
+Build note: `tools/rdpserve` names `tlskit-der` by path, which the current `tlskit` checkout no longer has (it is `tlskit-pki`,
+over `pemkit` and `x509kit`). The tool was built and tested on 2026-12-04 against a scratch copy of tlskit at the last commit
+that had `tlskit-der`, with the `x509read` it needs supplied from `x509kit` renamed and four field names adjusted in the scratch
+copy of `tlskit-der`. Moving `rdpserve` to `tlskit-pki` is a separate change (`cert.rs`, `main.rs`, `tlsserver.rs` use the old
+`key`, `spki`, `pem`, `oids` and `summary` modules) and is not done here.
+
+### Mutation checks of the hosted channels (2026-12-04)
+
+Each change was made in a scratch copy, `cargo test --test interop` in `tools/rdpserve` and `cargo test --lib` in
+`tools/rdpconnect` were run, and the change was reverted.
+
+| Change | Result |
+| --- | --- |
+| server attaches `RDPSND` without `--audio-tone` | killed (`interop`: a client that enables audio got a tone) |
+| server attaches `RDPDR` without `--share` | killed (`interop`: the drive was announced to a server that did not list it) |
+| client hosts audio without `--audio` | killed (`interop`, and the unit test that each flag requests exactly its channel) |
+| client hosts the graphics pipeline without `--egfx` | killed (`interop`, unit test) |
+| `--clipboard-out` may overwrite an existing file | killed (`interop`: the existing file must survive) |
+| `--clipboard-out` text requested without the flag | killed (`interop`) |
+| backend accepts create dispositions other than `FILE_OPEN` | killed by the backend's unit test only (the library's read-only drive refuses them first) |
+| drive announced without `read_only` | survives: the backend refuses every write and delete itself (unit test), so the two defences cover each other; no test can make the server write because `rdpserve` has no write path |

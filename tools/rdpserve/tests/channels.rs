@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use rdpconnect::nla::{NlaParams, run_credssp};
 use rdpconnect::tlschan::{Step, TlsChannel};
 use rdpconnect::trust::{Fingerprint, PinAuthenticator};
-use rdpconnect::{Credentials, Entropy, Options, SharedRng, TrustPolicy};
+use rdpconnect::{Credentials, Options, SharedRng, TrustPolicy};
 use rdpkit::channel_host::{ChannelHost, ClipChannel, DvcChannel};
 use rdpkit::clip::LongFormatName;
 use rdpkit::clip_session::{self, ClipSession, Policy, Role};
@@ -185,7 +185,7 @@ impl Lab {
                 Err(e) => panic!("read: {e}"),
             }
         }
-        let rng = SharedRng::new(Entropy::os());
+        let rng = SharedRng::os();
         let (auth, observed) = PinAuthenticator::new(TrustPolicy::Pin(vec![s.fingerprint.clone()]));
         let mut b = ConfigBuilder::default();
         b.floor = tlskit::tls::ProtocolVersion::Tls12;

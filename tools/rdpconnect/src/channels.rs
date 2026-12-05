@@ -1,0 +1,652 @@
+//! The channel drivers `rdpconnect` can host, each an explicit opt-in, none on by default.
+//!
+//! [`ChannelOptions`] says which; [`Channels`] builds a [`rdpkit::channel_host::ChannelHost`] with exactly those
+//! (nothing at all when every option is off, so a run without flags requests no static channel, as before), asks the
+//! session for them ([`Channels::configure`], which is `Session::set_static_channels` through the host), routes each
+//! session event ([`Channels::handle_event`]) and, once the events of a read are in, runs what the drivers' events ask
+//! for ([`Channels::service`]).
+//!
+//! | Option | Channel | Driver | What it does |
+//! | --- | --- | --- | --- |
+//! | `--clipboard-out FILE`, `--clipboard-in FILE` | `CLIPRDR` | `ClipChannel` (client role) | writes the text the server copies to `FILE`; announces the text of the other file and serves it when asked |
+//! | `--share-dir DIR` | `RDPDR` | `DriveChannel` over [`crate::share::ReadOnlyDir`] | one read-only drive |
+//! | `--audio` | `RDPSND` | `SndChannel` | accepts samples, counts them, confirms them, drops them |
+//! | `--egfx` | `drdynvc` | `DvcChannel` with `EgfxClient` | decodes the graphics pipeline and paints it on the screen |
+//!
+//! **Contents are never logged.** The report holds counts and lengths. Clipboard text goes to the file named by
+//! `--clipboard-out` and nowhere else; file contents served to the server are not kept; audio is dropped.
+//!
+//! Every reading of a channel protocol is the library's. Nothing here has been tried against a Windows server.
+
+use std::cell::Cell;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use rdpkit::channel_host::{
+    ChannelHost, ClipChannel, DriveChannel, DvcChannel, HostError, SndChannel,
+};
+use rdpkit::clip::LongFormatName;
+use rdpkit::clip_session::{self, ClipSession, Policy as ClipPolicy, RemoteFormat, Role};
+use rdpkit::dvc_manager::{DvcLimits, DvcManager};
+use rdpkit::egfx::{self, CAPS_FLAG_SMALL_CACHE, CapSet};
+use rdpkit::egfx_client::{EgfxClient, EgfxConfig};
+use rdpkit::rdpdr::{self, DriveSpec};
+use rdpkit::rdpsnd::{self, AudioFormat, SndClient};
+use rdpkit::screen::Screen;
+use rdpkit::session::{Event, Session};
+
+use crate::share::{ReadOnlyDir, ShareStats};
+
+/// `CF_TEXT`, Windows clipboard format 1 (the number is the Windows API's: `docs/unverified.md`).
+pub const CF_TEXT: u32 = 1;
+/// `CF_UNICODETEXT`, Windows clipboard format 13 (unverified in the same way).
+pub const CF_UNICODETEXT: u32 = 13;
+/// The most octets of clipboard text read from `--clipboard-in` or kept from the server.
+pub const MAX_CLIPBOARD: usize = 1 << 20;
+/// The `DeviceId` of the one redirected drive. The value is this tool's choice.
+pub const SHARE_DEVICE_ID: u32 = 1;
+/// The name the drive is announced with.
+pub const SHARE_NAME: &str = "rdpshare";
+
+/// Which channels to host. The default hosts none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChannelOptions {
+    /// Host the clipboard and write the text the server copies to this file.
+    pub clipboard_out: Option<PathBuf>,
+    /// Host the clipboard and announce the text of this file (UTF-8) as the clipboard.
+    pub clipboard_in: Option<PathBuf>,
+    /// Redirect this directory, read only.
+    pub share_dir: Option<PathBuf>,
+    /// Host audio output: accept, count, confirm and drop samples.
+    pub audio: bool,
+    /// Open the graphics pipeline and paint its output surface on the screen.
+    pub egfx: bool,
+}
+
+impl ChannelOptions {
+    /// Whether any channel is asked for.
+    #[must_use]
+    pub fn any(&self) -> bool {
+        self.clipboard_out.is_some()
+            || self.clipboard_in.is_some()
+            || self.share_dir.is_some()
+            || self.audio
+            || self.egfx
+    }
+}
+
+/// What the clipboard did: counts and lengths, no text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClipReport {
+    /// The clipboard sequence reached the active state.
+    pub active: bool,
+    /// Format Lists the server announced.
+    pub format_lists: u32,
+    /// Text items received.
+    pub received: u32,
+    /// The length in octets of the last text received, as UTF-8.
+    pub received_len: usize,
+    /// Whether the received text was written to the `--clipboard-out` file.
+    pub written: bool,
+    /// Format Lists this end announced.
+    pub announced: u32,
+    /// Format Data Requests answered with the `--clipboard-in` text.
+    pub served: u32,
+    /// The length in octets of the text served, as UTF-8.
+    pub served_len: usize,
+}
+
+/// What the drive did: counts and octet totals, no names.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DriveReport {
+    /// The drive was announced to the server.
+    pub announced: bool,
+    /// The server accepted it.
+    pub accepted: bool,
+    /// What the backend saw.
+    pub stats: ShareStats,
+}
+
+/// What audio did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AudioReport {
+    /// The formats were negotiated.
+    pub negotiated: bool,
+    /// The server's Training PDU was answered.
+    pub trained: bool,
+    /// Samples received and dropped.
+    pub samples: u32,
+    /// Octets of audio in those samples.
+    pub bytes: u64,
+    /// The server closed audio.
+    pub closed: bool,
+}
+
+/// What the graphics pipeline did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EgfxReport {
+    /// The server confirmed a capability set.
+    pub confirmed: bool,
+    /// Frames decoded (the driver's own count).
+    pub frames_decoded: u32,
+    /// The size of the output buffer once the server reset the graphics.
+    pub output: Option<(u32, u32)>,
+}
+
+/// What the hosted channels did, for the summary. Counts and lengths only.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChannelReport {
+    /// The static channels requested, by name.
+    pub requested: Vec<String>,
+    /// The clipboard.
+    pub clipboard: ClipReport,
+    /// The drive.
+    pub drive: DriveReport,
+    /// Audio.
+    pub audio: AudioReport,
+    /// The graphics pipeline.
+    pub egfx: EgfxReport,
+    /// Drivers' refusals and file errors, in words that hold no content.
+    pub errors: Vec<String>,
+}
+
+/// The clipboard text as the UTF-16LE with a terminating NUL that `CF_UNICODETEXT` carries.
+#[must_use]
+pub fn unicode_text(text: &str) -> Vec<u8> {
+    let mut v: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    v.extend_from_slice(&[0, 0]);
+    v
+}
+
+/// The text of a `CF_UNICODETEXT` payload (up to the first NUL, invalid units replaced), or of a `CF_TEXT` payload
+/// (bytes up to the first NUL, read as UTF-8 with replacement: the code page is not known here).
+#[must_use]
+pub fn text_of(format_id: u32, data: &[u8]) -> String {
+    if format_id == CF_UNICODETEXT {
+        let units: Vec<u16> = data
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .take_while(|u| *u != 0)
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        let end = data.iter().position(|b| *b == 0).unwrap_or(data.len());
+        String::from_utf8_lossy(&data[..end]).into_owned()
+    }
+}
+
+/// The hosted channels of one run.
+pub struct Channels {
+    host: ChannelHost,
+    egfx: Option<EgfxClient>,
+    share_stats: Option<Rc<Cell<ShareStats>>>,
+    clip_in: Option<String>,
+    clip_out: Option<PathBuf>,
+    clip_out_created: bool,
+    clip_announced: bool,
+    /// What happened.
+    pub report: ChannelReport,
+}
+
+impl std::fmt::Debug for Channels {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Channels({:?}, contents redacted)",
+            self.report.requested
+        )
+    }
+}
+
+fn pcm_formats() -> Vec<AudioFormat> {
+    [
+        (2, 44_100, 16),
+        (2, 22_050, 16),
+        (1, 22_050, 16),
+        (1, 11_025, 8),
+    ]
+    .into_iter()
+    .filter_map(|(c, r, b)| AudioFormat::pcm(c, r, b).ok())
+    .collect()
+}
+
+fn egfx_config() -> Result<EgfxConfig, String> {
+    EgfxConfig::new(vec![
+        CapSet::V10(0),
+        CapSet::V81(CAPS_FLAG_SMALL_CACHE),
+        CapSet::V8(0),
+    ])
+    .map_err(|e| format!("graphics pipeline configuration: {e}"))
+}
+
+/// Reads `--clipboard-in`: UTF-8 text of at most [`MAX_CLIPBOARD`] octets.
+fn read_clip_in(path: &Path) -> Result<String, String> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("--clipboard-in: cannot read the file: {}", e.kind()))?;
+    if bytes.len() > MAX_CLIPBOARD {
+        return Err("--clipboard-in: the file is larger than 1 MiB".into());
+    }
+    String::from_utf8(bytes).map_err(|_| "--clipboard-in: the file is not UTF-8 text".into())
+}
+
+fn endpoint_text(e: &HostError) -> String {
+    // The library's errors carry static text and numeric ids; the channel name is its own.
+    format!("{e}")
+}
+
+impl Channels {
+    /// Builds the host for `opts`. `Ok(None)` when no channel is asked for.
+    ///
+    /// # Errors
+    /// A message (naming the option, never the path) when the `--clipboard-in` file or the `--share-dir` directory
+    /// cannot be used, or a driver refuses its configuration.
+    pub fn new(opts: &ChannelOptions) -> Result<Option<Self>, String> {
+        if !opts.any() {
+            return Ok(None);
+        }
+        let mut host = ChannelHost::new();
+        let mut report = ChannelReport::default();
+        let mut egfx = None;
+        let mut share_stats = None;
+        let mut clip_in = None;
+
+        if opts.clipboard_out.is_some() || opts.clipboard_in.is_some() {
+            if let Some(p) = &opts.clipboard_in {
+                clip_in = Some(read_clip_in(p)?);
+            }
+            let policy = ClipPolicy {
+                max_format_data: MAX_CLIPBOARD * 2 + 2,
+                ..ClipPolicy::default()
+            };
+            let session = ClipSession::new(Role::Client, policy)
+                .map_err(|e| format!("clipboard configuration: {e}"))?;
+            host.attach(ClipChannel::NAME, Box::new(ClipChannel::new(session)))
+                .map_err(|e| endpoint_text(&e))?;
+        }
+        if let Some(dir) = &opts.share_dir {
+            let backend = ReadOnlyDir::new(dir)?;
+            share_stats = Some(backend.stats());
+            let session = rdpdr::Session::new(
+                backend,
+                rdpdr::Policy::default(),
+                vec![DriveSpec {
+                    device_id: SHARE_DEVICE_ID,
+                    name: SHARE_NAME.into(),
+                    read_only: true,
+                }],
+            )
+            .map_err(|e| format!("drive configuration: {e}"))?;
+            host.attach(
+                DriveChannel::<ReadOnlyDir>::NAME,
+                Box::new(DriveChannel::new(session)),
+            )
+            .map_err(|e| endpoint_text(&e))?;
+        }
+        if opts.audio {
+            let client = SndClient::new(rdpsnd::Policy {
+                formats: pcm_formats(),
+                ..rdpsnd::Policy::default()
+            })
+            .map_err(|e| format!("audio configuration: {e}"))?;
+            host.attach(SndChannel::NAME, Box::new(SndChannel::new(client)))
+                .map_err(|e| endpoint_text(&e))?;
+        }
+        if opts.egfx {
+            let client = EgfxClient::new(egfx_config()?);
+            let mut manager = DvcManager::new(DvcLimits::default());
+            manager
+                .register(egfx::CHANNEL_NAME, client.handler_with_initial_messages())
+                .map_err(|e| format!("graphics pipeline registration: {e}"))?;
+            host.attach(DvcChannel::NAME, Box::new(DvcChannel::new(manager)))
+                .map_err(|e| endpoint_text(&e))?;
+            egfx = Some(client);
+        }
+        report.requested = host.requests().into_iter().map(|(n, _)| n).collect();
+        Ok(Some(Self {
+            host,
+            egfx,
+            share_stats,
+            clip_in,
+            clip_out: opts.clipboard_out.clone(),
+            clip_out_created: false,
+            clip_announced: false,
+            report,
+        }))
+    }
+
+    /// Requests the channels in the session's Connect Initial (`Session::set_static_channels`, and raw dynamic
+    /// channel messages when `drdynvc` is attached).
+    ///
+    /// # Errors
+    /// What the session refuses with.
+    pub fn configure(&self, session: &mut Session) -> Result<(), rdpkit::Error> {
+        self.host.configure(session)
+    }
+
+    /// Offers one session event to the host. `true` when a hosted channel consumed it (the caller must not pass it on
+    /// to the screen).
+    pub fn handle_event(&mut self, session: &mut Session, now_ms: u64, event: &Event) -> bool {
+        match self.host.handle_event(session, now_ms, event) {
+            Ok(consumed) => consumed,
+            Err(e) => {
+                self.refuse(&endpoint_text(&e));
+                matches!(e, HostError::Endpoint { .. })
+            }
+        }
+    }
+
+    fn refuse(&mut self, why: &str) {
+        if self.report.errors.len() < 32 {
+            self.report.errors.push(why.to_string());
+        }
+    }
+
+    /// Runs what the drivers' events ask for: the clipboard answers, the audio confirms, the graphics pipeline is
+    /// painted on `screen`, the drive counters are read. Call after the events of a read were handled.
+    ///
+    /// Returns the number of screen errors it caused.
+    pub fn service(&mut self, session: &mut Session, now_ms: u64, screen: &mut Screen) -> u64 {
+        self.service_clipboard();
+        self.service_audio(session, now_ms);
+        self.service_drive();
+        let errors = self.service_egfx(screen);
+        if let Err(e) = self.host.pump(session) {
+            self.refuse(&endpoint_text(&e));
+        }
+        errors
+    }
+
+    fn service_clipboard(&mut self) {
+        let Some(clip) = self.host.endpoint_mut::<ClipChannel>(ClipChannel::NAME) else {
+            return;
+        };
+        let mut received: Vec<(u32, Vec<u8>)> = Vec::new();
+        let mut format_lists: Vec<Vec<RemoteFormat>> = Vec::new();
+        let mut requested: Vec<u32> = Vec::new();
+        for ev in clip.take_events() {
+            match ev {
+                clip_session::Event::RemoteFormats(list) => format_lists.push(list),
+                clip_session::Event::Data { format_id, data } => {
+                    received.push((format_id, data.into_vec()));
+                }
+                clip_session::Event::DataRequested { format_id } => requested.push(format_id),
+                _ => {}
+            }
+        }
+        self.report.clipboard.active = clip.session().is_active();
+        let mut out: Vec<rdpkit::clip::ClipPdu> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+        for list in &format_lists {
+            self.report.clipboard.format_lists += 1;
+            // Only worth asking for when the text is going to a file.
+            if self.clip_out.is_some() {
+                let pick = [CF_UNICODETEXT, CF_TEXT]
+                    .into_iter()
+                    .find(|want| list.iter().any(|f| f.id == *want));
+                if let Some(id) = pick {
+                    match clip.session_mut().request_data(id) {
+                        Ok(p) => out.push(p),
+                        Err(e) => errors.push(format!("clipboard: {e}")),
+                    }
+                }
+            }
+        }
+        let mut to_write: Option<String> = None;
+        for (format_id, data) in &received {
+            let text = text_of(*format_id, data);
+            self.report.clipboard.received += 1;
+            self.report.clipboard.received_len = text.len();
+            to_write = Some(text);
+        }
+        for format_id in requested {
+            let reply = match (&self.clip_in, format_id) {
+                (Some(text), CF_UNICODETEXT) => Some(unicode_text(text)),
+                _ => None,
+            };
+            if reply.is_some() {
+                self.report.clipboard.served += 1;
+                self.report.clipboard.served_len = self.clip_in.as_ref().map_or(0, String::len);
+            }
+            match clip.session_mut().respond_data(format_id, reply) {
+                Ok(p) => out.push(p),
+                Err(e) => errors.push(format!("clipboard: {e}")),
+            }
+        }
+        // The announcement of `--clipboard-in`, once the sequence is active.
+        if self.clip_in.is_some() && !self.clip_announced && clip.session().is_active() {
+            let announce = clip.session_mut().local_copy(&[LongFormatName {
+                format_id: CF_UNICODETEXT,
+                name: String::new(),
+            }]);
+            match announce {
+                Ok(p) => {
+                    out.push(p);
+                    self.clip_announced = true;
+                    self.report.clipboard.announced += 1;
+                }
+                Err(e) => errors.push(format!("clipboard: {e}")),
+            }
+        }
+        for p in &out {
+            if let Err(e) = clip.send(p) {
+                errors.push(format!("{e}"));
+            }
+        }
+        for e in errors {
+            self.refuse(&e);
+        }
+        if let Some(text) = to_write {
+            self.write_clipboard(&text);
+        }
+    }
+
+    /// Writes the text the server copied to `--clipboard-out`: created new the first time (an existing file is never
+    /// overwritten), rewritten by this run afterwards.
+    fn write_clipboard(&mut self, text: &str) {
+        let Some(path) = self.clip_out.clone() else {
+            return;
+        };
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true);
+        if self.clip_out_created {
+            opts.truncate(true);
+        } else {
+            opts.create_new(true);
+        }
+        let result = opts
+            .open(&path)
+            .and_then(|mut f| f.write_all(text.as_bytes()));
+        match result {
+            Ok(()) => {
+                self.clip_out_created = true;
+                self.report.clipboard.written = true;
+            }
+            Err(e) => self.refuse(&format!(
+                "--clipboard-out: cannot write the file: {} (an existing file is never overwritten)",
+                e.kind()
+            )),
+        }
+    }
+
+    fn service_audio(&mut self, session: &mut Session, now_ms: u64) {
+        let Some(snd) = self.host.endpoint_mut::<SndChannel>(SndChannel::NAME) else {
+            return;
+        };
+        let mut confirms: Vec<Vec<u8>> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+        for ev in snd.take_events() {
+            match ev {
+                rdpsnd::Event::Negotiated { .. } => self.report.audio.negotiated = true,
+                rdpsnd::Event::Trained => self.report.audio.trained = true,
+                rdpsnd::Event::Closed => self.report.audio.closed = true,
+                rdpsnd::Event::Sample(s) => {
+                    self.report.audio.samples += 1;
+                    self.report.audio.bytes += s.data.len() as u64;
+                    // Played (dropped): confirm so the server keeps sending.
+                    let now32 = u32::try_from(now_ms & 0xFFFF_FFFF).unwrap_or(0);
+                    match snd.client_mut().confirm(s.block_no, now32) {
+                        Ok(pdu) => match pdu.encode() {
+                            Ok(b) => confirms.push(b),
+                            Err(e) => errors.push(format!("rdpsnd: {e}")),
+                        },
+                        Err(e) => errors.push(format!("rdpsnd: {e}")),
+                    }
+                }
+                _ => {}
+            }
+        }
+        for c in confirms {
+            if let Err(e) = session.send_channel(SndChannel::NAME, &c) {
+                errors.push(format!("rdpsnd: {e}"));
+            }
+        }
+        for e in errors {
+            self.refuse(&e);
+        }
+    }
+
+    fn service_drive(&mut self) {
+        let Some(drive) = self
+            .host
+            .endpoint_mut::<DriveChannel<ReadOnlyDir>>(DriveChannel::<ReadOnlyDir>::NAME)
+        else {
+            return;
+        };
+        for ev in drive.take_events() {
+            match ev {
+                rdpdr::Event::DevicesAnnounced { .. } => self.report.drive.announced = true,
+                rdpdr::Event::DeviceReply { device_id, status } if device_id == SHARE_DEVICE_ID => {
+                    self.report.drive.accepted = status == rdpdr::NtStatus::SUCCESS;
+                }
+                _ => {}
+            }
+        }
+        if let Some(s) = &self.share_stats {
+            self.report.drive.stats = s.get();
+        }
+    }
+
+    fn service_egfx(&mut self, screen: &mut Screen) -> u64 {
+        let Some(client) = &self.egfx else {
+            return 0;
+        };
+        let mut errors = 0;
+        let events = client.take_events();
+        for e in &events {
+            if let rdpkit::egfx_client::Event::GraphicsReset { width, height } = e {
+                self.report.egfx.output = Some((*width, *height));
+            }
+        }
+        screen.count_egfx_events(&events);
+        if screen.apply_egfx_client(client).is_err() {
+            errors += 1;
+        }
+        self.report.egfx.confirmed = client.confirmed().is_some();
+        self.report.egfx.frames_decoded = client.frames_decoded();
+        errors
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_option_hosts_no_channel() {
+        let o = ChannelOptions::default();
+        assert!(!o.any());
+        assert!(Channels::new(&o).unwrap().is_none());
+    }
+
+    #[test]
+    fn each_option_requests_exactly_its_channel() {
+        let want = |o: ChannelOptions| -> Vec<String> {
+            Channels::new(&o).unwrap().unwrap().report.requested
+        };
+        assert_eq!(
+            want(ChannelOptions {
+                audio: true,
+                ..ChannelOptions::default()
+            }),
+            ["RDPSND"]
+        );
+        assert_eq!(
+            want(ChannelOptions {
+                egfx: true,
+                ..ChannelOptions::default()
+            }),
+            ["drdynvc"]
+        );
+        assert_eq!(
+            want(ChannelOptions {
+                clipboard_out: Some(std::env::temp_dir().join("rdpconnect-never-written")),
+                ..ChannelOptions::default()
+            }),
+            ["CLIPRDR"]
+        );
+        let dir = std::env::temp_dir();
+        assert_eq!(
+            want(ChannelOptions {
+                share_dir: Some(dir),
+                ..ChannelOptions::default()
+            }),
+            ["RDPDR"]
+        );
+        assert_eq!(
+            want(ChannelOptions {
+                audio: true,
+                egfx: true,
+                ..ChannelOptions::default()
+            }),
+            ["RDPSND", "drdynvc"]
+        );
+    }
+
+    #[test]
+    fn unicode_text_round_trips_and_stops_at_the_nul() {
+        let t = "héllo \u{1F600}";
+        let wire = unicode_text(t);
+        assert_eq!(&wire[wire.len() - 2..], &[0, 0]);
+        assert_eq!(text_of(CF_UNICODETEXT, &wire), t);
+        let mut with_tail = wire.clone();
+        with_tail.extend_from_slice(&[b'x', 0]);
+        assert_eq!(text_of(CF_UNICODETEXT, &with_tail), t);
+        assert_eq!(text_of(CF_TEXT, b"abc\0def"), "abc");
+        assert_eq!(text_of(CF_TEXT, b"abc"), "abc");
+    }
+
+    #[test]
+    fn a_missing_clipboard_in_file_is_refused_without_naming_it() {
+        let e = Channels::new(&ChannelOptions {
+            clipboard_in: Some(PathBuf::from("no-such-file-xyz.txt")),
+            ..ChannelOptions::default()
+        })
+        .unwrap_err();
+        assert!(!e.contains("no-such-file"), "{e}");
+    }
+
+    #[test]
+    fn a_missing_share_dir_is_refused() {
+        let e = Channels::new(&ChannelOptions {
+            share_dir: Some(PathBuf::from("no-such-dir-xyz")),
+            ..ChannelOptions::default()
+        })
+        .unwrap_err();
+        assert!(
+            e.contains("--share-dir") && !e.contains("no-such-dir"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn the_debug_of_channels_holds_no_content() {
+        let c = Channels::new(&ChannelOptions {
+            audio: true,
+            ..ChannelOptions::default()
+        })
+        .unwrap()
+        .unwrap();
+        assert!(format!("{c:?}").contains("redacted"));
+    }
+}
