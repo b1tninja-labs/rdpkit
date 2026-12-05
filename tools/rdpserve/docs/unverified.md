@@ -12,7 +12,7 @@ was written here from the same specifications, so a shared misreading passes.
 - **ECDSA-only server certificates**: a generated certificate is P-256. Whether mstsc accepts it for RDP (Windows servers use RSA)
   is untried. The RSA path is proved only against `rdpconnect`.
 - **The generated certificate's extensions** (keyUsage `digitalSignature`, extKeyUsage `serverAuth`, subjectAltName `dNSName`):
-  parsed by `rdpkit::x509` and `tlskit-der`, not by Windows' certificate store. The `dNSName` tag `[2]` is not on the RFC pages read.
+  parsed by `rdpkit::x509` and `tlskit-pki` (x509kit), not by Windows' certificate store. The `dNSName` tag `[2]` is not on the RFC pages read.
 - **Graphics pipeline against a real client**: the capability confirmation the library chooses, the frame acknowledgement
   accounting, `ClearCodec` residual streams and uncompressed 4-octet-per-pixel payloads were read back only by `rdpkit`'s
   `EgfxClient`. The server never uses AVC, RemoteFX or progressive codecs. Whether mstsc opens the graphics pipeline against

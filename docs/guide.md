@@ -390,8 +390,9 @@ the real one, outside any repository, and remove the link with `Remove-Item` on 
     # Unix
     ln -s /path/to/tlskit /path/to/the/directory/above/the/checkout/tlskit
 
-`rdpserve` also needs `tlskit-io` and `tlskit-der` (members of the tlskit workspace) and, through `tlskit-der`, `berkit` at
-`../../berkit` relative to `tlskit`; link `berkit` the same way. tlskit moves: pin the commit you tested in your run notes.
+`rdpserve` also needs `tlskit-io` and `tlskit-pki` (members of the tlskit workspace) and the first-party `pemkit` and `x509kit`
+(`../../../pemkit`, `../../../x509kit`), which in turn need `berkit` beside them; from a worktree link `pemkit`, `x509kit` and
+`berkit` the same way (`tools/rdpserve/README.md` has the four commands). tlskit moves: pin the commit you tested in your run notes.
 Source: `tools/rdpconnect/README.md`, "Where tlskit is found".
 
 ### Credential rules (all three tools)

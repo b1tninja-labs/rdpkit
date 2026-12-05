@@ -20,12 +20,12 @@ use tlskit::tls13_server::{
     Server as Server13, ServerConfig as Config13, ServerInputs, Signer as Signer13,
 };
 use tlskit::wire::Reader;
-use tlskit_der::key::PrivateKey;
 use tlskit_io::DriveError;
 use tlskit_io::clock::MonotonicClock;
 use tlskit_io::engine::StreamEngine;
 use tlskit_io::random;
 use tlskit_io::tcp::TcpDriver;
+use tlskit_pki::key::PrivateKey;
 
 use crate::cert::Identity;
 

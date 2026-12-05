@@ -9,8 +9,8 @@ every protocol in them are written in this portfolio.
 
 `tools/rdpserve` is its own package (empty `[workspace]`, `publish = false`, not a member of the rdpkit workspace, never a
 dependency of the library). Dependencies, all by path and all first-party: `rdpkit`, `tlskit`, `tlskit-io` (operating-system
-entropy and the blocking TCP driver; the workspace's only `unsafe` is inside it) and `tlskit-der` (PEM and private keys; it needs
-`../../berkit`). Dev-dependency: `tools/rdpconnect`, for its TLS channel, trust policy, `CredSSP` step and `run`. `unsafe` is
+entropy and the blocking TCP driver; the workspace's only `unsafe` is inside it) and `tlskit-pki` (PEM and private keys, the certificate's key and SHA-256 pins, over `pemkit` and
+`x509kit`; they need `berkit` beside them). Dev-dependency: `tools/rdpconnect`, for its TLS channel, trust policy, `CredSSP` step and `run`. `unsafe` is
 forbidden in the crate.
 
 | Module | What |
@@ -115,12 +115,12 @@ under `tests/` (an `[open]` row needs an `#[ignore = "not implemented: ..."]` st
 | Source | Status | Facts taken |
 |---|---|---|
 | RFC 5280 4.1, 4.1.2.2, 4.1.2.5, 4.2.1.3, 4.2.1.6, 4.2.1.12 | read 2026-12-04 (`rfc_read`) | the certificate layout, serial number rules, `UTCTime` through 2049 with seconds, the keyUsage bit names, `dNSName` as IA5String, `id-kp-serverAuth` |
-| RFC 5280 Appendix A.2 (the `GeneralName` tags) | not read to the CHOICE | the `[2]` tag of `dNSName` is the tool's reading, confirmed only by `tlskit-der`'s summary |
+| RFC 5280 Appendix A.2 (the `GeneralName` tags) | not read to the CHOICE | the `[2]` tag of `dNSName` is the tool's reading, confirmed only by `tlskit-pki`'s summary |
 | RFC 5758 3.2 | read | `ecdsa-with-SHA256` and the absent parameters |
 | RFC 5915 3 | read | `ECPrivateKey` |
 | MS-RDPECLIP | searched (`openspecs_search`) | no page gives the Windows ids of `CF_TEXT` and `CF_UNICODETEXT`; 1 and 13 are the Windows API's values |
 | `docs/notes/server-session.md`, `egfx-server.md`, `update-server.md`, `credssp-server.md`, `dvc-server.md` | read (`licensing-server.md` not read: the default valid-client policy is used) | the library's own readings; this tool adds no layout |
-| tlskit `docs/usage.md`, `tlskit-io`, `tlskit-cli/src/listen.rs`, `tlskit-der` | read | the engine and driver APIs, the `ClientHello` peek, key loading |
+| tlskit `docs/usage.md`, `tlskit-io`, `tlskit-cli/src/listen.rs`, `tlskit-pki` | read | the engine and driver APIs, the `ClientHello` peek, key loading |
 
 ## Hosted channels (2026-12-04)
 
@@ -157,11 +157,15 @@ Two repairs made to existing code in the same change, both found because the sui
   was reported done"; every TLS loopback failed on 2026-12-04). The upgrade check now also runs right after the events of a read
   are drained (`upgrade_if_due`).
 
-Build note: `tools/rdpserve` names `tlskit-der` by path, which the current `tlskit` checkout no longer has (it is `tlskit-pki`,
-over `pemkit` and `x509kit`). The tool was built and tested on 2026-12-04 against a scratch copy of tlskit at the last commit
-that had `tlskit-der`, with the `x509read` it needs supplied from `x509kit` renamed and four field names adjusted in the scratch
-copy of `tlskit-der`. Moving `rdpserve` to `tlskit-pki` is a separate change (`cert.rs`, `main.rs`, `tlsserver.rs` use the old
-`key`, `spki`, `pem`, `oids` and `summary` modules) and is not done here.
+Build note (ported 2026-12-04): `tools/rdpserve` now builds against the current tlskit (`daa352a`) through `tlskit-pki`, over
+`pemkit` (`e597988`) and `x509kit` (`e23b2a8`), by path, with no third-party crate. The changes: the `tlskit-der` dependency became
+`tlskit-pki` plus direct `pemkit` and `x509kit` paths; `cert.rs` reads the certificate key with
+`tlskit_pki::spki::public_key_of_certificate`, parses PEM with `pemkit::pem::parse_all` (field `data`, not `der`), takes
+`id-ecPublicKey` and `secp256r1` from `pemkit::oids` and carries six object identifier octet strings of its own (`x509kit::oids`
+lists arcs, not octets; a unit test encodes the arcs and compares); `main.rs` and `tlsserver.rs` changed an import; the loopback
+test data moved to `tlskit/tlskit-pki/tests/data`. The hand-written DER certificate generator stays: neither `pemkit`, `x509kit`
+nor `tlskit-pki` has a generator. 37 unit, 4 channels, 8 interop and 12 loopback tests pass (one unit test added for the
+identifier octets).
 
 ### Mutation checks of the hosted channels (2026-12-04)
 

@@ -10,8 +10,8 @@ use std::process::ExitCode;
 use rdpserve::cert::{self, GenerateParams};
 use rdpserve::cli::{self, IdentitySource};
 use rdpserve::{Account, Identity, Log, Security, ServeOptions, serve_connection};
-use tlskit_der::spki::colon_hex;
 use tlskit_io::random::OsRandom;
+use tlskit_pki::spki::colon_hex;
 
 fn main() -> ExitCode {
     match real_main() {

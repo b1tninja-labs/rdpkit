@@ -5,8 +5,9 @@
 //! at most 20 octets), 4.1.2.5 (`UTCTime` until 2049, with seconds), 4.2.1.3 (keyUsage, a named BIT STRING),
 //! 4.2.1.6 (subjectAltName, `dNSName`), 4.2.1.12 (extKeyUsage, `id-kp-serverAuth`), RFC 5758 3.2
 //! (`ecdsa-with-SHA256`, the AlgorithmIdentifier with no parameters), RFC 5480 2.1.1 (the key) and RFC 5915 3 (the
-//! private key file, `ECPrivateKey`). The object identifier octets are `tlskit-der`'s `oids` (which cites its own
-//! reading) except the four that crate does not list, which are checked against the dotted arcs in a unit test.
+//! private key file, `ECPrivateKey`). The object identifier octets are `pemkit`'s `oids` for `id-ecPublicKey` and
+//! `secp256r1`; the other six are written here and checked against the dotted arcs (and against `x509kit`'s arcs) in a
+//! unit test. Loading and reading go through `tlskit-pki` (PEM keys, the certificate's key, SHA-256 pins).
 //!
 //! A loaded pair is checked for agreement (a signature made with the key verifies under the certificate's key), so a
 //! wrong key file fails at start instead of as a handshake failure in the client. Trust is the client's business: this
@@ -15,14 +16,20 @@
 use std::fmt::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use pemkit::{oids, pem};
 use tlskit::auth::SignatureScheme;
 use tlskit::p256;
 use tlskit::signer::{EcdsaSigner, RsaPkcs1Signer};
 use tlskit::sigverify::{self, ProtocolVersion, PublicKeyMaterial};
 use tlskit::tls::Random;
-use tlskit_der::key::PrivateKey;
-use tlskit_der::spki::{PublicKey, fingerprint_sha256};
-use tlskit_der::{key, oids, pem, spki};
+use tlskit_pki::key::PrivateKey;
+use tlskit_pki::spki::{PublicKey, fingerprint_sha256};
+use tlskit_pki::{key, spki};
+
+/// `id-at-commonName`, 2.5.4.3 (RFC 5280 A.1).
+const AT_COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
+/// `id-ce-subjectAltName`, 2.5.29.17 (RFC 5280 4.2.1.6).
+const SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1d, 0x11];
 
 /// `ecdsa-with-SHA256`, 1.2.840.10045.4.3.2 (RFC 5758 3.2).
 const ECDSA_WITH_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
@@ -95,7 +102,7 @@ fn bit_string(octets: &[u8]) -> Vec<u8> {
 
 /// `Name` with a single `commonName` (RFC 5280 4.1.2.4, `UTF8String`).
 fn name(cn: &str) -> Vec<u8> {
-    let atv = seq(&[oid(oids::AT_COMMON_NAME), tlv(0x0c, cn.as_bytes())]);
+    let atv = seq(&[oid(AT_COMMON_NAME), tlv(0x0c, cn.as_bytes())]);
     seq(&[tlv(0x31, &atv)])
 }
 
@@ -234,7 +241,7 @@ pub fn generate(params: &GenerateParams, rng: &mut dyn Random) -> Result<Generat
             // digitalSignature only: bit 0 of a named BIT STRING, seven unused bits.
             extension(KEY_USAGE, true, &tlv(0x03, &[0x07, 0x80])),
             extension(EXT_KEY_USAGE, false, &seq(&[oid(KP_SERVER_AUTH)])),
-            extension(oids::SUBJECT_ALT_NAME, false, &tlv(0x30, &san)),
+            extension(SUBJECT_ALT_NAME, false, &tlv(0x30, &san)),
         ]),
     );
 
@@ -281,11 +288,11 @@ impl Identity {
     /// A description (no key material) when a file does not parse, has no certificate or key, or when the key does not
     /// belong to the certificate.
     pub fn from_pem(cert_pem: &str, key_pem: &str) -> Result<Self, String> {
-        let blocks = pem::decode_all(cert_pem).map_err(|e| format!("certificate file: {e}"))?;
+        let mut blocks = pem::parse_all(cert_pem).map_err(|e| format!("certificate file: {e}"))?;
         let chain: Vec<Vec<u8>> = blocks
-            .into_iter()
+            .iter_mut()
             .filter(|b| b.label == "CERTIFICATE")
-            .map(|b| b.der.clone())
+            .map(|b| std::mem::take(&mut b.data))
             .collect();
         if chain.is_empty() {
             return Err("the certificate file holds no CERTIFICATE block".into());
@@ -352,9 +359,7 @@ impl Identity {
 
     /// A signature made with the key verifies under the leaf's public key.
     fn check_pair(&self) -> Result<(), String> {
-        let spki_der = spki::spki_of_certificate(self.leaf())
-            .map_err(|e| format!("the leaf certificate does not parse: {e}"))?;
-        let public = spki::public_key(spki_der)
+        let public = spki::public_key_of_certificate(self.leaf())
             .map_err(|e| format!("the leaf public key is not usable: {e}"))?;
         let private = self.private_key()?;
         let probe = b"rdpserve key and certificate agreement probe";
@@ -436,6 +441,31 @@ mod tests {
         assert_eq!(KEY_USAGE, [0x55, 29, 15]);
         assert_eq!(EXT_KEY_USAGE, [0x55, 29, 37]);
         assert_eq!(KP_SERVER_AUTH, [0x2b, 6, 1, 5, 5, 7, 3, 1]);
+        assert_eq!(AT_COMMON_NAME, [0x55, 4, 3]);
+        assert_eq!(SUBJECT_ALT_NAME, [0x55, 29, 17]);
+    }
+
+    #[test]
+    fn the_object_identifiers_equal_x509kits_arcs() {
+        // x509kit lists arcs, not octets; encode them by hand (first two arcs 40a+b, base 128 for the rest).
+        fn enc(arcs: &[u64]) -> Vec<u8> {
+            let mut v = vec![u8::try_from(arcs[0] * 40 + arcs[1]).unwrap()];
+            for &a in &arcs[2..] {
+                let mut groups = vec![u8::try_from(a & 0x7f).unwrap()];
+                let mut r = a >> 7;
+                while r > 0 {
+                    groups.push(u8::try_from(r & 0x7f).unwrap() | 0x80);
+                    r >>= 7;
+                }
+                v.extend(groups.iter().rev());
+            }
+            v
+        }
+        assert_eq!(enc(x509kit::oids::KEY_USAGE), KEY_USAGE);
+        assert_eq!(enc(x509kit::oids::EXT_KEY_USAGE), EXT_KEY_USAGE);
+        assert_eq!(enc(x509kit::oids::KP_SERVER_AUTH), KP_SERVER_AUTH);
+        assert_eq!(enc(x509kit::oids::AT_COMMON_NAME), AT_COMMON_NAME);
+        assert_eq!(enc(x509kit::oids::SUBJECT_ALT_NAME), SUBJECT_ALT_NAME);
     }
 
     #[test]
@@ -467,7 +497,7 @@ mod tests {
         let cert = rdpkit::x509::Certificate::parse(g.identity.leaf()).expect("rdpkit parses it");
         assert!(!cert.spki.is_empty());
         let summary =
-            tlskit_der::summary::summarize(g.identity.leaf()).expect("tlskit-der parses it");
+            tlskit_pki::summary::summarize(g.identity.leaf()).expect("tlskit-pki parses it");
         assert!(
             summary.subject.contains("rdpserve test"),
             "{}",
@@ -477,8 +507,8 @@ mod tests {
             .san
             .iter()
             .map(|e| match e {
-                tlskit_der::summary::SanEntry::Dns(d) => d.clone(),
-                tlskit_der::summary::SanEntry::Ip(i) => i.to_string(),
+                tlskit_pki::summary::SanEntry::Dns(d) => d.clone(),
+                tlskit_pki::summary::SanEntry::Ip(i) => i.to_string(),
             })
             .collect();
         assert_eq!(names, ["localhost", "lab.example"]);
@@ -510,8 +540,7 @@ mod tests {
         assert_eq!(tag, 0x03);
         assert_eq!(bits[0], 0, "no unused bits");
         let sig = &bits[1..];
-        let spki_der = spki::spki_of_certificate(leaf).unwrap();
-        let PublicKey::Ec { point, .. } = spki::public_key(spki_der).unwrap() else {
+        let PublicKey::Ec { point, .. } = spki::public_key_of_certificate(leaf).unwrap() else {
             panic!("EC key expected")
         };
         sigverify::verify(

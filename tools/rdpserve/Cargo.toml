@@ -14,13 +14,18 @@ publish = false
 [dependencies]
 # The library under test, by path.
 rdpkit = { path = "../.." }
-# The portfolio's native TLS library and its two first-party members, by path only (owner direction 2026-12-04: no
+# The portfolio's native TLS library and its first-party members, by path only (owner direction 2026-12-04: no
 # third-party dependency, ever). `tlskit-io` is the operating-system entropy source and the blocking TCP driver (the
-# only `unsafe` is inside it, not in this crate); `tlskit-der` is PEM and private-key loading. `tlskit-der` itself needs
-# the sibling checkout `../berkit` of tlskit (see README.md, "Where tlskit is found").
+# only `unsafe` is inside it, not in this crate); `tlskit-pki` is PEM and private-key loading, the certificate key and
+# the SHA-256 pins, over the first-party `pemkit` and `x509kit` (named here for the PEM encoder, the object identifier
+# octets and the certificate reader the unit tests use). Those two need `berkit` beside them (see README.md, "Where
+# tlskit is found").
 tlskit = { path = "../../../tlskit" }
 tlskit-io = { path = "../../../tlskit/tlskit-io" }
-tlskit-der = { path = "../../../tlskit/tlskit-der" }
+tlskit-pki = { path = "../../../tlskit/tlskit-pki" }
+pemkit = { path = "../../../pemkit" }
+x509kit = { path = "../../../x509kit" }
+
 
 [dev-dependencies]
 # The client tool, by path, for the loopback tests: its TLS channel, trust policy and CredSSP step.

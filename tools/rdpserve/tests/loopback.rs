@@ -361,7 +361,7 @@ fn the_server_log_and_report_debug_hold_no_secret() {
 /// and a P-384 pair. The RSA pair is the case a Windows server's certificate is, and the one a generated certificate
 /// cannot be (tlskit has no RSA key generation).
 fn tlskit_data(name: &str) -> String {
-    format!("../../../tlskit/tlskit-der/tests/data/{name}")
+    format!("../../../tlskit/tlskit-pki/tests/data/{name}")
 }
 
 #[test]

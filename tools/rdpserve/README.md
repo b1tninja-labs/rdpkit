@@ -73,17 +73,24 @@ Clipboard text, file contents and audio are never logged.
 
 ## Where tlskit is found
 
-`Cargo.toml` names `tlskit`, `tlskit-io` and `tlskit-der` by path (`../../../tlskit...`): from the main checkout
-`D:\code\rdpkit\tools\rdpserve` that is `D:\code\tlskit`. `tlskit-der` in turn needs `berkit` and `x509read` at
-`../../berkit` relative to `tlskit` (`D:\code\berkit`). From a checkout at another depth (a worktree under
-`.claude\worktrees\NAME`) link both next to the worktrees, outside any repository, as `README.md` of `tools/rdpconnect`
-describes for tlskit:
+`Cargo.toml` names `tlskit`, `tlskit-io` and `tlskit-pki` (members of the tlskit workspace) and the first-party `pemkit` and
+`x509kit` by path, all `../../../NAME` from this directory. From the main checkout `D:\code\rdpkit\tools\rdpserve` those are
+`D:\code\tlskit`, `D:\code\pemkit` and `D:\code\x509kit`, and **no link is needed** when the repositories (`tlskit`, `pemkit`,
+`x509kit`, `berkit`, `rdpkit`) sit side by side under `D:\code`: `tlskit-pki` reaches `pemkit` and `x509kit` at `../../pemkit`
+and `../../x509kit` relative to itself, and those two reach `berkit` at `../berkit`. Cargo normalises these paths lexically, so
+from a checkout at another depth (a worktree under `.claude\worktrees\NAME`) all four siblings must exist next to the
+worktrees; link them, outside any repository (the same convention as `tools/rdpconnect/README.md`):
 
-    New-Item -ItemType Junction -Path D:\code\rdpkit\.claude\worktrees\tlskit -Target D:\code\tlskit
-    New-Item -ItemType Junction -Path D:\code\rdpkit\.claude\worktrees\berkit -Target D:\code\berkit
+    cd D:\code\rdpkit\.claude\worktrees
+    New-Item -ItemType Junction -Path tlskit  -Target D:\code\tlskit
+    New-Item -ItemType Junction -Path pemkit  -Target D:\code\pemkit
+    New-Item -ItemType Junction -Path x509kit -Target D:\code\x509kit
+    New-Item -ItemType Junction -Path berkit  -Target D:\code\berkit
 
-The loopback tests also read three PEM pairs from `tlskit/tlskit-der/tests/data` (RSA and P-384 certificates), so tlskit
-must be a sibling checkout. tlskit moves: pin the commit you tested.
+Then, from `tools/rdpserve` of the worktree, the gates below run unchanged. Remove a junction with `Remove-Item` on the link (the
+target is not touched). The loopback tests also read PEM pairs from `tlskit/tlskit-pki/tests/data` (RSA and P-384 certificates),
+so tlskit must be a sibling checkout. tlskit moves: pin the commit you tested (this port: tlskit `daa352a`, pemkit `e597988`,
+x509kit `e23b2a8`, berkit as checked out beside them).
 
 ## Gates
 
