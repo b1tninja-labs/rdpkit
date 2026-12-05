@@ -274,3 +274,10 @@ emits every packet as `PACKET_COMPRESSED` and does not set `PACKET_AT_FRONT` on 
 after a chunk that did not shrink; a plain chunk does not enter the receiver's history (`MppcDecompressor::decompress`), which
 matches the session sending an expanding chunk plain and flushing. The RDP 6.0 bit order is still the caller's
 (`Session::set_rdp6_bit_order`); no default is offered, as before.
+
+## Update 2026-12-05: what a real server said
+
+MPPC (RDP 4.0 and 5.0) match sources wrap around the history; RDP 6.0 length-of-match codes 28 and 29 carry 14 extra bits on
+a base of 2; the RDP 6.0 stream is read least significant bit first. The RDP 6.0 slide-back of `PACKET_AT_FRONT` is not
+settled: the packet decodes to the right length and wrong content under the rule this decoder implements and under every
+write offset tried. Details and numbers in `docs/notes/live-pixels.md`.

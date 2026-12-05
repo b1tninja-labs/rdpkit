@@ -1029,8 +1029,9 @@ fn debug_output_shows_no_pixels() {
 
 /// A planar rectangle through `WIRE_TO_SURFACE_PDU_1`. The stream is the uncompressed form of
 /// MS-RDPEGDI 2.2.2.5.1 built by hand (header octet 0x20: no alpha plane, no RLE, no color loss; then
-/// the red, green and blue planes; then one pad octet), 2 by 2. Stream row 0 is the bottom row, the
-/// choice of `docs/notes/display.md` (the specification is silent: a live-peer question).
+/// the red, green and blue planes; then one pad octet), 2 by 2. Stream row 0 is the TOP row on this path: a
+/// Windows Server 2025 sent graphics pipeline planar rectangles top-down (captured 2026-12-05, the picture was
+/// upside down when flipped and exact when not, `docs/notes/live-pixels.md`), unlike the Bitmap Update path.
 #[test]
 fn planar_wire_to_surface_paints_the_surface() {
     let mut r = ready(config());
@@ -1056,11 +1057,11 @@ fn planar_wire_to_surface_paints_the_surface() {
         }),
         Pdu::EndFrame { frame_id: 4 },
     ]);
-    // Surface pixels are B, G, R, A. The top row is the stream's second row.
-    assert_eq!(pixel(&r, 1, 1, 1), [7, 3, 30, 0xFF]);
-    assert_eq!(pixel(&r, 1, 2, 1), [8, 4, 40, 0xFF]);
-    assert_eq!(pixel(&r, 1, 1, 2), [5, 1, 10, 0xFF]);
-    assert_eq!(pixel(&r, 1, 2, 2), [6, 2, 20, 0xFF]);
+    // Surface pixels are B, G, R, A. The top row is the stream's first row.
+    assert_eq!(pixel(&r, 1, 1, 1), [5, 1, 10, 0xFF]);
+    assert_eq!(pixel(&r, 1, 2, 1), [6, 2, 20, 0xFF]);
+    assert_eq!(pixel(&r, 1, 1, 2), [7, 3, 30, 0xFF]);
+    assert_eq!(pixel(&r, 1, 2, 2), [8, 4, 40, 0xFF]);
     assert_eq!(pixel(&r, 1, 0, 0), [0, 0, 0, 0xFF], "outside the rectangle");
     // Every command applied: the frame is complete.
     assert_eq!(replies, vec![ack_bytes(0, 4, 1)]);
@@ -1305,9 +1306,50 @@ fn progressive_painting_reaches_the_output_through_the_damage_list() {
     );
 }
 
-/// The progressive tile state exists per (surface, codec context) and is gone with the context.
-/// An upgrade needs the tile's first pass (3.3.8.2.1 of the decoder), so a refused upgrade is the
-/// observable form of "no state".
+/// Planar rows in a graphics pipeline rectangle are top-down, the opposite of a Bitmap Update (captured from Windows
+/// Server 2025, 2026-12-05): a 1 by 3 rectangle whose red plane runs 1, 2, 3 in stream order has 1 at the top. The
+/// same stream through `display::Framebuffer` (the Bitmap Update path) has 3 at the top.
+#[test]
+fn planar_rows_in_a_pipeline_rectangle_run_top_down() {
+    let stream = vec![
+        0x20, // FormatHeader: NA
+        1, 2, 3, // red
+        0, 0, 0, // green
+        0, 0, 0,    // blue
+        0x00, // pad
+    ];
+    let mut r = ready(config());
+    r.serve_pdus(&[
+        create(1, 4, 4),
+        Pdu::StartFrame {
+            timestamp: 0,
+            frame_id: 1,
+        },
+        Pdu::WireToSurface1(WireToSurface1 {
+            surface_id: 1,
+            codec: CodecId::Planar,
+            pixel_format: PixelFormat::Argb8888,
+            dest_rect: rect(0, 0, 1, 3),
+            bitmap_data: stream.clone(),
+        }),
+        Pdu::EndFrame { frame_id: 1 },
+    ]);
+    // Surface pixels are B, G, R, A.
+    assert_eq!(pixel(&r, 1, 0, 0), [0, 0, 1, 0xFF]);
+    assert_eq!(pixel(&r, 1, 0, 1), [0, 0, 2, 0xFF]);
+    assert_eq!(pixel(&r, 1, 0, 2), [0, 0, 3, 0xFF]);
+    // The Bitmap Update path reads the same stream bottom-up.
+    let decoded = rdpkit::planar::decode(&stream, 1, 3).unwrap();
+    assert_eq!(
+        decoded.chunks_exact(4).map(|p| p[2]).collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+}
+
+/// The progressive tile state exists per (surface, codec context). An upgrade needs the tile's first pass
+/// (3.3.8.2.1 of the decoder), so a refused upgrade is the observable form of "no state". A context that is
+/// deleted leaves its state to the next context its surface makes (see
+/// `a_new_codec_context_starts_from_the_one_the_surface_deleted`), and a deleted or replaced surface leaves none.
 #[test]
 fn tile_state_lives_per_surface_and_context_and_goes_with_them() {
     let first = pstream(&[pregion(&[[0, 0, 64, 64]], &[ptile_first(0, 0, 0)])]);
@@ -1341,8 +1383,6 @@ fn tile_state_lives_per_surface_and_context_and_goes_with_them() {
     }]);
     r.serve_pdus(&[wire2(2, 1, upgrade.clone())]);
     assert!(!refused(&mut r), "the other surface's context is untouched");
-    r.serve_pdus(&[wire2(1, 1, upgrade.clone())]);
-    assert!(refused(&mut r), "the deleted context is gone");
 
     // Deleting the surface drops its contexts, and a new surface of that id does not inherit them.
     r.serve_pdus(&[wire2(1, 1, first.clone())]);
@@ -1356,6 +1396,42 @@ fn tile_state_lives_per_surface_and_context_and_goes_with_them() {
     let _ = r.client.take_events();
     r.serve_pdus(&[wire2(1, 1, upgrade)]);
     assert!(refused(&mut r), "a replaced surface has no tile state");
+}
+
+/// A Windows Server 2025 makes a new codec context for almost every update, deletes it afterwards, and sends tiles
+/// flagged `RFX_TILE_DIFFERENCE` in the new one: differences from the tile as the surface last had it. A context
+/// that starts empty draws them as the difference alone (captured 2026-12-05: grey blocks and a dark band, 2 of 6
+/// live runs, none of 12 once the new context started from the deleted one's state;
+/// `docs/notes/live-pixels.md`). The observable form here: an upgrade, which needs a first pass, is applied in the
+/// new context after the old one was deleted. Another surface does not inherit, and neither does a re-created one.
+#[test]
+fn a_new_codec_context_starts_from_the_one_the_surface_deleted() {
+    let first = pstream(&[pregion(&[[0, 0, 64, 64]], &[ptile_first(0, 0, 0)])]);
+    let upgrade = pstream(&[pregion(&[[0, 0, 64, 64]], &[ptile_upgrade(0, 0, 1)])]);
+    let refused = |r: &mut Rig| {
+        r.client
+            .take_events()
+            .contains(&Event::Dropped("progressive stream"))
+    };
+    let mut r = ready(config());
+    r.serve_pdus(&[create(1, 64, 64), create(2, 64, 64)]);
+    r.serve_pdus(&[wire2(1, 1, first.clone())]);
+    r.serve_pdus(&[Pdu::DeleteEncodingContext {
+        surface_id: 1,
+        codec_context_id: 1,
+    }]);
+    let _ = r.client.take_events();
+    // A context with another id on the same surface starts from the deleted one.
+    r.serve_pdus(&[wire2(1, 2, upgrade.clone())]);
+    assert!(!refused(&mut r), "the new context has the tile");
+    // Another surface has nothing to inherit.
+    r.serve_pdus(&[wire2(2, 2, upgrade.clone())]);
+    assert!(refused(&mut r), "surface 2 has no tile");
+    // A re-created surface has nothing either.
+    r.serve_pdus(&[Pdu::DeleteSurface { surface_id: 1 }, create(1, 64, 64)]);
+    let _ = r.client.take_events();
+    r.serve_pdus(&[wire2(1, 3, upgrade)]);
+    assert!(refused(&mut r), "a re-created surface has no tile");
 }
 
 #[test]

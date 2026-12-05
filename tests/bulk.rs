@@ -704,15 +704,30 @@ fn mppc_rejects_invalid_streams() {
         MppcDecompressor::new(kind).decompress(flags, &pack_msb(&s), &mut Vec::new())
     };
     let wide = MppcKind::Rdp5;
-    // Copy-offset 0, and a source before the start of the history.
+    // Copy-offset 0, and a distance above the size of the history.
     assert!(matches!(
         run(wide, COMPRESSED_64K, m_copy(0, 3, true)),
         Err(Error::Invalid(_))
     ));
     assert!(matches!(
-        run(wide, COMPRESSED_64K, m_lits(b"ab") + &m_copy(3, 3, true)),
+        run(
+            wide,
+            COMPRESSED_64K,
+            m_lits(b"ab") + &m_copy(66_000, 3, true)
+        ),
         Err(Error::Invalid(_))
     ));
+    // A source before the start of the history wraps to its end (a Windows Server 2025 sent one after
+    // `PACKET_AT_FRONT`, docs/notes/live-pixels.md): the zero-filled end, then the octets just written.
+    let mut out = Vec::new();
+    MppcDecompressor::new(wide)
+        .decompress(
+            COMPRESSED_64K,
+            &pack_msb(&(m_lits(b"ab") + &m_copy(3, 3, true))),
+            &mut out,
+        )
+        .unwrap();
+    assert_eq!(out, b"ab\0ab");
     // Output past the end of the 8K history.
     let long = m_lits(&[7u8; 8190]) + &m_copy(1, 3, false);
     assert!(matches!(
@@ -1212,7 +1227,7 @@ fn ncrush_rejects_invalid_streams() {
         ),
         Err(Error::Invalid(_))
     ));
-    // The wrong type, and the length codes 28 to 31 of the inconsistent rows.
+    // The wrong type, and the length codes 30 and 31 (28 and 29 are the 14 bit codes of Table 6).
     assert!(matches!(
         run(&|e| e.eos(), PACKET_COMPRESSED | 0x01),
         Err(Error::Invalid(_))
@@ -1222,7 +1237,7 @@ fn ncrush_rejects_invalid_streams() {
             &|e| {
                 e.lits(b"abc");
                 e.huff(LEC_CODES[257 + 1], LEC_LENGTHS[257 + 1]);
-                e.huff(L_CODES[28], L_LENGTHS[28]);
+                e.huff(L_CODES[30], L_LENGTHS[30]);
                 e.eos();
             },
             RDP6_FLAGS

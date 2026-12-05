@@ -13,7 +13,7 @@
 //! # Pixels
 //!
 //! Decoded: `Uncompressed`, `ClearCodec` ([`crate::clearcodec`]), `RemoteFX` ([`crate::rfx`]),
-//! planar ([`crate::planar`], rows bottom-up as on the Bitmap Update path) and
+//! planar ([`crate::planar`], rows top-down here, unlike the Bitmap Update path) and
 //! `RemoteFX` Progressive ([`crate::progressive`]) for tiles the existing decoder turns into pixels.
 //! Everything else (alpha, `AVC420`, `AVC444`, `AVC444v2`, an unlisted codec id) produces an
 //! [`Event::Unsupported`], leaves the surface untouched and marks the frame as not fully decoded.
@@ -660,6 +660,9 @@ pub struct EgfxDriver {
     output: Option<Bitmap>,
     damage: Vec<OutputRect>,
     contexts: BTreeMap<(u16, u32), progressive::Decoder>,
+    /// The tile state of the codec context a surface deleted last: a context made afterwards starts from it
+    /// (see `wire_to_surface_2`).
+    prior: BTreeMap<u16, progressive::Decoder>,
     frame: Option<Frame>,
     total_frames: u32,
     suspended: bool,
@@ -707,6 +710,7 @@ impl EgfxDriver {
             output: None,
             damage: Vec::new(),
             contexts: BTreeMap::new(),
+            prior: BTreeMap::new(),
             frame: None,
             total_frames: 0,
             suspended: false,
@@ -820,6 +824,7 @@ impl EgfxDriver {
         self.output = None;
         self.damage.clear();
         self.contexts.clear();
+        self.prior.clear();
         self.frame = None;
         self.total_frames = 0;
         self.suspended = false;
@@ -1057,6 +1062,7 @@ impl EgfxDriver {
                 self.windows.retain(|_, m| m.surface_id != surface_id);
                 self.touched.remove(&surface_id);
                 self.contexts.retain(|&(s, _), _| s != surface_id);
+                self.prior.remove(&surface_id);
             }
             Pdu::MapSurfaceToOutput {
                 surface_id,
@@ -1163,7 +1169,9 @@ impl EgfxDriver {
                 surface_id,
                 codec_context_id,
             } => {
-                self.contexts.remove(&(surface_id, codec_context_id));
+                if let Some(d) = self.contexts.remove(&(surface_id, codec_context_id)) {
+                    self.prior.insert(surface_id, d);
+                }
             }
             Pdu::StartFrame { frame_id, .. } => {
                 if self.frame.is_some() {
@@ -1413,6 +1421,7 @@ impl EgfxDriver {
             .insert(id, Bitmap::new(w, h, format == PixelFormat::Xrgb8888));
         self.surface_formats.insert(id, format);
         self.contexts.retain(|&(s, _), _| s != id);
+        self.prior.remove(&id);
         let full = Area {
             left: 0,
             top: 0,
@@ -1633,13 +1642,12 @@ impl EgfxDriver {
                 }
             },
             CodecId::Planar => match planar::decode(&w.bitmap_data, pw, ph) {
-                Ok(stream_order) => {
-                    // The stream's first row is the bottom row (docs/notes/display.md: the
-                    // specification is silent for this codec, a live-peer question).
-                    let mut px = Vec::with_capacity(stream_order.len());
-                    for row in stream_order.chunks_exact(pw * 4).rev() {
-                        px.extend_from_slice(row);
-                    }
+                Ok(px) => {
+                    // The stream's first row is the TOP row on this path. Captured from Windows
+                    // Server 2025, 2026-12-05: a graphics pipeline rectangle came out upside down
+                    // when flipped, and exact (716,800 pixels) when not, while the Bitmap Update path
+                    // (display.rs) is bottom-up and was pixel-exact against the same server
+                    // (docs/notes/live-pixels.md).
                     self.surfaces
                         .get_mut(&id)
                         .and_then(|s| s.blit(x, y, pw, ph, &px, true))
@@ -1738,10 +1746,19 @@ impl EgfxDriver {
                 self.incomplete(Event::Dropped("too many codec contexts"));
                 return;
             }
-            let dec = progressive::Decoder::with_limits(
-                progressive::DEFAULT_MAX_TILES_PER_CALL,
-                self.cfg.limits.max_progressive_tiles,
-            );
+            // Windows Server 2025 makes a new codec context for almost every update and deletes it
+            // after, and sends first-pass tiles flagged `RFX_TILE_DIFFERENCE` in the new one: they are
+            // differences from the tile as the surface last had it. A context that started empty drew
+            // those tiles as the difference alone (grey blocks, a dark band; 2 of 6 live runs had a
+            // block wrong by up to 244 per channel, none of 4 after this seeding). The new context
+            // therefore starts from the state of the last one the surface deleted. Captured 2026-12-05
+            // (`docs/notes/live-pixels.md`); the text read does not say it.
+            let dec = self.prior.get(&id).cloned().unwrap_or_else(|| {
+                progressive::Decoder::with_limits(
+                    progressive::DEFAULT_MAX_TILES_PER_CALL,
+                    self.cfg.limits.max_progressive_tiles,
+                )
+            });
             self.contexts.insert(key, dec);
         }
         let Some(dec) = self.contexts.get_mut(&key) else {

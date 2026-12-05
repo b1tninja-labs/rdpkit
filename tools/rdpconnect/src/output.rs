@@ -67,6 +67,8 @@ pub fn screen_ppm(screen: &Screen) -> Option<Vec<u8>> {
 
 fn tls_version_name(v: Option<ProtocolVersion>) -> &'static str {
     match v {
+        Some(ProtocolVersion::Tls10) => "TLS 1.0",
+        Some(ProtocolVersion::Tls11) => "TLS 1.1",
         Some(ProtocolVersion::Tls12) => "TLS 1.2",
         Some(ProtocolVersion::Tls13) => "TLS 1.3",
         None => "none",

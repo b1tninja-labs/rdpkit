@@ -848,6 +848,29 @@ struct ChannelBulk {
     server_flags: u32,
     /// [`Session::set_channel_headers`].
     headers: bool,
+    /// What [`Session::bulk_stats`] reports.
+    stats: BulkStats,
+}
+
+/// What the bulk decompressor of a [`Session`] has handled, by compression type
+/// (`PACKET_COMPRESSED` data and uncompressed data under a type), for measuring which compression
+/// a server really uses. Counts and octet totals only; no content.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BulkStats {
+    /// Per compression type (0 RDP 4.0, 1 RDP 5.0, 2 RDP 6.0, 3 RDP 6.1): units seen.
+    pub units: [u64; 4],
+    /// Of those, units with `PACKET_COMPRESSED` set.
+    pub compressed_units: [u64; 4],
+    /// Octets in, per type.
+    pub octets_in: [u64; 4],
+    /// Octets out, per type.
+    pub octets_out: [u64; 4],
+    /// Units that came from a fast-path update.
+    pub fast_path_units: u64,
+    /// Units that came from a slow-path Share Data PDU.
+    pub share_data_units: u64,
+    /// Units that came from a static channel chunk.
+    pub channel_units: u64,
 }
 
 /// What [`Session::set_remote_programs`] asked for.
@@ -4025,7 +4048,27 @@ impl Session {
             }
             _ => return Err(Error::Invalid("channel compression type")),
         }
+        let k = usize::from(kind);
+        let st = &mut self.chan_bulk.stats;
+        st.units[k] += 1;
+        if octet & crate::bulk::PACKET_COMPRESSED != 0 {
+            st.compressed_units[k] += 1;
+        }
+        st.octets_in[k] += data.len() as u64;
+        st.octets_out[k] += out.len() as u64;
+        match what {
+            "compressed fast-path update" => st.fast_path_units += 1,
+            "compressed share data PDU" => st.share_data_units += 1,
+            _ => st.channel_units += 1,
+        }
         Ok(out)
+    }
+
+    /// What the bulk decompressor has handled so far ([`BulkStats`]); all zero when the Client Info
+    /// advertised no compression or the server sent none.
+    #[must_use]
+    pub fn bulk_stats(&self) -> BulkStats {
+        self.chan_bulk.stats
     }
 
     /// The options of the channel `channel_id` as the Connect Initial asked for them.

@@ -978,16 +978,28 @@ impl MppcDecompressor {
     }
 
     /// A replicating copy (3.1.8.2): the source may overlap what is being written. `distance` counts
-    /// back from the next write position, so 0 is refused and so is a source before the buffer.
+    /// back from the next write position, so 0 is refused. A distance that reaches before the start
+    /// of the buffer wraps to its end: the history is circular for the source of a match, so after a
+    /// `PACKET_AT_FRONT` packet a match may name octets the previous round left at the end of the
+    /// buffer. Captured from Windows Server 2025, 2026-12-05: the first match of an at-front RDP 5.0
+    /// packet had a distance of 37,412 at write offset 0 of the 65,536 octet history, and refusing it
+    /// ended the session; with the wrap 161 packets decoded and the picture was exact
+    /// (`docs/notes/live-pixels.md`). A distance above the size of the history is refused.
     fn copy(&mut self, distance: usize, len: usize) -> Result<(), Error> {
-        if distance == 0 || distance > self.offset {
+        let size = self.history.len();
+        if distance == 0 || distance > size {
             return Err(Error::Invalid("copy-offset outside the history"));
         }
-        if len > self.history.len() - self.offset {
+        if len > size - self.offset {
             return Err(Error::Invalid("output beyond the history"));
         }
         for _ in 0..len {
-            self.history[self.offset] = self.history[self.offset - distance];
+            let src = if distance <= self.offset {
+                self.offset - distance
+            } else {
+                size - (distance - self.offset)
+            };
+            self.history[self.offset] = self.history[src];
             self.offset += 1;
         }
         Ok(())
@@ -1263,6 +1275,11 @@ const LOM_BITS: [u8; 28] = [
     0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 6, 6, 8, 8,
 ];
 
+/// The last long length-of-match code (28 and 29 carry [`LOM_LONG_BITS`] extra bits on [`LOM_LONG_BASE`]).
+const LOM_LONG_LAST: usize = 29;
+const LOM_LONG_BITS: u8 = 14;
+const LOM_LONG_BASE: u32 = 2;
+
 const LOM_BASE: [u32; 28] = [
     2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 16, 18, 22, 26, 30, 34, 42, 50, 58, 66, 82, 98, 114, 130,
     194, 258, 514,
@@ -1421,7 +1438,7 @@ impl Rdp6Decompressor {
     /// [`Error::Invalid`] for a type other than `PACKET_COMPR_TYPE_RDP6`, an unknown Huffman code, a
     /// distance of 0 (also an empty cache slot) or one before the start of the history, or output past
     /// the end of the history; [`Error::Truncated`] when the bits end before the end-of-stream code;
-    /// [`Error::Unsupported`] for length-of-match codes 28 to 31.
+    /// [`Error::Unsupported`] for length-of-match codes 30 and 31.
     pub fn decompress(&mut self, flags: u8, data: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
         if flags & PACKET_FLUSHED != 0 {
             self.history.fill(0);
@@ -1486,10 +1503,16 @@ impl Rdp6Decompressor {
                 }
             };
             let l = self.lom.decode(&mut r)?;
-            if l >= LOM_BITS.len() {
-                return Err(Error::Unsupported("length-of-match code 28 to 31"));
-            }
-            let len = (LOM_BASE[l] + r.extra(LOM_BITS[l])?) as usize;
+            let len = if l < LOM_BITS.len() {
+                (LOM_BASE[l] + r.extra(LOM_BITS[l])?) as usize
+            } else if l <= LOM_LONG_LAST {
+                // Codes 28 and 29: 14 extra bits on a base of 2 (Table 6 of 3.1.8.1.4.2). The table is the
+                // only statement; a Windows Server 2025 sent code 28 with values from 777 to 2433 inside
+                // packets that decoded to exactly the update sizes it sends uncompressed.
+                (LOM_LONG_BASE + r.extra(LOM_LONG_BITS)?) as usize
+            } else {
+                return Err(Error::Unsupported("length-of-match code 30 or 31"));
+            };
             self.copy(distance, len)?;
         }
     }

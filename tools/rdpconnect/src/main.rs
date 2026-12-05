@@ -116,6 +116,7 @@ fn real_main() -> Result<ExitCode, String> {
     opts.refreshes = cli.refreshes;
     opts.script = script;
     opts.large_pointer = cli.large_pointer;
+    opts.gfx = cli.gfx.clone();
 
     let mut now = monotonic_ms();
     let outcome = run(stream, &opts, &rng, &mut now);
@@ -123,6 +124,12 @@ fn real_main() -> Result<ExitCode, String> {
         .map_err(|e| format!("writing output: {}", e.kind()))?;
     for f in &files {
         println!("wrote {}", f.display());
+    }
+    if let Some(stats) = &outcome.update_stats {
+        let path = cli.out.join("update-stats.txt");
+        std::fs::write(&path, stats.render())
+            .map_err(|e| format!("writing update-stats.txt: {}", e.kind()))?;
+        println!("wrote {}", path.display());
     }
     if let Some(report) = fingerprint_report(&outcome.observed) {
         println!("{report}");

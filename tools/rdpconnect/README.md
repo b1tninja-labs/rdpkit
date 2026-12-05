@@ -111,3 +111,15 @@ a TLS handshake and an NTLM exchange per case; a few seconds with the dependenci
 repository root does not cover this crate.
 
 See `docs/tlskit-gaps.md` and `docs/unverified.md`, and `../../docs/notes/rdpconnect.md`.
+
+## Measuring the classic output path (each an opt-in)
+
+`--update-stats` writes `update-stats.txt`: counts and sizes by kind (Bitmap Update rectangles by depth and compression
+flag, Set Surface Bits by codec id and depth with the structure of a RemoteFX message, drawing orders by type, pointer
+updates, the bulk decompressor's units by compression type and source), never a pixel or an octet of payload. The
+switches choose what the client advertises so the server uses each path in turn: `--bpp 16|24|32`, `--codecs
+none|rfx|rfx-image|nsc|both`, `--surface-commands`, `--orders`, `--large-pointer`, `--connection-type N`,
+`--compression 0..3` (the Client Info level) with `--rdp6-order lsb|msb`, `--no-fast-path-output`, `--egfx-caps
+10|81|8`. `--render-orders` draws Cache Bitmap Revision 2 cells with `MemBlt` and `ScrBlt` (SRCCOPY) onto the screen so
+orders can be compared with the real picture; the library renders no order. See `../../docs/notes/live-pixels.md` for
+what each variant got from a Windows Server 2025 and how the picture was compared with the real session desktop.

@@ -26,6 +26,7 @@ use tlskit::resume::{MemorySessionStore, Policy12};
 use tlskit::tls::{ConfigBuilder, ExtendedMainSecret, ProtocolVersion};
 
 use crate::channels::{ChannelOptions, ChannelReport, Channels};
+use crate::gfx::{GfxOptions, UpdateStats};
 use crate::nla::{Credentials, NlaParams, run_credssp};
 use crate::rng::SharedRng;
 use crate::tlschan::{Step, TlsAlerts, TlsChannel, TlsInfo};
@@ -102,6 +103,8 @@ pub struct Options {
     pub script: Option<(Vec<crate::script::Step>, std::path::PathBuf)>,
     /// Advertise large pointer shapes (`--large-pointer 96|384`); the default capability sets say nothing of them.
     pub large_pointer: Option<rdpkit::session::LargePointerSize>,
+    /// The capability, compression and statistics switches of the classic output path measurement (`gfx.rs`).
+    pub gfx: GfxOptions,
 }
 
 impl Options {
@@ -134,6 +137,7 @@ impl Options {
             refreshes: 0,
             script: None,
             large_pointer: None,
+            gfx: GfxOptions::default(),
         }
     }
 }
@@ -164,11 +168,13 @@ impl std::fmt::Debug for Options {
 /// Never: the GCC encoding of these fixed blocks does not fail.
 #[must_use]
 pub fn connect_initial(width: u16, height: u16) -> ConnectInitial {
-    connect_initial_with(width, height, 0, METHODS_ALL)
+    connect_initial_with(width, height, 0, METHODS_ALL, &GfxOptions::default())
 }
 
 /// [`connect_initial`] with `early_flags` OR-ed into the Client Core Data `earlyCapabilityFlags`
-/// (`ChannelHost::early_capability_flags`).
+/// (`ChannelHost::early_capability_flags`) and the colour depth and connection type of `gfx`: `Some(16)` or `Some(24)`
+/// asks for that high colour depth alone; `Some(32)` sets `RNS_UD_CS_WANT_32BPP_SESSION` and `RNS_UD_32BPP_SUPPORT`,
+/// with `highColorDepth` 24 as the fallback MS-RDPBCGR 2.2.1.3.2 asks for. `None` is the tool's default.
 ///
 /// # Panics
 /// Never: the GCC encoding of these fixed blocks does not fail.
@@ -178,7 +184,25 @@ pub fn connect_initial_with(
     height: u16,
     early_flags: u16,
     encryption_methods: u32,
+    gfx: &GfxOptions,
 ) -> ConnectInitial {
+    let (high, mut supported, mut early) = match gfx.bpp {
+        Some(16) => (16, 0x0002, 1),
+        Some(24) => (24, 0x0001, 1),
+        Some(32) => (24, 0x000F, 0x0003),
+        _ => (24, 7, 1),
+    };
+    // RNS_UD_32BPP_SUPPORT (0x0008) with the graphics pipeline: a Windows Server 2025 resets the connection after
+    // the Connect Initial when RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL is set without it (captured 2026-12-05,
+    // `docs/notes/live-dvc.md`). The pipeline's surfaces are 32 bits per pixel.
+    if early_flags & rdpkit::channel_host::RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL != 0 {
+        supported |= 8;
+    }
+    early |= early_flags;
+    // RNS_UD_CS_VALID_CONNECTION_TYPE: the connectionType field is meaningful.
+    if gfx.connection_type.is_some() {
+        early |= 0x0020;
+    }
     let mut client_name = [0u8; 32];
     for (i, u) in "RDPCONNECT".encode_utf16().enumerate() {
         client_name[i * 2..i * 2 + 2].copy_from_slice(&u.to_le_bytes());
@@ -200,23 +224,13 @@ pub fn connect_initial_with(
             post_beta2_color_depth: Some(0xCA01),
             client_product_id: Some(1),
             serial_number: Some(0),
-            high_color_depth: Some(24),
-            // RNS_UD_32BPP_SUPPORT (0x0008) with the graphics pipeline: a Windows Server 2025 resets the connection after
-            // the Connect Initial when RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL is set without it (captured 2026-12-05,
-            // `docs/notes/live-dvc.md`). The pipeline's surfaces are 32 bits per pixel.
-            supported_color_depths: Some(
-                7 | if early_flags & rdpkit::channel_host::RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL != 0
-                {
-                    8
-                } else {
-                    0
-                },
-            ),
-            early_capability_flags: Some(1 | early_flags),
+            high_color_depth: Some(high),
+            supported_color_depths: Some(supported),
+            early_capability_flags: Some(early),
             client_dig_product_id: Some([0; 64]),
             // The session writes the selected protocol into the last of these (the block must carry the fields
             // up to it); the connection type is not flagged valid, so its value is ignored.
-            connection_type: Some(0),
+            connection_type: Some(gfx.connection_type.unwrap_or(0)),
             pad1octet: Some(0),
             server_selected_protocol: Some(0),
             ..ClientCoreOptional::default()
@@ -282,16 +296,22 @@ pub fn config(opts: &Options) -> Config {
             } else {
                 METHODS_ALL
             },
+            &opts.gfx,
         ),
-        capabilities: opts
-            .large_pointer
-            .and_then(|size| {
-                rdpkit::session::CapabilityProfile::bitmap_only()
-                    .with_large_pointer(size)
-                    .build(opts.width, opts.height)
-                    .ok()
-            })
-            .unwrap_or_default(),
+        capabilities: if opts.gfx.changes_session() {
+            opts.gfx
+                .capabilities(opts.width, opts.height)
+                .unwrap_or_default()
+        } else {
+            opts.large_pointer
+                .and_then(|size| {
+                    rdpkit::session::CapabilityProfile::bitmap_only()
+                        .with_large_pointer(size)
+                        .build(opts.width, opts.height)
+                        .ok()
+                })
+                .unwrap_or_default()
+        },
         source_descriptor: b"RDPCONNECT\0".to_vec(),
     }
 }
@@ -334,6 +354,10 @@ pub struct Outcome {
     pub certificate_form: Option<&'static str>,
     /// Lifecycle and pointer events and script steps, one line each, no contents (`events.txt`).
     pub events: Vec<String>,
+    /// What arrived, by kind, when `GfxOptions::stats` was set.
+    pub update_stats: Option<UpdateStats>,
+    /// The order renderer, when `GfxOptions::render_orders` was set.
+    pub order_draw: Option<crate::orderdraw::OrderDraw>,
     /// The user channel, I/O channel and share identifiers, for the PDUs this driver builds itself.
     ids: Ids,
 }
@@ -510,11 +534,16 @@ fn new_session(opts: &Options) -> Result<Session, rdpkit::Error> {
         session.set_x509_trust(X509Trust::AcceptUnverified)?;
     }
     let c = &opts.credentials;
-    session.set_client_info(client_info(
+    let mut info = client_info(
         c.domain(),
         c.user(),
         Password::new(c.expose_password().to_string()),
-    ))?;
+    );
+    opts.gfx.apply_info(&mut info);
+    session.set_client_info(info)?;
+    if let Some(order) = opts.gfx.rdp6_order {
+        session.set_rdp6_bit_order(order);
+    }
     Ok(session)
 }
 
@@ -567,6 +596,12 @@ fn drain_events(
                 continue;
             }
         }
+        if let Some(st) = out.update_stats.as_mut() {
+            st.on_event(&ev);
+        }
+        if let (Some(d), Event::Orders(list)) = (out.order_draw.as_mut(), &ev) {
+            d.apply(list, &mut out.screen);
+        }
         if let Err(e) = out.screen.on_event(&ev) {
             out.screen_errors += 1;
             out.trace.record_error(&e);
@@ -611,6 +646,8 @@ pub fn run(
         certificate_form: None,
         ids: Ids::default(),
         events: Vec::new(),
+        update_stats: opts.gfx.stats.then(UpdateStats::default),
+        order_draw: opts.gfx.render_orders.then(Default::default),
     };
     // A script paces its input in milliseconds, so the read must not hold the loop for 100.
     let poll = if opts.script.is_some() {
@@ -873,6 +910,18 @@ pub fn run(
     // Whatever the last reads brought to the hosted channels.
     drain_events(&mut session, &mut out, &mut channels, now_ms);
     out.final_state = session.state();
+    if let Some(st) = out.update_stats.as_mut() {
+        st.set_bulk(session.bulk_stats());
+        if let Some(d) = &out.order_draw {
+            st.set_draw(d.report.clone());
+        }
+        let sets = config(opts).capabilities;
+        st.set_client_sets(&if sets.is_empty() {
+            rdpkit::session::default_capabilities(1024, 768)
+        } else {
+            sets
+        });
+    }
     out.trace.set_tick(now_ms());
     out.trace.record_state(out.final_state);
     let unsupported = out.screen.unsupported();
@@ -903,7 +952,11 @@ mod tests {
     use rdpkit::channel_host::RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL as GFX;
 
     fn core(early: u16) -> ClientCoreData {
-        let ci = connect_initial_with(800, 600, early, METHODS_ALL);
+        core_gfx(early, &GfxOptions::default())
+    }
+
+    fn core_gfx(early: u16, gfx: &GfxOptions) -> ClientCoreData {
+        let ci = connect_initial_with(800, 600, early, METHODS_ALL, gfx);
         let req = ConferenceCreateRequest::decode(&ci.user_data).unwrap();
         req.blocks
             .into_iter()
@@ -927,5 +980,45 @@ mod tests {
         assert_eq!(gfx.supported_color_depths, Some(15));
         // An extra flag that is not the graphics flag leaves the depths alone.
         assert_eq!(core(0x40).optional.supported_color_depths, Some(7));
+    }
+
+    /// `--bpp` and `--connection-type` change the Client Core Data and nothing else: 32 bpp is the
+    /// `RNS_UD_CS_WANT_32BPP_SESSION` flag, `RNS_UD_32BPP_SUPPORT` and a `highColorDepth` of 24 as the fallback
+    /// (MS-RDPBCGR 2.2.1.3.2); a connection type is valid only with its flag.
+    #[test]
+    fn the_depth_and_connection_type_switches_set_the_core_data() {
+        let with = |bpp, ct| {
+            core_gfx(
+                0,
+                &GfxOptions {
+                    bpp,
+                    connection_type: ct,
+                    ..GfxOptions::default()
+                },
+            )
+            .optional
+        };
+        let c = with(Some(32), None);
+        assert_eq!(c.high_color_depth, Some(24));
+        assert_eq!(c.supported_color_depths, Some(0x0F));
+        assert_eq!(c.early_capability_flags, Some(0x03));
+        let c = with(Some(16), None);
+        assert_eq!(
+            (c.high_color_depth, c.supported_color_depths),
+            (Some(16), Some(0x02))
+        );
+        let c = with(Some(24), None);
+        assert_eq!(
+            (c.high_color_depth, c.supported_color_depths),
+            (Some(24), Some(0x01))
+        );
+        let c = with(None, Some(6));
+        assert_eq!(c.early_capability_flags, Some(1 | 0x20));
+        assert_eq!(c.connection_type, Some(6));
+        let c = with(None, None);
+        assert_eq!(
+            (c.early_capability_flags, c.connection_type),
+            (Some(1), Some(0))
+        );
     }
 }

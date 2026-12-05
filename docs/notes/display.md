@@ -106,3 +106,10 @@ Read again through `openspecs_read`: MS-RDPEGDI 2.2.2.5.1, 3.1.9.1.2, 3.1.9.2, 3
 ## Allocation cap (review follow-up, 2026-12-02)
 
 `Framebuffer::new` sized its buffer from `width * height * bytes_per_pixel` with no ceiling: 65535 x 65535 at 32 bpp is about 17 GiB, and a caller sizes it from a server's desktop width and height. `MAX_FRAMEBUFFER_BYTES` (256 MiB, the figure `screen::MAX_CANVAS_BYTES` uses) now bounds it: `new` returns `Error::TooLong("framebuffer")` before allocating, using checked multiplication, and `Framebuffer::with_limit(width, height, bpp, max_bytes)` takes a caller-chosen ceiling. 4096 x 4096 at 32 bpp (64 MiB) still works. The decoder buffers were already bounded by the framebuffer for compressed rectangles (`w * h` may not exceed the framebuffer's pixels) and by the input length for uncompressed ones; the public `decode_rle_plane` and the planar decoder additionally refuse a plane or bitmap over `MAX_FRAMEBUFFER_PIXELS` (the byte cap at four octets per pixel) with `Error::TooLong`, since a run-length plane can expand 47 times from its stream. Tests: `framebuffer_allocation_is_capped`, `rle_plane_beyond_the_pixel_cap_is_refused`. No existing assertion changed.
+
+## Update 2026-12-05: planar row direction, settled by a real server
+
+A Windows Server 2025 sent planar rectangles (RDP 6.0 bitmap compression, 32 bpp) in Bitmap Updates **bottom-up**: the
+decoder's flip is right (716,800 pixels exact against the real session desktop). The same server sent graphics pipeline
+planar rectangles **top-down**, so `egfx_client` no longer flips them (`docs/notes/live-pixels.md`). The "still open"
+paragraphs above are answered for this server.

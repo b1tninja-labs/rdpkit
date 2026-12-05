@@ -106,3 +106,10 @@ contexts too, and a deleted surface cannot receive a stream, so the two are indi
   that the screen's own graphics pipeline route clips and converts a progressive tile exactly as this driver does
   (`docs/notes/screen.md`, "Progressive on the own route"). Refactor only: the driver's behaviour and every public item
   are unchanged, and the driver's tests pass as they were.
+
+## Update 2026-12-05: planar rows and Progressive contexts
+
+Planar rows in a graphics pipeline rectangle are top-down (the earlier line saying they are bottom-up, as on the Bitmap
+Update path, was wrong for a real server). A Progressive codec context made after the surface deleted another starts
+from the deleted one's tile state, because the server sends `RFX_TILE_DIFFERENCE` first passes in a new context
+(`docs/notes/live-pixels.md`).

@@ -119,6 +119,12 @@ impl<S: Read + Write> TlsChannel<S> {
                 Event::HandshakeComplete => self.established = true,
                 Event::ApplicationData(d) => self.plain.extend_from_slice(&d),
                 Event::PeerClosed | Event::TruncatedClose => self.ended = true,
+                // This tool never allows TLS 1.0 or 1.1 (RFC 8996), so the engine does not report it; refuse if it does.
+                Event::LegacyProtocol(_) => {
+                    return Err(
+                        "the server negotiated a TLS version the tool does not allow".into(),
+                    );
+                }
                 Event::AlertReceived(a) => {
                     self.alerts.received = Some(a);
                     if let Some(w) = self.wire.as_mut() {

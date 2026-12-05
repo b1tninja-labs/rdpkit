@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use crate::channels::ChannelOptions;
 use crate::driver::{METHODS_ALL, PROTOCOL_HYBRID, PROTOCOL_HYBRID_EX, PROTOCOL_SSL};
+use crate::gfx::{Codecs, GfxOptions};
 use crate::output::ScreenFormat;
 use crate::trust::{Fingerprint, TrustPolicy};
 
@@ -60,7 +61,20 @@ channels (each is off unless its flag is given; none of them is logged beyond co
   --echo                    host the ECHO channel: return every request (probe)
   --early-flags HEX         OR extra bits into the Client Core Data earlyCapabilityFlags (diagnostics)
   --dvc-trace               list each server drdynvc message (command, channel name, lengths; no content)
-  --channel-trace           also write channel-trace.txt: the header words of the static channel messages, no payload";
+  --channel-trace           also write channel-trace.txt: the header words of the static channel messages, no payload
+  --egfx-caps N             offer only graphics pipeline capability version 10, 81 (8.1) or 8 (diagnostics)
+
+classic output path measurement (each is off unless given; see src/gfx.rs):
+  --update-stats            write update-stats.txt: update kinds, codec ids, bpp, compression, order kinds (counts only)
+  --codecs LIST             Bitmap Codecs set: none, rfx, rfx-image, nsc or both (implies surface commands)
+  --surface-commands        advertise Surface Commands without a codec
+  --orders                  advertise every drawing order (the screen does not render them; they are decoded and counted)
+  --render-orders           draw cache bitmaps and MemBlt SRCCOPY onto the screen (implies --orders; measurement only)
+  --bpp N                   colour depth 16, 24 or 32 (default: 24, with 16 and 15 supported)
+  --connection-type N       connectionType hint 1 (modem) to 7 (auto-detect); 6 is LAN
+  --compression N           bulk compression type of the Client Info, 0 (RDP 4.0) to 3 (RDP 6.1)
+  --rdp6-order lsb|msb      bit packing for RDP 6.0 compression (the specification does not settle it)
+  --no-fast-path-output     clear FASTPATH_OUTPUT_SUPPORTED";
 
 /// Where the account comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,6 +147,8 @@ pub struct Cli {
     pub script: Option<PathBuf>,
     /// `--large-pointer`.
     pub large_pointer: Option<rdpkit::session::LargePointerSize>,
+    /// The classic output path measurement switches.
+    pub gfx: GfxOptions,
 }
 
 fn parse_encryption(list: &str) -> Result<u32, String> {
@@ -213,6 +229,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
         refreshes: 0,
         script: None,
         large_pointer: None,
+        gfx: GfxOptions::default(),
     };
     while let Some(a) = args.next() {
         let mut value = |name: &str| {
@@ -303,17 +320,78 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
             "--geometry" => cli.channels.live.geometry = true,
             "--video" => cli.channels.live.video = true,
             "--echo" => cli.channels.live.echo = true,
+            "--egfx-caps" => {
+                cli.channels.egfx_caps = Some(
+                    value("--egfx-caps")?
+                        .parse()
+                        .ok()
+                        .filter(|v| [10, 81, 8].contains(v))
+                        .ok_or("--egfx-caps takes 10, 81 or 8")?,
+                );
+            }
             "--early-flags" => {
                 let v = value("--early-flags")?;
                 cli.channels.early_flags = u16::from_str_radix(v.trim_start_matches("0x"), 16)
                     .map_err(|_| "bad --early-flags (hex)")?;
             }
             "--channel-trace" => cli.channels.trace = true,
+            "--update-stats" => cli.gfx.stats = true,
+            "--surface-commands" => cli.gfx.surface_commands = true,
+            "--orders" => cli.gfx.orders = true,
+            "--render-orders" => cli.gfx.render_orders = true,
+            "--no-fast-path-output" => cli.gfx.no_fast_path_output = true,
+            "--codecs" => {
+                cli.gfx.codecs = match value("--codecs")?.as_str() {
+                    "none" => Codecs::None,
+                    "rfx" => Codecs::Rfx,
+                    "rfx-image" => Codecs::RfxImage,
+                    "nsc" => Codecs::Nsc,
+                    "both" => Codecs::Both,
+                    _ => return Err("--codecs takes none, rfx, rfx-image, nsc or both".into()),
+                };
+            }
+            "--bpp" => {
+                cli.gfx.bpp = Some(
+                    value("--bpp")?
+                        .parse()
+                        .ok()
+                        .filter(|v| [16, 24, 32].contains(v))
+                        .ok_or("--bpp takes 16, 24 or 32")?,
+                );
+            }
+            "--connection-type" => {
+                cli.gfx.connection_type = Some(
+                    value("--connection-type")?
+                        .parse()
+                        .ok()
+                        .filter(|v| (1..=7).contains(v))
+                        .ok_or("--connection-type takes 1 to 7")?,
+                );
+            }
+            "--compression" => {
+                cli.gfx.compression = Some(
+                    value("--compression")?
+                        .parse()
+                        .ok()
+                        .filter(|v| *v <= 3)
+                        .ok_or("--compression takes 0 to 3")?,
+                );
+            }
+            "--rdp6-order" => {
+                cli.gfx.rdp6_order = Some(match value("--rdp6-order")?.as_str() {
+                    "lsb" => rdpkit::bulk::Rdp6BitOrder::LsbFirst,
+                    "msb" => rdpkit::bulk::Rdp6BitOrder::MsbFirst,
+                    _ => return Err("--rdp6-order takes lsb or msb".into()),
+                });
+            }
             _ => return Err(format!("unknown argument\n{USAGE}")),
         }
     }
     cli.host = host.ok_or_else(|| format!("--host is required\n{USAGE}"))?;
     cli.out = out.ok_or_else(|| format!("--out is required\n{USAGE}"))?;
+    if cli.gfx.no_fast_path_output && (cli.gfx.codecs != Codecs::None || cli.gfx.surface_commands) {
+        return Err("--no-fast-path-output excludes surface commands and codecs".into());
+    }
     if insecure && !pins.is_empty() {
         return Err("--insecure-trust-any and --trust-fingerprint exclude each other".into());
     }
@@ -462,6 +540,87 @@ mod tests {
         );
         assert!(on(&["--early-flags", "zz"]).is_err());
         assert!(on(&["--early-flags", "0x10000"]).is_err());
+    }
+
+    #[test]
+    fn the_measurement_switches_are_off_by_default_and_checked() {
+        let c = p(&["--host", "h", "--out", "o"]).unwrap();
+        assert_eq!(c.gfx, GfxOptions::default());
+        let c = p(&[
+            "--host",
+            "h",
+            "--out",
+            "o",
+            "--codecs",
+            "rfx",
+            "--bpp",
+            "32",
+            "--compression",
+            "3",
+            "--update-stats",
+            "--rdp6-order",
+            "msb",
+        ])
+        .unwrap();
+        assert_eq!(c.gfx.codecs, Codecs::Rfx);
+        assert_eq!(c.gfx.bpp, Some(32));
+        assert_eq!(c.gfx.compression, Some(3));
+        assert!(c.gfx.stats);
+        for bad in [
+            ["--bpp", "8"],
+            ["--compression", "4"],
+            ["--codecs", "avc"],
+            ["--rdp6-order", "x"],
+        ] {
+            assert!(
+                p(&["--host", "h", "--out", "o", bad[0], bad[1]]).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(
+            p(&[
+                "--host",
+                "h",
+                "--out",
+                "o",
+                "--no-fast-path-output",
+                "--codecs",
+                "both"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn the_other_measurement_switches_are_checked() {
+        let g = |extra: &[&str]| {
+            let mut a = vec!["--host", "h", "--out", "o"];
+            a.extend_from_slice(extra);
+            p(&a)
+        };
+        assert_eq!(
+            g(&["--egfx-caps", "81"]).unwrap().channels.egfx_caps,
+            Some(81)
+        );
+        assert_eq!(g(&[]).unwrap().channels.egfx_caps, None);
+        assert!(g(&["--egfx-caps", "9"]).is_err());
+        assert_eq!(
+            g(&["--connection-type", "6"]).unwrap().gfx.connection_type,
+            Some(6)
+        );
+        assert!(g(&["--connection-type", "0"]).is_err());
+        assert!(g(&["--connection-type", "8"]).is_err());
+        assert!(g(&["--render-orders"]).unwrap().gfx.render_orders);
+        assert!(
+            g(&["--large-pointer", "384"])
+                .unwrap()
+                .large_pointer
+                .is_some()
+        );
+        assert_eq!(
+            g(&["--codecs", "rfx-image"]).unwrap().gfx.codecs,
+            Codecs::RfxImage
+        );
     }
 
     #[test]

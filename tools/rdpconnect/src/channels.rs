@@ -77,6 +77,9 @@ pub struct ChannelOptions {
     pub live: LiveOptions,
     /// Keep a header-only log of the static channel messages in both directions (`channel-trace.txt`).
     pub trace: bool,
+    /// Offer only this graphics pipeline capability version, 10, 81 or 8 (`--egfx-caps`, diagnostics: Windows sends the
+    /// `RemoteFX` Progressive codec only to a version 8.1 or later client). `None` offers all three.
+    pub egfx_caps: Option<u8>,
 }
 
 impl ChannelOptions {
@@ -443,12 +446,18 @@ fn pcm_formats() -> Vec<AudioFormat> {
     .collect()
 }
 
-fn egfx_config() -> Result<EgfxConfig, String> {
-    EgfxConfig::new(vec![
-        CapSet::V10(0),
-        CapSet::V81(CAPS_FLAG_SMALL_CACHE),
-        CapSet::V8(0),
-    ])
+fn egfx_config(only: Option<u8>) -> Result<EgfxConfig, String> {
+    let all = [
+        (10, CapSet::V10(0)),
+        (81, CapSet::V81(CAPS_FLAG_SMALL_CACHE)),
+        (8, CapSet::V8(0)),
+    ];
+    EgfxConfig::new(
+        all.into_iter()
+            .filter(|(v, _)| only.is_none_or(|o| o == *v))
+            .map(|(_, c)| c)
+            .collect(),
+    )
     .map_err(|e| format!("graphics pipeline configuration: {e}"))
 }
 
@@ -529,7 +538,7 @@ impl Channels {
         if opts.egfx || opts.live.any() {
             let mut manager = DvcManager::new(DvcLimits::default());
             if opts.egfx {
-                let client = EgfxClient::new(egfx_config()?);
+                let client = EgfxClient::new(egfx_config(opts.egfx_caps)?);
                 manager
                     .register(egfx::CHANNEL_NAME, client.handler_with_initial_messages())
                     .map_err(|e| format!("graphics pipeline registration: {e}"))?;
