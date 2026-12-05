@@ -25,7 +25,7 @@ The list grows with the matrix; the crate documentation in `src/lib.rs` is the m
 | Session driver | `session`, `server_session` |
 | Updates | `fastpath`, `update`, `orders`, `display`, `input`, `touch` |
 | Codecs | `nscodec`, `planar`, `rfx`, `progressive`, `clearcodec`, `bulk`, `egfx` |
-| Channels | `channel`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `egfx_server`, `clip`, `clip_session`, `disp`, `webauthn`, `usb`, `rdpsnd`, `rdpdr`, `rail`, `camera`, `rdpeai`, `rdpegt`, `rdpedc`, `rdpev`, `rdpevor`, `scard`, `rdpepc`, `rdpesp`, `rdpepnp`, `rdpexps`, `channel_host`, `rdpdr_server`, `rail_server`, `dvc_server`, `server_channel_host`, `camera_server`, `rdpeai_server`, `rdpegt_server`, `rdpev_server`, `rdpevor_server` |
+| Channels | `channel`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `egfx_server`, `clip`, `clip_session`, `disp`, `webauthn`, `usb`, `rdpsnd`, `rdpdr`, `rail`, `camera`, `rdpeai`, `rdpegt`, `rdpedc`, `rdpev`, `rdpevor`, `scard`, `rdpepc`, `rdpesp`, `rdpepnp`, `rdpexps`, `channel_host`, `rdpdr_server`, `rail_server`, `dvc_server`, `server_channel_host`, `camera_server`, `rdpeai_server`, `rdpegt_server`, `rdpev_server`, `rdpevor_server`, `scard_server`, `rdpepc_server`, `rdpesp_server`, `rdpepnp_server`, `rdpexps_server` |
 | Datagram transport | `udp`, `udp2` |
 | Authentication | `credssp`, `credssp_server`, `spnego`, `kerberos`, `rdstls`, `rdsaad`, `licensing_server` |
 | Gateway | `tsgu`, `tsgu_rpc`, `rpce`, `ndr`, `rdgudp` |
@@ -95,12 +95,17 @@ notes file is added):
 - `rdpevor.md`: video optimized remoting (MS-RDPEVOR): the control and data channel PDUs, the client driver and its packet-loss rule, the unverified readings (`rdpevor`).
 - `rdpevor-server.md`: the video optimized remoting server driver, the start, packetising, notification and frame-rate rules and the chosen readings (`rdpevor_server`).
 - `rdpepc.md`: printer redirection (MS-RDPEPC): the printer device data, the printer cache and the print job client over the `RDPDR` PDUs (`rdpepc`).
+- `rdpepc-server.md`: the server side of printer redirection (MS-RDPEPC 3.3): print jobs over `rdpdr_server`, the XPS mode and the cache PDUs (`rdpepc_server`).
 - `rdpepnp.md`: Plug and Play device redirection (MS-RDPEPNP): the PNPDR and FileRedirectorChannel PDUs and the client driver (`rdpepnp`).
+- `rdpepnp-server.md`: the server side of Plug and Play redirection (MS-RDPEPNP 3.3): the control and I/O channel handlers on `dvc_server` (`rdpepnp_server`).
 - `rdpesp.md`: serial and parallel port redirection (MS-RDPESP): the port announce, the IOCTL table and the port client over the `RDPDR` PDUs (`rdpesp`).
+- `rdpesp-server.md`: the server side of port redirection (MS-RDPESP 3.3): the requests, the control code table check and the typed baud rate reply over `rdpdr_server` (`rdpesp_server`).
 - `rdpexps.md`: the XPS print channels (MS-RDPEXPS): the Printer Ticket and Printer Driver interface PDUs and the client driver (`rdpexps`).
+- `rdpexps-server.md`: the server side of the XPS print channels (MS-RDPEXPS 3.3): the ticket and driver interfaces on `dvc_server`, the order, `InterfaceId` and `MessageId` rules and the dialog callbacks (`rdpexps_server`).
 - `rdpsnd.md`: the audio output channel (MS-RDPEA) PDUs and client state machine, what was read and the unverified readings (`rdpsnd`).
 - `rdpdr.md`: the device redirection channel (MS-RDPEFS, `RDPDR`): PDUs, the MS-FSCC information classes it names, and the drive client (`rdpdr`).
 - `scard.md`: smart card redirection (MS-RDPESC): the NDR 2.0 subset, the call and return structures, the client over a PC/SC backend trait, what was read and the unverified readings (`scard`).
+- `scard-server.md`: the call-sending side of smart card redirection (MS-RDPESC 3.2): typed calls through `rdpdr_server`, the pairing of replies, the buffer-too-small retransmission and the context bookkeeping (`scard_server`).
 - `rail.md`: Remote Programs (MS-RDPERP): the channel PDUs, the windowing orders, the two capability sets and the client handshake and execute machine (`rail`).
 - `rdpeai.md`: audio input redirection, the MS-RDPEAI PDUs and the client driver (`rdpeai`).
 - `rdpeai-server.md`: the audio input server driver, the initialization, Open, format change and violation rules (`rdpeai_server`).

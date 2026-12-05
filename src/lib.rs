@@ -43,6 +43,8 @@
 //!   return structures carried in device control requests), [`rdpepc`] (printers), [`rdpesp`] (serial and parallel
 //!   ports), [`rdpepnp`] (Plug and Play devices) and [`rdpexps`] (the XPS print channels), [`rail`] and [`rail_server`] (Remote
 //!   Programs: the channel PDUs, the windowing orders, a client state machine and the server role), [`camera`] (video capture) with [`camera_server`], and the server counterparts [`rdpeai_server`], [`rdpegt_server`], [`rdpev_server`] and [`rdpevor_server`] of the audio input, geometry tracking, video redirection and video optimized remoting drivers,
+//!   ports), [`rdpepnp`] (Plug and Play devices) and [`rdpexps`] (the XPS print channels), each with a server counterpart for test peers and lab tools ([`scard_server`], [`rdpepc_server`] and [`rdpesp_server`] over [`rdpdr_server`]; [`rdpepnp_server`] and [`rdpexps_server`] over [`dvc_server`]), [`rail`] and [`rail_server`] (Remote
+//!   Programs: the channel PDUs, the windowing orders, a client state machine and the server role), [`camera`] (video capture),
 //!   [`rdpegt`] (geometry tracking), [`rdpedc`] (desktop composition orders), [`rdpev`] (video redirection on the
 //!   `TSMF` channel) and [`rdpevor`] (video optimized remoting). Each has a client driver that calls a
 //!   caller-supplied backend and owns no I/O; [`channel_host`] attaches those drivers to the static channels a
@@ -79,7 +81,7 @@
 //! | Session driver | [`session`], [`server_session`] |
 //! | Updates | [`fastpath`], [`update`], [`orders`], [`display`], [`input`], [`touch`] |
 //! | Codecs | [`nscodec`], [`planar`], [`rfx`], [`progressive`], [`clearcodec`], [`bulk`], [`egfx`] |
-//! | Channels | [`channel`], [`dvc`], [`dvc_manager`], [`tunnel`], [`egfx_client`], [`egfx_server`], [`clip`], [`clip_session`], [`disp`], [`webauthn`], [`usb`], [`rdpsnd`], [`rdpdr`], [`rail`], [`camera`], [`rdpeai`], [`rdpegt`], [`rdpedc`], [`rdpev`], [`rdpevor`], [`scard`], [`rdpepc`], [`rdpesp`], [`rdpepnp`], [`rdpexps`], [`channel_host`], [`rdpdr_server`], [`rail_server`], [`dvc_server`], [`server_channel_host`], [`camera_server`], [`rdpeai_server`], [`rdpegt_server`], [`rdpev_server`], [`rdpevor_server`] |
+//! | Channels | [`channel`], [`dvc`], [`dvc_manager`], [`tunnel`], [`egfx_client`], [`egfx_server`], [`clip`], [`clip_session`], [`disp`], [`webauthn`], [`usb`], [`rdpsnd`], [`rdpdr`], [`rail`], [`camera`], [`rdpeai`], [`rdpegt`], [`rdpedc`], [`rdpev`], [`rdpevor`], [`scard`], [`rdpepc`], [`rdpesp`], [`rdpepnp`], [`rdpexps`], [`channel_host`], [`rdpdr_server`], [`rail_server`], [`dvc_server`], [`server_channel_host`], [`camera_server`], [`rdpeai_server`], [`rdpegt_server`], [`rdpev_server`], [`rdpevor_server`], [`scard_server`], [`rdpepc_server`], [`rdpesp_server`], [`rdpepnp_server`], [`rdpexps_server`] |
 //! | Datagram transport | [`udp`], [`udp2`] |
 //! | Authentication | [`credssp`], [`credssp_server`], [`spnego`], [`kerberos`], [`rdstls`], [`rdsaad`], [`licensing_server`] |
 //! | Gateway | [`tsgu`], [`tsgu_rpc`], [`rpce`], [`ndr`], [`rdgudp`] |
@@ -234,13 +236,17 @@ pub mod rdpedc;
 pub mod rdpegt;
 pub mod rdpegt_server;
 pub mod rdpepc;
+pub mod rdpepc_server;
 pub mod rdpepnp;
+pub mod rdpepnp_server;
 pub mod rdpesp;
+pub mod rdpesp_server;
 pub mod rdpev;
 pub mod rdpev_server;
 pub mod rdpevor;
 pub mod rdpevor_server;
 pub mod rdpexps;
+pub mod rdpexps_server;
 pub mod rdpsnd;
 pub mod rdsaad;
 pub mod rdstls;
@@ -248,6 +254,7 @@ pub mod redirect;
 pub mod rfx;
 pub mod rpce;
 pub mod scard;
+pub mod scard_server;
 pub mod screen;
 pub mod security;
 pub mod server_channel_host;
