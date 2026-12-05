@@ -946,7 +946,41 @@ fn a_live_multitransport_session_against_a_windows_client() {
 }
 
 #[test]
-#[ignore = "not implemented: the client Session reads compressed fast-path updates (src/session.rs)"]
 fn the_client_session_reads_compressed_fast_path_updates() {
-    unimplemented!();
+    // The server compresses fast-path output to the level the client advertised (types 0 to 3);
+    // the client `Session` decompresses it through its own history and delivers the update body
+    // unchanged. The updates are over fifty octets, so every one carries the compression field.
+    for t in 0..=3u8 {
+        let mut p = compression_pair(Some(t));
+        assert_eq!(p.server.compression_type(), Some(t));
+        let bodies = [
+            text(120),
+            text(2000),
+            text(2000),
+            noise(300),
+            text(1500),
+            text(700),
+        ];
+        for body in &bodies {
+            p.server
+                .send_fast_path_update(UpdateCode::Palette, body)
+                .unwrap();
+            while let Some(pk) = p.server.poll_transmit() {
+                p.client.feed(&pk).unwrap();
+            }
+        }
+        p.drain_events();
+        let got: Vec<&Vec<u8>> = p
+            .client_events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Palette(d) => Some(d),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(got.len(), bodies.len(), "type {t}");
+        for (g, b) in got.iter().zip(bodies.iter()) {
+            assert_eq!(*g, b, "type {t}");
+        }
+    }
 }
