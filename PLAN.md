@@ -1,7 +1,7 @@
 # rdpkit: a Remote Desktop Protocol client, built from the specifications
 
 Status: **unsequenced (tier 0, wave 0); a Rust codec crate scaffolded 2026-12-02** at the owner's request, which
-overrides the earlier plan-only rule (`AGENTS.md`). The crate is a sans-I/O codec of 72 public modules (the `pub mod` lines of
+overrides the earlier plan-only rule (`AGENTS.md`). The crate is a sans-I/O codec of 83 public modules (the `pub mod` lines of
 `src/lib.rs`, measured 2026-12-04), with `ROADMAP.md` as the authority on which rows are built and which are open. Built: the connection
 sequence PDUs through a sans-I/O `Session` with an optional pre-connection PDU, Standard RDP Security including Triple
 DES and the FIPS packet path, an X.509 chain library, input including touch and pen (with an opt-in contact tracker),

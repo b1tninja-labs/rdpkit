@@ -93,12 +93,23 @@ modules are almost all "against a real peer", because nothing in this crate has 
 | [`webauthn`](../src/webauthn.rs) | WebAuthn redirection request and response messages | MS-RDPEWA | client | built | 1 / 0 | [`webauthn.md`](notes/webauthn.md) |
 | [`x224`](../src/x224.rs) | TPKT and X.224 Connection Request and Confirm, Data TPDU header | ITU-T T.123; X.224; MS-RDPBCGR | both | built | 3 / 0 | [`x224.md`](notes/x224.md) |
 | [`x509`](../src/x509.rs) | X.509 server certificate chains for Standard RDP Security | MS-RDPBCGR; RFC 5280; X.509 | client | built | 1 / 0 | [`x509.md`](notes/x509.md) |
+| [`server_channel_host`](../src/server_channel_host.rs) | Server-side host: routes `ServerSession` static channels to the server drivers and hosts the DVC server manager | (behaviour over the drivers) | server | partly | 3 / 2 | [`server-channel-host.md`](notes/server-channel-host.md) |
+| [`camera_server`](../src/camera_server.rs) | Video capture device redirection, server side | MS-RDPECAM | server | partly | 4 / 1 | [`camera-server.md`](notes/camera-server.md) |
+| [`rdpeai_server`](../src/rdpeai_server.rs) | Audio input redirection, server side | MS-RDPEAI | server | partly | 3 / 1 | [`rdpeai-server.md`](notes/rdpeai-server.md) |
+| [`rdpegt_server`](../src/rdpegt_server.rs) | Geometry tracking, server side: packet builders and a tracked-window model | MS-RDPEGT | server | partly | 3 / 1 | [`rdpegt-server.md`](notes/rdpegt-server.md) |
+| [`rdpev_server`](../src/rdpev_server.rs) | Video redirection (TSMF), server side | MS-RDPEV | server | partly | 4 / 1 | [`rdpev-server.md`](notes/rdpev-server.md) |
+| [`rdpevor_server`](../src/rdpevor_server.rs) | Video optimized remoting, server side: packetising samples | MS-RDPEVOR | server | partly | 3 / 1 | [`rdpevor-server.md`](notes/rdpevor-server.md) |
+| [`scard_server`](../src/scard_server.rs) | Smart card redirection, server side: typed calls and the matching returns | MS-RDPESC | server | built | 5 / 0 | [`scard-server.md`](notes/scard-server.md) |
+| [`rdpepc_server`](../src/rdpepc_server.rs) | Printer redirection, server side | MS-RDPEPC | server | built | 4 / 0 | [`rdpepc-server.md`](notes/rdpepc-server.md) |
+| [`rdpesp_server`](../src/rdpesp_server.rs) | Serial and parallel port redirection, server side | MS-RDPESP | server | built | 3 / 0 | [`rdpesp-server.md`](notes/rdpesp-server.md) |
+| [`rdpepnp_server`](../src/rdpepnp_server.rs) | Plug and Play device redirection, server side | MS-RDPEPNP | server | built | 3 / 0 | [`rdpepnp-server.md`](notes/rdpepnp-server.md) |
+| [`rdpexps_server`](../src/rdpexps_server.rs) | XPS print channels, server side | MS-RDPEXPS | server | built | 2 / 0 | [`rdpexps-server.md`](notes/rdpexps-server.md) |
 
 `error` is a private module; its `Error` type is re-exported as `rdpkit::Error`. It has no row and no notes file.
 
 Matrix rows that name no single module (3 `[ok]` and 10 `[open]` at the time of writing: the crate-wide robustness sweep, the
 no-credential rule, the Hyper-V transport, the real-server capture and similar) are not in the Rows column. Totals over the
-whole matrix at the time of writing: 291 `[ok]` and 53 `[open]` rows (`grep -c '^| \[ok\]' ROADMAP.md`).
+whole matrix at the time of writing: 336 `[ok]` and 66 `[open]` rows (`grep -c '^| \[ok\]' ROADMAP.md`).
 
 ## Not modules
 
@@ -106,7 +117,7 @@ whole matrix at the time of writing: 291 `[ok]` and 53 `[open]` rows (`grep -c '
 |---|---|
 | Lab runner, plain TCP and Standard RDP Security | `tools/labrun`, [`notes/lab-runner.md`](notes/lab-runner.md) |
 | Connection tool, TLS and CredSSP | `tools/rdpconnect`, [`notes/rdpconnect.md`](notes/rdpconnect.md) |
-| Lab server on `ServerSession` | `tools/rdpserve` (committed as `5e82fe0` on branch `claude/gracious-dhawan-bc5fc9`, not on `main` at `6072d7e`; its notes file is `notes/rdpserve.md` once merged) |
+| Lab server on `ServerSession` | `tools/rdpserve`, [`notes/rdpserve.md`](notes/rdpserve.md) |
 | Scripts that reproduce embedded tables and vectors | `tools/provenance/` (see its `README.md`) |
 | Test-only counting allocator | `testsupport/alloc_counter` ([`layout.md`](layout.md)) |
 | Specification spine and where each document was read | [`sources.md`](sources.md) |

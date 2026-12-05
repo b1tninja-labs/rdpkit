@@ -20,12 +20,11 @@ The list grows with the matrix; the crate documentation in `src/lib.rs` is the m
 | Transport framing | `preconnect`, `x224`, `mcs`, `gcc` |
 | Connection PDUs | `share`, `info`, `caps`, `redirect` |
 | Standard RDP Security | `security`, `x509` |
-| Session driver | `session` |
+| Session drivers | `session`, `server_session` |
 | Updates | `fastpath`, `update`, `orders`, `display`, `input`, `touch`, `update_server` |
-| Session driver | `session`, `server_session` |
-| Updates | `fastpath`, `update`, `orders`, `display`, `input`, `touch` |
 | Codecs | `nscodec`, `planar`, `rfx`, `progressive`, `clearcodec`, `bulk`, `egfx` |
-| Channels | `channel`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `egfx_server`, `clip`, `clip_session`, `disp`, `webauthn`, `usb`, `rdpsnd`, `rdpdr`, `rail`, `camera`, `rdpeai`, `rdpegt`, `rdpedc`, `rdpev`, `rdpevor`, `scard`, `rdpepc`, `rdpesp`, `rdpepnp`, `rdpexps`, `channel_host`, `rdpdr_server`, `rail_server`, `dvc_server`, `server_channel_host`, `camera_server`, `rdpeai_server`, `rdpegt_server`, `rdpev_server`, `rdpevor_server`, `scard_server`, `rdpepc_server`, `rdpesp_server`, `rdpepnp_server`, `rdpexps_server` |
+| Channels, clients and hosts | `channel`, `channel_host`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `clip`, `clip_session`, `disp`, `webauthn`, `usb`, `rdpsnd`, `rdpdr`, `rail`, `camera`, `rdpeai`, `rdpegt`, `rdpedc`, `rdpev`, `rdpevor`, `scard`, `rdpepc`, `rdpesp`, `rdpepnp`, `rdpexps` |
+| Channels, servers | `server_channel_host`, `dvc_server`, `egfx_server`, `rdpdr_server`, `rail_server`, `camera_server`, `rdpeai_server`, `rdpegt_server`, `rdpev_server`, `rdpevor_server`, `scard_server`, `rdpepc_server`, `rdpesp_server`, `rdpepnp_server`, `rdpexps_server` |
 | Datagram transport | `udp`, `udp2` |
 | Authentication | `credssp`, `credssp_server`, `spnego`, `kerberos`, `rdstls`, `rdsaad`, `licensing_server` |
 | Gateway | `tsgu`, `tsgu_rpc`, `rpce`, `ndr`, `rdgudp` |
@@ -34,14 +33,16 @@ The list grows with the matrix; the crate documentation in `src/lib.rs` is the m
 ## Tests
 
 `tests/<module>.rs` for each module (same name), plus `tests/transport.rs`, `tests/session_flow.rs` and
-`tests/session_lifecycle.rs` for the session over split streams and whole flows, `tests/server_session.rs` for the server driver against the client `Session`, `tests/session_channels.rs` for static channels and the channel host through the session, `tests/server_channel_host.rs` for the server channel host against the client's, `tests/gcc_blocks.rs`,
-`tests/input_extra.rs` and `tests/kerberos_credssp.rs` for parts of a module that outgrew its file,
-`tests/second_reader.rs` and `tests/second_reader_2.rs` to `tests/second_reader_11.rs` (`docs/notes/second-reader.md`), `tests/roadmap_rows.rs`
-(`docs/notes/roadmap-rows.md`) and `tests/robustness.rs`, a sweep over every public decoder, and `tests/robustness_2.rs`, the same for the stateful modules.
-`tests/second_reader.rs` and `tests/second_reader_2.rs` to `tests/second_reader_7.rs` (`docs/notes/second-reader.md`), `tests/roadmap_rows.rs`
-(`docs/notes/roadmap-rows.md`) and `tests/robustness.rs`, a sweep over every public decoder, and `tests/robustness_2.rs`, the same for the stateful modules, and `tests/robustness_3.rs`, the same for the channel drivers, transports and gateway clients added after it, and `tests/robustness_4.rs`, the same for the server drivers, the encoders and the gateway RPC layers added after that (`docs/notes/robustness-4.md`).
-`tests/second_reader.rs` and `tests/second_reader_2.rs` to `tests/second_reader_11.rs` (`docs/notes/second-reader.md`), `tests/roadmap_rows.rs`
-(`docs/notes/roadmap-rows.md`) and `tests/robustness.rs`, a sweep over every public decoder, and `tests/robustness_2.rs`, the same for the stateful modules, and `tests/robustness_3.rs`, the same for the channel drivers, transports and gateway clients added after it.
+`tests/session_lifecycle.rs` for the session over split streams and whole flows, `tests/server_session.rs` for the
+server driver against the client `Session`, `tests/session_channels.rs` for static channels and the channel host
+through the session, `tests/server_channel_host.rs` for the server channel host against the client's,
+`tests/gcc_blocks.rs`, `tests/input_extra.rs` and `tests/kerberos_credssp.rs` for parts of a module that outgrew its
+file, `tests/second_reader.rs` and `tests/second_reader_2.rs` to `tests/second_reader_11.rs`
+(`docs/notes/second-reader.md`), `tests/roadmap_rows.rs` (`docs/notes/roadmap-rows.md`), and the robustness sweeps:
+`tests/robustness.rs` over every public decoder, `tests/robustness_2.rs` over the stateful modules,
+`tests/robustness_3.rs` over the channel drivers, transports and gateway clients added after it, and
+`tests/robustness_4.rs` over the server drivers, the encoders and the gateway RPC layers added after that
+(`docs/notes/robustness-4.md`).
 
 ## The test-only helper crate
 

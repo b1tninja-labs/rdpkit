@@ -1,7 +1,7 @@
 # rdpkit
 
 Offline RDP codec built from the published specifications: X.224, MCS, MS-RDPBCGR PDUs and the extensions
-around them, for both ends of the connection. A sans-I/O library crate of 72 public modules: it encodes and decodes PDUs,
+around them, for both ends of the connection. A sans-I/O library crate of 83 public modules: it encodes and decodes PDUs,
 runs client and server connection drivers and channel drivers as state machines, and owns no socket, timer or thread.
 `no_std` with `alloc`, no dependencies, `unsafe` forbidden. `publish = false`: the name is not cleared (`ROADMAP.md`, D1)
 and the repository is private. The crate docs (`cargo doc --open`) carry the module map and short examples. New here: start with

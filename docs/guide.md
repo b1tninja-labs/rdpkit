@@ -208,12 +208,13 @@ Reach a driver with `host.endpoint_mut::<ClipChannel>("CLIPRDR")` to act locally
 what it saw. Limits, stated by the module: a driver error is returned and the host does nothing else; tunnel traffic of the
 DVC manager is handed back by `DvcChannel::take_tunnel_outbound` for the caller's tunnel; `docs/notes/channel-host.md`.
 
-**Server side.** There is no `ServerChannelHost` in `src/channel_host.rs` at the commit this guide was written against
-(`6072d7e`): `channel_host` routes client drivers only. The server-role drivers (`rdpdr_server`, `rail_server`,
-`dvc_server`, the server `clip_session::Role::Server`, `egfx_server`) are driven by hand, the way `tests/server_session.rs`
-and each driver's own test file do it: take `ServerEvent::ChannelData { name, data }`, give `data` to the driver, send what
-it returns with `ServerSession::send_channel(name, &out)`. If a `ServerChannelHost` lands later, `docs/index.md` and
-`ROADMAP.md` are the places that will say so.
+**Server side.** `server_channel_host::ServerChannelHost` is the server counterpart of `ChannelHost`: attach the server
+drivers (`ClipServerChannel`, `SndServerChannel`, `DriveServerChannel`, `RailServerChannel`, `DvcServerChannel` hosting
+`dvc_server` and `egfx_server`), feed it the `ServerEvent`s of a `ServerSession`, and pump its output back through
+`ServerSession::send_channel`; an endpoint starts only when the channels are connected and the session is Active
+(`tests/server_channel_host.rs`, `docs/notes/server-channel-host.md`). A driver can also be driven by hand, the way
+`tests/server_session.rs` and each driver's own test file do it: take `ServerEvent::ChannelData { name, data }`, give `data`
+to the driver and send what it returns with `ServerSession::send_channel(name, &out)`.
 
 ## 5. A dynamic channel and the EGFX client
 
@@ -451,10 +452,8 @@ roles. It listens on TCP and serves a synthetic moving test pattern to a client:
 Updates or EGFX frames, with clipboard echo. One client at a time, no rate limit, no lockout: **do not expose it to a network
 you do not control.**
 
-**Status of this section.** `tools/rdpserve` is not in the tree of `main` at `6072d7e` (this guide was written against that
-tree). It was committed as `5e82fe0` on the branch `claude/gracious-dhawan-bc5fc9`, with `docs/notes/rdpserve.md` and its own
-`README.md`. What follows is taken from that `README.md` and is unchecked against a working tree until it merges; read
-`tools/rdpserve/README.md` once it is there.
+**Status of this section.** `tools/rdpserve` is in the tree with `docs/notes/rdpserve.md` and its own `README.md`; the
+tool's README is the authority for its options. Nothing has been tried against mstsc or FreeRDP.
 
     $env:RDPSERVE_USER = "alice"; $env:RDPSERVE_PASSWORD = "..."
     cargo run --release -- --generate-cert --listen 127.0.0.1:3389
