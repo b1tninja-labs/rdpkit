@@ -37,14 +37,16 @@ The list grows with the matrix; the crate documentation in `src/lib.rs` is the m
 server driver against the client `Session`, `tests/session_channels.rs` for static channels and the channel host
 through the session, `tests/server_channel_host.rs` for the server channel host against the client's,
 `tests/gcc_blocks.rs`, `tests/input_extra.rs` and `tests/kerberos_credssp.rs` for parts of a module that outgrew its
-file, `tests/second_reader.rs` and `tests/second_reader_2.rs` to `tests/second_reader_13.rs`
+file, `tests/second_reader.rs` and `tests/second_reader_2.rs` to `tests/second_reader_14.rs`
 (`docs/notes/second-reader.md`), `tests/roadmap_rows.rs` (`docs/notes/roadmap-rows.md`), and the robustness sweeps:
 `tests/robustness.rs` over every public decoder, `tests/robustness_2.rs` over the stateful modules,
 `tests/robustness_3.rs` over the channel drivers, transports and gateway clients added after it, and
 `tests/robustness_4.rs` over the server drivers, the encoders and the gateway RPC layers added after that
 (`docs/notes/robustness-4.md`), and `tests/robustness_5.rs` over the server channel host, the server session features
 (reactivation, monitor layout, compression, redirection, the pre-connection PDU), the dynamic channel and `RDPDR` device
-servers and the RAIL window table added after that (`docs/notes/robustness-5.md`).
+servers and the RAIL window table added after that (`docs/notes/robustness-5.md`), and `tests/robustness_6.rs` over the
+server's multitransport initiation, connect-time hold, heartbeat, tunnel and compressed output, and the client's readers
+of compressed slow-path and fast-path output (`docs/notes/robustness-6.md`).
 
 ## The test-only helper crate
 
@@ -137,6 +139,9 @@ notes file is added):
   `camera_server`, `rdpeai_server`, `rdpegt_server`, `rdpev_server`, `rdpevor_server`, `rdpepnp_server`, `rdpexps_server`,
   `scard_server`, `rdpepc_server`, `rdpesp_server`, `rdpdr` with devices attached, `rail::LocalWindows` and the window table,
   with its knobs and findings.
+- `robustness-6.md`: the sweep of the server's multitransport initiation, connect-time hold, heartbeat, `TunnelServer` and
+  RDP 6.1 sender, and of the client `Session`'s compressed slow-path and fast-path readers (`tests/robustness_6.rs`), with
+  its knobs and findings.
 - `screen.md`: screen assembly from session events: canvas, pointer store, dirty rectangle and the unsupported count (`screen`).
 - `second-reader.md`: the second independent reading of derived vectors and constants (`tests/second_reader*.rs`).
 - `security.md`: Standard RDP Security: certificates, RSA, RC4, MACs, DES and Triple DES, the FIPS packet path (`security`).
