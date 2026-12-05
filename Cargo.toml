@@ -6,6 +6,9 @@ rust-version = "1.85"
 description = "Offline RDP codec built from the published specifications: X.224, MCS, MS-RDPBCGR PDUs."
 license = "Apache-2.0"
 readme = "README.md"
+repository = "https://github.com/b1tninja-labs/rdpkit"
+keywords = ["rdp", "remote-desktop", "protocol", "codec", "no-std"]
+categories = ["network-programming", "parser-implementations", "no-std"]
 publish = false # remove once the name is confirmed free: python names.py --crates rdpkit
 
 [lints.rust]

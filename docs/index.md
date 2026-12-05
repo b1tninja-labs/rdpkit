@@ -125,6 +125,7 @@ whole matrix at 2026-12-05, `1400d0b`: 367 `[ok]` and 68 `[open]` rows, 435 in a
 | Connection tool, TLS and CredSSP | `tools/rdpconnect`, [`notes/rdpconnect.md`](notes/rdpconnect.md) |
 | Lab server on `ServerSession` | `tools/rdpserve`, [`notes/rdpserve.md`](notes/rdpserve.md) |
 | Running against a Windows server: the lab, a flag per scenario, specification text against the observed server, what was not tested | [`live-testing.md`](live-testing.md) |
+| Publishing to crates.io with Trusted Publishing: the one-time setup, a release by tag, the family order | [`publishing.md`](publishing.md) |
 | The live findings by commit, 2026-12-05 | [`history.md`](history.md) |
 | Per-run live notes | [`notes/live-nla.md`](notes/live-nla.md), [`notes/live-dvc.md`](notes/live-dvc.md), [`notes/live-dvc2.md`](notes/live-dvc2.md), [`notes/live-input.md`](notes/live-input.md), [`notes/live-channels.md`](notes/live-channels.md), [`notes/live-std-security.md`](notes/live-std-security.md), [`notes/live-pixels.md`](notes/live-pixels.md) |
 | Scripts that reproduce embedded tables and vectors | `tools/provenance/` (see its `README.md`) |
