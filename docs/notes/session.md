@@ -667,3 +667,5 @@ step and the Connect Initial. What was read and decided is in `docs/notes/channe
   Bitmap set has a size different from the last one seen. `Screen` already resized on `ServerCapabilities` and is
   unchanged. Nothing is sent in answer: no reply to a changed size was found, which is unverified.
 - Heartbeat, Redirection, Monitor Layout, Set Error Info and Shutdown Denied were already events.
+
+Cookie reconnection (`Session::set_reconnect_cookie`, 2026-12-05): the Client Info gets the `ARC_CS_PRIVATE_PACKET` with `HMAC-MD5(ArcRandomBits, ClientRandom)`, the client random being 32 zero octets only under Enhanced RDP Security (MS-RDPBCGR 5.5). The session still never reconnects by itself: the caller keeps the cookie from `Event::SessionInfo`, opens a new connection and sets it before the channels are joined. Live results and the Windows rules: `docs/notes/live-reconnect.md`.

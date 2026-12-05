@@ -120,6 +120,22 @@ fn real_main() -> Result<ExitCode, String> {
     opts.gfx = cli.gfx.clone();
 
     let mut now = monotonic_ms();
+    if let Some(plan) = &cli.reconnect {
+        // The connection opened above is the first one; the second is opened by the same closure.
+        let mut spare = Some(stream);
+        let mut connect = || -> Result<TcpStream, String> {
+            match spare.take() {
+                Some(s) => Ok(s),
+                None => TcpStream::connect_timeout(
+                    &addr,
+                    cli.connect_timeout.min(Duration::from_secs(30)),
+                )
+                .map_err(|e| format!("connect: {}", e.kind())),
+            }
+        };
+        let r = rdpconnect::reconnect::run_plan(&mut connect, &opts, plan, &rng, &mut now)?;
+        return rdpconnect::reconnect::report(&r, &cli.out, cli.screen);
+    }
     let outcome = run(stream, &opts, &rng, &mut now);
     let files = write_outputs(&outcome, &cli.out, cli.screen)
         .map_err(|e| format!("writing output: {}", e.kind()))?;

@@ -100,10 +100,11 @@ use crate::gcc::{
     with_client_blocks, with_server_selected_protocol,
 };
 use crate::info::{
-    AF_INET, ExtendedInfo, HeaderForm, INFO_DISABLECTRLALTDEL, INFO_ENABLEWINDOWSKEY,
+    AF_INET, ArcCsPrivate, ExtendedInfo, HeaderForm, INFO_DISABLECTRLALTDEL, INFO_ENABLEWINDOWSKEY,
     INFO_FORCE_ENCRYPTED_CS_PDU, INFO_HIDEF_RAIL_SUPPORTED, INFO_LOGONNOTIFY, INFO_MOUSE,
-    INFO_RAIL, INFO_UNICODE, InfoPacket, LicenseDataPdu, LicensePdu, Mac, Password, SEC_ENCRYPT,
-    SEC_INFO_PKT, SEC_LICENSE_PKT, SEC_SECURE_CHECKSUM, STATUS_VALID_CLIENT, SecurityHeader,
+    INFO_RAIL, INFO_UNICODE, InfoPacket, LicenseDataPdu, LicensePdu, Mac, Password,
+    ReconnectCookie, SEC_ENCRYPT, SEC_INFO_PKT, SEC_LICENSE_PKT, SEC_SECURE_CHECKSUM,
+    STATUS_VALID_CLIENT, SecurityHeader, arc_security_verifier,
 };
 use crate::input::{FastPathEvent, InputPduData};
 use crate::mcs::{ConnectInitial, ConnectResponse, McsResult};
@@ -132,11 +133,11 @@ use crate::tunnel::{
     TunnelPdu,
 };
 use crate::update::{
-    AutoReconnectStatus, ErrorInfo, MonitorLayout, PDUTYPE2_ARC_STATUS, PDUTYPE2_MONITOR_LAYOUT,
-    PDUTYPE2_PLAY_SOUND, PDUTYPE2_POINTER, PDUTYPE2_SAVE_SESSION_INFO, PDUTYPE2_SET_ERROR_INFO,
-    PDUTYPE2_SET_KEYBOARD_IME_STATUS, PDUTYPE2_SET_KEYBOARD_INDICATORS, PDUTYPE2_UPDATE, PlaySound,
-    PointerUpdate, SaveSessionInfo, SetKeyboardImeStatus, SetKeyboardIndicators, SurfaceCommand,
-    SynchronizeUpdate, UPDATETYPE_SYNCHRONIZE,
+    ArcScPrivatePacket, AutoReconnectStatus, ErrorInfo, MonitorLayout, PDUTYPE2_ARC_STATUS,
+    PDUTYPE2_MONITOR_LAYOUT, PDUTYPE2_PLAY_SOUND, PDUTYPE2_POINTER, PDUTYPE2_SAVE_SESSION_INFO,
+    PDUTYPE2_SET_ERROR_INFO, PDUTYPE2_SET_KEYBOARD_IME_STATUS, PDUTYPE2_SET_KEYBOARD_INDICATORS,
+    PDUTYPE2_UPDATE, PlaySound, PointerUpdate, SaveSessionInfo, SetKeyboardImeStatus,
+    SetKeyboardIndicators, SurfaceCommand, SynchronizeUpdate, UPDATETYPE_SYNCHRONIZE,
 };
 use crate::x224::{ConnectionConfirm, ConnectionRequest, NegData, NegReq, TPKT_HEADER_LEN};
 use crate::x509::{Certificate, ChainError, ServerCertificateChain};
@@ -1910,6 +1911,12 @@ pub struct Session {
     /// [`Session::set_reconnect_network_characteristics`]: previously detected bandwidth (kbit/s)
     /// and round-trip time (ms) for the Network Characteristics Sync.
     reconnect_net: Option<(u32, u32)>,
+    /// [`Session::set_reconnect_cookie`]: the server's auto-reconnect cookie (a secret; dropped when
+    /// used or on failure).
+    reconnect_cookie: Option<ArcScPrivatePacket>,
+    /// The verifier derived at security commencement under Standard RDP Security, where the client
+    /// random is known only until the Security Exchange is built.
+    arc_verifier: Option<[u8; 16]>,
     /// [`Session::set_monitors`]: the `CS_MONITOR` (and `CS_MONITOR_EX`) blocks to send.
     monitor_request: Option<Vec<ClientBlock>>,
     /// [`Session::set_reconnect_session_id`]: the `CS_CLUSTER` block to send.
@@ -2080,6 +2087,8 @@ impl Session {
             server_multitransport: None,
             net_chars: NetworkCharacteristics::default(),
             reconnect_net: None,
+            reconnect_cookie: None,
+            arc_verifier: None,
             monitor_request: None,
             cluster_request: None,
             server_neg_flags: 0,
@@ -2622,6 +2631,29 @@ impl Session {
             redirection_version,
             smartcard,
         )?);
+        Ok(())
+    }
+
+    /// Reconnect with the auto-reconnect cookie the server gave in a Save Session Info PDU
+    /// ([`Event::SessionInfo`], `SaveSessionInfo::Extended`): the Client Info PDU then carries a
+    /// Client Auto-Reconnect Packet (2.2.4.3) whose `SecurityVerifier` is `HMAC-MD5(ArcRandomBits,
+    /// ClientRandom)` (5.5), the client random being 32 zero octets under Enhanced RDP Security and
+    /// the random of [`Self::provide_client_random`] under Standard RDP Security. The cookie is
+    /// consumed by the Client Info and wiped from the session on failure. The credentials of
+    /// [`Self::set_client_info`] are still sent as given; whether the server accepts empty ones is
+    /// the server's rule (`docs/notes/live-reconnect.md`). The Connect Initial is not touched: the
+    /// caller may add [`Self::set_reconnect_session_id`] as well.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] once the channels are joined or after a failure.
+    pub fn set_reconnect_cookie(&mut self, cookie: ArcScPrivatePacket) -> Result<(), Error> {
+        if matches!(
+            self.state,
+            State::AwaitDemandActive | State::Finalizing | State::Active | State::Failed
+        ) {
+            return Err(Error::Invalid("channels already joined"));
+        }
+        self.reconnect_cookie = Some(cookie);
         Ok(())
     }
 
@@ -3484,6 +3516,8 @@ impl Session {
         }
         self.sec = None;
         self.client_random = None;
+        self.reconnect_cookie = None;
+        self.arc_verifier = None;
         self.server_sec = None;
         self.client_info = None;
         self.rdstls = None;
@@ -3769,6 +3803,10 @@ impl Session {
         };
         // `SEC_LICENSE_ENCRYPT_SC` (the dump of 4.1.9 sets it): this session can read an
         // encrypted licensing PDU, which `on_secured` decrypts.
+        if let Some(c) = &self.reconnect_cookie {
+            // 5.5 step 4: the verifier is keyed by the cookie and computed over this client random.
+            self.arc_verifier = Some(arc_security_verifier(&c.arc_random_bits, Some(&cr.0)));
+        }
         let exchange = ss.key.security_exchange(&cr.0, true)?.encode()?;
         let mut ctx = SecurityContext::new(Role::Client, ss.method, &cr.0, &ss.random)?;
         ctx.set_salted_count_mode(self.count_mode);
@@ -3940,6 +3978,25 @@ impl Session {
             if r.hidef {
                 info.flags |= INFO_HIDEF_RAIL_SUPPORTED;
             }
+        }
+        if let Some(cookie) = self.reconnect_cookie.take() {
+            // 5.5 step 4: the Client Auto-Reconnect Packet rides in the extended information, whose
+            // optional fields each need the one before them (2.2.1.11.1.1.1).
+            let verifier = self.arc_verifier.take().unwrap_or_else(|| {
+                // Enhanced RDP Security: no client random, so 32 zero octets (5.5).
+                arc_security_verifier(&cookie.arc_random_bits, None)
+            });
+            let ext = info
+                .extra
+                .get_or_insert_with(|| ExtendedInfo::new(AF_INET, "", ""));
+            ext.time_zone.get_or_insert_with(Default::default);
+            ext.client_session_id.get_or_insert(0);
+            ext.performance_flags.get_or_insert(0);
+            ext.auto_reconnect = Some(ReconnectCookie::Present(ArcCsPrivate {
+                version: cookie.version,
+                logon_id: cookie.logon_id,
+                security_verifier: verifier,
+            }));
         }
         // 3.2.5.3.11: the header always carries `SEC_INFO_PKT`; with Standard RDP Security the rest
         // is encrypted and signed (2.2.8.1.1.2.1: the PDU "MUST also be encrypted").

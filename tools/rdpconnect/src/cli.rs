@@ -74,7 +74,17 @@ classic output path measurement (each is off unless given; see src/gfx.rs):
   --connection-type N       connectionType hint 1 (modem) to 7 (auto-detect); 6 is LAN
   --compression N           bulk compression type of the Client Info, 0 (RDP 4.0) to 3 (RDP 6.1)
   --rdp6-order lsb|msb      bit packing for RDP 6.0 compression (the specification does not settle it)
-  --no-fast-path-output     clear FASTPATH_OUTPUT_SUPPORTED";
+  --no-fast-path-output     clear FASTPATH_OUTPUT_SUPPORTED
+
+automatic reconnection (see src/reconnect.rs; writes first/ and second/ under --out):
+  --reconnect               connect, wait for the auto-reconnect cookie, send the Disconnect Provider Ultimatum without a
+                            logoff, connect again and present the cookie in the Client Info (MS-RDPBCGR 5.5)
+  --reconnect-blank-info    in the second connection send an empty domain, user name and password in the Client Info
+  --reconnect-cluster       in the second connection also ask for the session id in a CS_CLUSTER block
+  --reconnect-wrong-cookie  in the second connection flip one bit of the cookie's random, so the verifier is wrong
+  --reconnect-no-cookie     in the second connection send no cookie (a plain reconnection, for comparison)
+  --reconnect-autologon     set INFO_AUTOLOGON in both Client Infos (needed to log on from the Client Info without NLA)
+  --reconnect-wait-s N      seconds between the two connections (default 2)";
 
 /// Where the account comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,6 +159,8 @@ pub struct Cli {
     pub large_pointer: Option<rdpkit::session::LargePointerSize>,
     /// The classic output path measurement switches.
     pub gfx: GfxOptions,
+    /// `--reconnect` and its switches.
+    pub reconnect: Option<crate::reconnect::ReconnectPlan>,
 }
 
 fn parse_encryption(list: &str) -> Result<u32, String> {
@@ -230,6 +242,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
         script: None,
         large_pointer: None,
         gfx: GfxOptions::default(),
+        reconnect: None,
     };
     while let Some(a) = args.next() {
         let mut value = |name: &str| {
@@ -298,6 +311,35 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
                 });
             }
             "--script" => cli.script = Some(PathBuf::from(value("--script")?)),
+            "--reconnect" => {
+                cli.reconnect.get_or_insert_with(Default::default);
+            }
+            "--reconnect-blank-info" => {
+                cli.reconnect
+                    .get_or_insert_with(Default::default)
+                    .blank_info = true;
+            }
+            "--reconnect-autologon" => {
+                cli.reconnect.get_or_insert_with(Default::default).autologon = true;
+            }
+            "--reconnect-cluster" => {
+                cli.reconnect.get_or_insert_with(Default::default).cluster = true;
+            }
+            "--reconnect-wrong-cookie" => {
+                cli.reconnect
+                    .get_or_insert_with(Default::default)
+                    .wrong_cookie = true;
+            }
+            "--reconnect-no-cookie" => {
+                cli.reconnect.get_or_insert_with(Default::default).no_cookie = true;
+            }
+            "--reconnect-wait-s" => {
+                cli.reconnect.get_or_insert_with(Default::default).wait = Duration::from_secs(
+                    value("--reconnect-wait-s")?
+                        .parse()
+                        .map_err(|_| "bad --reconnect-wait-s")?,
+                );
+            }
             "--allow-inside-repo" => cli.allow_inside_repo = true,
             "--wire-trace" => cli.wire_trace = true,
             "--tls-max" => match value("--tls-max")?.as_str() {

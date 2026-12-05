@@ -130,10 +130,9 @@ available, so the request and challenge answers stay unverified. `events.txt` wr
 ## Auto-reconnect cookie
 
 Save Session Info arrived twice on every connection: the Logon Info Version 2 (with the session id, here 2) and a
-Logon Info Extended with an auto-reconnect cookie (`version=1 logon_id=2`) and no logon errors. Both decoded. A
-reconnection with the cookie was not tried: it needs `SecurityVerifier = HMAC-MD5(cookie random, ClientRandom)` with the
-client random taken as 32 zero octets under Enhanced RDP Security (MS-RDPBCGR 5.5, read), which the crate does not
-compute, and a second connection in the tool.
+Logon Info Extended with an auto-reconnect cookie (`version=1 logon_id=2`) and no logon errors. Both decoded. The first
+version of this note said a reconnection was not tried; it was tried the same day with `rdpconnect --reconnect`, and the
+verifier, the client random readings and what Windows did are in `docs/notes/live-reconnect.md`.
 
 ## Other findings
 

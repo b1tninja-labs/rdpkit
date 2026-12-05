@@ -3630,3 +3630,132 @@ fn fast_path_update_in_the_clear_is_refused_from_client_compatible_up() {
     let plain = h.srv.fast_pointer(false);
     h.deliver(&[plain]).unwrap();
 }
+
+// ---- automatic reconnection with the cookie (MS-RDPBCGR 5.5, 2.2.4.2, 2.2.4.3) -----------------
+
+fn arc_cookie() -> rdpkit::update::ArcScPrivatePacket {
+    rdpkit::update::ArcScPrivatePacket {
+        version: 1,
+        logon_id: 2,
+        arc_random_bits: core::array::from_fn(|i| 0xA0 + u8::try_from(i).unwrap()),
+    }
+}
+
+/// HMAC-MD5 of 32 zero octets under `arc_cookie().arc_random_bits`, computed outside the crate
+/// (Python `hmac` with MD5).
+const ARC_VERIFIER_ZERO_RANDOM: &str = "5141c972ecb5cc6ce3a80e9d32d1a034";
+/// The same key over `client_random()` of this file, computed the same way.
+const ARC_VERIFIER_TEST_RANDOM: &str = "e0d9dff5402ba5b61b7e556239da5baf";
+
+fn cookie_of(info: &InfoPacket) -> Option<&rdpkit::info::ArcCsPrivate> {
+    match info.extra.as_ref()?.auto_reconnect.as_ref()? {
+        rdpkit::info::ReconnectCookie::Present(c) => Some(c),
+        rdpkit::info::ReconnectCookie::Absent => None,
+    }
+}
+
+fn plain_client_info(out: &[Vec<u8>]) -> Option<InfoPacket> {
+    out.iter()
+        .find_map(|p| match McsPdu::decode(p.get(7..)?).ok()? {
+            McsPdu::SendData { user_data, .. } if user_data.len() > 4 => {
+                let flags = u16::from_le_bytes([user_data[0], user_data[1]]);
+                (flags & SEC_INFO_PKT != 0).then(|| InfoPacket::decode(&user_data[4..]).unwrap())
+            }
+            _ => None,
+        })
+}
+
+/// 5.5 step 4 under Enhanced RDP Security: no client random exists, so the verifier is the HMAC
+/// over 32 zero octets, and the cookie rides in a Client Info whose optional chain is completed.
+#[test]
+fn reconnect_cookie_under_enhanced_security_uses_zero_client_random() {
+    let mut s = new_session();
+    s.set_reconnect_cookie(arc_cookie()).unwrap();
+    for p in &server_packets()[..9] {
+        s.feed(p).unwrap();
+    }
+    let (_, out) = drain(&mut s);
+    let info = plain_client_info(&out).expect("a Client Info PDU");
+    let c = cookie_of(&info).expect("the cookie is in the extended info");
+    assert_eq!((c.version, c.logon_id), (1, 2));
+    assert_eq!(c.security_verifier.to_vec(), hex(ARC_VERIFIER_ZERO_RANDOM));
+    let ext = info.extra.as_ref().unwrap();
+    assert!(ext.time_zone.is_some() && ext.client_session_id.is_some());
+    assert!(ext.performance_flags.is_some());
+}
+
+/// Without `set_reconnect_cookie` the Client Info carries no cookie, and the cookie cannot be set
+/// once the channels are joined.
+#[test]
+fn reconnect_cookie_is_absent_by_default_and_refused_late() {
+    let mut s = new_session();
+    for p in &server_packets()[..9] {
+        s.feed(p).unwrap();
+    }
+    let (_, out) = drain(&mut s);
+    let info = plain_client_info(&out).expect("a Client Info PDU");
+    assert!(cookie_of(&info).is_none());
+    assert!(s.set_reconnect_cookie(arc_cookie()).is_err());
+}
+
+/// Under Standard RDP Security the client random of the Security Exchange keys the verifier
+/// (5.5 steps 3 and 4), for several methods; the server reads the cookie out of the encrypted
+/// Client Info.
+#[test]
+fn reconnect_cookie_under_standard_security_uses_the_client_random() {
+    for (method, level) in [(2, 3), (1, 2), (0x10, 4)] {
+        let mut h = Harness::new(method, level, &[usize::MAX]);
+        h.s.set_reconnect_cookie(arc_cookie()).unwrap();
+        h.pump().unwrap();
+        assert_eq!(h.s.state(), State::Active);
+        let Got::Info(info) = &h.srv.got[1] else {
+            panic!("no Client Info")
+        };
+        let c = cookie_of(info).expect("cookie");
+        assert_eq!(
+            c.security_verifier.to_vec(),
+            hex(ARC_VERIFIER_TEST_RANDOM),
+            "method {method}"
+        );
+        assert_ne!(c.security_verifier.to_vec(), hex(ARC_VERIFIER_ZERO_RANDOM));
+    }
+}
+
+/// The cookie's random bits never reach `Debug`, of the packet or the session.
+#[test]
+fn reconnect_cookie_random_bits_are_redacted() {
+    let c = arc_cookie();
+    let dbg = format!("{c:?}");
+    assert!(dbg.contains("redacted") && dbg.contains("logon_id"));
+    assert!(!dbg.contains("160"));
+    let mut s = new_session();
+    s.set_reconnect_cookie(c).unwrap();
+    let dbg = format!("{s:?}");
+    assert!(!dbg.contains("160, 161"));
+}
+
+/// A failed session wipes the cookie and takes no new one.
+#[test]
+fn reconnect_cookie_is_refused_after_failure() {
+    let mut s = new_session();
+    assert!(s.feed(&[0xFF; 8]).is_err());
+    assert!(s.set_reconnect_cookie(arc_cookie()).is_err());
+}
+
+/// The live "wrong cookie" case (`docs/notes/live-reconnect.md`): one flipped bit of `ArcRandomBits`
+/// gives a different verifier, and the version and logon id are carried as the server gave them.
+#[test]
+fn reconnect_wrong_cookie_changes_the_verifier_and_keeps_the_ids() {
+    let mut wrong = arc_cookie();
+    wrong.arc_random_bits[0] ^= 1;
+    let mut s = new_session();
+    s.set_reconnect_cookie(wrong).unwrap();
+    for p in &server_packets()[..9] {
+        s.feed(p).unwrap();
+    }
+    let (_, out) = drain(&mut s);
+    let info = plain_client_info(&out).expect("a Client Info PDU");
+    let c = cookie_of(&info).expect("cookie");
+    assert_eq!((c.version, c.logon_id), (1, 2));
+    assert_ne!(c.security_verifier.to_vec(), hex(ARC_VERIFIER_ZERO_RANDOM));
+}

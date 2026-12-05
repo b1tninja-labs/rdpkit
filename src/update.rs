@@ -1268,8 +1268,9 @@ pub struct LogonInfoV2 {
     pub user_name: Vec<u16>,
 }
 
-/// `ARC_SC_PRIVATE_PACKET` (2.2.4.2): the server's auto-reconnect cookie.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `ARC_SC_PRIVATE_PACKET` (2.2.4.2): the server's auto-reconnect cookie. `ArcRandomBits` is redacted
+/// from `Debug` (AGENTS.md invariant 5).
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ArcScPrivatePacket {
     /// `Version`: 1 is `AUTO_RECONNECT_VERSION_1`; kept as read.
     pub version: u32,
@@ -1277,6 +1278,16 @@ pub struct ArcScPrivatePacket {
     pub logon_id: u32,
     /// `ArcRandomBits`: the 16-octet key for secure reconnection. A secret: never log it.
     pub arc_random_bits: [u8; 16],
+}
+
+impl core::fmt::Debug for ArcScPrivatePacket {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ArcScPrivatePacket")
+            .field("version", &self.version)
+            .field("logon_id", &self.logon_id)
+            .field("arc_random_bits", &"<redacted>")
+            .finish()
+    }
 }
 
 /// `TS_LOGON_ERRORS_INFO` (2.2.10.1.1.4.1.1).

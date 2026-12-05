@@ -626,6 +626,38 @@ impl fmt::Debug for ArcCsPrivate {
     }
 }
 
+impl ArcCsPrivate {
+    /// The client's cookie for the server cookie (`version`, `logon_id`, `arc_random_bits` of its
+    /// `ARC_SC_PRIVATE_PACKET`, 2.2.4.2) and the client random of this connection, with the
+    /// verifier of [`arc_security_verifier`].
+    #[must_use]
+    pub fn derive(
+        version: u32,
+        logon_id: u32,
+        arc_random_bits: &[u8; 16],
+        client_random: Option<&[u8; 32]>,
+    ) -> Self {
+        Self {
+            version,
+            logon_id,
+            security_verifier: arc_security_verifier(arc_random_bits, client_random),
+        }
+    }
+}
+
+/// The `SecurityVerifier` of an auto-reconnect (MS-RDPBCGR 5.5): HMAC-MD5 keyed by the 16-octet
+/// `ArcRandomBits` of the server's cookie, over the client random of the new connection. Under
+/// Enhanced RDP Security no client random exists (5.3.2) and 5.5 says it "is assumed to be an
+/// array of 32 zero bytes": pass `None`. Under Standard RDP Security pass the 32-octet client
+/// random that went into the Security Exchange.
+#[must_use]
+pub fn arc_security_verifier(
+    arc_random_bits: &[u8; 16],
+    client_random: Option<&[u8; 32]>,
+) -> [u8; 16] {
+    crate::credssp::crypto::hmac_md5(arc_random_bits, client_random.unwrap_or(&[0u8; 32]))
+}
+
 /// The `cbAutoReconnectCookie` choice: zero, or 28 with the cookie.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReconnectCookie {

@@ -105,6 +105,8 @@ pub struct Options {
     pub large_pointer: Option<rdpkit::session::LargePointerSize>,
     /// The capability, compression and statistics switches of the classic output path measurement (`gfx.rs`).
     pub gfx: GfxOptions,
+    /// Automatic reconnection (`--reconnect`, `reconnect.rs`).
+    pub reconnect: crate::reconnect::ReconnectOptions,
 }
 
 impl Options {
@@ -138,6 +140,7 @@ impl Options {
             script: None,
             large_pointer: None,
             gfx: GfxOptions::default(),
+            reconnect: crate::reconnect::ReconnectOptions::default(),
         }
     }
 }
@@ -358,6 +361,10 @@ pub struct Outcome {
     pub update_stats: Option<UpdateStats>,
     /// The order renderer, when `GfxOptions::render_orders` was set.
     pub order_draw: Option<crate::orderdraw::OrderDraw>,
+    /// The auto-reconnect cookie of the last Save Session Info that carried one (a secret: never written out).
+    pub cookie: Option<rdpkit::update::ArcScPrivatePacket>,
+    /// The session id of the last Logon Info Version 2 (MS-RDPBCGR 2.2.10.1.1.2).
+    pub session_id: Option<u32>,
     /// The user channel, I/O channel and share identifiers, for the PDUs this driver builds itself.
     ids: Ids,
 }
@@ -540,6 +547,7 @@ fn new_session(opts: &Options) -> Result<Session, rdpkit::Error> {
         Password::new(c.expose_password().to_string()),
     );
     opts.gfx.apply_info(&mut info);
+    crate::reconnect::apply(&opts.reconnect, &mut session, &mut info)?;
     session.set_client_info(info)?;
     if let Some(order) = opts.gfx.rdp6_order {
         session.set_rdp6_bit_order(order);
@@ -589,6 +597,9 @@ fn drain_events(
         }
         if matches!(ev, Event::License(_)) {
             out.license_pdu_seen = true;
+        }
+        if let Event::SessionInfo(info) = &ev {
+            crate::reconnect::note_session_info(info, &mut out.cookie, &mut out.session_id);
         }
         // A hosted channel consumes the data of its own channel; the screen sees the rest.
         if let Some(ch) = channels.as_mut() {
@@ -645,6 +656,8 @@ pub fn run(
         encryption: None,
         certificate_form: None,
         ids: Ids::default(),
+        cookie: None,
+        session_id: None,
         events: Vec::new(),
         update_stats: opts.gfx.stats.then(UpdateStats::default),
         order_draw: opts.gfx.render_orders.then(Default::default),
@@ -755,6 +768,23 @@ pub fn run(
                     crate::script::Progress::Running => {}
                 }
             }
+        }
+        if state == State::Active
+            && opts.reconnect.leave_on_cookie
+            && out.cookie.is_some()
+            && (runner.is_none() || script_done_at.is_some())
+        {
+            // Leave the session on the server (Disc) instead of logging off: the Ultimatum only.
+            if let Err(e) = session.disconnect() {
+                out.error = Some(format!("disconnect: {e}"));
+            } else if let Err(e) = flush(&mut session, &mut link, &mut out, now_ms) {
+                out.error = Some(e);
+            }
+            out.events.push(format!(
+                "t={} disconnect provider ultimatum sent after the cookie arrived",
+                now_ms()
+            ));
+            break;
         }
         match state {
             State::Disconnected => break,

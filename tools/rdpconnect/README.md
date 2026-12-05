@@ -103,6 +103,16 @@ certificate (its chain is then not validated; the proprietary certificate is alw
 key update in both directions. `summary.txt` gains `standard_security:` and `standard_security_certificate:` lines. Run against a
 Windows Server 2025 on 2026-12-05 at levels 1 to 4: `../../docs/notes/live-std-security.md`.
 
+## Automatic reconnection (`--reconnect`)
+
+`--reconnect` connects, waits for the auto-reconnect cookie (and for a `--script` to finish), sends the Disconnect Provider
+Ultimatum without a logoff (the session stays `Disc` on a Windows server), connects again and presents the cookie in the Client
+Info (MS-RDPBCGR 5.5; `Session::set_reconnect_cookie`). `--out` gets `first/`, `second/` and `reconnect.txt` (both session ids, the
+states, `same_session_id`). Switches for the second connection: `--reconnect-blank-info`, `--reconnect-autologon` (both connections),
+`--reconnect-wrong-cookie`, `--reconnect-no-cookie`, `--reconnect-cluster`, and `--reconnect-wait-s N`. The cookie is never written.
+The credentials from the environment are still read: under NLA `CredSSP` needs them whatever the Client Info says. What a Windows
+Server 2025 did with each combination is in `../../docs/notes/live-reconnect.md`.
+
 ## Gates
 
 From this directory: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (the loopback runs

@@ -678,3 +678,37 @@ fn extended_info_dynamic_dst_tail_follows_the_figure_order() {
         hex("00 00  00 00  00 00  06 00  55 00 54 00 43 00  01 00")
     );
 }
+
+/// 5.5: `SecurityVerifier = HMAC-MD5(ArcRandomBits, ClientRandom)`, with 32 zero octets standing in
+/// under Enhanced RDP Security. The expected octets were computed outside the crate (Python `hmac`).
+#[test]
+fn arc_security_verifier_is_hmac_md5_over_the_client_random() {
+    use rdpkit::info::arc_security_verifier;
+    let bits: [u8; 16] = core::array::from_fn(|i| 0xA0 + u8::try_from(i).unwrap());
+    let random: [u8; 32] =
+        core::array::from_fn(|i| u8::try_from(i).unwrap().wrapping_mul(7).wrapping_add(0xA1));
+    let hex16 = |s: &str| -> Vec<u8> {
+        (0..32)
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    };
+    assert_eq!(
+        arc_security_verifier(&bits, None).to_vec(),
+        hex16("5141c972ecb5cc6ce3a80e9d32d1a034")
+    );
+    assert_eq!(
+        arc_security_verifier(&bits, Some(&[0; 32])),
+        arc_security_verifier(&bits, None)
+    );
+    assert_eq!(
+        arc_security_verifier(&bits, Some(&random)).to_vec(),
+        hex16("e0d9dff5402ba5b61b7e556239da5baf")
+    );
+    let c = ArcCsPrivate::derive(1, 2, &bits, Some(&random));
+    assert_eq!((c.version, c.logon_id), (1, 2));
+    assert_eq!(
+        c.security_verifier,
+        arc_security_verifier(&bits, Some(&random))
+    );
+}
