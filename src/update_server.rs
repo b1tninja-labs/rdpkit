@@ -949,6 +949,10 @@ impl FastPathBuilder {
         for a in &arrays {
             // The sealed PDU is the array, the length field and the security fields.
             if a.len() + 3 + OutputPdu::protection_overhead(method) > self.max_pdu {
+                // The arrays were compressed already and none of them will be sent: a new history
+                // for the next call, as `build_arrays` does when it fails (a builder that was not
+                // told of the protection with `with_protection` gets here).
+                self.compression.flush();
                 return Err(Error::TooLong("sealed fast-path PDU above the bound"));
             }
         }

@@ -1170,6 +1170,16 @@ impl EgfxDriver {
                 codec_context_id,
             } => {
                 if let Some(d) = self.contexts.remove(&(surface_id, codec_context_id)) {
+                    // The state a deleted context leaves is kept for the next one its surface makes, and
+                    // for at most `max_codec_contexts` surfaces at a time (the oldest surface id goes
+                    // first): a tile set is up to `max_progressive_tiles` times 61 KiB, so one for every
+                    // surface would multiply the memory the live contexts are limited to
+                    // (`tests/robustness_7.rs`).
+                    while !self.prior.contains_key(&surface_id)
+                        && self.prior.len() >= self.cfg.limits.max_codec_contexts.max(1)
+                    {
+                        self.prior.pop_first();
+                    }
                     self.prior.insert(surface_id, d);
                 }
             }
@@ -1751,9 +1761,11 @@ impl EgfxDriver {
             // differences from the tile as the surface last had it. A context that started empty drew
             // those tiles as the difference alone (grey blocks, a dark band; 2 of 6 live runs had a
             // block wrong by up to 244 per channel, none of 4 after this seeding). The new context
-            // therefore starts from the state of the last one the surface deleted. Captured 2026-12-05
+            // therefore starts from the state of the last one the surface deleted (moved, not copied). Captured 2026-12-05
             // (`docs/notes/live-pixels.md`); the text read does not say it.
-            let dec = self.prior.get(&id).cloned().unwrap_or_else(|| {
+            // The state moves to the new context (a copy would cost the whole tile set again for each
+            // create and delete the server sends, a few octets of input each).
+            let dec = self.prior.remove(&id).unwrap_or_else(|| {
                 progressive::Decoder::with_limits(
                     progressive::DEFAULT_MAX_TILES_PER_CALL,
                     self.cfg.limits.max_progressive_tiles,
