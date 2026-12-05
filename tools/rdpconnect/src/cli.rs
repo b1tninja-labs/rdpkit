@@ -73,6 +73,17 @@ channels (each is off unless its flag is given; none of them is logged beyond co
   --channel-trace           also write channel-trace.txt: the header words of the static channel messages, no payload
   --egfx-caps N             offer only graphics pipeline capability version 10, 81 (8.1) or 8 (diagnostics)
 
+devices beyond drives (each is off unless given; see src/devices.rs; fake backends, no hardware is touched):
+  --printer NAME            redirect one printer queue called NAME (print data is counted and dropped)
+  --printer-driver NAME     the driver name it is announced with (default: Microsoft Print To PDF)
+  --printer-xps             announce the printer with the XPS format flag
+  --smartcard               redirect a smart card device with one fake reader (no card)
+  --smartcard-atr HEX       put one card with this ATR in that reader
+  --serial                  redirect a serial port COM1 (every control is answered with success)
+  --parallel                redirect a parallel port LPT1
+  --pnp                     redirect one made-up Plug and Play device over PNPDR
+  --device-trace            also write device-trace.txt: device control requests and replies with their first octets
+
 classic output path measurement (each is off unless given; see src/gfx.rs):
   --update-stats            write update-stats.txt: update kinds, codec ids, bpp, compression, order kinds (counts only)
   --codecs LIST             Bitmap Codecs set: none, rfx, rfx-image, nsc or both (implies surface commands)
@@ -422,6 +433,30 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
                     .map_err(|_| "bad --early-flags (hex)")?;
             }
             "--channel-trace" => cli.channels.trace = true,
+            "--printer" => cli.channels.devices.printer = Some(value("--printer")?),
+            "--printer-driver" => {
+                cli.channels.devices.printer_driver = Some(value("--printer-driver")?);
+            }
+            "--printer-xps" => cli.channels.devices.printer_xps = true,
+            "--smartcard" => cli.channels.devices.smartcard = true,
+            "--smartcard-atr" => {
+                let v = value("--smartcard-atr")?;
+                let bytes: Option<Vec<u8>> = (v.len() % 2 == 0 && v.len() <= 72 && !v.is_empty())
+                    .then(|| {
+                        (0..v.len())
+                            .step_by(2)
+                            .map(|i| u8::from_str_radix(v.get(i..i + 2)?, 16).ok())
+                            .collect()
+                    })
+                    .flatten();
+                cli.channels.devices.smartcard_atr =
+                    Some(bytes.ok_or("bad --smartcard-atr (2 to 36 octets of hex)")?);
+                cli.channels.devices.smartcard = true;
+            }
+            "--serial" => cli.channels.devices.serial = true,
+            "--parallel" => cli.channels.devices.parallel = true,
+            "--pnp" => cli.channels.devices.pnp = true,
+            "--device-trace" => cli.channels.devices.trace = true,
             "--update-stats" => cli.gfx.stats = true,
             "--surface-commands" => cli.gfx.surface_commands = true,
             "--orders" => cli.gfx.orders = true,
@@ -626,6 +661,34 @@ mod tests {
         assert_eq!(c.share_dir.as_deref(), Some(std::path::Path::new("d")));
         assert!(!c.egfx);
         assert!(p(&["--host", "h", "--out", "o", "--share-dir"]).is_err());
+    }
+
+    #[test]
+    fn the_device_flags_are_opt_in_and_checked() {
+        let on = |flag: &[&str]| {
+            let mut a = vec!["--host", "h", "--out", "o"];
+            a.extend_from_slice(flag);
+            p(&a)
+        };
+        assert!(!on(&[]).unwrap().channels.devices.any());
+        let d = on(&["--printer", "q", "--printer-driver", "D", "--printer-xps"])
+            .unwrap()
+            .channels
+            .devices;
+        assert_eq!(d.printer.as_deref(), Some("q"));
+        assert_eq!(d.printer_driver.as_deref(), Some("D"));
+        assert!(d.printer_xps && !d.smartcard && d.any_rdpdr());
+        let d = on(&["--smartcard-atr", "3b00"]).unwrap().channels.devices;
+        assert!(d.smartcard);
+        assert_eq!(d.smartcard_atr, Some(vec![0x3b, 0x00]));
+        assert!(on(&["--smartcard-atr", "3b0"]).is_err());
+        assert!(on(&["--smartcard-atr", "zz"]).is_err());
+        let d = on(&["--serial", "--parallel", "--pnp", "--device-trace"])
+            .unwrap()
+            .channels
+            .devices;
+        assert!(d.serial && d.parallel && d.pnp && d.trace && d.printer.is_none());
+        assert!(on(&["--printer"]).is_err());
     }
 
     #[test]

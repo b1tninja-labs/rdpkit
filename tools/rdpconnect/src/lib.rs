@@ -27,6 +27,7 @@
 
 pub mod channels;
 pub mod cli;
+pub mod devices;
 pub mod driver;
 pub mod gfx;
 pub mod kdc;

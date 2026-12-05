@@ -80,6 +80,8 @@ pub struct ChannelOptions {
     /// Offer only this graphics pipeline capability version, 10, 81 or 8 (`--egfx-caps`, diagnostics: Windows sends the
     /// `RemoteFX` Progressive codec only to a version 8.1 or later client). `None` offers all three.
     pub egfx_caps: Option<u8>,
+    /// Devices other than drives: printer, smart card, ports, Plug and Play (`src/devices.rs`).
+    pub devices: crate::devices::DeviceOptions,
 }
 
 impl ChannelOptions {
@@ -93,6 +95,7 @@ impl ChannelOptions {
             || self.egfx
             || self.disp
             || self.live.any()
+            || self.devices.any()
     }
 }
 
@@ -176,6 +179,8 @@ pub struct ChannelReport {
     pub dvc_trace: Vec<String>,
     /// What the geometry, video and echo probes saw.
     pub live: LiveReport,
+    /// What the printer, smart card, port and Plug and Play devices saw.
+    pub devices: crate::devices::DeviceReport,
     /// Drivers' refusals and file errors, in words that hold no content.
     pub errors: Vec<String>,
     /// The header-only log of `--channel-trace`: direction, channel, length and the header fields, never a payload.
@@ -420,6 +425,8 @@ pub struct Channels {
     clip_out_created: bool,
     trace: Option<Rc<RefCell<TraceLog>>>,
     clip_announced: bool,
+    rig: Option<crate::devices::DeviceRig>,
+    pnp: Option<crate::devices::PnpRig>,
     /// What happened.
     pub report: ChannelReport,
 }
@@ -506,19 +513,30 @@ impl Channels {
             host.attach(ClipChannel::NAME, Box::new(ClipChannel::new(session)))
                 .map_err(|e| endpoint_text(&e))?;
         }
-        if let Some(dir) = &opts.share_dir {
-            let backend = ReadOnlyDir::new(dir)?;
-            share_stats = Some(backend.stats());
-            let session = rdpdr::Session::new(
-                backend,
-                rdpdr::Policy::default(),
+        let mut rig = None;
+        if opts.share_dir.is_some() || opts.devices.any_rdpdr() {
+            // Devices without a drive: the session needs a backend type, and none of its calls is made when no drive
+            // is announced, so the temporary directory is only a value.
+            let dir = opts.share_dir.clone().unwrap_or_else(std::env::temp_dir);
+            let backend = ReadOnlyDir::new(&dir)?;
+            let drives = if opts.share_dir.is_some() {
+                share_stats = Some(backend.stats());
                 vec![DriveSpec {
                     device_id: SHARE_DEVICE_ID,
                     name: SHARE_NAME.into(),
                     read_only: true,
-                }],
-            )
-            .map_err(|e| format!("drive configuration: {e}"))?;
+                }]
+            } else {
+                Vec::new()
+            };
+            let mut session = rdpdr::Session::new(backend, rdpdr::Policy::default(), drives)
+                .map_err(|e| format!("drive configuration: {e}"))?;
+            if opts.devices.any_rdpdr() {
+                rig = Some(crate::devices::DeviceRig::attach(
+                    &mut session,
+                    &opts.devices,
+                )?);
+            }
             host.attach(
                 DriveChannel::<ReadOnlyDir>::NAME,
                 Box::new(DriveChannel::new(session)),
@@ -535,8 +553,12 @@ impl Channels {
                 .map_err(|e| endpoint_text(&e))?;
         }
         let mut live = None;
-        if opts.egfx || opts.live.any() {
+        let mut pnp = None;
+        if opts.egfx || opts.live.any() || opts.devices.pnp {
             let mut manager = DvcManager::new(DvcLimits::default());
+            if opts.devices.pnp {
+                pnp = Some(crate::devices::PnpRig::register(&mut manager)?);
+            }
             if opts.egfx {
                 let client = EgfxClient::new(egfx_config(opts.egfx_caps)?);
                 manager
@@ -574,9 +596,17 @@ impl Channels {
         let trace = opts
             .trace
             .then(|| Rc::new(RefCell::new(TraceLog::default())));
-        if let Some(log) = &trace {
-            let log = Rc::clone(log);
-            host.set_send_tap(move |name, m| log.borrow_mut().add("tx", name, m));
+        if trace.is_some() || rig.is_some() {
+            let log = trace.clone();
+            let rig = rig.clone();
+            host.set_send_tap(move |name, m| {
+                if let Some(log) = &log {
+                    log.borrow_mut().add("tx", name, m);
+                }
+                if let (Some(r), "RDPDR") = (&rig, name) {
+                    r.tx(m);
+                }
+            });
         }
         Ok(Some(Self {
             host,
@@ -593,6 +623,8 @@ impl Channels {
             clip_out_created: false,
             trace,
             clip_announced: false,
+            rig,
+            pnp,
             report,
         }))
     }
@@ -612,9 +644,16 @@ impl Channels {
         if self.dvc_trace {
             self.trace_dvc(event, now_ms);
         }
-        if let (Some(log), Event::ChannelData { channel_id, data }) = (&self.trace, event) {
-            if let Some(name) = session.static_channel_name(*channel_id) {
-                log.borrow_mut().add("rx", &name, data);
+        if let Event::ChannelData { channel_id, data } = event {
+            if self.trace.is_some() || self.rig.is_some() {
+                if let Some(name) = session.static_channel_name(*channel_id) {
+                    if let Some(log) = &self.trace {
+                        log.borrow_mut().add("rx", &name, data);
+                    }
+                    if let (Some(r), "RDPDR") = (&self.rig, name.as_str()) {
+                        r.rx(data);
+                    }
+                }
             }
         }
         match self.host.handle_event(session, now_ms, event) {
@@ -787,6 +826,7 @@ impl Channels {
         self.service_clipboard();
         self.service_audio(session, now_ms);
         self.service_drive();
+        self.service_pnp();
         self.service_disp();
         let errors = self.service_egfx(screen);
         self.service_live();
@@ -959,8 +999,13 @@ impl Channels {
             return;
         };
         for ev in drive.take_events() {
+            if let Some(r) = &self.rig {
+                r.event(&ev);
+            }
             match ev {
-                rdpdr::Event::DevicesAnnounced { .. } => self.report.drive.announced = true,
+                rdpdr::Event::DevicesAnnounced { .. } if self.share_stats.is_some() => {
+                    self.report.drive.announced = true;
+                }
                 rdpdr::Event::DeviceReply { device_id, status } if device_id == SHARE_DEVICE_ID => {
                     self.report.drive.accepted = status == rdpdr::NtStatus::SUCCESS;
                 }
@@ -970,6 +1015,25 @@ impl Channels {
         if let Some(s) = &self.share_stats {
             self.report.drive.stats = s.get();
         }
+        if let Some(r) = &self.rig {
+            self.report.devices = r.report();
+        }
+    }
+
+    fn service_pnp(&mut self) {
+        let Some(pnp) = &self.pnp else {
+            return;
+        };
+        if let Some(dvc) = self.host.endpoint_mut::<DvcChannel>(DvcChannel::NAME) {
+            pnp.service(dvc);
+        }
+        let r = pnp.report();
+        let d = &mut self.report.devices;
+        d.pnp = r.pnp;
+        for (k, n) in r.calls {
+            d.calls.insert(k, n);
+        }
+        d.devices.extend(r.devices);
     }
 
     fn service_live(&mut self) {
@@ -1030,6 +1094,56 @@ mod tests {
         let o = ChannelOptions::default();
         assert!(!o.any());
         assert!(Channels::new(&o).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_device_requests_its_channel_and_no_drive_is_announced_for_it() {
+        use crate::devices::DeviceOptions;
+        let want = |d: DeviceOptions| -> Vec<String> {
+            Channels::new(&ChannelOptions {
+                devices: d,
+                ..ChannelOptions::default()
+            })
+            .unwrap()
+            .unwrap()
+            .report
+            .requested
+        };
+        let none = DeviceOptions::default;
+        assert_eq!(
+            want(DeviceOptions {
+                smartcard: true,
+                ..none()
+            }),
+            ["RDPDR"]
+        );
+        assert_eq!(
+            want(DeviceOptions {
+                printer: Some("q".into()),
+                serial: true,
+                parallel: true,
+                ..none()
+            }),
+            ["RDPDR"]
+        );
+        assert_eq!(
+            want(DeviceOptions {
+                pnp: true,
+                ..none()
+            }),
+            ["drdynvc"]
+        );
+        // The drive report stays empty: only devices were announced.
+        let c = Channels::new(&ChannelOptions {
+            devices: DeviceOptions {
+                smartcard: true,
+                ..none()
+            },
+            ..ChannelOptions::default()
+        })
+        .unwrap()
+        .unwrap();
+        assert!(!c.report.drive.announced);
     }
 
     #[test]

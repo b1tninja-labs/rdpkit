@@ -201,6 +201,7 @@ pub fn channel_lines(c: &ChannelReport) -> String {
                     d.stats.read_bytes,
                     d.stats.write_attempts
                 );
+                s.push_str(&crate::devices::summary(&c.devices));
             }
             "RDPSND" => {
                 let a = &c.audio;
@@ -211,6 +212,9 @@ pub fn channel_lines(c: &ChannelReport) -> String {
                 );
             }
             "drdynvc" => {
+                if !c.requested.iter().any(|n| n == "RDPDR") {
+                    s.push_str(&crate::devices::summary(&c.devices));
+                }
                 let g = &c.egfx;
                 let _ = writeln!(
                     s,
@@ -293,6 +297,12 @@ pub fn write_outputs(out: &Outcome, dir: &Path, format: ScreenFormat) -> io::Res
 ",
                 )
                 .into_bytes(),
+        ));
+    }
+    if !out.channels.devices.lines.is_empty() {
+        files.push((
+            "device-trace.txt",
+            out.channels.devices.lines.join("\n").into_bytes(),
         ));
     }
     if matches!(format, ScreenFormat::Png | ScreenFormat::Both) {

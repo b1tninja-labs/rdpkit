@@ -3060,7 +3060,12 @@ fn sized(
 
 fn multi(names: &[String], cs: Charset, is_null: bool, limit: u32) -> Result<Output, ScardCode> {
     let d = encode_multistring(names, cs).map_err(|_| ScardCode::F_INTERNAL_ERROR)?;
-    sized(d, is_null, limit, cs.unit(), true)
+    if is_null {
+        // 2.2.2.4 says only the length is returned (`msz` NULL) and `cchReaders` is ignored; a Windows Server 2025
+        // answered that with RPC_X_NULL_REF_POINTER (0x6F7) and accepted the data (`docs/notes/live-devices.md`).
+        return Ok(Output::Data(Bytes(d)));
+    }
+    sized(d, false, limit, cs.unit(), true)
 }
 
 impl<B: SmartCardBackend> ScardClient<B> {
@@ -3850,8 +3855,9 @@ struct HeldCall {
 ///
 /// The device serves the requests of MS-RDPEFS on a smart card device: create and close of the device file, and the
 /// device control requests that carry the calls. Anything else (read, write, query, set, directory, notify, lock) is
-/// completed with `STATUS_UNSUCCESSFUL` (MS-RDPEFS 3.1.5.2). A device control on a file that is not open is
-/// `STATUS_UNSUCCESSFUL` too; an `IoControlCode` outside [`ioctl::ALL`] is dropped without a completion (3.1.4).
+/// completed with `STATUS_UNSUCCESSFUL` (MS-RDPEFS 3.1.5.2). A device control is served whether or not a file was
+/// created: a Windows Server 2025 sends every call on `FileId` 1 without a create (`docs/notes/live-devices.md`). An
+/// `IoControlCode` outside [`ioctl::ALL`] is dropped without a completion (3.1.4).
 ///
 /// The response follows the rule of 3.2.5.2 (`docs/notes/scard.md`): a return structure longer than the request's
 /// `OutputBufferLength` is completed with `STATUS_BUFFER_TOO_SMALL` and an empty buffer, and the server retries with a
@@ -4062,10 +4068,9 @@ impl<B: SmartCardBackend + 'static> DeviceHandler for ScardDevice<B> {
                 io_control_code,
                 input,
             } => {
-                if !self.files.contains(&req.file_id) {
-                    out.completions.push(fail());
-                    return Ok(out);
-                }
+                // No create is required: a Windows Server 2025 sent the calls on `FileId` 1 without ever creating a
+                // file on the device (`docs/notes/live-devices.md`), and a request on a `FileId` this device did not
+                // hand out is served like any other.
                 // An unknown IoControlCode is an `Err`: dropped without a completion (3.1.4).
                 let Ok(r) = self
                     .client

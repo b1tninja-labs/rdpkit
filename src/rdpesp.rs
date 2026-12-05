@@ -124,8 +124,10 @@ pub mod ioctl {
     pub const IOCTL_SERIAL_GET_LINE_CONTROL: u32 = 0x001B_0054;
     pub const IOCTL_SERIAL_SET_TIMEOUTS: u32 = 0x001B_001C;
     pub const IOCTL_SERIAL_GET_TIMEOUTS: u32 = 0x001B_0020;
-    pub const IOCTL_SERIAL_SET_CHARS: u32 = 0x001B_0058;
-    pub const IOCTL_SERIAL_GET_CHARS: u32 = 0x001B_005C;
+    // Swapped against the table of MS-RDPESP 2.2.2.6: a Windows Server 2025 sent 0x001B0058 with an output buffer of 6 and no
+    // input (a get) and 0x001B005C with the six octets of SERIAL_CHARS as input (a set); `docs/notes/live-devices.md`.
+    pub const IOCTL_SERIAL_SET_CHARS: u32 = 0x001B_005C;
+    pub const IOCTL_SERIAL_GET_CHARS: u32 = 0x001B_0058;
     pub const IOCTL_SERIAL_SET_DTR: u32 = 0x001B_0024;
     pub const IOCTL_SERIAL_CLR_DTR: u32 = 0x001B_0028;
     pub const IOCTL_SERIAL_RESET_DEVICE: u32 = 0x001B_002C;

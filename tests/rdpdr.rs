@@ -3131,7 +3131,8 @@ fn smart_card_calls_over_device_control() {
     assert!(o.send.is_empty() && o.events.is_empty());
     assert_eq!(s.pending_requests(), 0);
 
-    // MS-RDPEFS 3.1.5.2: a function the device does not serve, and a FileId that is not open, are STATUS_UNSUCCESSFUL.
+    // MS-RDPEFS 3.1.5.2: a function the device does not serve is STATUS_UNSUCCESSFUL. A device control is served on a FileId that
+    // is not open (captured from Windows Server 2025: it sends every call on FileId 1 and never creates a file).
     let c = one_completion(
         &mut s,
         SCARD,
@@ -3152,9 +3153,9 @@ fn smart_card_calls_over_device_control() {
         control_body(&list, 2048),
         CompletionKind::DeviceControl,
     );
-    assert_eq!(c.io_status, NtStatus::UNSUCCESSFUL);
+    assert_eq!(c.io_status, NtStatus::SUCCESS);
 
-    // Close ends the file; later calls on it fail, and the context belongs to the client, not the file.
+    // Close ends the file; calls on it are still served (no file is needed), and the context belongs to the client, not the file.
     let c = one_completion(
         &mut s,
         SCARD,
@@ -3172,7 +3173,7 @@ fn smart_card_calls_over_device_control() {
         control_body(&list, 2048),
         CompletionKind::DeviceControl,
     );
-    assert_eq!(c.io_status, NtStatus::UNSUCCESSFUL);
+    assert_eq!(c.io_status, NtStatus::SUCCESS);
     assert_eq!(
         s.device_ref::<ScardDevice<SmartMock>>(SCARD)
             .unwrap()
@@ -3182,6 +3183,26 @@ fn smart_card_calls_over_device_control() {
         1
     );
 }
+
+/// Captured from Windows Server 2025 (`docs/notes/live-devices.md`): the server sends every smart card call on `FileId` 1
+/// and never creates a file on the device. The call is served with no create before it.
+#[test]
+fn smart_card_calls_need_no_create() {
+    let mut s = attached_session(true);
+    start_all(&mut s);
+    let context = establish_over_rdpdr(&mut s, 1, 2);
+    assert_eq!(context.as_bytes(), [0, 0, 1, 0xCD]);
+    assert_eq!(
+        s.device_ref::<ScardDevice<SmartMock>>(SCARD)
+            .unwrap()
+            .open_files(),
+        0
+    );
+}
+
+#[test]
+#[ignore = "not implemented: the printer, smart card, port and Plug and Play devices were run against one Windows Server 2025 (docs/notes/live-devices.md); PNPDR was never opened, and the cases listed in the ROADMAP row have no capture"]
+fn live_devices_remaining() {}
 
 #[test]
 fn smart_card_blocking_calls_through_the_session() {

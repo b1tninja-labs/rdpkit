@@ -1139,6 +1139,29 @@ fn establish(c: &mut ScardClient<Mock>) -> ScardContext {
     }
 }
 
+/// Captured from Windows Server 2025 (`docs/notes/live-devices.md`): `SCardListReaders` with a NULL buffer arrives as
+/// `fmszReadersIsNULL` 1 and `cchReaders` 0, and a reply with a NULL `msz` (the length only, as 2.2.2.4 reads) was refused
+/// with RPC_X_NULL_REF_POINTER; the whole multistring was taken.
+#[test]
+fn a_list_call_with_the_null_flag_is_answered_with_the_data() {
+    let mut c = mock();
+    let context = establish(&mut c);
+    for (is_null, cch) in [(true, 0), (true, 5), (true, SCARD_AUTOALLOCATE)] {
+        let call = Call::ListReaders {
+            charset: Charset::Unicode,
+            context: context.clone(),
+            groups: Vec::new(),
+            readers_is_null: is_null,
+            cch_readers: cch,
+        };
+        let Return::List { code, msz } = run(&mut c, &call) else {
+            panic!()
+        };
+        assert!(code.is_success());
+        assert!(matches!(msz, Output::Data(d) if d.len() == 66));
+    }
+}
+
 #[test]
 fn client_dispatches_to_the_backend() {
     let mut c = mock();
@@ -1166,8 +1189,13 @@ fn client_dispatches_to_the_backend() {
         decode_multistring(d.as_slice(), Charset::Unicode).unwrap(),
         vec![READER.to_owned()]
     );
-    assert_eq!(data(run(&mut c, &list(true, 0))).1, Output::LengthOnly(66));
-    assert_eq!(data(run(&mut c, &list(true, 5))).1, Output::LengthOnly(66));
+    // `fmszReadersIsNULL` set: 2.2.2.4 says the length only, but a Windows Server 2025 answered that with
+    // RPC_X_NULL_REF_POINTER (0x6F7) and took the data (captured from Windows Server 2025,
+    // docs/notes/live-devices.md): the data is returned and `cchReaders` is ignored.
+    for cch in [0, 5] {
+        let (_, msz) = data(run(&mut c, &list(true, cch)));
+        assert!(matches!(&msz, Output::Data(d) if d.len() == 66), "{msz:?}");
+    }
     assert_eq!(data(run(&mut c, &list(false, 0))).1, Output::LengthOnly(66));
     assert!(matches!(
         data(run(&mut c, &list(false, 33))).1,
@@ -2019,10 +2047,115 @@ fn blocking_calls_complete_asynchronously() {
 }
 
 #[test]
-#[ignore = "not implemented: no Windows capture of a smart card redirection exchange is available to compare the NDR octets with"]
+#[ignore = "not implemented: the calls Windows Server 2025 sent in one session are compared below (EstablishContext, ListReaders, AccessStartedEvent); the rest of the 47 calls, other Windows versions and a card's calls (Connect, Transmit, Status) have no capture"]
 fn windows_capture_vectors() {
-    unreachable!(
-        "the vectors in this file are hand-derived from the IDL and MS-RPCE, not captured"
+    unreachable!("only a part of the calls was captured: see windows_server_2025_capture_vectors");
+}
+
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// Octets captured from Windows Server 2025 (the `InputBuffer` of the device control requests it sent to a redirected
+/// smart card device, 2026-12-05, `rdpconnect --smartcard --device-trace`; the reader name is this tool's, the
+/// context tokens are the ones the tool handed out) and the replies this crate sent that the server accepted
+/// (`certutil -scinfo` listed the reader).
+#[test]
+fn windows_server_2025_capture_vectors() {
+    // EstablishContext: scope 2 (SCARD_SCOPE_SYSTEM), 24 octets.
+    let call = Call::decode(
+        ioctl::SCARD_IOCTL_ESTABLISHCONTEXT,
+        &unhex("01100800cccccccc08000000000000000200000000000000"),
+    )
+    .unwrap();
+    assert_eq!(call, Call::EstablishContext { scope: 2 });
+    // The reply accepted by the server: context token 1, 0, 0, 0.
+    let ctx1 = ScardContext::new(&[1, 0, 0, 0]).unwrap();
+    assert_eq!(
+        Return::EstablishContext {
+            code: ScardCode::S_SUCCESS,
+            context: ctx1.clone()
+        }
+        .encode()
+        .unwrap(),
+        unhex(
+            "01100800cccccccc18000000000000000000000004000000000002000400000001000000" /* then */
+        )
+        .into_iter()
+        .chain([0, 0, 0, 0])
+        .collect::<Vec<u8>>()
+    );
+
+    // ListReadersW with the group SCard$AllReaders and SCARD_AUTOALLOCATE.
+    let call = Call::decode(
+        ioctl::SCARD_IOCTL_LISTREADERSW,
+        &unhex(
+            "01100800cccccccc48000000000000000400000000000200240000000400020000000000ffffffff04000000010000002400000053004300610072006400240041006c006c00520065006100640065007200730000000000",
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        call,
+        Call::ListReaders {
+            charset: Charset::Unicode,
+            context: ctx1.clone(),
+            groups: vec!["SCard$AllReaders".into()],
+            readers_is_null: false,
+            cch_readers: SCARD_AUTOALLOCATE,
+        }
+    );
+    // The length query: fmszReadersIsNULL set, cchReaders 0, an empty group multistring of 4 octets.
+    let ctx4 = ScardContext::new(&[4, 0, 0, 0]).unwrap();
+    let call = Call::decode(
+        ioctl::SCARD_IOCTL_LISTREADERSW,
+        &unhex(
+            "01100800cccccccc280000000000000004000000000002000400000004000200010000000000000004000000040000000400000000000000",
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        call,
+        Call::ListReaders {
+            charset: Charset::Unicode,
+            context: ctx4,
+            groups: Vec::new(),
+            readers_is_null: true,
+            cch_readers: 0,
+        }
+    );
+    // The reply the server accepted: the whole multistring (80 octets with the 4 of padding).
+    let reply = Return::List {
+        code: ScardCode::S_SUCCESS,
+        msz: Output::Data(Bytes(
+            encode_multistring(&["rdpkit Fake Reader 0".to_owned()], Charset::Unicode).unwrap(),
+        )),
+    }
+    .encode()
+    .unwrap();
+    assert_eq!(
+        reply,
+        unhex(
+            "01100800cccccccc4000000000000000000000002c000000000002002c0000007200640070006b00690074002000460061006b0065002000520065006100640065007200200030000000000000000000"
+        )
+    );
+    // Only the length (a NULL pointer) is what the specification describes and Windows refused with 0x6F7.
+    assert_ne!(
+        Return::List {
+            code: ScardCode::S_SUCCESS,
+            msz: Output::LengthOnly(44)
+        }
+        .encode()
+        .unwrap(),
+        reply
+    );
+
+    // AccessStartedEvent: four octets that are not decoded (the values seen: d9f57712, 02000000, 49f4fffd).
+    assert_eq!(
+        Call::decode(ioctl::SCARD_IOCTL_ACCESSSTARTEDEVENT, &unhex("02000000")).unwrap(),
+        Call::AccessStartedEvent
     );
 }
 

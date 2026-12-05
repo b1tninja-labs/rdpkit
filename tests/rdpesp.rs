@@ -858,6 +858,33 @@ fn corrupted_requests_never_panic() {
     let _ = log;
 }
 
+/// Captured from Windows Server 2025 (2026-12-05, `rdpconnect --serial --device-trace`, a COM port opened from a
+/// PowerShell session): the control codes it sent with their buffer lengths. The table of MS-RDPESP 2.2.2.6 has
+/// `IOCTL_SERIAL_SET_CHARS` and `IOCTL_SERIAL_GET_CHARS` the other way round.
+#[test]
+fn the_serial_chars_codes_are_the_ones_windows_sends() {
+    // (code, OutputBufferLength, InputBufferLength, name) as seen.
+    let seen = [
+        (0x001B_0050, 4, 0, "IOCTL_SERIAL_GET_BAUD_RATE"),
+        (0x001B_0054, 3, 0, "IOCTL_SERIAL_GET_LINE_CONTROL"),
+        (0x001B_0058, 6, 0, "IOCTL_SERIAL_GET_CHARS"),
+        (0x001B_005C, 0, 6, "IOCTL_SERIAL_SET_CHARS"),
+        (0x001B_0060, 16, 0, "IOCTL_SERIAL_GET_HANDFLOW"),
+        (0x001B_0064, 0, 16, "IOCTL_SERIAL_SET_HANDFLOW"),
+        (0x001B_0020, 20, 0, "IOCTL_SERIAL_GET_TIMEOUTS"),
+        (0x001B_001C, 0, 20, "IOCTL_SERIAL_SET_TIMEOUTS"),
+        (0x001B_0048, 4, 0, "IOCTL_SERIAL_WAIT_ON_MASK"),
+    ];
+    for (code, out_len, in_len, name) in seen {
+        assert_eq!(ioctl_info(code).map(|i| i.name), Some(name), "{code:#x}");
+        // A get has an output buffer and no input; a set the reverse.
+        let get = name.contains("_GET_") || name.ends_with("WAIT_ON_MASK");
+        assert_eq!(get, out_len > 0 && in_len == 0, "{name}");
+    }
+    assert_eq!(ioctl::IOCTL_SERIAL_GET_CHARS, 0x001B_0058);
+    assert_eq!(ioctl::IOCTL_SERIAL_SET_CHARS, 0x001B_005C);
+}
+
 #[test]
 #[ignore = "not implemented: typed SERIAL_* and parallel buffers; their layouts are in the Windows driver headers, which primarysource does not hold"]
 fn typed_ioctl_buffers() {}

@@ -47,6 +47,11 @@ With no channel flag the run requests no static channel, as before. Each flag be
 | `--share-dir DIR` | `RDPDR` | redirects `DIR` as one read-only drive named `rdpshare`; the library refuses `..`, `/`, `:` and device names before the backend is asked and the backend re-checks that every path stays under the canonical root once links are resolved; nothing is written or deleted |
 | `--audio` | `RDPSND` | accepts the server's samples, counts and confirms them, drops them (offers four PCM formats) |
 | `--egfx` | `drdynvc` | opens the graphics pipeline (`EgfxClient`, versions 10, 8.1 and 8, AVC never claimed) and paints its output surface on the screen with `Screen::apply_egfx_client`, so `--screen png` shows what the pipeline drew, not only Bitmap Updates |
+| `--printer NAME` | `RDPDR` | announces one printer queue `NAME` (`--printer-driver`, default `Microsoft Print To PDF`; `--printer-xps`); print data is counted and dropped, with the kind of document noted from its first octets (`src/devices.rs`) |
+| `--smartcard`, `--smartcard-atr HEX` | `RDPDR` | announces a smart card device with one fake reader; no card, or one card with that ATR (`ScardDevice` over a fake `SmartCardBackend`) |
+| `--serial`, `--parallel` | `RDPDR` | announces `COM1` or `LPT1`; every control is answered with success and zero octets (a lab answer) |
+| `--pnp` | `drdynvc` | redirects one made-up Plug and Play device over `PNPDR` (`PnpClient`) |
+| `--device-trace` | `RDPDR` | writes `device-trace.txt`: each device control request with its `IoControlCode` name, lengths and the first octets of the input, and the octets of the reply |
 | `--channel-trace` | (all hosted) | writes `channel-trace.txt`: one line per static-channel message in both directions with its length and header words (no payload, name or content), at most 40 lines per kind |
 
 `--egfx` also sets `RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL` and `RNS_UD_CS_SUPPORT_NETCHAR_AUTODETECT` in the Client Core Data

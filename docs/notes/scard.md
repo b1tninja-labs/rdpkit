@@ -115,9 +115,10 @@ agree with the encoder, which shows the code does what this list says, not that 
   `Policy` still compiles.
 - **Create, close and the device file (this crate's reading).** `ScardDevice` answers a create with a fresh `FileId` and
   `Information` 0 (the text gives the smart card no create rule; ports and printers use 0), caps open files at 16, and
-  answers a device control on a `FileId` that is not open with `STATUS_UNSUCCESSFUL` (MS-RDPEFS 3.1.5.2). A close completes
-  the calls pending on the file with `STATUS_CANCELLED` first. **Unverified:** whether a server sends control requests on a
-  file it did not create.
+  serves a device control whether or not a file is open: a Windows Server 2025 sends every call on `FileId` 1 and never
+  creates a file on the device (`docs/notes/live-devices.md`; this used to be `STATUS_UNSUCCESSFUL`). A close completes the
+  calls pending on the file with `STATUS_CANCELLED` first. A list call with the NULL-buffer flag is answered with the data,
+  not the length only (same note).
 - **Failure form.** A non-success `ReturnCode` is encoded with every other field zero whatever the `Return` holds
   (2.2.3), and decoded without reading past the code.
 - **No clock, no random source, no I/O.** `AccessStartedEvent` sends four zero octets where the text says SHOULD be
