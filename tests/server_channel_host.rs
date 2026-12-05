@@ -28,7 +28,10 @@ use rdpkit::channel_host::{
 };
 use rdpkit::clip::{CB_USE_LONG_FORMAT_NAMES, ClipPdu, LongFormatName};
 use rdpkit::clip_session::{self, ClipSession, Role};
-use rdpkit::dvc_manager::{DvcHandler, DvcLimits, DvcManager};
+use rdpkit::dvc_manager::{
+    DvcHandler, DvcLimits, DvcManager, SOFTSYNC_TCP_TO_UDP, StaticChunk,
+    TRANSPORTTYPE_UDP_PREFERRED,
+};
 use rdpkit::dvc_server::{DvcServerHandler, DvcServerLimits, DvcServerManager};
 use rdpkit::egfx::{self, CAPS_FLAG_SMALL_CACHE, CapSet, Color32, PixelFormat, Rect16};
 use rdpkit::egfx_client::{EgfxClient, EgfxConfig};
@@ -47,7 +50,7 @@ use rdpkit::rdpdr_server::{self, Server as DriveServer};
 use rdpkit::rdpsnd::{self, AudioFormat, SndClient, SndServer};
 use rdpkit::server_channel_host::{
     ClipServerChannel, DriveServerChannel, DvcServerChannel, EgfxServerHandler, RailServerChannel,
-    ServerChannelEndpoint, ServerChannelHost, SndServerChannel,
+    ServerChannelEndpoint, ServerChannelHost, SndServerChannel, TunnelRefusal,
 };
 use rdpkit::server_session::{PROTOCOL_SSL, ServerConfig, ServerEvent, ServerSession, ServerState};
 use rdpkit::session::{Config, Session, State, client_info, default_capabilities};
@@ -1301,4 +1304,283 @@ fn closing_a_dynamic_channel_from_the_server_reaches_the_client() {
             .manager()
             .is_open(1)
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Static channels tunnelled over dynamic channels (MS-RDPEDYC 3.1.5.4)
+// ---------------------------------------------------------------------------------------------
+
+const BOTH: u32 = TRANSPORTTYPE_UDP_PREFERRED | SOFTSYNC_TCP_TO_UDP;
+
+/// The client end of a tunnelled static channel: records every block with its flags, reassembles
+/// the messages, and either feeds them to a real driver or does nothing with them.
+#[derive(Default)]
+struct TunnelEnd {
+    blocks: Vec<(u32, u32, usize)>,
+    partial: Vec<u8>,
+    whole: Vec<Vec<u8>>,
+    snd: Option<SndChannel>,
+}
+
+impl DvcHandler for TunnelEnd {
+    fn open(&mut self, _channel_id: u32, _priority: u8) -> bool {
+        true
+    }
+    fn message(&mut self, _channel_id: u32, _data: &[u8]) -> Vec<Vec<u8>> {
+        panic!("a tunnelled static channel is never reassembled by the manager");
+    }
+    fn closed(&mut self, _channel_id: u32) {}
+    fn chunk(&mut self, _channel_id: u32, chunk: &StaticChunk<'_>) -> Vec<Vec<u8>> {
+        self.blocks
+            .push((chunk.flags, chunk.total_length, chunk.data.len()));
+        self.partial.extend_from_slice(chunk.data);
+        if !chunk.last() {
+            return Vec::new();
+        }
+        let m = std::mem::take(&mut self.partial);
+        self.whole.push(m.clone());
+        match &mut self.snd {
+            Some(s) => s.receive(0, &m).unwrap(),
+            None => Vec::new(),
+        }
+    }
+    fn as_any(&self) -> Option<&dyn Any> {
+        Some(self)
+    }
+    fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
+        Some(self)
+    }
+}
+
+/// A server driver that keeps what it gets and sends what it was given with `out`.
+#[derive(Default)]
+struct Keep {
+    got: Vec<Vec<u8>>,
+    out: Vec<Vec<u8>>,
+}
+
+impl ServerChannelEndpoint for Keep {
+    fn start(&mut self, _now_ms: u64) -> Result<Vec<Vec<u8>>, EndpointError> {
+        Ok(vec![b"hi".to_vec()])
+    }
+    fn receive(&mut self, _now_ms: u64, m: &[u8]) -> Result<Vec<Vec<u8>>, EndpointError> {
+        self.got.push(m.to_vec());
+        Ok(Vec::new())
+    }
+    fn drain(&mut self) -> Result<Vec<Vec<u8>>, EndpointError> {
+        Ok(std::mem::take(&mut self.out))
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+fn tunnel_client_host() -> ChannelHost {
+    let mut host = ChannelHost::new();
+    // The three static channels are requested (and joined) as the specification has it; whatever
+    // arrives on them is kept, and with tunnelling nothing does.
+    for n in ["RDPSND", "CLIPRDR", "RDPDR"] {
+        host.attach(n, Box::new(Record::default())).unwrap();
+    }
+    let mut m = DvcManager::new(DvcLimits::default());
+    m.register_static_channel(
+        b"RDPSND",
+        Box::new(TunnelEnd {
+            snd: Some(SndChannel::new(
+                SndClient::new(rdpsnd::Policy {
+                    formats: vec![pcm()],
+                    ..rdpsnd::Policy::default()
+                })
+                .unwrap(),
+            )),
+            ..TunnelEnd::default()
+        }),
+    )
+    .unwrap();
+    m.register_static_channel(b"CLIPRDR", Box::new(TunnelEnd::default()))
+        .unwrap();
+    // RDPDR is requested by the client and attached on the server, but no handler is registered
+    // here: the Create Request for it fails.
+    m.enable_static_channel_tunnelling();
+    host.attach("drdynvc", Box::new(DvcChannel::new(m)))
+        .unwrap();
+    host
+}
+
+fn tunnel_server_host() -> ServerChannelHost {
+    let mut host = ServerChannelHost::new();
+    host.attach("RDPSND", Box::new(snd_server(None))).unwrap();
+    host.attach("CLIPRDR", Box::new(Keep::default())).unwrap();
+    host.attach("RDPDR", Box::new(Keep::default())).unwrap();
+    host.attach(
+        "drdynvc",
+        Box::new(DvcServerChannel::new(DvcServerManager::new(
+            DvcServerLimits::default(),
+        ))),
+    )
+    .unwrap();
+    host
+}
+
+fn tunnel_rig(client_flags: Option<u32>, server_flags: Option<u32>) -> Rig {
+    let mut shost = tunnel_server_host();
+    shost.set_server_multitransport(server_flags);
+    let mut r = Rig::new(
+        tunnel_client_host(),
+        shost,
+        ServerConfig {
+            multitransport: server_flags,
+            ..ServerConfig::default()
+        },
+    );
+    if let Some(f) = client_flags {
+        r.client.set_multitransport_request(f).unwrap();
+    }
+    r.connect();
+    r.run();
+    r
+}
+
+fn tunnel_end<'a>(r: &'a mut Rig, name: &[u8]) -> &'a mut TunnelEnd {
+    r.chost
+        .endpoint_mut::<DvcChannel>("drdynvc")
+        .unwrap()
+        .manager_mut()
+        .handler_as_mut::<TunnelEnd>(name)
+        .unwrap()
+}
+
+#[test]
+fn granted_channels_are_tunnelled_when_both_sides_set_udp_preferred_and_carry_data_both_ways() {
+    let mut r = tunnel_rig(Some(BOTH), Some(BOTH));
+    assert!(r.client.multitransport_sent());
+    for n in ["RDPSND", "CLIPRDR", "RDPDR"] {
+        assert!(r.shost.is_tunnelled(n), "{n}");
+    }
+    assert!(!r.shost.is_tunnelled("drdynvc"));
+    let dvc = r.shost.endpoint::<DvcServerChannel>("drdynvc").unwrap();
+    assert!(dvc.manager().is_static_channel(1));
+    assert!(dvc.manager().is_static_channel(2));
+    // The real audio driver negotiated through the dynamic channel: the Server Audio Formats went
+    // out at start, the client answered, the training round ran.
+    {
+        let snd = r.shost.endpoint_mut::<SndServerChannel>("RDPSND").unwrap();
+        assert_eq!(snd.server().state(), rdpsnd::ServerState::Ready);
+        let ev = snd.take_events();
+        assert!(ev.iter().any(|e| matches!(
+            e,
+            rdpsnd::ServerEvent::ClientFormats { formats, .. } if *formats == vec![pcm()]
+        )));
+        assert!(ev.contains(&rdpsnd::ServerEvent::Trained));
+    }
+    // The driver that the client has no handler for: refused, and nothing queued for it.
+    assert!(matches!(
+        r.shost.tunnel_refused("RDPDR"),
+        Some(TunnelRefusal::Status(st)) if st < 0
+    ));
+    assert_eq!(r.shost.tunnel_refused("CLIPRDR"), None);
+    // The start message of CLIPRDR ("hi") came through the tunnel, flagged FIRST and LAST.
+    let clip = tunnel_end(&mut r, b"CLIPRDR");
+    assert_eq!(clip.whole, vec![b"hi".to_vec()]);
+    assert_eq!(clip.blocks, vec![(3, 2, 2)]);
+    // A message of 100,000 octets from the client reaches the driver whole.
+    let up: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+    r.chost
+        .endpoint_mut::<DvcChannel>("drdynvc")
+        .unwrap()
+        .queue_message(2, &up)
+        .unwrap();
+    r.pump_client();
+    assert_eq!(r.shost.endpoint::<Keep>("CLIPRDR").unwrap().got, vec![up]);
+    // And 70,000 octets from the driver reach the client in blocks that carry the flags and the
+    // total.
+    let down: Vec<u8> = (0..70_000u32).map(|i| (i % 249) as u8).collect();
+    r.shost
+        .endpoint_mut::<Keep>("CLIPRDR")
+        .unwrap()
+        .out
+        .push(down.clone());
+    r.pump_server();
+    let clip = tunnel_end(&mut r, b"CLIPRDR");
+    assert_eq!(clip.whole.len(), 2);
+    assert_eq!(clip.whole[1], down);
+    let blocks = &clip.blocks[1..];
+    assert!(blocks.len() > 1);
+    assert_eq!(blocks[0].0 & 3, 1);
+    assert_eq!(blocks.last().unwrap().0 & 3, 2);
+    assert!(blocks.iter().all(|b| b.1 == 70_000));
+    assert_eq!(blocks.iter().map(|b| b.2).sum::<usize>(), 70_000);
+    // An audio sample longer than a block, from the real driver to the real client driver.
+    let sample: Vec<u8> = (0..3000u32).map(|i| (i % 97) as u8).collect();
+    r.shost
+        .endpoint_mut::<SndServerChannel>("RDPSND")
+        .unwrap()
+        .send_sample(10, 0, &sample)
+        .unwrap();
+    r.pump_server();
+    let snd = tunnel_end(&mut r, b"RDPSND").snd.as_mut().unwrap();
+    let got = snd
+        .take_events()
+        .into_iter()
+        .find_map(|e| match e {
+            rdpsnd::Event::Sample(s) => Some(s),
+            _ => None,
+        })
+        .expect("the sample crossed the tunnel");
+    assert_eq!(got.data, sample);
+}
+
+#[test]
+fn data_on_a_tunnelled_static_channel_is_dropped_and_nothing_is_sent_on_it() {
+    let mut r = tunnel_rig(Some(BOTH), Some(BOTH));
+    r.server_rest.clear();
+    // MS-RDPEDYC 3.1.5.4.1: no data on the static channel. A message that would be an error for
+    // the driver (an unknown `rdpsnd` message type) is consumed and ignored.
+    r.client
+        .send_channel("RDPSND", &[0xEE, 0x00, 0x04, 0x00, 1, 2, 3, 4])
+        .unwrap();
+    r.client.send_channel("CLIPRDR", b"stray").unwrap();
+    let errs = r.run_errs();
+    assert!(errs.is_empty(), "{errs:?}");
+    assert!(r.server_rest.is_empty());
+    assert!(r.shost.endpoint::<Keep>("CLIPRDR").unwrap().got.is_empty());
+    // And the client's static channels received nothing either, from the start on.
+    for n in ["RDPSND", "CLIPRDR", "RDPDR"] {
+        assert!(r.chost.endpoint::<Record>(n).unwrap().got.is_empty(), "{n}");
+    }
+    // The driver's later output still goes only by the dynamic channel.
+    r.shost
+        .endpoint_mut::<Keep>("RDPDR")
+        .unwrap()
+        .out
+        .push(b"x".to_vec());
+    r.pump_server();
+    assert_eq!(r.shost.queued(), 0);
+}
+
+#[test]
+fn tunnelling_needs_the_flag_on_both_sides() {
+    for (client, server) in [
+        (Some(SOFTSYNC_TCP_TO_UDP), Some(BOTH)),
+        (Some(BOTH), Some(SOFTSYNC_TCP_TO_UDP)),
+        (None, Some(BOTH)),
+        (Some(BOTH), None),
+    ] {
+        let r = tunnel_rig(client, server);
+        for n in ["RDPSND", "CLIPRDR", "RDPDR", "drdynvc"] {
+            assert!(!r.shost.is_tunnelled(n), "{n} {client:?} {server:?}");
+        }
+        // The static channels work as before: the driver's first message is on the static channel
+        // and no dynamic channel was created.
+        assert!(
+            !r.chost.endpoint::<Record>("RDPSND").unwrap().got.is_empty(),
+            "{client:?} {server:?}"
+        );
+        let dvc = r.shost.endpoint::<DvcServerChannel>("drdynvc").unwrap();
+        assert!(!dvc.manager().is_static_channel(1));
+        assert!(!dvc.manager().is_open(1));
+    }
 }

@@ -98,7 +98,8 @@ No `openspecs_*` page was read for this change.
 3. **Static channel compression and the Channel PDU Header on the server side** are the session's (`server-session.md`).
 4. **Reactivation.** `ServerSession` does not reactivate, so the host never restarts an endpoint; when it does, a second
    `Active` must restart the drivers (or leave them), which is a decision for that change.
-5. **Multitransport.** `DvcServerChannel` keeps tunnel-routed PDUs; nothing reads a tunnel on the server side yet.
+5. **Multitransport tunnels.** `DvcServerChannel` keeps tunnel-routed PDUs; nothing reads a tunnel on the server side yet.
+   The static channel tunnelling below does not need one: it runs over `drdynvc` until the caller soft-syncs, and soft-syncing the tunnelled channels (a SHOULD, 3.1.5.4.3) is the caller's.
 
 ## Tests
 
@@ -117,3 +118,29 @@ two assertions that now kill them).
 
 Both ends share this crate's primitives and readings, so a misreading shared by both would pass; nothing here ran against a
 Windows client.
+
+## Static channels over dynamic channels (2026-12-04)
+
+Read through `openspecs_read`: MS-RDPEDYC 3.1.5.4.1 (and 3.1.5.4.2 to 3.1.5.4.5 as recorded in `dvc-server.md`), MS-RDPBCGR
+2.2.1.3.8 and 2.2.1.4.6 (the flag layouts: header and one 32-bit `flags`; 0x100 `TRANSPORTTYPE_UDP_PREFERRED`).
+
+| Text | Built |
+| --- | --- |
+| 3.1.5.4.1: both blocks carry `TRANSPORTTYPE_UDP_PREFERRED`; MUST NOT be used unless both support it | `static_channel_tunnelling_supported(client, server)`: the client's flags are read from `ServerEvent::BasicSettingsExchanged` (its `CS_MULTITRANSPORT` block); the server's are `set_server_multitransport`, because `ServerSession` keeps its `multitransport` configuration private (a follow-up would be an accessor there) |
+| 3.1.5.4.1: static channels stay joined; no data on them but `drdynvc` | data that arrives on a tunnelled channel is consumed and dropped; nothing is sent on it; the driver's `start`, `receive`, `poll` and `drain` output goes to the dynamic channel |
+| 3.1.5.4.2: a Create Request per static channel except DRDYNVC | once, when the channels are connected and the session is active, before any endpoint starts: `enable_static_channel_tunnelling` and `create_static_channel(name)` for every attached, granted channel but `drdynvc`; without an attached, granted `DvcServerChannel` nothing is tunnelled |
+| 3.1.5.4.2: incoming data is not reassembled | the handler the host creates reassembles the blocks into whole messages for the unchanged drivers: `FIRST` starts, `LAST` completes, and `MAX_TUNNELLED_MESSAGE` (16 MiB, the host's own bound, the manager has none) drops a larger message whole |
+
+Readings (unverified): a client that refuses the Create Request leaves the channel unserved, with no fallback to the static
+channel (`tunnel_refused`), since the text forbids data there; the channel's start message (for example the Server Audio Formats)
+waits for the dynamic channel to open; a closed dynamic channel drops what the driver later queues; the tunnelled drivers run
+before the `drdynvc` endpoint collects at each pump so their answers leave in the same pump. The client `ChannelHost` does not
+register tunnelled channels itself: the test registers `DvcManager::register_static_channel` handlers by hand, and the client
+side stays the caller's.
+
+Tests (`tests/server_channel_host.rs`): the real audio driver negotiates and streams a sample over the tunnel into the real client
+driver; 100,000 octets go up and 70,000 down with the FIRST and LAST flags and the total on each block; the client's three static
+channels receive nothing and stray data on them is dropped without an error; a client without a handler gets a refusal; the four
+flag combinations that lack the flag on one side tunnel nothing. Mutations (the static-data drop, the flag check, LAST handling, the
+emit routing, the client flag read, the pump of the inbox, the `drdynvc` exclusion) each failed a test; clearing the partial
+message at FIRST survives because the manager already ends on a FIRST inside a message (equivalent).

@@ -42,6 +42,22 @@
 //! Output that cannot be sent yet is kept and sent by the next call that finds the session active.
 //! Nothing here reads a clock: `now_ms` is the caller's.
 //!
+//! # Static channels tunnelled over dynamic channels
+//!
+//! When both Multitransport Channel Data blocks carry `TRANSPORTTYPE_UDP_PREFERRED` (MS-RDPBCGR
+//! 2.2.1.3.8, 2.2.1.4.6; MS-RDPEDYC 3.1.5.4.1) the host, once the channels are joined and the session
+//! is active, enables tunnelling on the attached [`DvcServerChannel`] and sends a Create Request
+//! ([`DvcServerManager::create_static_channel`]) named after every attached, granted static channel
+//! except `drdynvc`. From then on that driver's messages travel on its dynamic channel and the
+//! static channel carries nothing ("Data MUST NOT be sent or received over these static virtual
+//! channels"): data that still arrives on it is consumed and dropped, and nothing is sent on it.
+//! The driver is unchanged: the host reassembles the blocks the manager hands over unreassembled
+//! (3.1.5.4.2) into whole messages, bounded by [`MAX_TUNNELLED_MESSAGE`], and the driver's output
+//! is queued for the dynamic channel. The client's flags are read from
+//! [`ServerEvent::BasicSettingsExchanged`]; the server's own flags are the caller's
+//! ([`ServerChannelHost::set_server_multitransport`]), since the session does not expose them.
+//! Without a `drdynvc` endpoint, or when either side lacks the flag, nothing changes.
+//!
 //! # What it does not do
 //!
 //! * A driver error is returned and nothing else is done: whether to drop the channel or the
@@ -63,18 +79,21 @@
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::any::Any;
+use core::cell::RefCell;
 use core::fmt;
 
 use crate::caps::{CAPSTYPE_RAIL, CAPSTYPE_WINDOW, CapabilitySet};
 use crate::channel_host::{CLIPRDR_NAME, DRDYNVC_NAME, EndpointError, HostError};
 use crate::clip::ClipPdu;
 use crate::clip_session::{self, ClipSession};
-use crate::dvc_manager::{Outbound, Route};
+use crate::dvc_manager::{Outbound, Route, StaticChunk, static_channel_tunnelling_supported};
 use crate::dvc_server::{DvcServerHandler, DvcServerManager};
 use crate::egfx_server::EgfxServer;
+use crate::gcc::ClientBlock;
 use crate::info::INFO_HIDEF_RAIL_SUPPORTED;
 use crate::rail::{self, RemoteProgramsCaps, ServerPdu as RailPdu, WindowListCaps, WindowOrder};
 use crate::rail_server::{self, RailServer};
@@ -140,10 +159,126 @@ pub trait ServerChannelEndpoint: Any {
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }
 
+/// The most octets of one message the host reassembles from the blocks of a tunnelled static channel
+/// (MS-RDPEDYC 3.1.5.4.2 hands them over unreassembled and bounds nothing); a larger message is
+/// dropped whole.
+pub const MAX_TUNNELLED_MESSAGE: usize = 16 * 1024 * 1024;
+
 struct Slot {
     name: String,
     endpoint: Box<dyn ServerChannelEndpoint>,
     started: bool,
+    /// Set when the channel is tunnelled over a dynamic channel.
+    tunnel: Option<Rc<RefCell<TunnelShared>>>,
+}
+
+/// What the host and the dynamic channel's handler share for one tunnelled static channel.
+#[derive(Default)]
+struct TunnelShared {
+    /// Whole messages reassembled from the client's blocks, for the driver.
+    inbox: VecDeque<Vec<u8>>,
+    /// The driver's messages, for the dynamic channel.
+    outbox: Vec<Vec<u8>>,
+    partial: Vec<u8>,
+    in_progress: bool,
+    skipping: bool,
+    /// The dynamic channel closed or was refused: nothing more is kept.
+    closed: bool,
+    /// Why the dynamic channel was not created, when it was not.
+    refused: Option<TunnelRefusal>,
+}
+
+/// Why the dynamic channel of a tunnelled static channel was not created
+/// ([`ServerChannelHost::tunnel_refused`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TunnelRefusal {
+    /// The client answered the Create Request with this negative status (it has no handler for the
+    /// name, or refused it).
+    Status(i32),
+    /// No Create Request was sent (the capabilities exchange failed or timed out).
+    NotSent,
+}
+
+/// Whether the tunnelled channels were set up yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum TunnelSetup {
+    #[default]
+    Pending,
+    Done,
+}
+
+/// The application end of the dynamic channel of one tunnelled static channel.
+struct TunnelHandler(Rc<RefCell<TunnelShared>>);
+
+impl DvcServerHandler for TunnelHandler {
+    fn rejected(&mut self, _channel_id: u32, status: Option<i32>) {
+        let mut t = self.0.borrow_mut();
+        t.refused = Some(status.map_or(TunnelRefusal::NotSent, TunnelRefusal::Status));
+        t.closed = true;
+        t.outbox.clear();
+    }
+
+    fn message(&mut self, _channel_id: u32, _data: &[u8]) -> Vec<Vec<u8>> {
+        // The manager hands a tunnelled channel's data to `chunk`.
+        Vec::new()
+    }
+
+    fn chunk(&mut self, _channel_id: u32, chunk: &StaticChunk<'_>) -> Vec<Vec<u8>> {
+        let mut t = self.0.borrow_mut();
+        if t.closed {
+            return Vec::new();
+        }
+        if chunk.first() {
+            t.partial.clear();
+            t.in_progress = true;
+            t.skipping =
+                usize::try_from(chunk.total_length).map_or(true, |n| n > MAX_TUNNELLED_MESSAGE);
+        } else if !t.in_progress {
+            return Vec::new();
+        }
+        if !t.skipping {
+            if t.partial.len() + chunk.data.len() > MAX_TUNNELLED_MESSAGE {
+                t.skipping = true;
+                t.partial.clear();
+            } else {
+                t.partial.extend_from_slice(chunk.data);
+            }
+        }
+        if chunk.last() {
+            t.in_progress = false;
+            if !t.skipping {
+                let m = core::mem::take(&mut t.partial);
+                t.inbox.push_back(m);
+            }
+            t.skipping = false;
+        }
+        Vec::new()
+    }
+
+    fn close(&mut self, _channel_id: u32) {
+        let mut t = self.0.borrow_mut();
+        t.closed = true;
+        t.outbox.clear();
+    }
+
+    fn outgoing(&mut self, _channel_id: u32) -> Vec<Vec<u8>> {
+        core::mem::take(&mut self.0.borrow_mut().outbox)
+    }
+}
+
+/// Queue `out` of `slot`: for the session's channel, or for its dynamic channel when tunnelled
+/// (dropped when that channel is gone).
+fn emit(outbox: &mut VecDeque<(String, Vec<u8>)>, slot: &Slot, out: Vec<Vec<u8>>) {
+    if let Some(t) = &slot.tunnel {
+        let mut t = t.borrow_mut();
+        if !t.closed {
+            t.outbox.extend(out);
+        }
+    } else {
+        for m in out {
+            outbox.push_back((slot.name.clone(), m));
+        }
+    }
 }
 
 /// Routes the messages of attached static channels to their server drivers. See the module
@@ -157,6 +292,14 @@ pub struct ServerChannelHost {
     active: bool,
     /// The session disconnected or failed and the started drivers were told.
     ended: bool,
+    /// The client's Multitransport Channel Data `flags`, when it sent the block.
+    client_multitransport: Option<u32>,
+    /// The `flags` of the Server Multitransport Channel Data the caller sent.
+    server_multitransport: Option<u32>,
+    /// The tunnelled channels were set up (once).
+    tunnelling: TunnelSetup,
+    /// The clock of the last call, for what [`Self::pump`] hands to the drivers.
+    now_ms: u64,
 }
 
 impl fmt::Debug for ServerChannelHost {
@@ -174,6 +317,10 @@ impl fmt::Debug for ServerChannelHost {
             .field("connected", &self.connected)
             .field("active", &self.active)
             .field("ended", &self.ended)
+            .field("client_multitransport", &self.client_multitransport)
+            .field("server_multitransport", &self.server_multitransport)
+            .field("tunnelling", &self.tunnelling)
+            .field("now_ms", &self.now_ms)
             .finish()
     }
 }
@@ -210,6 +357,7 @@ impl ServerChannelHost {
             name: name.to_string(),
             endpoint,
             started: false,
+            tunnel: None,
         });
         Ok(())
     }
@@ -261,6 +409,33 @@ impl ServerChannelHost {
         self.ended
     }
 
+    /// Declare the `flags` of the Server Multitransport Channel Data the server sent
+    /// ([`crate::server_session::ServerConfig::multitransport`]); the session does not expose them.
+    /// Call before the session is active. Tunnelling needs `TRANSPORTTYPE_UDP_PREFERRED` here and in
+    /// the client's block.
+    pub fn set_server_multitransport(&mut self, flags: Option<u32>) {
+        self.server_multitransport = flags;
+    }
+
+    /// Whether the static channel `name` is tunnelled over a dynamic channel.
+    #[must_use]
+    pub fn is_tunnelled(&self, name: &str) -> bool {
+        self.slots
+            .iter()
+            .any(|s| s.name == name && s.tunnel.is_some())
+    }
+
+    /// Why the dynamic channel of the tunnelled channel `name` was not created, when it was not
+    /// (the client has no handler for it, say). Such a channel carries nothing.
+    #[must_use]
+    pub fn tunnel_refused(&self, name: &str) -> Option<TunnelRefusal> {
+        self.slots
+            .iter()
+            .find(|s| s.name == name)
+            .and_then(|s| s.tunnel.as_ref())
+            .and_then(|t| t.borrow().refused)
+    }
+
     /// Messages held back until the session can send them.
     #[must_use]
     pub fn queued(&self) -> usize {
@@ -284,7 +459,14 @@ impl ServerChannelHost {
         event: &ServerEvent,
     ) -> Result<bool, HostError> {
         let mut consumed = false;
+        self.now_ms = now_ms;
         match event {
+            ServerEvent::BasicSettingsExchanged { client_blocks, .. } => {
+                self.client_multitransport = client_blocks.iter().find_map(|b| match b {
+                    ClientBlock::Multitransport(f) => Some(*f),
+                    _ => None,
+                });
+            }
             ServerEvent::ChannelsConnected => {
                 self.connected = true;
                 self.start_all(session, now_ms)?;
@@ -331,6 +513,7 @@ impl ServerChannelHost {
         if self.ended || !(self.connected && self.active) {
             return Ok(());
         }
+        self.setup_tunnelling(session)?;
         for slot in &mut self.slots {
             if slot.started || session.static_channel_id(&slot.name).is_none() {
                 continue;
@@ -343,9 +526,61 @@ impl ServerChannelHost {
                     channel: slot.name.clone(),
                     error,
                 })?;
-            for m in out {
-                self.outbox.push_back((slot.name.clone(), m));
-            }
+            emit(&mut self.outbox, slot, out);
+        }
+        Ok(())
+    }
+
+    /// Once, before the endpoints start: when both sides set `TRANSPORTTYPE_UDP_PREFERRED` and a
+    /// granted `drdynvc` endpoint is attached, enable tunnelling and create a dynamic channel for
+    /// every other attached, granted channel (MS-RDPEDYC 3.1.5.4.1, 3.1.5.4.2).
+    fn setup_tunnelling(&mut self, session: &ServerSession) -> Result<(), HostError> {
+        if self.tunnelling == TunnelSetup::Done {
+            return Ok(());
+        }
+        self.tunnelling = TunnelSetup::Done;
+        let supported = static_channel_tunnelling_supported(
+            self.client_multitransport.unwrap_or(0),
+            self.server_multitransport.unwrap_or(0),
+        );
+        if !supported {
+            return Ok(());
+        }
+        let Some(di) = self.slots.iter().position(|s| {
+            s.name == DRDYNVC_NAME
+                && session.static_channel_id(&s.name).is_some()
+                && s.endpoint.as_any().is::<DvcServerChannel>()
+        }) else {
+            return Ok(());
+        };
+        let names: Vec<usize> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                !s.name.eq_ignore_ascii_case(DRDYNVC_NAME)
+                    && session.static_channel_id(&s.name).is_some()
+            })
+            .map(|(i, _)| i)
+            .collect();
+        for i in names {
+            let name = self.slots[i].name.clone();
+            let shared = Rc::new(RefCell::new(TunnelShared::default()));
+            let dvc = self.slots[di]
+                .endpoint
+                .as_any_mut()
+                .downcast_mut::<DvcServerChannel>()
+                .ok_or(HostError::Attach("drdynvc endpoint"))?;
+            dvc.manager.enable_static_channel_tunnelling();
+            let (_, msgs) = dvc
+                .manager
+                .create_static_channel(name.as_bytes(), Box::new(TunnelHandler(shared.clone())))
+                .map_err(|e| HostError::Endpoint {
+                    channel: name.clone(),
+                    error: endpoint_error("tunnel", &e),
+                })?;
+            dvc.outbox.extend(msgs);
+            self.slots[i].tunnel = Some(shared);
         }
         Ok(())
     }
@@ -355,8 +590,9 @@ impl ServerChannelHost {
         let Some(slot) = self.slots.iter_mut().find(|s| s.name == name) else {
             return Ok(false);
         };
-        if self.ended {
-            // Attached, so consumed; the driver was ended and gets nothing more.
+        if self.ended || slot.tunnel.is_some() {
+            // Attached, so consumed; the driver was ended and gets nothing more, or the channel is
+            // tunnelled and carries no data (MS-RDPEDYC 3.1.5.4.1).
             return Ok(true);
         }
         let out = slot
@@ -378,6 +614,7 @@ impl ServerChannelHost {
     /// # Errors
     /// As [`Self::handle_event`].
     pub fn poll(&mut self, session: &mut ServerSession, now_ms: u64) -> Result<(), HostError> {
+        self.now_ms = now_ms;
         self.check_end(session);
         for slot in &mut self.slots {
             if self.ended || !slot.started {
@@ -390,9 +627,7 @@ impl ServerChannelHost {
                     channel: slot.name.clone(),
                     error,
                 })?;
-            for m in out {
-                self.outbox.push_back((slot.name.clone(), m));
-            }
+            emit(&mut self.outbox, slot, out);
         }
         self.pump(session)
     }
@@ -420,14 +655,37 @@ impl ServerChannelHost {
         if self.ended {
             return Ok(());
         }
+        // The tunnelled drivers first: what they answer and queue is what the `drdynvc` endpoint
+        // collects from its handlers below.
         for slot in &mut self.slots {
+            let Some(t) = slot.tunnel.clone() else {
+                continue;
+            };
+            let messages: Vec<Vec<u8>> = t.borrow_mut().inbox.drain(..).collect();
+            for m in messages {
+                let out = slot.endpoint.receive(self.now_ms, &m).map_err(|error| {
+                    HostError::Endpoint {
+                        channel: slot.name.clone(),
+                        error,
+                    }
+                })?;
+                emit(&mut self.outbox, slot, out);
+            }
             let out = slot.endpoint.drain().map_err(|error| HostError::Endpoint {
                 channel: slot.name.clone(),
                 error,
             })?;
-            for m in out {
-                self.outbox.push_back((slot.name.clone(), m));
+            emit(&mut self.outbox, slot, out);
+        }
+        for slot in &mut self.slots {
+            if slot.tunnel.is_some() {
+                continue;
             }
+            let out = slot.endpoint.drain().map_err(|error| HostError::Endpoint {
+                channel: slot.name.clone(),
+                error,
+            })?;
+            emit(&mut self.outbox, slot, out);
         }
         if session.state() != ServerState::Active {
             return Ok(());
