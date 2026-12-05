@@ -101,11 +101,15 @@ fn real_main() -> Result<(), String> {
     opts.frames = cli.frames;
     opts.egfx = cli.egfx;
     opts.egfx_codec = cli.egfx_codec;
+    opts.egfx_version = cli.egfx_version;
     opts.clipboard = cli.clipboard;
     opts.audio_tone = cli.audio_tone;
     opts.share = cli.share;
     opts.share_read.clone_from(&cli.share_read);
     opts.computer_name.clone_from(&cli.computer_name);
+    opts.trace = cli.trace;
+    opts.freeze_at = cli.freeze_at;
+    opts.screen_png.clone_from(&cli.screen_png);
     opts.linger = cli.linger;
 
     let listener =

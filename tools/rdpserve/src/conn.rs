@@ -51,6 +51,8 @@ use crate::tlsserver::{self, Engine, TlsSetup, Versions};
 
 /// `FASTPATH_OUTPUT_SUPPORTED` in the General capability set's `extraFlags`.
 const FASTPATH_OUTPUT_SUPPORTED: u16 = 0x0001;
+/// `NO_BITMAP_COMPRESSION_HDR` in the General capability set's `extraFlags` (MS-RDPBCGR 2.2.7.1.1).
+const NO_BITMAP_COMPRESSION_HDR: u16 = 0x0400;
 /// How long a read waits when nothing else is due.
 const POLL: Duration = Duration::from_millis(40);
 /// The most octets coalesced into one write.
@@ -59,6 +61,9 @@ const COALESCE: usize = 48 * 1024;
 const MAX_TS_REQUEST: usize = 1 << 20;
 /// MS-RDPEDYC 3.3.2: the server waits ten seconds for the capabilities response.
 const DVC_CAPS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Octets of each PDU shown by `--trace`.
+const TRACE_HEAD: usize = 14;
 
 /// What protects the connection.
 pub enum Security {
@@ -95,6 +100,8 @@ pub struct ServeOptions {
     pub egfx: bool,
     /// The graphics pipeline coding.
     pub egfx_codec: EgfxCodec,
+    /// Confirm only this capability set version (`None`: the highest the client lists).
+    pub egfx_version: Option<u32>,
     /// How long to wait for the graphics pipeline before falling back to Bitmap Updates.
     pub egfx_wait: Duration,
     /// Serve the clipboard channel.
@@ -109,6 +116,12 @@ pub struct ServeOptions {
     pub connect_timeout: Duration,
     /// The computer name in the NTLM challenge.
     pub computer_name: String,
+    /// Stop the picture at this frame number (a lab aid).
+    pub freeze_at: Option<u32>,
+    /// Write the frozen frame to this PNG file when it is committed. Needs `freeze_at`.
+    pub screen_png: Option<String>,
+    /// Log the size and the first octets of every PDU: the TPKT, X.224 and MCS headers and no payload.
+    pub trace: bool,
 }
 
 impl ServeOptions {
@@ -125,6 +138,7 @@ impl ServeOptions {
             linger: Duration::from_millis(600),
             egfx: true,
             egfx_codec: EgfxCodec::Clear,
+            egfx_version: None,
             egfx_wait: Duration::from_millis(2500),
             clipboard: true,
             audio_tone: false,
@@ -132,7 +146,20 @@ impl ServeOptions {
             share_read: None,
             connect_timeout: Duration::from_secs(30),
             computer_name: "RDPSERVE".into(),
+            trace: false,
+            freeze_at: None,
+            screen_png: None,
         }
+    }
+
+    /// The colour depth of the Bitmap Updates and of the Bitmap capability set: 32 when the graphics pipeline is offered,
+    /// else `depth`. A Windows client that was told 32 bits in the capability set drops the connection on a 24 bit
+    /// Bitmap Update (live, 2026-12-05: the fall-back after a capability set the server did not confirm), and one that
+    /// was told 24 refuses the graphics pipeline (see [`server_capabilities`]), so the two must agree and the pipeline
+    /// decides.
+    #[must_use]
+    pub fn bitmap_depth(&self) -> u16 {
+        if self.egfx { 32 } else { self.depth }
     }
 
     fn enhanced_protocols(&self) -> u32 {
@@ -155,6 +182,31 @@ pub struct InputCounts {
     pub mouse: u32,
     /// Synchronize and other events.
     pub other: u32,
+}
+
+/// The capability sets of the Demand Active.
+///
+/// `preferredBitsPerPixel` of the Bitmap set is 32 whenever the graphics pipeline is offered, and the Bitmap Update depth
+/// otherwise. A Windows client (mstscax from Windows Server 2025, 2026-12-05) that is offered a 24 bit session answers the
+/// pipeline's capability confirmation with `GfxEventConfirmCapsFailed` (client log event 226, disconnect reason 3334) and
+/// logs "software memory for the frame buffer"; with 32 it logs "hardware memory" and runs the pipeline. The Bitmap Updates
+/// of the fall-back keep their own depth in each header.
+#[must_use]
+pub fn server_capabilities(opts: &ServeOptions) -> Vec<CapabilitySet> {
+    let mut caps = default_capabilities(opts.width, opts.height);
+    for c in &mut caps {
+        if let CapabilitySet::Bitmap(b) = c {
+            b.preferred_bits_per_pixel = opts.bitmap_depth();
+        }
+    }
+    caps
+}
+
+/// Whether the client's General capability set carries `NO_BITMAP_COMPRESSION_HDR`.
+fn client_omits_compression_header(capabilities: &[CapabilitySet]) -> bool {
+    capabilities.iter().any(
+        |c| matches!(c, CapabilitySet::General(g) if g.extra_flags & NO_BITMAP_COMPRESSION_HDR != 0),
+    )
 }
 
 /// What a connection did.
@@ -338,6 +390,11 @@ struct Conn<'a> {
     report: Report,
     painter: Painter,
     fast_path: bool,
+    /// The client's General set carries `NO_BITMAP_COMPRESSION_HDR`: compressed Bitmap Update rectangles go without the
+    /// `TS_CD_HEADER`. A Windows client (mstscax from Windows Server 2025, 2026-12-05) that offers the bit disconnects
+    /// (reason 3334, no log event) on the first rectangle compressed *with* the header although the rectangle's own flags
+    /// say the header is present; without it, 127 frames ran. The reason is not known.
+    no_comp_header: bool,
     // channels
     host: ServerChannelHost,
     t0: Instant,
@@ -370,6 +427,7 @@ impl Conn<'_> {
     fn flush(&mut self) -> Result<(), String> {
         let mut batch: Vec<u8> = Vec::new();
         while let Some(p) = self.session.poll_transmit() {
+            self.trace("tx", &p);
             batch.extend_from_slice(&p);
             if batch.len() >= COALESCE {
                 self.link.send(&batch)?;
@@ -380,6 +438,20 @@ impl Conn<'_> {
             self.link.send(&batch)?;
         }
         Ok(())
+    }
+
+    /// Header-only trace: the length and the first `TRACE_HEAD` octets, which hold the TPKT, X.224 and MCS headers and stop
+    /// before the first octet of any Client Info PDU, so no credential can appear.
+    fn trace(&self, dir: &str, bytes: &[u8]) {
+        if self.opts.trace {
+            let head: Vec<String> = bytes
+                .iter()
+                .take(TRACE_HEAD)
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            self.log
+                .line(&format!("{dir} {} octets: {}", bytes.len(), head.join(" ")));
+        }
     }
 
     fn now_ms(&self) -> u64 {
@@ -438,7 +510,8 @@ impl Conn<'_> {
             let attached = if name.eq_ignore_ascii_case("drdynvc") && opts.egfx {
                 let mut dvc =
                     DvcServerChannel::new(DvcServerManager::new(DvcServerLimits::default()));
-                let handler = EgfxChannel::new(opts.width, opts.height, opts.egfx_codec);
+                let handler =
+                    EgfxChannel::new(opts.width, opts.height, opts.egfx_codec, opts.egfx_version);
                 match dvc.create_channel(egfx::CHANNEL_NAME, 0, Box::new(handler)) {
                     Ok(id) => {
                         self.egfx_id = Some(id);
@@ -584,7 +657,7 @@ impl Conn<'_> {
             self.pump_host();
             return Ok(());
         }
-        let bodies = display::bitmap_bodies(tiles, self.opts.depth)
+        let bodies = display::bitmap_bodies(tiles, self.opts.bitmap_depth(), !self.no_comp_header)
             .map_err(|e| format!("bitmap update: {e}"))?;
         for b in bodies {
             let r = if self.fast_path {
@@ -640,6 +713,7 @@ impl Conn<'_> {
                 ref capabilities, ..
             } => {
                 self.host_event(&ev);
+                self.no_comp_header = client_omits_compression_header(capabilities);
                 self.fast_path = capabilities.iter().any(|c| {
                     matches!(c, CapabilitySet::General(g) if g.extra_flags & FASTPATH_OUTPUT_SUPPORTED != 0)
                 });
@@ -866,6 +940,7 @@ impl Conn<'_> {
         }
         // Octets after the last TSRequest belong to the RDP stream.
         if !buf.is_empty() {
+            self.trace("rx", &buf);
             if let Err(e) = self.session.feed(&buf) {
                 self.fail(format!("session error: {e}"));
                 return false;
@@ -904,12 +979,20 @@ impl Conn<'_> {
             return;
         }
         let prepared = self.painter.prepare(false);
+        if self.painter.is_frozen() && prepared.tiles.is_empty() {
+            self.next_tick = Instant::now() + self.frame_period();
+            return;
+        }
+        let number = prepared.number;
         let tiles = prepared.tiles.clone();
         if let Err(e) = self.send_tiles(&tiles) {
             self.fail(e);
             return;
         }
         self.painter.commit(prepared);
+        if self.opts.freeze_at == Some(number) {
+            self.write_screen_png();
+        }
         self.report.frames += 1;
         if self.use_egfx {
             self.report.egfx_frames += 1;
@@ -919,6 +1002,26 @@ impl Conn<'_> {
         if n > 0 && self.painter.frames_committed() >= n {
             self.finish_at = Some(Instant::now());
             self.log.line(&format!("{n} frame(s) sent"));
+        }
+    }
+
+    /// `--screen-png`: the committed frame, which the client is believed to show.
+    fn write_screen_png(&mut self) {
+        let Some(path) = self.opts.screen_png.clone() else {
+            return;
+        };
+        let (w, h) = (self.painter.width(), self.painter.height());
+        let Some(frame) = self.painter.current() else {
+            return;
+        };
+        match crate::png::encode_bgrx(w, h, frame).and_then(|png| {
+            std::fs::write(&path, png).map_err(|e| format!("writing {path}: {}", e.kind()))
+        }) {
+            Ok(()) => self.log.line(&format!(
+                "frame {} written to {path} ({w}x{h})",
+                self.painter.frames_committed().saturating_sub(1)
+            )),
+            Err(e) => self.log.line(&format!("screen png: {e}")),
         }
     }
 
@@ -1017,6 +1120,7 @@ impl Conn<'_> {
             };
             match self.link.recv(wait) {
                 Recv::Data(bytes) => {
+                    self.trace("rx", &bytes);
                     if let Err(e) = self.session.feed(&bytes) {
                         // Events queued before the error are still worth seeing.
                         self.drain_events();
@@ -1059,18 +1163,18 @@ pub fn serve_connection(stream: TcpStream, opts: &ServeOptions, log: &Log) -> Re
     let mut report = Report::default();
     let _ = stream.set_nodelay(true);
     let painter = match Painter::new(opts.width, opts.height) {
-        Ok(p) => p,
+        Ok(mut p) => {
+            if let Some(n) = opts.freeze_at {
+                p.freeze_at(n);
+            }
+            p
+        }
         Err(e) => {
             report.error = Some(e);
             return report;
         }
     };
-    let mut caps = default_capabilities(opts.width, opts.height);
-    for c in &mut caps {
-        if let CapabilitySet::Bitmap(b) = c {
-            b.preferred_bits_per_pixel = opts.depth;
-        }
-    }
+    let caps = server_capabilities(opts);
     let config = ServerConfig {
         allow_standard_rdp: matches!(opts.security, Security::NoTls),
         enhanced_protocols: opts.enhanced_protocols(),
@@ -1092,6 +1196,7 @@ pub fn serve_connection(stream: TcpStream, opts: &ServeOptions, log: &Log) -> Re
         report,
         painter,
         fast_path: false,
+        no_comp_header: false,
         host: ServerChannelHost::new(),
         t0: Instant::now(),
         dvc_since: None,
@@ -1116,6 +1221,55 @@ pub fn serve_connection(stream: TcpStream, opts: &ServeOptions, log: &Log) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bitmap_bpp(opts: &ServeOptions) -> Vec<u16> {
+        server_capabilities(opts)
+            .iter()
+            .filter_map(|c| match c {
+                CapabilitySet::Bitmap(b) => Some(b.preferred_bits_per_pixel),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_compression_header_follows_the_clients_general_capability_set() {
+        use rdpkit::caps::General;
+        let general = |extra_flags: u16| {
+            CapabilitySet::General(General {
+                os_major_type: 1,
+                os_minor_type: 3,
+                protocol_version: 0x0200,
+                extra_flags,
+                refresh_rect_support: 0,
+                suppress_output_support: 0,
+            })
+        };
+        // The Windows client's own value (captured 2026-12-05) has the bit; a set without it, or none, keeps the header.
+        assert!(client_omits_compression_header(&[general(0x040d)]));
+        assert!(!client_omits_compression_header(&[general(0x000d)]));
+        assert!(!client_omits_compression_header(&[]));
+    }
+
+    /// Live finding (Windows client, 2026-12-05): a 24 bit Bitmap set makes the client refuse the graphics pipeline.
+    #[test]
+    fn bitmap_capability_is_32_bit_when_the_graphics_pipeline_is_offered() {
+        let mut opts = ServeOptions::new(Security::NoTls);
+        opts.depth = 24;
+        assert!(opts.egfx);
+        assert_eq!(bitmap_bpp(&opts), vec![32]);
+        opts.egfx = false;
+        assert_eq!(bitmap_bpp(&opts), vec![24]);
+        opts.depth = 16;
+        assert_eq!(bitmap_bpp(&opts), vec![16]);
+        assert_eq!(opts.bitmap_depth(), 16);
+        opts.egfx = true;
+        assert_eq!(
+            opts.bitmap_depth(),
+            32,
+            "the fall-back updates agree with the capability set"
+        );
+    }
 
     #[test]
     fn sequence_lengths_by_every_header_form() {

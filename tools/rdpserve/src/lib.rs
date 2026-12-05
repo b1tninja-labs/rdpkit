@@ -47,6 +47,7 @@ pub mod conn;
 pub mod display;
 pub mod log;
 pub mod pattern;
+pub mod png;
 pub mod tlsserver;
 
 pub use auth::Account;

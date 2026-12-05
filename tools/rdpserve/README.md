@@ -9,9 +9,9 @@ dependency of the library.
 
 - It is a lab tool. `tlskit`'s server roles are documented by tlskit as test peers, not hardened for a network; this
   server handles one client at a time, has no rate limit and no lockout. Do not expose it to a network you do not control.
-- **Nothing here has been tried against a real Windows client or FreeRDP.** The only peer in the tests is this repository's
-  own client (`rdpconnect` and the library's `Session`), so a misreading shared by both ends passes every test
-  (`docs/unverified.md`).
+- **One real client has been tried** (2026-12-05: the Windows Remote Desktop ActiveX control, `docs/notes/live-server.md` in the
+  repository root; not `mstsc.exe` itself, not FreeRDP). Everything else is tested only against this repository's own client
+  (`rdpconnect` and the library's `Session`), so a misreading shared by both ends passes (`docs/unverified.md`).
 - Unauthenticated modes are explicit opt-ins. Without an account the server refuses to start unless you pass
   `--allow-unauthenticated`; `--no-tls` (no encryption at all, for loopback tests) needs both flags.
 
@@ -35,9 +35,11 @@ domain any domain the client sends is accepted; with one, the domain must match 
 server offers only `CredSSP` (`PROTOCOL_HYBRID`, `PROTOCOL_HYBRID_EX`): a client that asks for TLS alone is answered with a
 negotiation failure.
 
-Other options: `--tls-min/--tls-max 1.2|1.3`, `--size WxH`, `--depth 16|24` (Bitmap Update depth), `--fps N`,
+Other options: `--tls-min/--tls-max 1.2|1.3`, `--size WxH`, `--depth 16|24` (Bitmap Update depth with `--no-egfx`; 32 whenever the graphics
+pipeline is offered, because a Windows client needs the Bitmap capability set to say 32 to open it), `--fps N`,
 `--frames N` (stop after N frames and disconnect; 0 is until the client leaves), `--no-egfx`, `--egfx-codec
-uncompressed|clear`, `--no-clipboard`, `--audio-tone`, `--share`, `--share-read PATH`, `--computer-name`, `--once`,
+uncompressed|clear`, `--egfx-version 8.0|8.1|10.0..10.7`, `--trace` (size and the first 14 octets of each PDU), `--freeze-at N` and
+`--screen-png FILE` (stop the picture at frame N and write it as a PNG, to compare with what a client drew), `--no-clipboard`, `--audio-tone`, `--share`, `--share-read PATH`, `--computer-name`, `--once`,
 `--quiet`. `--help` prints them all.
 
 ## What it serves

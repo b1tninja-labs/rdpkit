@@ -265,23 +265,20 @@ pub fn drive_path(p: &str) -> String {
     }
 }
 
+/// The drive's name: the full name of `DeviceData` (8-bit octets as a Windows Server 2025 reads them, or UTF-16 as MS-RDPEFS
+/// 2.2.3.1 says; `DeviceAnnounce::full_name` reads both) or, without one, the DOS name.
 fn drive_name(d: &rdpdr::DeviceAnnounce) -> String {
-    let units: Vec<u16> = d
-        .device_data
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .take_while(|u| *u != 0)
-        .collect();
-    if units.is_empty() {
-        let end = d
-            .preferred_dos_name
-            .iter()
-            .position(|b| *b == 0)
-            .unwrap_or(d.preferred_dos_name.len());
-        String::from_utf8_lossy(&d.preferred_dos_name[..end]).into_owned()
-    } else {
-        String::from_utf16_lossy(&units)
+    if let Ok(Some(name)) = d.full_name() {
+        if !name.is_empty() {
+            return name;
+        }
     }
+    let end = d
+        .preferred_dos_name
+        .iter()
+        .position(|b| *b == 0)
+        .unwrap_or(d.preferred_dos_name.len());
+    String::from_utf8_lossy(&d.preferred_dos_name[..end]).into_owned()
 }
 
 impl ShareProbe {

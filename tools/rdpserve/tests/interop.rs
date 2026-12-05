@@ -147,6 +147,7 @@ fn every_channel_at_once_clipboard_drive_audio_and_the_graphics_pipeline() {
             share_dir: Some(share),
             audio: true,
             egfx: true,
+            ..ChannelOptions::default()
         },
     );
     let (report, log) = s.finish();

@@ -56,6 +56,7 @@ pub struct Painter {
     h: u16,
     next: u32,
     last: Option<Vec<u8>>,
+    freeze_at: Option<u32>,
 }
 
 impl Painter {
@@ -76,7 +77,20 @@ impl Painter {
             h,
             next: 0,
             last: None,
+            freeze_at: None,
         })
+    }
+
+    /// The picture stops at frame `n`: later frames are `n` again and cut no tiles. A lab aid, so that what a client drew can
+    /// be compared with [`Painter::current`].
+    pub fn freeze_at(&mut self, n: u32) {
+        self.freeze_at = Some(n);
+    }
+
+    /// The frame is the frozen one and the client already has it.
+    #[must_use]
+    pub fn is_frozen(&self) -> bool {
+        self.last.is_some() && self.freeze_at.is_some_and(|f| self.next > f)
     }
 
     /// Desktop width.
@@ -112,7 +126,8 @@ impl Painter {
     /// when `force_full`). Nothing changes until [`Painter::commit`].
     #[must_use]
     pub fn prepare(&self, force_full: bool) -> Prepared {
-        let full = pattern::render(self.w, self.h, self.next);
+        let number = self.freeze_at.map_or(self.next, |f| self.next.min(f));
+        let full = pattern::render(self.w, self.h, number);
         let rects = match (&self.last, force_full) {
             (Some(prev), false) => pattern::changed_tiles(prev, &full, self.w, self.h, TILE),
             _ => all_tiles(self.w, self.h),
@@ -125,7 +140,7 @@ impl Painter {
             })
             .collect();
         Prepared {
-            number: self.next,
+            number,
             tiles,
             full,
         }
@@ -175,11 +190,18 @@ fn all_tiles(w: u16, h: u16) -> Vec<Rect> {
     out
 }
 
-/// Bitmap Update bodies for `tiles` at `bits_per_pixel` (16 or 24), RLE where it is smaller.
+/// Bitmap Update bodies for `tiles` at `bits_per_pixel` (16 or 24), RLE where it is smaller. `compression_header` is the
+/// `TS_CD_HEADER` before each compressed stream: `false` sets `NO_BITMAP_COMPRESSION_HDR` on the rectangle, which a client
+/// that set the same bit in its General capability set allows (and which the Windows client needs: see
+/// [`crate::conn`], `ClientCapabilities`).
 ///
 /// # Errors
 /// The library's error when a rectangle cannot be coded or does not fit a body.
-pub fn bitmap_bodies(tiles: &[Tile], bits_per_pixel: u16) -> Result<Vec<Vec<u8>>, Error> {
+pub fn bitmap_bodies(
+    tiles: &[Tile],
+    bits_per_pixel: u16,
+    compression_header: bool,
+) -> Result<Vec<Vec<u8>>, Error> {
     let mut rects = Vec::with_capacity(tiles.len());
     for t in tiles {
         rects.push(bitmap_rect(
@@ -189,12 +211,19 @@ pub fn bitmap_bodies(tiles: &[Tile], bits_per_pixel: u16) -> Result<Vec<Vec<u8>>
             bits_per_pixel,
             t.rect.x,
             t.rect.y,
-            BitmapCoding::Auto {
-                compression_header: true,
-            },
+            BitmapCoding::Auto { compression_header },
         )?);
     }
-    pack_bitmap_updates(&rects, MAX_BODY)
+    // One rectangle to a Bitmap Update. A Windows client (mstscax from Windows Server 2025, 2026-12-05, 24 bit session)
+    // drew only the first rectangle of an update that carried two or more, whatever their size, coding, order, distance
+    // or padding, over fast path and slow path alike, and without any log event; a rectangle to an update drew the
+    // whole picture pixel for pixel. Why is not known (the octets parse as the specification says, by this crate's
+    // decoder and by an independent one), so the rule stays as a measured workaround.
+    let mut bodies = Vec::with_capacity(rects.len());
+    for r in &rects {
+        bodies.extend(pack_bitmap_updates(std::slice::from_ref(r), MAX_BODY)?);
+    }
+    Ok(bodies)
 }
 
 /// The wire-to-surface coding of an EGFX frame.
@@ -223,11 +252,15 @@ pub struct EgfxChannel {
 impl EgfxChannel {
     /// A channel for a `w` by `h` surface.
     #[must_use]
-    pub fn new(w: u16, h: u16, codec: EgfxCodec) -> Self {
+    pub fn new(w: u16, h: u16, codec: EgfxCodec, version: Option<u32>) -> Self {
+        let mut config =
+            GfxConfig::new().with_frame_window(EGFX_MAX_UNACKED, UnackedPolicy::Refuse);
+        if let Some(v) = version {
+            // An unknown value is refused at the command line; the default list stands if it ever got here.
+            config = config.clone().with_versions(&[v]).unwrap_or(config);
+        }
         Self {
-            egfx: EgfxServer::new(
-                GfxConfig::new().with_frame_window(EGFX_MAX_UNACKED, UnackedPolicy::Refuse),
-            ),
+            egfx: EgfxServer::new(config),
             clear: ClearEncoder::new(),
             codec,
             w,
@@ -451,19 +484,62 @@ mod tests {
     #[test]
     fn bitmap_bodies_decode_back_to_the_frame() {
         use rdpkit::display::Framebuffer;
-        for depth in [24u16, 16] {
+        for (depth, header) in [
+            (24u16, true),
+            (16, true),
+            (24, false),
+            (16, false),
+            (32, true),
+            (32, false),
+        ] {
             let mut p = Painter::new(130, 70).unwrap();
             let f = p.prepare(false);
             let tiles = f.tiles.clone();
             p.commit(f);
-            let bodies = bitmap_bodies(&tiles, depth).unwrap();
+            let bodies = bitmap_bodies(&tiles, depth, header).unwrap();
             assert!(bodies.iter().all(|b| b.len() <= MAX_BODY));
+            assert_eq!(bodies.len(), tiles.len());
+            for b in &bodies {
+                assert_eq!(
+                    rdpkit::display::parse_bitmap_update(b).unwrap().len(),
+                    1,
+                    "one rectangle to an update"
+                );
+            }
             let mut fb = Framebuffer::new(130, 70, depth).unwrap();
             for b in &bodies {
                 fb.apply_bitmap_update(b).unwrap();
             }
             let want = pattern::to_depth(p.current().unwrap(), depth);
-            assert_eq!(fb.as_bytes(), &want[..], "depth {depth}");
+            assert_eq!(fb.as_bytes(), &want[..], "depth {depth} header {header}");
         }
+    }
+
+    #[test]
+    fn a_frozen_painter_repeats_its_frame_and_cuts_nothing() {
+        let mut p = Painter::new(130, 70).unwrap();
+        p.freeze_at(2);
+        for want in [0u32, 1, 2] {
+            let f = p.prepare(false);
+            assert_eq!(f.number, want);
+            assert!(!f.tiles.is_empty(), "frame {want} differs from the last");
+            p.commit(f);
+        }
+        let frozen = p.current().unwrap().to_vec();
+        assert_eq!(frozen, pattern::render(130, 70, 2));
+        assert!(p.is_frozen());
+        for _ in 0..3 {
+            let f = p.prepare(false);
+            assert_eq!(f.number, 2);
+            assert!(f.tiles.is_empty());
+            p.commit(f);
+        }
+        assert_eq!(p.current().unwrap(), &frozen[..]);
+        // A forgotten picture is sent in full again, still frame 2.
+        p.forget();
+        assert!(!p.is_frozen());
+        let f = p.prepare(false);
+        assert_eq!(f.number, 2);
+        assert!(!f.tiles.is_empty());
     }
 }

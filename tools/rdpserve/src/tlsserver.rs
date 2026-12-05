@@ -245,7 +245,7 @@ fn build13(identity: &Identity) -> Result<Server13<Signer13Any>, String> {
 }
 
 fn build12(identity: &Identity, tls13_capable: bool) -> Result<(Server12, RandomFailure), String> {
-    let signer: Box<dyn tlskit::tls12_server::Signer> = match identity.private_key()? {
+    let signer: Box<dyn tlskit::tls12_server::Signer + Send> = match identity.private_key()? {
         PrivateKey::Rsa(k) => Box::new(RsaPkcs1Signer::new(k)),
         PrivateKey::P256(k) => Box::new(EcdsaSigner::p256(k)),
         PrivateKey::P384(k) => Box::new(EcdsaSigner::p384(k)),

@@ -1,5 +1,11 @@
 # Notes: the lab server (`tools/rdpserve`)
 
+**Update 2026-12-05: a real Windows client has now been tried** (mstscax from Windows Server 2025, `docs/notes/live-server.md`): TLS 1.3
+and Standard RDP Security (level none), CredSSP v6 with NTLM, licensing, finalization, the graphics pipeline with `ClearCodec` and
+Bitmap Updates at 16, 24 and 32 bpp, each pixel-exact against the server's own picture. It found five faults (Client Info tail, Bitmap
+set depth, `TS_CD_HEADER`, one rectangle per update, 32 bpp under a 24 bit fall-back), all fixed, and the tool did not build against
+the checked-out tlskit (`Signer + Send`). The sentences below that say no real client was tried are the 2026-12-04 state.
+
 Written 2026-12-04, on the owner's direction to build the complete set of native first-party tools with no third-party
 dependency. It is the server-side sibling of `tools/rdpconnect` (`docs/notes/rdpconnect.md`): the owner points mstsc,
 FreeRDP or `rdpconnect` at it. **No real client has been tried.** The loopback tests are the only evidence, and both ends of

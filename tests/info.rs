@@ -712,3 +712,40 @@ fn arc_security_verifier_is_hmac_md5_over_the_client_random() {
         arc_security_verifier(&bits, Some(&random))
     );
 }
+
+/// Captured structure: the Client Info PDU of the Windows Remote Desktop client (mstscax, Windows Server 2025, 2026-12-05,
+/// against `tools/rdpserve`) ends its extended info after `reserved2`: cbAutoReconnectCookie 0, `reserved1` 0x0064 (a
+/// `SHOULD` be zero, so not an error), `reserved2` 0, and no `cbDynamicDSTTimeZoneKeyName`. Each reserved field is
+/// optional on its own (MS-RDPBCGR 2.2.1.11.1.1.1), so the tail must decode, and encode back to the same octets. The
+/// names and addresses here are invented; the field sizes are the capture's (address 32, directory 64, time zone 172).
+#[test]
+fn extended_info_may_end_after_reserved2_as_the_windows_client_sends_it() {
+    let mut p = InfoPacket::decode(&hex(INFO_PACKET_DUMP)).unwrap();
+    let e = p.extra.as_mut().unwrap();
+    e.auto_reconnect = Some(ReconnectCookie::Absent);
+    e.reserved1 = Some(0x0064);
+    e.reserved2 = Some(0);
+    let wire = p.encode().unwrap();
+    assert_eq!(&wire[wire.len() - 6..], hex("00 00  64 00  00 00"));
+    let back = InfoPacket::decode(&wire).unwrap();
+    let e = back.extra.as_ref().unwrap();
+    assert_eq!(e.reserved1, Some(0x0064));
+    assert_eq!(e.reserved2, Some(0));
+    assert_eq!(e.dynamic_dst, None);
+    assert_eq!(back.encode().unwrap(), wire);
+    // reserved1 alone is also a legal end.
+    let mut one = back.clone();
+    one.extra.as_mut().unwrap().reserved2 = None;
+    let wire1 = one.encode().unwrap();
+    assert_eq!(wire1.len(), wire.len() - 2);
+    let d = InfoPacket::decode(&wire1).unwrap();
+    assert_eq!(d.extra.unwrap().reserved2, None);
+    // reserved2 must be zero, on the way in and on the way out.
+    let mut bad = wire.clone();
+    let n = bad.len();
+    bad[n - 2] = 1;
+    assert!(InfoPacket::decode(&bad).is_err());
+    let mut e2 = back;
+    e2.extra.as_mut().unwrap().reserved2 = Some(1);
+    assert!(e2.encode().is_err());
+}

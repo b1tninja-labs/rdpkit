@@ -174,10 +174,14 @@ pub fn crop(frame: &[u8], w: u16, r: Rect) -> Vec<u8> {
 /// `rdpkit::update_server::bitmap_rect` takes, rows top-down.
 ///
 /// # Panics
-/// For a depth other than 16 and 24.
+/// For a depth other than 16, 24 and 32 (32 is B, G, R and an opaque alpha).
 #[must_use]
 pub fn to_depth(bgrx: &[u8], bits_per_pixel: u16) -> Vec<u8> {
     match bits_per_pixel {
+        32 => bgrx
+            .chunks_exact(4)
+            .flat_map(|p| [p[0], p[1], p[2], 0xFF])
+            .collect(),
         24 => bgrx
             .chunks_exact(4)
             .flat_map(|p| [p[0], p[1], p[2]])
@@ -191,7 +195,7 @@ pub fn to_depth(bgrx: &[u8], bits_per_pixel: u16) -> Vec<u8> {
                 v.to_le_bytes()
             })
             .collect(),
-        _ => panic!("depth {bits_per_pixel} is not 16 or 24"),
+        _ => panic!("depth {bits_per_pixel} is not 16, 24 or 32"),
     }
 }
 

@@ -31,18 +31,22 @@ usage: rdpserve [options]
   --tls-min 1.2|1.3        lowest TLS version served (default 1.2)
   --tls-max 1.2|1.3        highest TLS version served (default 1.3)
   --size WxH               desktop size, 64x64 to 4096x4096 (default 1024x768)
-  --depth 16|24            Bitmap Update colour depth (default 24)
+  --depth 16|24            Bitmap Update colour depth with --no-egfx (default 24); 32 whenever the graphics pipeline is offered
   --fps N                  frames a second, 1 to 60 (default 10)
   --frames N               stop after N frames and disconnect (default 0: until the client leaves)
   --no-egfx                never offer the graphics pipeline
   --egfx-codec uncompressed|clear
                            wire-to-surface coding of graphics pipeline frames (default clear)
+  --egfx-version V         confirm only graphics capability set V (8.0, 8.1, 10.0 to 10.7); default the highest the client lists
   --no-clipboard           do not serve the clipboard channel
   --audio-tone             send a generated 440 Hz tone (five 100 ms blocks) on the audio output channel (off by default)
   --share                  list the drives the client redirects (off by default; names only)
   --share-read PATH        implies --share: read PATH on the first drive and print its length and checksum, never its contents
   --computer-name NAME     computer name in the NTLM challenge (default RDPSERVE)
   --once                   serve one connection, then exit
+  --freeze-at N            stop the picture at frame N (the client keeps showing that frame)
+  --screen-png FILE        with --freeze-at: write that frame as a PNG when it is sent (to compare with a client's screen)
+  --trace                  log the size and the first 14 octets of every PDU read or written (headers only, never a payload)
   --quiet                  no log lines on standard error
   --help                   this text
 ";
@@ -105,6 +109,8 @@ pub struct Cli {
     pub egfx: bool,
     /// EGFX coding.
     pub egfx_codec: EgfxCodec,
+    /// Confirm only this graphics capability set version.
+    pub egfx_version: Option<u32>,
     /// Serve the clipboard.
     pub clipboard: bool,
     /// Send the tone.
@@ -119,6 +125,12 @@ pub struct Cli {
     pub once: bool,
     /// No log.
     pub quiet: bool,
+    /// Log a header-only trace of every PDU.
+    pub trace: bool,
+    /// Stop the picture at this frame.
+    pub freeze_at: Option<u32>,
+    /// Write the frozen frame as a PNG.
+    pub screen_png: Option<String>,
     /// Linger after the last frame.
     pub linger: Duration,
 }
@@ -168,6 +180,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Cli>, Stri
         frames: 0,
         egfx: true,
         egfx_codec: EgfxCodec::Clear,
+        egfx_version: None,
         clipboard: true,
         audio_tone: false,
         share: false,
@@ -175,6 +188,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Cli>, Stri
         computer_name: "RDPSERVE".into(),
         once: false,
         quiet: false,
+        trace: false,
+        freeze_at: None,
+        screen_png: None,
         linger: Duration::from_millis(600),
     };
     let (mut cert, mut key, mut generate) = (None, None, false);
@@ -236,6 +252,21 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Cli>, Stri
                     _ => return Err("--egfx-codec takes uncompressed or clear".into()),
                 };
             }
+            "--egfx-version" => {
+                cli.egfx_version = Some(match value("--egfx-version")?.as_str() {
+                    "8.0" => 0x0008_0004,
+                    "8.1" => 0x0008_0105,
+                    "10.0" => 0x000A_0002,
+                    "10.1" => 0x000A_0100,
+                    "10.2" => 0x000A_0200,
+                    "10.3" => 0x000A_0301,
+                    "10.4" => 0x000A_0400,
+                    "10.5" => 0x000A_0502,
+                    "10.6" => 0x000A_0600,
+                    "10.7" => 0x000A_0701,
+                    _ => return Err("--egfx-version takes 8.0, 8.1 or 10.0 to 10.7".into()),
+                });
+            }
             "--no-clipboard" => cli.clipboard = false,
             "--audio-tone" => cli.audio_tone = true,
             "--share" => cli.share = true,
@@ -246,8 +277,22 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Cli>, Stri
             "--computer-name" => cli.computer_name = value("--computer-name")?,
             "--once" => cli.once = true,
             "--quiet" => cli.quiet = true,
+            "--trace" => cli.trace = true,
+            "--freeze-at" => {
+                cli.freeze_at = Some(
+                    value("--freeze-at")?
+                        .parse()
+                        .map_err(|_| "--freeze-at takes a frame number")?,
+                );
+            }
+            "--screen-png" => cli.screen_png = Some(value("--screen-png")?),
             other => return Err(format!("unknown option {other}")),
         }
+    }
+    if cli.screen_png.is_some() && cli.freeze_at.is_none() {
+        return Err(
+            "--screen-png needs --freeze-at: the picture it writes is the frozen one".into(),
+        );
     }
     if tls_min && !tls_max {
         return Err("--tls-min 1.3 with --tls-max 1.2 serves nothing".into());
@@ -396,6 +441,29 @@ mod tests {
         assert!(p(&["--generate-cert", "--frobnicate"]).is_err());
         assert!(p(&["--generate-cert", "--frames"]).is_err());
         assert!(p(&["--help"]).unwrap().is_none());
+    }
+
+    #[test]
+    fn lab_aids_are_parsed_and_consistent() {
+        let c = p(&["--generate-cert", "--trace"]).unwrap().unwrap();
+        assert!(c.trace && c.freeze_at.is_none() && c.egfx_version.is_none());
+        let c = p(&[
+            "--generate-cert",
+            "--freeze-at",
+            "30",
+            "--screen-png",
+            "x.png",
+            "--egfx-version",
+            "10.6",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(c.freeze_at, Some(30));
+        assert_eq!(c.screen_png.as_deref(), Some("x.png"));
+        assert_eq!(c.egfx_version, Some(0x000A_0600));
+        assert!(p(&["--generate-cert", "--screen-png", "x.png"]).is_err());
+        assert!(p(&["--generate-cert", "--egfx-version", "11"]).is_err());
+        assert!(p(&["--generate-cert", "--freeze-at", "soon"]).is_err());
     }
 
     #[test]

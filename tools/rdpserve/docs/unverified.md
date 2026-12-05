@@ -1,8 +1,16 @@
 # What is unverified
 
-**Nothing in this tool has talked to a real Windows client, to FreeRDP or to any peer outside this portfolio.** Every
-test peer (`rdpconnect`, the library's `Session`, `EgfxClient`, `ClipSession` in the client role, tlskit's `tls::Client`)
-was written here from the same specifications, so a shared misreading passes.
+**One real client has been tried (2026-12-05): the Windows Remote Desktop ActiveX control (mstscax.dll of Windows Server 2025),
+not `mstsc.exe` itself, not FreeRDP, nothing else** (`docs/notes/live-server.md` in the repository root). It reached Active over
+TLS 1.3 with CredSSP v6 and over Standard RDP Security (level none), and drew the graphics pipeline (`ClearCodec`, version 10.6) and
+Bitmap Updates (RLE without the header, planar, raw) pixel for pixel. Everything below that the paragraph does not name is still
+two halves of one portfolio agreeing: every other test peer (`rdpconnect`, the library's `Session`, `EgfxClient`, `ClipSession`
+in the client role, tlskit's `tls::Client`) was written here from the same specifications, so a shared misreading passes.
+
+Settled by that run: the Windows client's `ClientHello` and CredSSP; the Demand Active (after the Bitmap set's depth was set to 32
+whenever the pipeline is offered); the valid-client licence message; `ClearCodec` residual payloads and the confirmation flags as
+masked; the RLE Bitmap Update (without the compression header, one rectangle per update). Found and not explained: the client
+disconnects on a `TS_CD_HEADER`, and draws only the first rectangle of an update.
 
 - **Windows client interoperability of every layer**: the Connection Confirm and Server Core Data (`docs/notes/server-session.md`
   of the library lists the readings chosen), TLS 1.2 and 1.3 against a Windows client's `ClientHello`, `CredSSP` version 6

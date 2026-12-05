@@ -695,7 +695,15 @@ pub struct ExtendedInfo {
     pub performance_flags: Option<u32>,
     /// `cbAutoReconnectCookie` and the cookie.
     pub auto_reconnect: Option<ReconnectCookie>,
-    /// `reserved1`, `reserved2` and the Dynamic DST fields.
+    /// `reserved1`, kept when it is the last or the last but one field, or nonzero before the Dynamic DST fields (which
+    /// imply it). Optional on its own: the Windows client's own Client Info PDU ends after `reserved2` (observed
+    /// 2026-12-05, mstscax from Windows Server 2025, `reserved1` 0x0064), so neither reserved field implies the Dynamic
+    /// DST fields. `SHOULD` be zero; any value is accepted on decode.
+    pub reserved1: Option<u16>,
+    /// `reserved2`: `MUST` be zero, and optional on its own like `reserved1`; kept only as the last field (the Dynamic
+    /// DST fields imply it).
+    pub reserved2: Option<u16>,
+    /// The Dynamic DST fields (`cbDynamicDSTTimeZoneKeyName`, the name and `dynamicDaylightTimeDisabled`).
     pub dynamic_dst: Option<DynamicDst>,
 }
 
@@ -711,6 +719,8 @@ impl ExtendedInfo {
             client_session_id: None,
             performance_flags: None,
             auto_reconnect: None,
+            reserved1: None,
+            reserved2: None,
             dynamic_dst: None,
         }
     }
@@ -726,7 +736,7 @@ impl ExtendedInfo {
             self.client_session_id.is_some(),
             self.performance_flags.is_some(),
             self.auto_reconnect.is_some(),
-            self.dynamic_dst.is_some(),
+            self.reserved1.is_some() || self.reserved2.is_some() || self.dynamic_dst.is_some(),
         ];
         if chain.windows(2).any(|w| w[1] && !w[0]) {
             return Err(Error::Invalid("optional extended info without predecessor"));
@@ -765,6 +775,17 @@ impl ExtendedInfo {
                 out.extend_from_slice(&c.security_verifier);
             }
         }
+        if self.reserved1.is_none() && self.reserved2.is_none() && self.dynamic_dst.is_none() {
+            return Ok(());
+        }
+        if self.reserved2.is_some_and(|v| v != 0) {
+            return Err(Error::Invalid("reserved2 must be zero"));
+        }
+        out.extend_from_slice(&self.reserved1.unwrap_or(0).to_le_bytes());
+        if self.reserved2.is_none() && self.dynamic_dst.is_none() {
+            return Ok(());
+        }
+        out.extend_from_slice(&0u16.to_le_bytes());
         let Some(dst) = &self.dynamic_dst else {
             return Ok(());
         };
@@ -773,8 +794,6 @@ impl ExtendedInfo {
             MAX_DYNAMIC_DST_NAME + 2,
             "dynamicDSTTimeZoneKeyName",
         )?;
-        out.extend_from_slice(&0u16.to_le_bytes()); // reserved1
-        out.extend_from_slice(&0u16.to_le_bytes()); // reserved2
         out.extend_from_slice(&cb.to_le_bytes());
         put_utf16(out, &dst.key_name);
         out.extend_from_slice(&u16::from(dst.daylight_time_disabled).to_le_bytes());
@@ -822,10 +841,21 @@ impl ExtendedInfo {
         if r.is_empty() {
             return Ok(ext);
         }
-        let _reserved1 = take_u16(r)?;
+        let reserved1 = take_u16(r)?;
+        if r.is_empty() {
+            ext.reserved1 = Some(reserved1);
+            return Ok(ext);
+        }
         if take_u16(r)? != 0 {
             return Err(Error::Invalid("reserved2"));
         }
+        if r.is_empty() {
+            ext.reserved1 = Some(reserved1);
+            ext.reserved2 = Some(0);
+            return Ok(ext);
+        }
+        // The Dynamic DST fields follow, and they imply both reserved fields: only a nonzero `reserved1` is kept.
+        ext.reserved1 = (reserved1 != 0).then_some(reserved1);
         let cb = usize::from(take_u16(r)?);
         if cb > MAX_DYNAMIC_DST_NAME {
             return Err(Error::Invalid("cbDynamicDSTTimeZoneKeyName"));
