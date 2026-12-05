@@ -6,9 +6,10 @@ kept in step: where a snippet is a simplification (the tests `unwrap`, these use
 flow is assembled from two tests and is not itself a test, it says so.
 
 What is built and what is not is decided by [`ROADMAP.md`](../ROADMAP.md), not by this page. Every module, its
-specification, its role and its status is in [`index.md`](index.md). **No part of this crate has talked to a real
-Windows server or client**: every end-to-end flow below runs the crate's own client against the crate's own server
-(`README.md`, "Caveats"). A passing test means the code agrees with our reading of the specifications.
+specification, its role and its status is in [`index.md`](index.md). **The client side has been run against one real Windows server** (Windows Server 2025, through
+`tools/rdpconnect`, 2026-12-04 and 2026-12-05; [`live-testing.md`](live-testing.md)); **the server side has never talked to a real Windows
+client**, and every end-to-end flow below that is a test runs the crate's own client against the crate's own server (`README.md`, "Against a
+real Windows server" and "Caveats"). A passing test means the code agrees with our reading of the specifications.
 
 ## 1. The sans-I/O model in one page
 
@@ -424,12 +425,22 @@ early (the files are still written), 2 a usage or environment error. The Windows
 
 ### `tools/rdpconnect`: TLS and CredSSP against a server
 
-What it is: the connection tool for a server that wants TLS and CredSSP/NTLM, which is every current Windows server. TLS by
-`tlskit`, CredSSP with NTLM inside SPNEGO (version 6 by default), then `Session` to Active, a redacted trace and, on
-request, the screen as PNG or PPM. Build and run from `tools/rdpconnect`:
+What it is: the connection tool for a server that wants TLS and CredSSP/NTLM, which is every current Windows server, and for
+one that is set to Standard RDP Security. TLS by `tlskit`, CredSSP with NTLM inside SPNEGO (version 6 by default), then
+`Session` to Active, optional channels, scripted input and measurement switches, a redacted trace and, on request, the screen
+as PNG or PPM. It has run against one Windows Server 2025 guest (2026-12-04 and 2026-12-05): see
+[`live-testing.md`](live-testing.md) for the lab, an example command line per scenario, what the server did that the
+specification text does not say and what was not tested, and [`history.md`](history.md) for the findings by commit. The flags
+below are those of `tools/rdpconnect/src/cli.rs` (the `USAGE` constant) at `1400d0b`, which is what a bad command line prints;
+the tool was not rebuilt to write this page. What is still unverified is listed in `tools/rdpconnect/docs/unverified.md` and the design is
+`docs/notes/rdpconnect.md`. Build and run from `tools/rdpconnect`:
 
     $env:RDP_USER = "alice"; $env:RDP_PASSWORD = "..."; $env:RDP_DOMAIN = "LAB"
     cargo run --release -- --host 192.0.2.10 --out D:\captures\run1
+
+`--host HOST[:PORT]` and `--out DIR` are required. `--out` must be outside a git repository (unless `--allow-inside-repo`)
+and must not already hold the output files. Its `cargo test` takes about a minute because every case runs a TLS handshake and
+an NTLM exchange.
 
 **Trust flags.** The certificate is judged by the tool, not by TLS defaults:
 
@@ -437,19 +448,33 @@ request, the screen as PNG or PPM. Build and run from `tools/rdpconnect`:
    the fingerprint out of band.
 2. `--trust-fingerprint AB:CD:...` accepts a certificate with that fingerprint (it can be given more than once).
 3. `--insecure-trust-any` accepts any certificate. It excludes `--trust-fingerprint`. The server's handshake signature is
-   still verified against the leaf's key.
+   still verified against the leaf's key. Under Standard RDP Security it is also what allows an X.509 server certificate chain
+   (not validated); the proprietary certificate is always checked against the published key.
 
-Other flags: `--protocols` (`ssl`, `hybrid`, `hybrid-ex`), `--server-name`, `--credssp-version 2..6`, `--no-spnego`,
-`--lenient-ntlm`, `--allow-no-ems`, `--allow-weak-random`, `--screen png|ppm|both`, `--width`, `--height`,
-`--connect-timeout-s`, `--hold-s`, `--allow-inside-repo`. Output: `trace.txt`, `trace.json`, `summary.txt` (state, TLS version
-and suite, certificate fingerprints, CredSSP version) and the picture. Nothing here has talked to a real Windows server
-(`tools/rdpconnect/docs/unverified.md`, `docs/notes/rdpconnect.md`). Its `cargo test` takes about a minute because every case
-runs a TLS handshake and an NTLM exchange.
+**Flags by group.**
 
-**Channels.** Each is an opt-in and none is on by default: `--clipboard-out FILE` / `--clipboard-in FILE` (the clipboard, as
-text), `--share-dir DIR` (one read-only drive, path traversal refused), `--audio` (samples counted and dropped) and `--egfx` (the
-graphics pipeline, painted into the screenshot with `Screen::apply_egfx_client`). They are hosted by `ChannelHost`; the summary
-holds counts and lengths only, never clipboard text or file contents.
+| Group | Flags |
+|---|---|
+| Credentials (never on the command line) | `--credentials env\|prompt` (default `env`), `--password-env NAME` (default `RDP_PASSWORD`) |
+| Security layer | `--protocols LIST` (`ssl`, `hybrid`, `hybrid-ex`; default `ssl,hybrid`), `--security rdp\|tls\|nla` (`rdp` is Standard RDP Security with no TLS; `tls` is ssl only; `nla` is hybrid only) |
+| Standard RDP Security | `--encryption LIST` (`40`, `56`, `128`, `fips`, or `low`, `compat`, `high`, `all`; default `all`), `--allow-weak-keys` (accept a 40-bit or 56-bit pick), `--churn N` (fast-path mouse moves once active), `--refresh N` (Refresh Rect PDUs; both are needed to pass the 4,096-packet key update) |
+| TLS and CredSSP | `--server-name NAME`, `--credssp-version 2..6`, `--no-spnego`, `--lenient-ntlm`, `--allow-no-ems`, `--tls-max 1.2`, `--tls-compat`, `--no-tls-tickets` (Windows Server 2025 ends the connection without `psk_key_exchange_modes`) |
+| Session | `--screen none\|png\|ppm\|both`, `--width N`, `--height N` (default 1024x768), `--connect-timeout-s N` (default 30), `--hold-s N` (keep reading once active; default 5), `--large-pointer 96\|384` |
+| Scripted input | `--script FILE`: `wait`, `pace`, `path`, `key`, `keys`, `text`, `move`, `click`, `down`, `up`, `xclick`, `wheel`, `hwheel`, `sync`, `resize WxH`, `screenshot NAME`, `pause NAME`, `shutdown`, `disconnect`, `close` (the table is in `tools/rdpconnect/src/script.rs`). Input PDUs are spaced 5 ms apart by default because a Windows server lost and repeated input sent in a burst. Writes `events.txt` |
+| Channels (each opt-in) | `--clipboard-out FILE`, `--clipboard-in FILE`, `--share-dir DIR` (one read-only drive, path traversal refused), `--audio`, `--egfx` (the graphics pipeline, painted into the screenshot), and the count-only probes `--geometry`, `--video`, `--echo` |
+| Diagnostics | `--wire-trace` (`wire-trace.txt`: TLS record framing and CredSSP structure, contents elided), `--dvc-trace` (one line per server `drdynvc` message), `--channel-trace` (`channel-trace.txt`: header words of static channel messages, no payload), `--early-flags HEX` (extra `earlyCapabilityFlags`), `--egfx-caps 10\|81\|8` (offer one graphics version) |
+| Classic output measurement | `--update-stats` (`update-stats.txt`: counts by kind), `--codecs none\|rfx\|rfx-image\|nsc\|both`, `--surface-commands`, `--orders`, `--render-orders` (draw cache bitmaps and `MemBlt` SRCCOPY onto the screen; measurement only), `--bpp 16\|24\|32`, `--connection-type N`, `--compression 0..3` (the Client Info level), `--rdp6-order lsb\|msb`, `--no-fast-path-output` |
+
+**Output.** `trace.txt`, `trace.json`, `summary.txt` (state, TLS version and suite, certificate fingerprints, CredSSP version, the
+`channels:`, `clipboard:`, `drive:`, `audio:`, `egfx:` and `standard_security:` lines when they apply: counts and lengths only,
+never clipboard text, file contents or an audio octet), the picture, and `wire-trace.txt`, `channel-trace.txt`,
+`update-stats.txt` and `events.txt` when asked for. None holds a credential, a host name or an address; all of it is lab evidence and
+stays out of the repository (`live-testing.md`, section 2).
+
+**Channels.** They are hosted by `ChannelHost`. `--egfx` also sets `RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL` and the network
+characteristics detection flag in the Client Core Data and `RNS_UD_32BPP_SUPPORT` in `supportedColorDepths`: Windows Server 2025
+creates no graphics channel without the first and resets the connection when the first comes without the last. On that server
+`RDPDR` and `RDPSND` started only when both were requested.
 
 ### `tools/rdpserve`: a lab server
 
@@ -459,7 +484,7 @@ Updates or EGFX frames, with clipboard echo. One client at a time, no rate limit
 you do not control.**
 
 **Status of this section.** `tools/rdpserve` is in the tree with `docs/notes/rdpserve.md` and its own `README.md`; the
-tool's README is the authority for its options. Nothing has been tried against mstsc or FreeRDP.
+tool's README is the authority for its options. It is in progress as of `1400d0b`. Nothing has been tried against mstsc or FreeRDP.
 
     $env:RDPSERVE_USER = "alice"; $env:RDPSERVE_PASSWORD = "..."
     cargo run --release -- --generate-cert --listen 127.0.0.1:3389
@@ -477,6 +502,7 @@ tool's README is the authority for its options. Nothing has been tried against m
 ## 10. Where to go next
 
 - [`index.md`](index.md): every public module with its specification, role, status and notes file.
+- [`live-testing.md`](live-testing.md): running `rdpconnect` against a Windows server, the cautions, and where the server departed from the text; [`history.md`](history.md): the live findings by commit.
 - `docs/notes/<module>.md`: per module, which sections were read, which were not, the readings chosen.
 - `docs/sources.md`: the specification spine, with where each document was read.
 - `ROADMAP.md`: the obligation matrix and the open owner decisions. `PLAN.md`: the design and the ladder.

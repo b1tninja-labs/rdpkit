@@ -2,7 +2,9 @@
 
 Written 2026-12-02. `rdpkit` is a Rust library crate, a sans-I/O codec; `PLAN.md` holds the design and the ladder.
 Rows are `Status | Obligation | Anchor | Test`, the grammar `projecthub sync` reads for Rust projects. Rung numbers are
-those of the ladder in `PLAN.md`.
+those of the ladder in `PLAN.md`. Counted 2026-12-05 at `1400d0b`: 367 `[ok]` and 68 `[open]` rows (`grep -c '^| \[ok\]'` and `'^| \[open\]'`
+on this file). `[ok]` means a test existed and passed when its row was written; the full suite was not re-run for those counts, and CI is the judge.
+What has run against a real Windows server is in `docs/live-testing.md` and `README.md`, not in this table's status alone.
 
 Status:
 
@@ -468,7 +470,7 @@ A section number appears in an Anchor only after it was read; a document name wi
 
 ## Owner decisions
 
-- **D1, the name.** Not cleared to publish; the repository is private. Checked 2026-12-02 against the snapshot of
+- **D1, the name.** Not cleared to publish; the repository was private when this was written and is public as of 2026-12-05 (`gh repo view`). Checked 2026-12-02 against the snapshot of
   936,266 names with `projecthub shells names --index`: `rdpkit` returns 404 (free) on PyPI, npm, crates.io and
   RubyGems, but a GitHub repository `steelbrain/RDPKit` exists and `cdpkit`, `dpkit`, `rdkit`, `repkit`, `rtpkit` are one
   keystroke away. `rdkit` is a widely used package. `publish = false` stays until a name with no live neighbour.
@@ -481,8 +483,18 @@ A section number appears in an Anchor only after it was read; a document name wi
   RDP service. Neither is described in an official document found so far (`docs/sources.md`).
 - **D5, patents.** Each Microsoft Open Specifications document carries a patent notice; whether a given one is covered
   by a promise has not been checked for any document in the spine. This also covers the one place where Microsoft-published
-  text is embedded as data: the MS-RDPBCGR 5.3.3.1.1 Terminal Services signing key (`docs/notes/security.md`).
-- **D6, whether to carry the UDP transports** (MS-RDPEUDP, MS-RDPEUDP2), which a local socket does not need.
+  text is embedded as data: the MS-RDPBCGR 5.3.3.1.1 Terminal Services signing key (`docs/notes/security.md`). The repository is public as
+  of 2026-12-05, so the question is no longer hypothetical; no check of any patent notice and no owner decision on it has been recorded
+  (`D:\code\PORTFOLIO.md` searched for `patent` on 2026-12-05: none for this project).
+- **D6, whether to carry the UDP transports** (MS-RDPEUDP, MS-RDPEUDP2), which a local socket does not need. Answered by the owner's
+  direction of 2026-12-04 to build the complete set natively, with no third-party dependency: `udp` and `udp2` are built as state machines
+  with no socket and no DTLS (DTLS is `tlskit`'s); no live RDP-UDP session has run.
+- **D7, whether to carry audio, drive, smart card, camera and Remote Programs redirection** (named in the same direction; not written here
+  before 2026-12-05). Answered: build natively. Built as `rdpsnd`, `rdpdr`, `scard`, `camera` and `rail`; the clipboard, audio output and a
+  read-only drive ran against Windows Server 2025 on 2026-12-05 (`docs/live-testing.md`), the rest has not met a peer.
+- **D8, H.264 (AVC) for the graphics pipeline and video redirection** (same provenance as D7). Answered: build natively. Not built: AVC payloads
+  are `[open]` rows, and the Windows server in the live runs was told AVC is unavailable and used ClearCodec, Progressive and planar
+  (`docs/notes/live-dvc.md`).
 
 ## Research findings carried in from hyperward
 

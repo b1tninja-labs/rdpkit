@@ -62,7 +62,7 @@ named after a module; some cover several modules, a row or a research question. 
 that reproduce tables and vectors the crate embeds (not part of the crate or CI; see its `README.md`); `tools/labrun/` is
 a separate std-only crate, outside any workspace, that runs the library against a lab VM (`docs/notes/lab-runner.md`). `tools/rdpconnect/` is the sibling for a real server: TLS by `tlskit` (a path dependency), CredSSP and NTLM, a PNG or PPM of the screen (`docs/notes/rdpconnect.md`). `tools/rdpserve/` is its mirror, a lab RDP server: TCP, `ServerSession`, TLS by `tlskit`'s server roles, CredSSP with NTLM, a moving test pattern by Bitmap Updates or EGFX, clipboard echo (`docs/notes/rdpserve.md`).
 
-Every file in `docs/notes/`, one line each (checked against the directory on 2026-12-04; keep it in step when a
+Every file in `docs/notes/`, one line each (checked against the directory on 2026-12-05; keep it in step when a
 notes file is added):
 
 - `audit-codecs.md`: the mutation audit of the codec modules (`nscodec`, `planar`, `clearcodec`, `rfx`, `progressive`, `bulk`, `display`, `egfx`): method, counts, the tests it added and the mutants that are equivalent.
@@ -92,6 +92,8 @@ notes file is added):
 - `input.md`: slow-path and fast-path input events (`input`).
 - `kerberos-interop.md`: research note on Kerberos interoperability of the CredSSP client with a Windows KDC and acceptor; includes the MS-KILE 4.5 RC4 reproduction.
 - `kerberos.md`: the Kerberos client (`kerberos`): RFC 4120 messages, encryption types, GSS tokens.
+- `live-nla.md`, `live-dvc.md`, `live-dvc2.md`, `live-input.md`, `live-channels.md`, `live-std-security.md`, `live-pixels.md`: the per-run records of the 2026-12-04 and 2026-12-05 runs against a Windows Server 2025 (TLS and CredSSP, the graphics pipeline, geometry, video and echo, input and resize, the clipboard, drive and audio drivers, Standard RDP Security, the pixel decoders); the overview is `../live-testing.md` and the findings by commit are `../history.md`.
+- `dvc-server.md`, `licensing-server.md`, `planar.md`, `update-server.md`: the notes of `dvc_server`, `licensing_server`, `planar` and `update_server` (these four were missing from this list until 2026-12-05).
 - `mcs.md`: MCS Connect-Initial and Connect-Response and the domain PDUs (`mcs`).
 - `native-stack-plan.md`: plan only: what exists in the portfolio for TLS, DTLS, primitives and H.264, the gap to a real server, options and open owner questions.
 - `nscodec.md`: the NSCodec decoder (`nscodec`).

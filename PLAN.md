@@ -2,7 +2,7 @@
 
 Status: **unsequenced (tier 0, wave 0); a Rust codec crate scaffolded 2026-12-02** at the owner's request, which
 overrides the earlier plan-only rule (`AGENTS.md`). The crate is a sans-I/O codec of 83 public modules (the `pub mod` lines of
-`src/lib.rs`, measured 2026-12-04), with `ROADMAP.md` as the authority on which rows are built and which are open. Built: the connection
+`src/lib.rs`, measured 2026-12-05), with `ROADMAP.md` as the authority on which rows are built and which are open. Built: the connection
 sequence PDUs through a sans-I/O `Session` with an optional pre-connection PDU, Standard RDP Security including Triple
 DES and the FIPS packet path, an X.509 chain library, input including touch and pen (with an opt-in contact tracker),
 static and dynamic channels with a DVC client manager and the MS-RDPEMT tunnel PDUs, clipboard (messages and a session state machine), display control, WebAuthn and USB messages, an EGFX client driver, CredSSP with NTLM (optionally
@@ -13,9 +13,11 @@ assembles session events into a canvas, a redacted `trace` recorder, and the sta
 Built since: sans-I/O server drivers (`server_session`, `egfx_server`, `dvc_server`, `licensing_server`, `rdpdr_server`, `rail_server`) and encoders (`update_server`, and the codec encoders), all tested against this
 crate's own client and decoders; client drivers for audio output and input, drive redirection, Remote Programs, video capture, video redirection, geometry tracking, desktop composition, smart cards, printers, serial ports, Plug and Play and XPS printing; the RDP-UDP and RDP-UDP2 datagram state machines; the Remote Desktop Gateway transports; RDSTLS and RDS AAD Auth.
 Open (the `[open]` rows of `ROADMAP.md` are the list): the Hyper-V socket transport, exact
-RemoteFX colour pixels, Progressive tile pixels and AVC payloads, a live-peer check of the CredSSP server side, Kerberos and every driver that talks to a peer (the server drivers, the later redirections, the RDP-UDP and gateway transports), a live multitransport session, and a capture of
-a real server. No vector was captured from a real guest: the crate agrees with the specifications, and no rung of the
-ladder below has been run against a guest. The five independent review rounds are recorded in
+RemoteFX colour pixels, Progressive tile pixels and AVC payloads, a live-peer check of the CredSSP server side, Kerberos and every driver that talks to a peer (the server drivers, the later redirections, the RDP-UDP and gateway transports), a live multitransport session, and a committed capture of
+a real server. Since 2026-12-04 the client has run against a Windows Server 2025 guest through `tools/rdpconnect` (rungs 1 to 3 of the ladder below,
+over TCP; `docs/live-testing.md`, `docs/history.md`), which found faults in the crate that no test had (TLS hello, channel chunk flags, FIPS chaining, four bulk and
+graphics decoder faults). Almost no vector was captured from it (two RDP 6.0 packets in `tests/live_pixels.rs`); the crate otherwise agrees with the specifications
+and with that one server, and the server side has run against this crate's own client only. The five independent review rounds are recorded in
 `docs/notes/review-2026-12-02.md` (a second reading of derived vectors is in `docs/notes/second-reader.md`); the scripts that reproduce embedded tables and vectors are in `tools/provenance/`.
 
 ## The idea
@@ -75,6 +77,12 @@ Each rung ends in something that runs against a real guest, and the next rung st
 | 3 | Dynamic channels, then clipboard |
 | 4 | WebAuthn redirection against a virtual authenticator (`ctapkit`), then a real one |
 | 5 | USB redirection |
+
+Where the ladder stands (2026-12-05, `1400d0b`; evidence in `docs/live-testing.md`). Rung 1: reached against a Windows Server 2025 guest, with CredSSP version 6 and NTLM, and
+also with Standard RDP Security at four encryption levels. Rung 2: reached; the picture was compared with a capture of the real session desktop taken inside
+the guest, and typed text, pointer positions and the wheel were read back from the guest. Rung 3: reached for dynamic channels (the graphics pipeline, Display Control, echo)
+and for the clipboard (text). All of it was over TCP port 3389 to the guest's network address: the rung 0 transport spike (the Hyper-V socket) was not done and stays
+an open row, so the ladder's own order was not followed. Rungs 4 and 5 (WebAuthn and USB redirection) have not been run against any peer.
 
 ## Obligations
 
