@@ -1917,7 +1917,6 @@ fn the_host_asks_for_the_graphics_early_capability_flags_only_with_the_graphics_
     host.attach("drdynvc", Box::new(DvcChannel::new(m)))
         .unwrap();
     assert_eq!(host.early_capability_flags(), 0x0180);
-    }
 }
 
 #[test]
