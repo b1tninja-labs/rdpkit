@@ -62,6 +62,11 @@ pub struct ChannelOptions {
     pub audio: bool,
     /// Open the graphics pipeline and paint its output surface on the screen.
     pub egfx: bool,
+    /// Record one content-free line per `drdynvc` message the server sends (command, channel, name, lengths).
+    pub dvc_trace: bool,
+    /// Extra `earlyCapabilityFlags` for the Client Core Data (`--early-flags`, diagnostics: bisecting what a server
+    /// objects to).
+    pub early_flags: u16,
 }
 
 impl ChannelOptions {
@@ -124,7 +129,7 @@ pub struct AudioReport {
 }
 
 /// What the graphics pipeline did.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EgfxReport {
     /// The server confirmed a capability set.
     pub confirmed: bool,
@@ -132,6 +137,11 @@ pub struct EgfxReport {
     pub frames_decoded: u32,
     /// The size of the output buffer once the server reset the graphics.
     pub output: Option<(u32, u32)>,
+    /// How often each notable driver event happened (capability confirmed, unsupported codec, dropped or malformed
+    /// command, frame not acknowledged, ...), keyed by a content-free description.
+    pub notes: std::collections::BTreeMap<String, u32>,
+    /// Commands the server sent, by kind and codec (`EgfxClient::command_counts`).
+    pub commands: std::collections::BTreeMap<String, u32>,
 }
 
 /// What the hosted channels did, for the summary. Counts and lengths only.
@@ -147,6 +157,8 @@ pub struct ChannelReport {
     pub audio: AudioReport,
     /// The graphics pipeline.
     pub egfx: EgfxReport,
+    /// One line per server `drdynvc` message, when `--dvc-trace` was given: no payload content.
+    pub dvc_trace: Vec<String>,
     /// Drivers' refusals and file errors, in words that hold no content.
     pub errors: Vec<String>,
 }
@@ -180,6 +192,10 @@ pub fn text_of(format_id: u32, data: &[u8]) -> String {
 pub struct Channels {
     host: ChannelHost,
     egfx: Option<EgfxClient>,
+    dvc_trace: bool,
+    static_ids: Vec<u16>,
+    dvc_names: Vec<(u32, String)>,
+    dvc_pending: Vec<(u32, u64)>,
     share_stats: Option<Rc<Cell<ShareStats>>>,
     clip_in: Option<String>,
     clip_out: Option<PathBuf>,
@@ -306,6 +322,10 @@ impl Channels {
         Ok(Some(Self {
             host,
             egfx,
+            dvc_trace: opts.dvc_trace,
+            static_ids: Vec::new(),
+            dvc_names: Vec::new(),
+            dvc_pending: Vec::new(),
             share_stats,
             clip_in,
             clip_out: opts.clipboard_out.clone(),
@@ -327,6 +347,9 @@ impl Channels {
     /// Offers one session event to the host. `true` when a hosted channel consumed it (the caller must not pass it on
     /// to the screen).
     pub fn handle_event(&mut self, session: &mut Session, now_ms: u64, event: &Event) -> bool {
+        if self.dvc_trace {
+            self.trace_dvc(event, now_ms);
+        }
         match self.host.handle_event(session, now_ms, event) {
             Ok(consumed) => consumed,
             Err(e) => {
@@ -334,6 +357,109 @@ impl Channels {
                 matches!(e, HostError::Endpoint { .. })
             }
         }
+    }
+
+    /// One line per server `drdynvc` message: the command, the channel and its name, the lengths, and for the graphics
+    /// pipeline the command identifiers of the RDPGFX PDUs of an uncompressed message. No payload octet is written.
+    fn trace_dvc(&mut self, event: &Event, now_ms: u64) {
+        use rdpkit::dvc::{DvcPdu, Sender};
+        if let Event::BasicSettingsExchanged {
+            static_channel_ids, ..
+        } = event
+        {
+            self.static_ids.clone_from(static_channel_ids);
+            return;
+        }
+        let Event::ChannelData { channel_id, data } = event else {
+            return;
+        };
+        let names = self.host.requests();
+        let is_dvc = self
+            .static_ids
+            .iter()
+            .position(|i| i == channel_id)
+            .and_then(|i| names.get(i))
+            .is_some_and(|(n, _)| n == DvcChannel::NAME);
+        if !is_dvc || self.report.dvc_trace.len() >= 2000 {
+            return;
+        }
+        let line = match DvcPdu::decode(data, Sender::Server) {
+            Ok(DvcPdu::CapsRequest(c)) => format!("caps_request {c:?}"),
+            Ok(DvcPdu::CreateRequest {
+                channel_id,
+                priority,
+                name,
+            }) => {
+                let name = String::from_utf8_lossy(&name).into_owned();
+                let l = format!("create_request id={channel_id} pri={priority} name={name}");
+                self.dvc_names.push((channel_id, name));
+                l
+            }
+            Ok(DvcPdu::Data { channel_id, data }) => {
+                let len = data.len() as u64;
+                if let Some(p) = self
+                    .dvc_pending
+                    .iter_mut()
+                    .find(|p| p.0 == channel_id && p.1 > 0)
+                {
+                    p.1 = p.1.saturating_sub(len);
+                    format!("data_cont id={channel_id} len={len} remaining={}", p.1)
+                } else {
+                    format!(
+                        "data id={channel_id}{} len={len}",
+                        self.gfx_summary(channel_id, &data)
+                    )
+                }
+            }
+            Ok(DvcPdu::DataFirst {
+                channel_id,
+                total_length,
+                data,
+            }) => {
+                self.dvc_pending.retain(|p| p.0 != channel_id);
+                self.dvc_pending.push((
+                    channel_id,
+                    u64::from(total_length).saturating_sub(data.len() as u64),
+                ));
+                format!(
+                    "data_first id={channel_id}{} total={total_length} len={}",
+                    self.gfx_summary(channel_id, &data),
+                    data.len()
+                )
+            }
+            Ok(other) => {
+                let s = format!("{other:?}");
+                s.split([' ', '(', '{']).next().unwrap_or("pdu").to_string()
+            }
+            Err(e) => format!("undecodable len={} ({e})", data.len()),
+        };
+        self.report.dvc_trace.push(format!("t={now_ms} rx {line}"));
+    }
+
+    fn gfx_summary(&self, channel_id: u32, data: &[u8]) -> String {
+        let is_gfx = self
+            .dvc_names
+            .iter()
+            .any(|(i, n)| *i == channel_id && n.as_bytes() == egfx::CHANNEL_NAME);
+        if !is_gfx {
+            return String::new();
+        }
+        // RDPGFX_HEADER: cmdId u16, flags u16, pduLength u32. Segmented (compressed) data begins with 0xE0 or 0xE1.
+        if let Some(d @ (0xE0 | 0xE1)) = data.first() {
+            return format!(" gfx=segmented(descriptor {d:#04x})");
+        }
+        let mut ids = Vec::new();
+        let mut at = 0usize;
+        while at + 8 <= data.len() && ids.len() < 16 {
+            let cmd = u16::from_le_bytes([data[at], data[at + 1]]);
+            let len = u32::from_le_bytes([data[at + 4], data[at + 5], data[at + 6], data[at + 7]]);
+            ids.push(format!("{cmd:#06x}/{len}"));
+            match usize::try_from(len) {
+                Ok(n) if n >= 8 => at += n,
+                _ => break,
+            }
+        }
+        format!(" gfx={}", ids.join(","))
     }
 
     fn refuse(&mut self, why: &str) {
@@ -538,9 +664,23 @@ impl Channels {
                 self.report.egfx.output = Some((*width, *height));
             }
         }
+        for e in &events {
+            use rdpkit::egfx_client::Event as E;
+            let key = match e {
+                E::GraphicsReset { width, height } => format!("graphics_reset {width}x{height}"),
+                E::FrameAcknowledged { complete, .. } => {
+                    format!("frame_acknowledged complete={complete}")
+                }
+                other => format!("{other:?}"),
+            };
+            *self.report.egfx.notes.entry(key).or_insert(0) += 1;
+        }
         screen.count_egfx_events(&events);
         if screen.apply_egfx_client(client).is_err() {
             errors += 1;
+        }
+        for (k, n) in client.command_counts() {
+            self.report.egfx.commands.insert(k.to_string(), n);
         }
         self.report.egfx.confirmed = client.confirmed().is_some();
         self.report.egfx.frames_decoded = client.frames_decoded();
@@ -648,5 +788,74 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(format!("{c:?}").contains("redacted"));
+    }
+
+    /// `--dvc-trace` writes the command, the channel and its name and the lengths of what the server sends on
+    /// `drdynvc` and nothing from a payload; the commands of a graphics message are named by id and length.
+    #[test]
+    fn the_dvc_trace_names_commands_channels_and_lengths_and_no_content() {
+        use rdpkit::dvc::{CapsRequest, DvcPdu};
+        let mut c = Channels::new(&ChannelOptions {
+            egfx: true,
+            dvc_trace: true,
+            ..ChannelOptions::default()
+        })
+        .unwrap()
+        .unwrap();
+        let ev = |data: Vec<u8>| Event::ChannelData {
+            channel_id: 1004,
+            data,
+        };
+        c.trace_dvc(
+            &Event::BasicSettingsExchanged {
+                io_channel_id: 1003,
+                static_channel_ids: vec![1004],
+            },
+            1,
+        );
+        c.trace_dvc(
+            &ev(DvcPdu::CapsRequest(CapsRequest::V1).encode().unwrap()),
+            2,
+        );
+        c.trace_dvc(
+            &ev(DvcPdu::CreateRequest {
+                channel_id: 7,
+                priority: 2,
+                name: egfx::CHANNEL_NAME.to_vec(),
+            }
+            .encode()
+            .unwrap()),
+            3,
+        );
+        // One uncompressed RDPGFX_HEADER of 8 octets (cmdId 0x000b StartFrame is not needed: any id), then a payload
+        // that must not be echoed.
+        let mut gfx = vec![0x0b, 0x00, 0x00, 0x00, 12, 0, 0, 0];
+        gfx.extend_from_slice(&[0xAA; 4]);
+        c.trace_dvc(
+            &ev(DvcPdu::Data {
+                channel_id: 7,
+                data: gfx,
+            }
+            .encode()
+            .unwrap()),
+            4,
+        );
+        // Data on a channel that is not the dynamic one is not traced.
+        c.trace_dvc(
+            &Event::ChannelData {
+                channel_id: 1005,
+                data: vec![1, 2, 3],
+            },
+            5,
+        );
+        let t = &c.report.dvc_trace;
+        assert_eq!(t.len(), 3, "{t:?}");
+        assert!(t[0].contains("caps_request V1"), "{t:?}");
+        assert!(
+            t[1].contains("create_request id=7 pri=2 name=Microsoft::Windows::RDS::Graphics"),
+            "{t:?}"
+        );
+        assert!(t[2].contains("data id=7 gfx=0x000b/12 len=12"), "{t:?}");
+        assert!(!t.join(" ").to_lowercase().contains("aa"), "{t:?}");
     }
 }

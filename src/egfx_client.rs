@@ -594,6 +594,45 @@ struct Frame {
 // ---------------------------------------------------------------------------------------------
 // The driver
 
+/// The name a command is counted under ([`EgfxDriver::command_counts`]).
+fn command_name(pdu: &Pdu) -> &'static str {
+    match pdu {
+        Pdu::WireToSurface1(w) => match w.codec {
+            CodecId::Uncompressed => "WireToSurface1/Uncompressed",
+            CodecId::CaVideo => "WireToSurface1/CaVideo",
+            CodecId::ClearCodec => "WireToSurface1/ClearCodec",
+            CodecId::CaProgressive => "WireToSurface1/CaProgressive",
+            CodecId::Planar => "WireToSurface1/Planar",
+            CodecId::Avc420 => "WireToSurface1/Avc420",
+            CodecId::Alpha => "WireToSurface1/Alpha",
+            CodecId::Avc444 => "WireToSurface1/Avc444",
+            CodecId::Avc444V2 => "WireToSurface1/Avc444V2",
+        },
+        Pdu::WireToSurface2 { .. } => "WireToSurface2/CaProgressive",
+        Pdu::DeleteEncodingContext { .. } => "DeleteEncodingContext",
+        Pdu::SolidFill { .. } => "SolidFill",
+        Pdu::SurfaceToSurface { .. } => "SurfaceToSurface",
+        Pdu::SurfaceToCache { .. } => "SurfaceToCache",
+        Pdu::CacheToSurface { .. } => "CacheToSurface",
+        Pdu::EvictCacheEntry { .. } => "EvictCacheEntry",
+        Pdu::CreateSurface { .. } => "CreateSurface",
+        Pdu::DeleteSurface { .. } => "DeleteSurface",
+        Pdu::StartFrame { .. } => "StartFrame",
+        Pdu::EndFrame { .. } => "EndFrame",
+        Pdu::FrameAcknowledge { .. } => "FrameAcknowledge",
+        Pdu::ResetGraphics { .. } => "ResetGraphics",
+        Pdu::MapSurfaceToOutput { .. } => "MapSurfaceToOutput",
+        Pdu::CacheImportOffer { .. } => "CacheImportOffer",
+        Pdu::CacheImportReply { .. } => "CacheImportReply",
+        Pdu::CapsAdvertise { .. } => "CapsAdvertise",
+        Pdu::CapsConfirm { .. } => "CapsConfirm",
+        Pdu::MapSurfaceToWindow { .. } => "MapSurfaceToWindow",
+        Pdu::QoeFrameAcknowledge { .. } => "QoeFrameAcknowledge",
+        Pdu::MapSurfaceToScaledOutput { .. } => "MapSurfaceToScaledOutput",
+        Pdu::MapSurfaceToScaledWindow { .. } => "MapSurfaceToScaledWindow",
+    }
+}
+
 /// The driver state. Most callers use [`EgfxClient`], which wraps it for registration with a
 /// [`DvcManager`](crate::dvc_manager::DvcManager); this type is public for a caller that routes
 /// the channel itself.
@@ -625,6 +664,7 @@ pub struct EgfxDriver {
     total_frames: u32,
     suspended: bool,
     work: u64,
+    commands: BTreeMap<&'static str, u32>,
 }
 
 impl core::fmt::Debug for EgfxDriver {
@@ -671,6 +711,7 @@ impl EgfxDriver {
             total_frames: 0,
             suspended: false,
             work: 0,
+            commands: BTreeMap::new(),
         }
     }
 
@@ -818,6 +859,14 @@ impl EgfxDriver {
     #[must_use]
     pub fn frames_decoded(&self) -> u32 {
         self.total_frames
+    }
+
+    /// How many commands of each kind the server sent since the driver was made, whether or not they were applied.
+    /// A `WireToSurface` command is counted under the codec it names (`WireToSurface1/ClearCodec`). Diagnostics: it
+    /// shows which codecs a peer actually uses.
+    #[must_use]
+    pub fn command_counts(&self) -> &BTreeMap<&'static str, u32> {
+        &self.commands
     }
 
     /// The ids of the surfaces held.
@@ -977,6 +1026,7 @@ impl EgfxDriver {
 
     #[allow(clippy::too_many_lines)] // one flat arm per command, as in the specification
     fn apply(&mut self, pdu: Pdu, remaining: usize, out: &mut Vec<Vec<u8>>) {
+        *self.commands.entry(command_name(&pdu)).or_insert(0) += 1;
         if let Pdu::CapsConfirm { caps_set } = pdu {
             self.confirm(caps_set, out);
             return;
@@ -2244,6 +2294,16 @@ impl EgfxClient {
     #[must_use]
     pub fn frames_decoded(&self) -> u32 {
         self.inner.try_borrow().map_or(0, |d| d.frames_decoded())
+    }
+
+    /// The commands the server sent, by kind and codec ([`EgfxDriver::command_counts`]); empty while the driver is
+    /// borrowed.
+    #[must_use]
+    pub fn command_counts(&self) -> BTreeMap<&'static str, u32> {
+        self.inner
+            .try_borrow()
+            .map(|d| d.command_counts().clone())
+            .unwrap_or_default()
     }
 
     /// Change the `queueDepth` policy.

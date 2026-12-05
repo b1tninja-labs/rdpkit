@@ -44,7 +44,9 @@ channels (each is off unless its flag is given; none of them is logged beyond co
   --clipboard-in FILE       host the clipboard; announce the UTF-8 text of FILE as the clipboard and serve it
   --share-dir DIR           redirect DIR as one read-only drive (paths that leave it are refused)
   --audio                   host audio output: accept, count, confirm and drop the samples
-  --egfx                    open the graphics pipeline and paint its output on the screen";
+  --egfx                    open the graphics pipeline and paint its output on the screen
+  --early-flags HEX         OR extra bits into the Client Core Data earlyCapabilityFlags (diagnostics)
+  --dvc-trace               list each server drdynvc message (command, channel name, lengths; no content)";
 
 /// Where the account comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,6 +220,12 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
             "--share-dir" => cli.channels.share_dir = Some(PathBuf::from(value("--share-dir")?)),
             "--audio" => cli.channels.audio = true,
             "--egfx" => cli.channels.egfx = true,
+            "--dvc-trace" => cli.channels.dvc_trace = true,
+            "--early-flags" => {
+                let v = value("--early-flags")?;
+                cli.channels.early_flags = u16::from_str_radix(v.trim_start_matches("0x"), 16)
+                    .map_err(|_| "bad --early-flags (hex)")?;
+            }
             _ => return Err(format!("unknown argument\n{USAGE}")),
         }
     }
@@ -326,6 +334,27 @@ mod tests {
         assert_eq!(c.share_dir.as_deref(), Some(std::path::Path::new("d")));
         assert!(!c.egfx);
         assert!(p(&["--host", "h", "--out", "o", "--share-dir"]).is_err());
+    }
+
+    #[test]
+    fn the_dvc_diagnostics_are_opt_in_and_checked() {
+        let on = |flag: &[&str]| {
+            let mut a = vec!["--host", "h", "--out", "o"];
+            a.extend_from_slice(flag);
+            p(&a)
+        };
+        let c = on(&[]).unwrap().channels;
+        assert!(!c.dvc_trace && c.early_flags == 0);
+        let c = on(&["--dvc-trace", "--early-flags", "0x1c0"])
+            .unwrap()
+            .channels;
+        assert!(c.dvc_trace && c.early_flags == 0x1c0);
+        assert_eq!(
+            on(&["--early-flags", "80"]).unwrap().channels.early_flags,
+            0x80
+        );
+        assert!(on(&["--early-flags", "zz"]).is_err());
+        assert!(on(&["--early-flags", "0x10000"]).is_err());
     }
 
     #[test]

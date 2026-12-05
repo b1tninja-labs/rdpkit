@@ -81,7 +81,7 @@ impl<S: Read + Write> TlsChannel<S> {
     pub fn start(
         stream: S,
         config: Config,
-        rng: Box<dyn Random>,
+        rng: Box<dyn Random + Send>,
         auth: PinAuthenticator,
     ) -> Result<Self, String> {
         let client = Client::new_at(config, rng, auth, 0).map_err(|e| format!("TLS start: {e}"))?;

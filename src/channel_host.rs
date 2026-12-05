@@ -73,6 +73,14 @@ pub const CLIPRDR_NAME: &str = "CLIPRDR";
 /// The channel name of the dynamic virtual channel transport (MS-RDPEDYC).
 pub const DRDYNVC_NAME: &str = "drdynvc";
 
+/// `RNS_UD_CS_SUPPORT_NETCHAR_AUTODETECT` (MS-RDPBCGR 2.2.1.3.2, `earlyCapabilityFlags`).
+pub const RNS_UD_CS_SUPPORT_NETCHAR_AUTODETECT: u16 = 0x0080;
+/// `RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL` (MS-RDPBCGR 2.2.1.3.2): the client supports the graphics pipeline. The
+/// specification says setting it requires the client to support network characteristics detection. A Windows Server
+/// 2025 never creates the `Microsoft::Windows::RDS::Graphics` channel for a client that leaves it out (captured from
+/// Windows Server 2025, 2026-12-05; `docs/notes/live-dvc.md`).
+pub const RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL: u16 = 0x0100;
+
 /// Why a driver refused a message: its own error, rendered as text (the drivers' errors carry
 /// static text and no PDU content).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -244,7 +252,27 @@ impl ChannelHost {
         if self.slots.iter().any(|s| s.name == DRDYNVC_NAME) {
             session.set_raw_dvc(true);
         }
+        if self.early_capability_flags() & RNS_UD_CS_SUPPORT_NETCHAR_AUTODETECT != 0 {
+            session.set_autodetect_answers(true);
+        }
         Ok(())
+    }
+
+    /// The `earlyCapabilityFlags` (MS-RDPBCGR 2.2.1.3.2) the attached drivers need the Client Core Data to carry, to
+    /// be OR-ed into the flags of the caller's Connect Initial: `RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL` and the
+    /// network characteristics detection it requires when the dynamic channel manager holds the graphics pipeline
+    /// handler, zero otherwise. [`Self::configure`] answers the detection ([`Session::set_autodetect_answers`]) when
+    /// this is not zero.
+    #[must_use]
+    pub fn early_capability_flags(&self) -> u16 {
+        let gfx = self
+            .endpoint::<DvcChannel>(DRDYNVC_NAME)
+            .is_some_and(|d| d.manager().handler(crate::egfx::CHANNEL_NAME).is_some());
+        if gfx {
+            RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL | RNS_UD_CS_SUPPORT_NETCHAR_AUTODETECT
+        } else {
+            0
+        }
     }
 
     /// The driver adapter attached to `name`, when it is a `T`.

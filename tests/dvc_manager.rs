@@ -1647,3 +1647,53 @@ fn a_registered_handler_can_be_read_back_and_downcast() {
     assert!(h.message(9, &[1]).is_empty());
     assert_eq!(m.handler_as::<Counter>(b"counter").unwrap().seen, 41);
 }
+
+/// The opening of a Windows Server 2025 `drdynvc` exchange, captured from Windows Server 2025, 2026-12-05 (octets
+/// rebuilt from the lengths and the field values the capture showed; no payload content): a version 3 capabilities
+/// request with the charges 13107, 4369, 2621 and 1191, then Create Requests at priority 2 for the graphics channel
+/// and for channels this client has no handler for. The client answers version 3, accepts the one it registered and
+/// refuses the others without ending the manager; the server re-uses a refused channel id (it did, for id 11 and 12).
+#[test]
+fn a_windows_server_2025_opening_is_answered_and_a_refused_id_can_be_reused() {
+    let log = Rc::new(RefCell::new(Log::default()));
+    let mut m = DvcManager::new(DvcLimits::default());
+    m.register(
+        b"Microsoft::Windows::RDS::Graphics",
+        Box::new(Echo {
+            log: log.clone(),
+            accept: true,
+        }),
+    )
+    .unwrap();
+    let mut caps = vec![0x50, 0, 3, 0];
+    for c in [13107u16, 4369, 2621, 1191] {
+        caps.extend_from_slice(&c.to_le_bytes());
+    }
+    let r = m.handle(&caps).unwrap();
+    assert_eq!(r, vec![vec![0x50, 0, 3, 0]]);
+    let create = |id: u8, name: &str| {
+        let mut v = vec![0x18, id];
+        v.extend_from_slice(name.as_bytes());
+        v.push(0);
+        v
+    };
+    let status = |reply: &[Vec<u8>]| {
+        let b = &reply[0];
+        i32::from_le_bytes([b[2], b[3], b[4], b[5]])
+    };
+    let g = m
+        .handle(&create(7, "Microsoft::Windows::RDS::Graphics"))
+        .unwrap();
+    assert_eq!(&g[0][..2], &[0x10, 7]);
+    assert!(status(&g) >= 0);
+    assert_eq!(log.borrow().opened, vec![(7, 2)]);
+    for _ in 0..2 {
+        let other = m
+            .handle(&create(11, "Microsoft::Windows::RDS::Geometry::v08.01"))
+            .unwrap();
+        assert_eq!(&other[0][..2], &[0x10, 11]);
+        assert!(status(&other) < 0, "refused");
+    }
+    assert!(!m.is_dead());
+    assert!(m.is_open(7) && !m.is_open(11));
+}

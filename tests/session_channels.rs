@@ -1893,3 +1893,25 @@ fn show_protocol_hands_the_header_to_the_endpoint_when_asked() {
 #[test]
 #[ignore = "not implemented: needs a captured session with a real server compressing static channel data"]
 fn live_static_channel_compression() {}
+
+/// MS-RDPBCGR 2.2.1.3.2: `RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL` (0x0100) "requires that the client support network
+/// characteristics detection" (`RNS_UD_CS_SUPPORT_NETCHAR_AUTODETECT`, 0x0080). A Windows Server 2025 does not create
+/// the graphics channel for a client that leaves the first out (captured from Windows Server 2025, 2026-12-05), so the
+/// host reports both flags exactly when the dynamic channel manager holds the graphics pipeline handler.
+#[test]
+fn the_host_asks_for_the_graphics_early_capability_flags_only_with_the_graphics_handler() {
+    use rdpkit::egfx::{self, CapSet};
+    use rdpkit::egfx_client::{EgfxClient, EgfxConfig};
+    let mut none = ChannelHost::new();
+    assert_eq!(none.early_capability_flags(), 0);
+    none.attach("drdynvc", Box::new(dvc_client())).unwrap();
+    assert_eq!(none.early_capability_flags(), 0);
+    let mut host = ChannelHost::new();
+    let client = EgfxClient::new(EgfxConfig::new(vec![CapSet::V8(0)]).unwrap());
+    let mut m = DvcManager::new(DvcLimits::default());
+    m.register(egfx::CHANNEL_NAME, client.handler_with_initial_messages())
+        .unwrap();
+    host.attach("drdynvc", Box::new(DvcChannel::new(m)))
+        .unwrap();
+    assert_eq!(host.early_capability_flags(), 0x0180);
+}

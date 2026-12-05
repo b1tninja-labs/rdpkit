@@ -43,6 +43,14 @@ With no channel flag the run requests no static channel, as before. Each flag be
 | `--audio` | `RDPSND` | accepts the server's samples, counts and confirms them, drops them (offers four PCM formats) |
 | `--egfx` | `drdynvc` | opens the graphics pipeline (`EgfxClient`, versions 10, 8.1 and 8, AVC never claimed) and paints its output surface on the screen with `Screen::apply_egfx_client`, so `--screen png` shows what the pipeline drew, not only Bitmap Updates |
 
+`--egfx` also sets `RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL` and `RNS_UD_CS_SUPPORT_NETCHAR_AUTODETECT` in the Client Core Data
+(`ChannelHost::early_capability_flags`) and `RNS_UD_32BPP_SUPPORT` in `supportedColorDepths`; Windows Server 2025 creates no
+graphics channel without the first and resets the connection when the first comes without the last
+(`../../docs/notes/live-dvc.md`). Diagnostics: `--dvc-trace` adds one `dvc[n]:` line per server `drdynvc` message (command,
+channel id and name, lengths, the RDPGFX command ids of an uncompressed message; no payload) and the `egfx_command:` and
+`egfx_event:` lines count what the server sent; `--early-flags HEX` ORs extra bits into `earlyCapabilityFlags`; `--hold-s N`
+keeps the session open for N seconds once active.
+
 `summary.txt` and standard output carry counts and lengths only (`channels:`, `clipboard:`, `drive:`, `audio:`, `egfx:`
 lines): never clipboard text, a file name, a file's contents or an audio octet. A driver refusal is listed as a
 `channel_error` with the library's static text. Clipboard text goes to `--clipboard-out` and nowhere else.

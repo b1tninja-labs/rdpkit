@@ -20,7 +20,7 @@ use rdpkit::session::{Config, Event, SecurityPolicy, Session, State, client_info
 use rdpkit::trace::{Trace, TraceConfig};
 use rdpkit::x224::{ConnectionRequest, NegReq};
 use tlskit::resume::{MemorySessionStore, Policy12};
-use tlskit::tls::{ConfigBuilder, ExtendedMainSecret, ProtocolVersion, SessionStoreHandle};
+use tlskit::tls::{ConfigBuilder, ExtendedMainSecret, ProtocolVersion};
 
 use crate::channels::{ChannelOptions, ChannelReport, Channels};
 use crate::nla::{Credentials, NlaParams, run_credssp};
@@ -132,6 +132,16 @@ impl std::fmt::Debug for Options {
 /// Never: the GCC encoding of these fixed blocks does not fail.
 #[must_use]
 pub fn connect_initial(width: u16, height: u16) -> ConnectInitial {
+    connect_initial_with(width, height, 0)
+}
+
+/// [`connect_initial`] with `early_flags` OR-ed into the Client Core Data `earlyCapabilityFlags`
+/// (`ChannelHost::early_capability_flags`).
+///
+/// # Panics
+/// Never: the GCC encoding of these fixed blocks does not fail.
+#[must_use]
+pub fn connect_initial_with(width: u16, height: u16, early_flags: u16) -> ConnectInitial {
     let mut client_name = [0u8; 32];
     for (i, u) in "RDPCONNECT".encode_utf16().enumerate() {
         client_name[i * 2..i * 2 + 2].copy_from_slice(&u.to_le_bytes());
@@ -154,8 +164,18 @@ pub fn connect_initial(width: u16, height: u16) -> ConnectInitial {
             client_product_id: Some(1),
             serial_number: Some(0),
             high_color_depth: Some(24),
-            supported_color_depths: Some(7),
-            early_capability_flags: Some(1),
+            // RNS_UD_32BPP_SUPPORT (0x0008) with the graphics pipeline: a Windows Server 2025 resets the connection after
+            // the Connect Initial when RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL is set without it (captured 2026-12-05,
+            // `docs/notes/live-dvc.md`). The pipeline's surfaces are 32 bits per pixel.
+            supported_color_depths: Some(
+                7 | if early_flags & rdpkit::channel_host::RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL != 0
+                {
+                    8
+                } else {
+                    0
+                },
+            ),
+            early_capability_flags: Some(1 | early_flags),
             client_dig_product_id: Some([0; 64]),
             // The session writes the selected protocol into the last of these (the block must carry the fields
             // up to it); the connection type is not flagged valid, so its value is ignored.
@@ -209,7 +229,18 @@ pub fn config(opts: &Options) -> Config {
             }),
             correlation_id: None,
         },
-        connect_initial: connect_initial(opts.width, opts.height),
+        connect_initial: connect_initial_with(
+            opts.width,
+            opts.height,
+            // The graphics pipeline is only created for a client that says it supports it (MS-RDPBCGR 2.2.1.3.2).
+            opts.channels.early_flags
+                | if opts.channels.egfx {
+                    rdpkit::channel_host::RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL
+                        | rdpkit::channel_host::RNS_UD_CS_SUPPORT_NETCHAR_AUTODETECT
+                } else {
+                    0
+                },
+        ),
         capabilities: Vec::new(),
         source_descriptor: b"RDPCONNECT\0".to_vec(),
     }
@@ -325,10 +356,10 @@ fn tls_config(opts: &Options) -> Result<tlskit::tls::Config, String> {
         // tlskit offers `psk_key_exchange_modes` only when resumption is configured, which needs a store and a name.
         // The store holds no entry (a bound of zero stores nothing), so a ticket the server issues is dropped and
         // no connection resumes: CredSSP must not resume. An IP literal as the name sends no `server_name`.
-        b.session_store = Some(SessionStoreHandle::new(MemorySessionStore::new(
-            0,
-            Policy12::default(),
-        )));
+        b.session_store = Some(
+            tlskit_io::store::LockedStore::new(MemorySessionStore::new(0, Policy12::default()))
+                .handle(),
+        );
         b.resumption = true;
         if b.server_name.is_none() {
             b.server_name = Some("0.0.0.0".into());
@@ -672,4 +703,37 @@ pub fn fingerprint_report(observed: &Observed) -> Option<String> {
 pub fn monotonic_ms() -> impl FnMut() -> u64 {
     let t0 = std::time::Instant::now();
     move || u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rdpkit::channel_host::RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL as GFX;
+
+    fn core(early: u16) -> ClientCoreData {
+        let ci = connect_initial_with(800, 600, early);
+        let req = ConferenceCreateRequest::decode(&ci.user_data).unwrap();
+        req.blocks
+            .into_iter()
+            .find_map(|b| match b {
+                ClientBlock::Core(c) => Some(c),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    /// MS-RDPBCGR 2.2.1.3.2: the graphics flag goes into `earlyCapabilityFlags` with `RNS_UD_32BPP_SUPPORT` in
+    /// `supportedColorDepths`; a Windows Server 2025 resets the connection when the first is set without the second
+    /// (captured from Windows Server 2025, 2026-12-05). Without the flag the block is what it was.
+    #[test]
+    fn the_graphics_flag_brings_32_bit_support_with_it() {
+        let plain = core(0).optional;
+        assert_eq!(plain.early_capability_flags, Some(1));
+        assert_eq!(plain.supported_color_depths, Some(7));
+        let gfx = core(GFX | 0x80).optional;
+        assert_eq!(gfx.early_capability_flags, Some(1 | GFX | 0x80));
+        assert_eq!(gfx.supported_color_depths, Some(15));
+        // An extra flag that is not the graphics flag leaves the depths alone.
+        assert_eq!(core(0x40).optional.supported_color_depths, Some(7));
+    }
 }

@@ -210,9 +210,18 @@ pub fn channel_lines(c: &ChannelReport) -> String {
                     g.output
                         .map_or_else(|| "none".to_string(), |(w, h)| format!("{w}x{h}"))
                 );
+                for (k, n) in &g.commands {
+                    let _ = writeln!(s, "egfx_command: {k} x{n}");
+                }
+                for (k, n) in &g.notes {
+                    let _ = writeln!(s, "egfx_event: {k} x{n}");
+                }
             }
             _ => {}
         }
+    }
+    for (i, l) in c.dvc_trace.iter().enumerate() {
+        let _ = writeln!(s, "dvc[{i}]: {l}");
     }
     let _ = writeln!(s, "channel_errors: {}", c.errors.len());
     for e in &c.errors {

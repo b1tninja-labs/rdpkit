@@ -1777,3 +1777,54 @@ fn a_map_of_an_unknown_surface_is_dropped_and_a_persistent_entry_needs_pixels() 
     };
     assert!(config().with_persistent_cache(vec![empty]).is_err());
 }
+
+/// `EgfxClient::command_counts` names each command the server sent, and a bitmap command by its codec, whether or not
+/// the codec is decoded: the diagnostic that shows which codecs a real peer uses (Windows Server 2025, 2026-12-05,
+/// sent `ClearCodec` and progressive commands and no AVC).
+#[test]
+fn commands_are_counted_by_kind_and_codec() {
+    let mut r = ready(config());
+    assert!(r.client.command_counts().contains_key("CapsConfirm"));
+    r.serve_pdus(&[
+        create(1, 16, 16),
+        Pdu::StartFrame {
+            timestamp: 0,
+            frame_id: 1,
+        },
+        Pdu::WireToSurface1(WireToSurface1 {
+            surface_id: 1,
+            codec: CodecId::Avc420,
+            pixel_format: PixelFormat::Xrgb8888,
+            dest_rect: rect(0, 0, 16, 16),
+            bitmap_data: vec![1],
+        }),
+        Pdu::WireToSurface1(WireToSurface1 {
+            surface_id: 1,
+            codec: CodecId::Avc420,
+            pixel_format: PixelFormat::Xrgb8888,
+            dest_rect: rect(0, 0, 16, 16),
+            bitmap_data: vec![1],
+        }),
+        Pdu::WireToSurface1(WireToSurface1 {
+            surface_id: 1,
+            codec: CodecId::ClearCodec,
+            pixel_format: PixelFormat::Xrgb8888,
+            dest_rect: rect(0, 0, 16, 16),
+            bitmap_data: vec![1],
+        }),
+        Pdu::EndFrame { frame_id: 1 },
+    ]);
+    let c = r.client.command_counts();
+    assert_eq!(c["WireToSurface1/Avc420"], 2);
+    assert_eq!(c["WireToSurface1/ClearCodec"], 1);
+    assert_eq!(c["CreateSurface"], 1);
+    assert_eq!(c["StartFrame"], 1);
+    assert_eq!(c["EndFrame"], 1);
+    assert!(!c.contains_key("WireToSurface1/Planar"));
+}
+
+#[test]
+#[ignore = "not implemented: the painted output of a live Windows Server 2025 session compared with the guest's RDP-session screen pixel for pixel; the Hyper-V thumbnail shows the console session, so the comparison so far is visual and against the Bitmap Update path (docs/notes/live-dvc.md)"]
+fn live_server_output_matches_the_guest_screen_pixel_for_pixel() {
+    unimplemented!("needs a screen read-back of the RDP session of the guest");
+}
