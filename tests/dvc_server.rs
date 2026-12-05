@@ -17,10 +17,13 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use rdpkit::bulk::Rdp8LiteCompressor;
+use rdpkit::channel::{CHANNEL_FLAG_FIRST, CHANNEL_FLAG_LAST};
 use rdpkit::dvc::{
     CapsRequest, DvcPdu, Sender, SoftSyncChannelList, TUNNELTYPE_UDPFECL, TUNNELTYPE_UDPFECR,
 };
-use rdpkit::dvc_manager::{DvcHandler, DvcLimits, DvcManager, Outbound, Route};
+use rdpkit::dvc_manager::{
+    CREATE_STATUS_FAILED, DvcHandler, DvcLimits, DvcManager, Outbound, Route, StaticChunk,
+};
 use rdpkit::dvc_server::{DvcServerHandler, DvcServerLimits, DvcServerManager};
 
 // ---------------------------------------------------------------------------------------------
@@ -1109,11 +1112,475 @@ fn handlers_can_be_read_back_through_the_manager() {
     assert_eq!(p.server.channel_name(id), Some(&b"echo"[..]));
 }
 
+// ---------------------------------------------------------------------------------------------
+// Static virtual channels over dynamic channels (3.1.5.4)
+// ---------------------------------------------------------------------------------------------
+
+/// What a static channel end saw: each block as `(flags, total_length, data)`, and the reassembly the
+/// application does from the flags (MS-RDPBCGR 3.1.5.2.2.1).
+#[derive(Default)]
+struct StaticLog {
+    chunks: Vec<(u32, u32, Vec<u8>)>,
+    acc: Vec<u8>,
+    messages: Vec<Vec<u8>>,
+    closed: Vec<u32>,
+    rejected: Vec<(u32, Option<i32>)>,
+}
+
+fn record(log: &Rc<RefCell<StaticLog>>, c: &StaticChunk<'_>) -> Option<Vec<u8>> {
+    let mut l = log.borrow_mut();
+    l.chunks.push((c.flags, c.total_length, c.data.to_vec()));
+    l.acc.extend_from_slice(c.data);
+    if c.last() {
+        let m = std::mem::take(&mut l.acc);
+        l.messages.push(m.clone());
+        Some(m)
+    } else {
+        None
+    }
+}
+
+/// The client's end: reassembles from the flags and, with `echo`, sends each whole message back.
+struct ClientStatic {
+    log: Rc<RefCell<StaticLog>>,
+    echo: bool,
+}
+
+impl DvcHandler for ClientStatic {
+    fn open(&mut self, _channel_id: u32, _priority: u8) -> bool {
+        true
+    }
+    fn message(&mut self, _channel_id: u32, _data: &[u8]) -> Vec<Vec<u8>> {
+        panic!("a tunnelled static channel gets blocks, not messages");
+    }
+    fn closed(&mut self, channel_id: u32) {
+        self.log.borrow_mut().closed.push(channel_id);
+    }
+    fn chunk(&mut self, _channel_id: u32, chunk: &StaticChunk<'_>) -> Vec<Vec<u8>> {
+        match record(&self.log, chunk) {
+            Some(m) if self.echo => vec![m],
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// The server's end of a tunnelled static channel.
+#[derive(Clone, Default)]
+struct ServerStatic(Rc<RefCell<StaticLog>>);
+
+impl DvcServerHandler for ServerStatic {
+    fn rejected(&mut self, channel_id: u32, status: Option<i32>) {
+        self.0.borrow_mut().rejected.push((channel_id, status));
+    }
+    fn message(&mut self, _channel_id: u32, _data: &[u8]) -> Vec<Vec<u8>> {
+        panic!("a tunnelled static channel gets blocks, not messages");
+    }
+    fn close(&mut self, channel_id: u32) {
+        self.0.borrow_mut().closed.push(channel_id);
+    }
+    fn chunk(&mut self, _channel_id: u32, chunk: &StaticChunk<'_>) -> Vec<Vec<u8>> {
+        let _ = record(&self.0, chunk);
+        Vec::new()
+    }
+}
+
+/// A pair with `name` registered as a static channel on the client (echoing) and tunnelling enabled on both.
+fn static_pair(
+    server_limits: DvcServerLimits,
+    client_limits: DvcLimits,
+    name: &[u8],
+) -> (Pair, Rc<RefCell<StaticLog>>) {
+    let mut p = pair(server_limits, client_limits, &[]);
+    let client_log = Rc::new(RefCell::new(StaticLog::default()));
+    p.client
+        .register_static_channel(
+            name,
+            Box::new(ClientStatic {
+                log: client_log.clone(),
+                echo: true,
+            }),
+        )
+        .unwrap();
+    p.client.enable_static_channel_tunnelling();
+    p.server.enable_static_channel_tunnelling();
+    start(&mut p);
+    (p, client_log)
+}
+
+fn open_static(p: &mut Pair, name: &[u8]) -> (u32, ServerStatic) {
+    let h = ServerStatic::default();
+    let (id, out) = p
+        .server
+        .create_static_channel(name, Box::new(h.clone()))
+        .unwrap();
+    pump(p, out);
+    (id, h)
+}
+
 #[test]
-#[ignore = "not implemented: static virtual channel tunnelling (MS-RDPEDYC 3.1.5.4) on the server side; the client side is DvcManager::register_static_channel"]
 fn static_channel_tunnelling_server_side() {
-    unimplemented!(
-        "the server creates a DVC named after each static channel when both sides set TRANSPORTTYPE_UDP_PREFERRED"
+    let (mut p, client_log) =
+        static_pair(DvcServerLimits::default(), DvcLimits::default(), b"rdpsnd");
+    // The Create Request is named after the static channel (3.1.5.4.2).
+    let h = ServerStatic::default();
+    let (id, out) = p
+        .server
+        .create_static_channel(b"rdpsnd", Box::new(h.clone()))
+        .unwrap();
+    match DvcPdu::decode(&out[0], Sender::Server).unwrap() {
+        DvcPdu::CreateRequest {
+            channel_id, name, ..
+        } => {
+            assert_eq!(channel_id, id);
+            assert_eq!(name, b"rdpsnd");
+        }
+        other => panic!("{other:?}"),
+    }
+    pump(&mut p, out);
+    assert!(p.server.is_open(id));
+    assert!(p.server.is_static_channel(id));
+    assert!(p.client.is_static_channel(id));
+
+    // A short message is one block, FIRST and LAST, its own length the total (3.1.5.4.4).
+    let short = message(10);
+    let out = p.server.send(id, &short).unwrap();
+    pump(&mut p, out);
+    assert_eq!(
+        client_log.borrow().chunks,
+        vec![(CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST, 10, short.clone())]
+    );
+    // The echo came back as the server's own block, with the same flags.
+    assert_eq!(
+        h.0.borrow().chunks,
+        vec![(CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST, 10, short.clone())]
+    );
+
+    // A long one is a Data First (FIRST), Data blocks (no flag) and a last Data (LAST), delivered as they
+    // arrive, the announced total on each; the application's reassembly gives the message back, both ways.
+    client_log.borrow_mut().chunks.clear();
+    h.0.borrow_mut().chunks.clear();
+    let long = message(4000);
+    let out = p.server.send(id, &long).unwrap();
+    pump(&mut p, out);
+    for log in [&*client_log, &h.0] {
+        let l = log.borrow();
+        assert!(l.chunks.len() >= 3, "{} blocks", l.chunks.len());
+        assert_eq!(l.chunks[0].0, CHANNEL_FLAG_FIRST);
+        assert_eq!(l.chunks.last().unwrap().0, CHANNEL_FLAG_LAST);
+        assert!(l.chunks[1..l.chunks.len() - 1].iter().all(|c| c.0 == 0));
+        assert!(l.chunks.iter().all(|c| c.1 == 4000));
+        let joined: Vec<u8> = l.chunks.iter().flat_map(|c| c.2.clone()).collect();
+        assert_eq!(joined, long);
+        assert_eq!(l.messages.last(), Some(&long));
+    }
+    // Nothing went to the ordinary message path (the handlers panic if it did) and the channel is still open.
+    assert!(p.server.is_open(id));
+}
+
+#[test]
+fn the_message_cap_does_not_apply_to_a_tunnelled_static_channel() {
+    // Nothing is reassembled, so a message over `max_message` is delivered in blocks, not closed.
+    let (mut p, client_log) = static_pair(
+        DvcServerLimits {
+            max_message: 100,
+            ..DvcServerLimits::default()
+        },
+        DvcLimits::default(),
+        b"cliprdr",
+    );
+    let (id, h) = open_static(&mut p, b"cliprdr");
+    let long = message(5000);
+    let out = p.server.send(id, &long).unwrap();
+    pump(&mut p, out);
+    assert!(p.server.is_open(id));
+    assert_eq!(h.0.borrow().messages, vec![long.clone()]);
+    assert_eq!(client_log.borrow().messages, vec![long]);
+    assert!(h.0.borrow().closed.is_empty());
+}
+
+#[test]
+fn drdynvc_and_an_unenabled_tunnelling_are_refused() {
+    let mut p = pair(DvcServerLimits::default(), DvcLimits::default(), &[]);
+    // "MUST continue to be used as a static virtual channel", compared without regard to case.
+    p.server.enable_static_channel_tunnelling();
+    for name in [&b"drdynvc"[..], b"DRDYNVC", b"DrDynVc"] {
+        assert!(
+            p.server
+                .create_static_channel(name, Box::new(ServerStatic::default()))
+                .is_err()
+        );
+    }
+    assert!(
+        p.server
+            .create_static_channel(b"", Box::new(ServerStatic::default()))
+            .is_err()
+    );
+    assert!(p.server.channel_ids().is_empty());
+    // Not supported by both: no tunnelling (3.1.5.4.1).
+    let mut q = pair(DvcServerLimits::default(), DvcLimits::default(), &[]);
+    assert!(
+        q.server
+            .create_static_channel(b"rdpsnd", Box::new(ServerStatic::default()))
+            .is_err()
+    );
+    assert!(q.server.channel_ids().is_empty());
+    // A server's ordinary channels are not static channels.
+    let (id, _) = {
+        let probe = Probe::default();
+        let r = q
+            .server
+            .create_channel(b"x", 0, Box::new(probe.clone()))
+            .unwrap();
+        (r.0, probe)
+    };
+    assert!(!q.server.is_static_channel(id));
+    assert!(q.server.discard_static_channel(id).is_err());
+}
+
+#[test]
+fn a_client_that_did_not_enable_tunnelling_refuses_the_create() {
+    let mut p = pair(DvcServerLimits::default(), DvcLimits::default(), &[]);
+    p.client
+        .register_static_channel(
+            b"rdpsnd",
+            Box::new(ClientStatic {
+                log: Rc::default(),
+                echo: false,
+            }),
+        )
+        .unwrap();
+    p.server.enable_static_channel_tunnelling();
+    start(&mut p);
+    let h = ServerStatic::default();
+    let (id, out) = p
+        .server
+        .create_static_channel(b"rdpsnd", Box::new(h.clone()))
+        .unwrap();
+    pump(&mut p, out);
+    assert!(!p.server.is_open(id));
+    assert_eq!(
+        h.0.borrow().rejected,
+        vec![(id, Some(CREATE_STATUS_FAILED))]
+    );
+    assert!(p.server.channel_ids().is_empty());
+}
+
+#[test]
+fn a_tunnelled_static_channel_takes_a_reliable_tunnel_and_refuses_the_lossy_one() {
+    let (mut p, client_log) =
+        static_pair(DvcServerLimits::default(), DvcLimits::default(), b"rdpsnd");
+    let (id, h) = open_static(&mut p, b"rdpsnd");
+    p.server.tunnel_ready(TUNNELTYPE_UDPFECL).unwrap();
+    p.server.tunnel_ready(TUNNELTYPE_UDPFECR).unwrap();
+    p.client.tunnel_ready(TUNNELTYPE_UDPFECR).unwrap();
+    // 3.1.5.4.3: a request naming the channel MUST name a reliable transport.
+    assert!(
+        p.server
+            .soft_sync_request(vec![SoftSyncChannelList {
+                tunnel_type: TUNNELTYPE_UDPFECL,
+                dvc_ids: vec![id],
+            }])
+            .is_err()
+    );
+    assert!(!p.server.is_dead());
+    assert_eq!(p.server.route_of(id), Some(Route::Static));
+    let req = p
+        .server
+        .soft_sync_request(vec![SoftSyncChannelList {
+            tunnel_type: TUNNELTYPE_UDPFECR,
+            dvc_ids: vec![id],
+        }])
+        .unwrap();
+    let rsp = p.client.handle(&req).unwrap();
+    p.server.handle(&rsp[0]).unwrap();
+    assert_eq!(
+        p.server.route_of(id),
+        Some(Route::Tunnel(TUNNELTYPE_UDPFECR))
+    );
+    // Blocks and their echo travel on the tunnel and reach the application ends with the same flags.
+    let msg = message(3500);
+    let out = p.server.send_routed(id, &msg).unwrap();
+    let mut back: Vec<Outbound> = Vec::new();
+    for o in &out {
+        assert_eq!(o.route, Route::Tunnel(TUNNELTYPE_UDPFECR));
+        back.extend(p.client.handle_routed(o.route, &o.pdu).unwrap());
+    }
+    for o in &back {
+        assert_eq!(o.route, Route::Tunnel(TUNNELTYPE_UDPFECR));
+        p.server.handle_routed(o.route, &o.pdu).unwrap();
+    }
+    assert_eq!(client_log.borrow().messages, vec![msg.clone()]);
+    assert_eq!(h.0.borrow().messages, vec![msg]);
+    assert_eq!(h.0.borrow().chunks[0].0, CHANNEL_FLAG_FIRST);
+    // Static channel data after the switch is out of sequence and ends the manager.
+    let stray = DvcPdu::Data {
+        channel_id: id,
+        data: vec![1],
+    }
+    .encode()
+    .unwrap();
+    assert!(p.server.handle(&stray).is_err());
+    assert!(p.server.is_dead());
+}
+
+#[test]
+fn an_ordinary_channel_may_still_take_the_lossy_tunnel() {
+    // The refusal is for tunnelled static channels only.
+    let mut p = pair(DvcServerLimits::default(), DvcLimits::default(), &[b"echo"]);
+    p.client
+        .register_static_channel(
+            b"rdpsnd",
+            Box::new(ClientStatic {
+                log: Rc::default(),
+                echo: true,
+            }),
+        )
+        .unwrap();
+    p.client.enable_static_channel_tunnelling();
+    p.server.enable_static_channel_tunnelling();
+    start(&mut p);
+    let (plain, _) = open_channel(&mut p, b"echo");
+    let (stat, _) = open_static(&mut p, b"rdpsnd");
+    p.server.tunnel_ready(TUNNELTYPE_UDPFECL).unwrap();
+    p.server.tunnel_ready(TUNNELTYPE_UDPFECR).unwrap();
+    p.server
+        .soft_sync_request(vec![
+            SoftSyncChannelList {
+                tunnel_type: TUNNELTYPE_UDPFECL,
+                dvc_ids: vec![plain],
+            },
+            SoftSyncChannelList {
+                tunnel_type: TUNNELTYPE_UDPFECR,
+                dvc_ids: vec![stat],
+            },
+        ])
+        .unwrap();
+}
+
+#[test]
+fn a_closed_static_channel_keeps_its_dynamic_channel_and_drops_what_arrives() {
+    let (mut p, client_log) =
+        static_pair(DvcServerLimits::default(), DvcLimits::default(), b"rdpsnd");
+    let (id, h) = open_static(&mut p, b"rdpsnd");
+    // Half a message, then the application closes the static channel.
+    let out = p.server.send(id, &message(4000)).unwrap();
+    assert!(out.len() >= 3);
+    for m in &out[..2] {
+        for reply in p.client.handle(m).unwrap() {
+            p.server.handle(&reply).unwrap();
+        }
+    }
+    let seen = h.0.borrow().chunks.len();
+    p.server.discard_static_channel(id).unwrap();
+    assert!(p.server.is_open(id), "SHOULD remain open (3.1.5.4.5)");
+    // The rest of the client's data, and a new message, are dropped silently, and nothing is sent back.
+    let rest: Vec<Vec<u8>> = out[2..].to_vec();
+    let mut replies = Vec::new();
+    for m in rest {
+        replies.extend(p.client.handle(&m).unwrap());
+    }
+    assert!(!replies.is_empty(), "the client echoes the whole message");
+    for r in &replies {
+        assert!(p.server.handle(r).unwrap().is_empty());
+    }
+    assert_eq!(h.0.borrow().chunks.len(), seen, "dropped, not delivered");
+    assert!(p.server.is_open(id));
+    assert!(!p.server.is_dead());
+    // Sending and the handler's outgoing queue are shut; a poll reports nothing.
+    assert!(p.server.send(id, b"x").is_err());
+    assert!(p.server.poll().unwrap().is_empty());
+    // An unknown channel is refused.
+    assert!(p.server.discard_static_channel(id + 100).is_err());
+    // The client's own end saw the message before the discard.
+    assert_eq!(client_log.borrow().messages.len(), 1);
+    // The dynamic channel is still closed in the ordinary way by either side.
+    let close = p.server.close(id).unwrap();
+    pump(&mut p, vec![close]);
+    assert!(p.server.channel_ids().is_empty());
+}
+
+#[test]
+fn compressed_blocks_of_a_static_channel_are_decompressed_and_flagged_the_same() {
+    let (mut p, client_log) = static_pair(
+        DvcServerLimits {
+            compress: true,
+            ..DvcServerLimits::default()
+        },
+        DvcLimits {
+            compress: true,
+            max_version: 3,
+            ..DvcLimits::default()
+        },
+        b"rdpsnd",
+    );
+    assert_eq!(p.server.version(), Some(3));
+    let (id, h) = open_static(&mut p, b"rdpsnd");
+    let msg = vec![b'q'; 4000];
+    let out = p.server.send(id, &msg).unwrap();
+    assert!(matches!(
+        DvcPdu::decode(&out[0], Sender::Server).unwrap(),
+        DvcPdu::DataFirstCompressed { .. }
+    ));
+    pump(&mut p, out);
+    for log in [&*client_log, &h.0] {
+        let l = log.borrow();
+        assert_eq!(l.messages, vec![msg.clone()]);
+        assert_eq!(l.chunks[0].0, CHANNEL_FLAG_FIRST);
+        assert_eq!(l.chunks.last().unwrap().0, CHANNEL_FLAG_LAST);
+        assert!(l.chunks.iter().all(|c| c.1 == 4000));
+    }
+}
+
+#[test]
+fn a_static_channel_block_past_its_announced_total_is_a_protocol_error() {
+    let (mut p, _client_log) =
+        static_pair(DvcServerLimits::default(), DvcLimits::default(), b"rdpsnd");
+    let (id, _h) = open_static(&mut p, b"rdpsnd");
+    let first = DvcPdu::DataFirst {
+        channel_id: id,
+        total_length: 10,
+        data: vec![0; 4],
+    }
+    .encode()
+    .unwrap();
+    let over = DvcPdu::Data {
+        channel_id: id,
+        data: vec![0; 8],
+    }
+    .encode()
+    .unwrap();
+    p.server.handle(&first).unwrap();
+    assert!(p.server.handle(&over).is_err());
+    assert!(p.server.is_dead());
+
+    // A Data First inside a message is the same.
+    let (mut p, _l) = static_pair(DvcServerLimits::default(), DvcLimits::default(), b"rdpsnd");
+    let (id, _h) = open_static(&mut p, b"rdpsnd");
+    let first = DvcPdu::DataFirst {
+        channel_id: id,
+        total_length: 10,
+        data: vec![0; 4],
+    }
+    .encode()
+    .unwrap();
+    p.server.handle(&first).unwrap();
+    assert!(p.server.handle(&first).is_err());
+    assert!(p.server.is_dead());
+
+    // A Data First that already holds its whole total is one block, FIRST and LAST.
+    let (mut p, _l) = static_pair(DvcServerLimits::default(), DvcLimits::default(), b"rdpsnd");
+    let (id, h) = open_static(&mut p, b"rdpsnd");
+    let whole = DvcPdu::DataFirst {
+        channel_id: id,
+        total_length: 4,
+        data: vec![7; 4],
+    }
+    .encode()
+    .unwrap();
+    p.server.handle(&whole).unwrap();
+    assert_eq!(
+        h.0.borrow().chunks,
+        vec![(CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST, 4, vec![7; 4])]
     );
 }
 

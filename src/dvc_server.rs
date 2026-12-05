@@ -24,6 +24,22 @@
 //! and also has [`DvcServerHandler::outgoing`], the messages the application wants sent, collected by
 //! [`DvcServerManager::poll`].
 //!
+//! # Static virtual channels over dynamic channels
+//!
+//! MS-RDPEDYC 3.1.5.4: when both sides set `TRANSPORTTYPE_UDP_PREFERRED`
+//! ([`crate::dvc_manager::static_channel_tunnelling_supported`]) the server manager sends a Create Request
+//! named after each static channel of the client's `channelDefArray`, except `drdynvc` (3.1.5.4.2). The caller
+//! says so with [`DvcServerManager::enable_static_channel_tunnelling`] and then calls
+//! [`DvcServerManager::create_static_channel`] once per such channel; the application end is a
+//! [`DvcServerHandler`] whose [`DvcServerHandler::chunk`] gets each block as it arrived, with the
+//! `CHANNEL_FLAG_FIRST` and `CHANNEL_FLAG_LAST` of 3.1.5.4.4 and the announced total, so that the application
+//! reassembles (MS-RDPBCGR 3.1.5.2.2.1) itself; nothing is reassembled here, so the message cap does not apply.
+//! What the server sends goes out as ordinary dynamic channel data. A soft-sync request that names such a
+//! channel under the lossy tunnel is refused (3.1.5.4.3: a reliable transport "MUST" be named); naming the
+//! channel at all is the caller's choice (a "SHOULD"). [`DvcServerManager::discard_static_channel`] is the
+//! application closing its static channel: the dynamic channel stays open and what arrives is dropped
+//! silently (3.1.5.4.5).
+//!
 //! Policy and honest limits:
 //!
 //! * A malformed, unrecognized, out-of-sequence or repeated PDU is [`Error`] and the manager is then dead
@@ -31,7 +47,7 @@
 //! * A message longer than the per-channel cap closes the channel (the specification has no size rule).
 //! * No priority scheduling: "There is no processing specified ... for a priority class" (3.3.3.2); `Pri` is
 //!   sent as the application gave it, and only with version 2 or 3.
-//! * Static virtual channel tunnelling (3.1.5.4) is not built on this side.
+//! * Static virtual channel tunnelling (3.1.5.4) is [`DvcServerManager::create_static_channel`]: see below.
 //! * Nothing was run against a live client; see `docs/notes/dvc-server.md`.
 
 use alloc::boxed::Box;
@@ -40,12 +56,13 @@ use core::any::Any;
 
 use crate::Error;
 use crate::bulk::{LITE_MAX_SEGMENT_OUTPUT, Rdp8Decompressor, Rdp8LiteCompressor};
+use crate::channel::{CHANNEL_FLAG_FIRST, CHANNEL_FLAG_LAST};
 use crate::dvc::{
     CapsRequest, DVC_MAX_PDU_LEN, DvcPdu, DvcReassembler, SOFT_SYNC_CHANNEL_LIST_PRESENT,
     SOFT_SYNC_TCP_FLUSHED, Sender, SoftSyncChannelList, TUNNELTYPE_UDPFECL, TUNNELTYPE_UDPFECR,
     fragment, fragment_compressed,
 };
-use crate::dvc_manager::{Outbound, Route};
+use crate::dvc_manager::{Outbound, Route, StaticChunk};
 
 /// The `RDP_SEGMENTED_DATA` descriptor of a single segment, the only form MS-RDPEDYC 2.2.3.3 and 2.2.3.4
 /// allow.
@@ -71,6 +88,14 @@ pub trait DvcServerHandler {
     fn message(&mut self, channel_id: u32, data: &[u8]) -> Vec<Vec<u8>>;
     /// The channel closed: by the client, by [`DvcServerManager::close`], or because the manager closed it.
     fn close(&mut self, channel_id: u32);
+    /// One block of a static virtual channel tunnelled over this dynamic channel, for a handler given to
+    /// [`DvcServerManager::create_static_channel`] (which never calls [`Self::message`]). The block is not
+    /// reassembled: the application does that from the flags. Each returned payload is sent back on the
+    /// channel as one message. Default: ignore the block.
+    fn chunk(&mut self, channel_id: u32, chunk: &StaticChunk<'_>) -> Vec<Vec<u8>> {
+        let _ = (channel_id, chunk);
+        Vec::new()
+    }
     /// Messages the application wants to send on the open channel, asked for by [`DvcServerManager::poll`].
     /// Default: none.
     fn outgoing(&mut self, channel_id: u32) -> Vec<Vec<u8>> {
@@ -156,6 +181,12 @@ struct Chan {
     route: Route,
     /// The tunnel the client's soft-sync response put the channel's data on.
     client_tunnel: Option<u32>,
+    /// A static virtual channel tunnelled over this channel (3.1.5.4): data is handed on in blocks.
+    tunnelled: bool,
+    /// The application closed the static channel: data is dropped and nothing is sent (3.1.5.4.5).
+    discarding: bool,
+    /// For a tunnelled channel: the announced total and the octets received of the message in progress.
+    partial: Option<(u32, usize)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,6 +205,7 @@ pub struct DvcServerManager {
     chans: Vec<Chan>,
     soft: Soft,
     ready_tunnels: Vec<u32>,
+    static_tunnelling: bool,
     dead: bool,
 }
 
@@ -197,6 +229,7 @@ impl DvcServerManager {
             chans: Vec::new(),
             soft: Soft::None,
             ready_tunnels: Vec::new(),
+            static_tunnelling: false,
             dead: false,
         }
     }
@@ -344,6 +377,72 @@ impl DvcServerManager {
         priority: u8,
         handler: Box<dyn DvcServerHandler>,
     ) -> Result<(u32, Vec<Vec<u8>>), Error> {
+        self.create(name, priority, handler, false)
+    }
+
+    /// Both sides support tunnelling static virtual channels
+    /// ([`crate::dvc_manager::static_channel_tunnelling_supported`]): [`Self::create_static_channel`] is now
+    /// allowed. Without it that call fails, which is what "MUST NOT be used unless it is supported by both"
+    /// (3.1.5.4.1) asks of a server whose client did not set the flag.
+    pub fn enable_static_channel_tunnelling(&mut self) {
+        self.static_tunnelling = true;
+    }
+
+    /// The server's Create Request for the static virtual channel `name` (3.1.5.4.2), the ANSI name from the
+    /// client's `channelDefArray`. As [`Self::create_channel`], except that the handler gets
+    /// [`DvcServerHandler::chunk`] calls, not messages, and priority is zero.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] for `drdynvc` (compared without regard to case), which "MUST continue to be used as a
+    /// static virtual channel", tunnelling not enabled, and the errors of [`Self::create_channel`].
+    pub fn create_static_channel(
+        &mut self,
+        name: &[u8],
+        handler: Box<dyn DvcServerHandler>,
+    ) -> Result<(u32, Vec<Vec<u8>>), Error> {
+        if name.eq_ignore_ascii_case(b"drdynvc") {
+            return Err(Error::Invalid("DRDYNVC is not tunnelled"));
+        }
+        if !self.static_tunnelling {
+            return Err(Error::Invalid("static channel tunnelling not enabled"));
+        }
+        self.create(name, 0, handler, true)
+    }
+
+    /// The application closed a tunnelled static virtual channel. The dynamic channel stays open for the
+    /// length of the connection and what arrives on it is silently dropped (3.1.5.4.5, "SHOULD remain open",
+    /// "SHOULD silently discard"); sending on it fails and [`Self::poll`] skips it.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] if the channel is not open or is not a tunnelled static channel.
+    pub fn discard_static_channel(&mut self, channel_id: u32) -> Result<(), Error> {
+        match self
+            .chans
+            .iter_mut()
+            .find(|c| c.id == channel_id && c.tunnelled && c.state == ChState::Open)
+        {
+            Some(c) => {
+                c.discarding = true;
+                c.partial = None;
+                Ok(())
+            }
+            None => Err(Error::Invalid("not a tunnelled static channel")),
+        }
+    }
+
+    /// Whether the channel is the dynamic end of a tunnelled static virtual channel.
+    #[must_use]
+    pub fn is_static_channel(&self, channel_id: u32) -> bool {
+        self.chans.iter().any(|c| c.id == channel_id && c.tunnelled)
+    }
+
+    fn create(
+        &mut self,
+        name: &[u8],
+        priority: u8,
+        handler: Box<dyn DvcServerHandler>,
+        tunnelled: bool,
+    ) -> Result<(u32, Vec<Vec<u8>>), Error> {
         if self.dead {
             return Err(Error::Invalid("DVC manager ended"));
         }
@@ -374,6 +473,9 @@ impl DvcServerManager {
             compressor: None,
             route: Route::Static,
             client_tunnel: None,
+            tunnelled,
+            discarding: false,
+            partial: None,
         });
         let mut out = Vec::new();
         if let Caps::Negotiated(v) = self.caps {
@@ -649,6 +751,18 @@ impl DvcServerManager {
         if ids.iter().any(|id| !self.is_open(*id)) {
             return Err(Error::Invalid("soft-sync names a channel that is not open"));
         }
+        // 3.1.5.4.3: a request naming a tunnelled static channel MUST name a reliable transport.
+        if lists.iter().any(|l| {
+            l.tunnel_type == TUNNELTYPE_UDPFECL
+                && self
+                    .chans
+                    .iter()
+                    .any(|c| c.tunnelled && l.dvc_ids.contains(&c.id))
+        }) {
+            return Err(Error::Invalid(
+                "tunnelled static channel on the lossy tunnel",
+            ));
+        }
         let mut flags = SOFT_SYNC_TCP_FLUSHED;
         if !lists.is_empty() {
             flags |= SOFT_SYNC_CHANNEL_LIST_PRESENT;
@@ -687,6 +801,10 @@ impl DvcServerManager {
                 return Err(Error::Invalid("DVC data before the channel was created"));
             }
         }
+        // 3.1.5.4.5: after the application closed its static channel, what arrives is dropped.
+        if self.chans[pos].discarding {
+            return Ok(());
+        }
         let plain;
         let feed = match pdu {
             DvcPdu::DataFirstCompressed {
@@ -710,6 +828,13 @@ impl DvcServerManager {
             }
             other => other,
         };
+        if self.chans[pos].tunnelled {
+            // 3.1.5.4.2: each block is delivered as it is; the application reassembles.
+            let c = &mut self.chans[pos];
+            let chunk = static_chunk(&mut c.partial, feed)?;
+            let replies = c.handler.chunk(channel_id, &chunk);
+            return self.after_handler(channel_id, &replies, out);
+        }
         let msg = match self.chans[pos].reassembler.push(feed) {
             Ok(m) => m,
             Err(Error::TooLong(_)) => {
@@ -800,7 +925,7 @@ impl DvcServerManager {
         let ids: Vec<u32> = self
             .chans
             .iter()
-            .filter(|c| c.state == ChState::Open)
+            .filter(|c| c.state == ChState::Open && !c.discarding)
             .map(|c| c.id)
             .collect();
         for id in ids {
@@ -856,6 +981,9 @@ impl DvcServerManager {
         let Some(c) = self.chans.iter_mut().find(|c| c.id == channel_id) else {
             return Err(Error::Invalid("DVC channel not open"));
         };
+        if c.discarding {
+            return Err(Error::Invalid("static channel closed by the application"));
+        }
         let route = c.route;
         let mut encoded = Vec::new();
         // 2.2.3.3, 2.2.3.4: compressed data only with version 3 and only on a reliable transport.
@@ -875,6 +1003,71 @@ impl DvcServerManager {
         }
         out.extend(encoded.into_iter().map(|pdu| Outbound { route, pdu }));
         Ok(())
+    }
+}
+
+/// The block of a tunnelled static channel that `pdu` (a plain Data First or Data, decompressed already)
+/// carries, with the flags of 3.1.5.4.4, and the message state advanced.
+fn static_chunk<'a>(
+    state: &mut Option<(u32, usize)>,
+    pdu: &'a DvcPdu,
+) -> Result<StaticChunk<'a>, Error> {
+    // An error leaves no message in progress, as the reassembler does.
+    let partial = state.take();
+    match pdu {
+        DvcPdu::DataFirst {
+            total_length, data, ..
+        } => {
+            if partial.is_some() {
+                return Err(Error::Invalid("data first inside a message"));
+            }
+            let total =
+                usize::try_from(*total_length).map_err(|_| Error::TooLong("DVC message"))?;
+            if data.len() > total {
+                return Err(Error::Invalid("data longer than total length"));
+            }
+            let mut flags = CHANNEL_FLAG_FIRST;
+            if data.len() == total {
+                // Nothing follows, so the block also ends the message (unverified: the text names Data
+                // PDUs for LAST, and a Data First this long is not expected).
+                flags |= CHANNEL_FLAG_LAST;
+            } else {
+                *state = Some((*total_length, data.len()));
+            }
+            Ok(StaticChunk {
+                flags,
+                total_length: *total_length,
+                data,
+            })
+        }
+        DvcPdu::Data { data, .. } => match partial {
+            None => Ok(StaticChunk {
+                flags: CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST,
+                total_length: u32::try_from(data.len())
+                    .map_err(|_| Error::TooLong("DVC message"))?,
+                data,
+            }),
+            Some((announced, got)) => {
+                let total =
+                    usize::try_from(announced).map_err(|_| Error::TooLong("DVC message"))?;
+                let now = got.saturating_add(data.len());
+                if now > total {
+                    return Err(Error::Invalid("data longer than total length"));
+                }
+                let mut flags = 0;
+                if now == total {
+                    flags = CHANNEL_FLAG_LAST;
+                } else {
+                    *state = Some((announced, now));
+                }
+                Ok(StaticChunk {
+                    flags,
+                    total_length: announced,
+                    data,
+                })
+            }
+        },
+        _ => Err(Error::Invalid("PDU for a tunnelled static channel")),
     }
 }
 

@@ -10,7 +10,7 @@ Read on 2026-12-04 through `openspecs_read` (MS-RDPEDYC). No specification text 
 | 3.3.5.3.1, 3.3.5.3.2, 3.1.5.3 | read | Soft-sync request rules (successful Initiate Multitransport Response first, flags, one list per tunnel, consistent routing afterwards); no tunnel reads before the response |
 | 3.3.6, 3.3.7 | read | No timer events and no other local events |
 | 3.1.5.1.1, 3.1.5.1.2, 3.1.5.2.1 to 3.1.5.2.4 | re-read | The sending and receiving rules shared with the client manager |
-| 3.1.5.4 (tunnelling static channels), the server side | not built | `docs/notes/dvc.md` covers the client side |
+| 3.1.5.4, 3.1.5.4.1 to 3.1.5.4.5 (tunnelling static channels), the server side | read 2026-12-04 | Built; see the last section. `docs/notes/dvc.md` covers the client side |
 
 ## Decisions and readings (unverified against a live client)
 
@@ -40,3 +40,28 @@ Read on 2026-12-04 through `openspecs_read` (MS-RDPEDYC). No specification text 
 version pair, fragmentation up to 70,000 octets both ways and interleaved, compressed data both ways, close from either side with id
 reuse, a failed create, the timeout, soft-sync over a tunnel with its gating, the over-cap close, protocol errors, and a random-input
 sweep. Each behaviour was broken once and the test named in `ROADMAP.md` failed.
+
+## Static virtual channels over dynamic channels (2026-12-04)
+
+The server end of what `DvcManager::register_static_channel` is the client end of. Read by reference: MS-RDPEDYC 3.1.5.4 and
+3.1.5.4.1 to 3.1.5.4.5. The block type (`StaticChunk`) and its flags are the client manager's, reused.
+
+| Text | Built |
+| --- | --- |
+| 3.1.5.4.1: both sides set `TRANSPORTTYPE_UDP_PREFERRED`; tunnelling "MUST NOT be used unless supported by both" | `enable_static_channel_tunnelling` is the caller's decision after reading both Multitransport Channel Data blocks (`static_channel_tunnelling_supported`); `create_static_channel` fails without it |
+| 3.1.5.4.1: static channels are joined on the main connection; no data on them but `drdynvc` | the caller's: the manager sees only `drdynvc` |
+| 3.1.5.4.2: a Create Request named after each static channel except DRDYNVC, which MUST stay static; all data over the dynamic channel; incoming data "SHOULD NOT be reassembled", each chunk "delivered as-is" | `create_static_channel(name, handler)` (refuses `drdynvc`, case-insensitively; the caller calls it once per name of the `channelDefArray`, after the joins); priority zero; `DvcServerHandler::chunk` instead of `message`; no reassembler, so no `max_message` and no allocation from an announced total; the handler's replies and `send` go out as ordinary DVC data |
+| 3.1.5.4.3: before soft-sync the channel uses `drdynvc`, after it a reliable tunnel; the server "SHOULD" soft-sync all of them and "MUST" name a reliable transport | `soft_sync_request` refuses a list under `TUNNELTYPE_UDPFECL` naming a tunnelled channel (an `Err` before anything changes; the manager lives); naming them at all is the caller's (a SHOULD) |
+| 3.1.5.4.4: no Channel PDU Header; FIRST is a Data First or a Data holding the whole message; LAST a Data that completes it; SHOW_PROTOCOL implementation-defined; PACKET_COMPRESSED not set | `StaticChunk` with FIRST and LAST only and the total (the Data First's `Length`, or the whole message's length); compressed blocks decompressed first. A Data First that already holds its whole total is flagged FIRST and LAST (unverified: the text names Data PDUs for LAST). A block past the total, or a Data First inside a message, is `Invalid` and ends the manager on the static channel |
+| 3.1.5.4.5: the dynamic channel "SHOULD remain open"; after the application closes its static channel the manager "SHOULD silently discard" received data | `discard_static_channel(id)`: the channel stays open, data is dropped before it is decoded (so a compressed block's history is not advanced, as on the client side), `send` fails and `poll` skips the channel; a Close from either side still works |
+
+Unverified, as for the whole manager: nothing was run against a live client; the Create Request for a name, the byte order
+of `ChannelId`, and what a real client does for a Data First that holds its whole message. Follow-up outside this change:
+`server_channel_host` (owned elsewhere) is where a server would call `create_static_channel` for each name of the client's
+`channelDefArray` once it has both Multitransport Channel Data blocks; it does not yet.
+
+Tests (`tests/dvc_server.rs`); eight mutations (FIRST flag dropped, LAST flag dropped, discard check, send-while-discarding check, lossy refusal, `drdynvc` check, enable check, blocks sent through the reassembler) each failed at least one of them: the flags and totals of short and long messages both ways,
+the Create Request name, the over-cap message that is not closed, the `drdynvc` and not-enabled refusals, a client that did not
+enable tunnelling and answers `E_FAIL`, the lossy-tunnel refusal with the reliable tunnel carrying blocks both ways and an
+ordinary channel still allowed on the lossy one, discard mid-message, compressed blocks, and the overrun and nested-Data-First
+errors.
