@@ -4117,6 +4117,9 @@ pub trait LocalWindowBackend {
     fn deregister_toolbar(&mut self, _handle: &Self::Handle) {}
     /// The toolbar's anchored edge changed (0 left, 1 top, 2 right, 3 bottom).
     fn toolbar_edge(&mut self, _handle: &Self::Handle, _edge: u8) {}
+    /// A Server Move/Size End PDU: move the local window so that its top-left corner is at (`x`, `y`)
+    /// (3.2.5.2.7.4). Whether that corner includes the resize margins is not stated.
+    fn move_window(&mut self, _handle: &Self::Handle, _window_id: u32, _x: i16, _y: i16) {}
 }
 
 /// What [`LocalWindows`] did.
@@ -4149,12 +4152,29 @@ pub enum LocalEvent {
         window_id: u32,
         edge: u8,
     },
+    /// A Server Move/Size End PDU moved the local window to the coordinates it carried.
+    MovedToEnd {
+        window_id: u32,
+        x: i16,
+        y: i16,
+    },
     /// A desktop reset destroyed this many local windows.
     Reset {
         destroyed: usize,
     },
     /// Valid and ignored (3.2.5.1.6: no such window).
     Ignored(&'static str),
+}
+
+/// Which end of the Z-order list of a Desktop Information order is the topmost window. The text says
+/// only that the ids are "ordered by their Z-order on the server" (2.2.1.3.3.2.1) and does not say
+/// which end is in front, so the caller names it (unverified).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZOrderFront {
+    /// The first id of the list is the topmost window.
+    First,
+    /// The last id of the list is the topmost window.
+    Last,
 }
 
 /// Bounds and choices of [`LocalWindows`].
@@ -4238,6 +4258,54 @@ impl<B: LocalWindowBackend> LocalWindows<B> {
         py: i32,
     ) -> Option<HitTest> {
         Some(self.geometry(table, window_id)?.hit_test(px, py))
+    }
+
+    /// Hit-test a point across the top-level windows of the table's Z-order list: the topmost window whose
+    /// visible area or resize margin holds the point (margins are hit-testable, 3.2.5.1.6), with where on
+    /// it. Windows the list names that the table does not hold, or that have no geometry yet, are
+    /// skipped; `None` when no window holds the point. Which end of the list is the front is the caller's
+    /// (`front`); the text does not say. Windows are tested as rectangles of the bounding area: no
+    /// overlap beyond the Z-order list is modelled.
+    #[must_use]
+    pub fn hit_test_desktop(
+        &self,
+        table: &WindowTable,
+        px: i32,
+        py: i32,
+        front: ZOrderFront,
+    ) -> Option<(u32, HitTest)> {
+        let ids = table.z_order();
+        let probe = |id: &u32| match self.hit_test(table, *id, px, py) {
+            Some(HitTest::Outside) | None => None,
+            Some(h) => Some((*id, h)),
+        };
+        match front {
+            ZOrderFront::First => ids.iter().find_map(probe),
+            ZOrderFront::Last => ids.iter().rev().find_map(probe),
+        }
+    }
+
+    /// A Server Move/Size End PDU (3.2.5.2.7.4): move the local window of `m.window_id` to (`m.x`,
+    /// `m.y`), the `TopLeftX` and `TopLeftY` fields. Call it only for an event the client let through
+    /// (it ignores the PDU when local move/size was not advertised). A Start PDU, or a window with no
+    /// local window, is valid and ignored. The position is passed as it came: whether it includes the
+    /// resize margins, and whether the size is to be adjusted too (1.3.2.5 says "position and size",
+    /// the PDU carries only the corner), are not stated.
+    pub fn move_size_end(&mut self, m: &LocalMoveSize) -> LocalEvent {
+        if m.start {
+            return LocalEvent::Ignored("not a move/size end");
+        }
+        match self.windows.get(&m.window_id) {
+            Some(a) => {
+                self.backend.move_window(&a.handle, m.window_id, m.x, m.y);
+                LocalEvent::MovedToEnd {
+                    window_id: m.window_id,
+                    x: m.x,
+                    y: m.y,
+                }
+            }
+            None => LocalEvent::Ignored("no local window"),
+        }
     }
 
     /// Apply one windowing order to `table` and then to the local windows. If the table refuses the order,

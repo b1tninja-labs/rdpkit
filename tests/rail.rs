@@ -2815,6 +2815,10 @@ impl LocalWindowBackend for Rec {
     fn toolbar_edge(&mut self, handle: &u32, edge: u8) {
         self.log.push(format!("edge h{handle} {edge}"));
     }
+    fn move_window(&mut self, handle: &u32, window_id: u32, x: i16, y: i16) {
+        self.log
+            .push(format!("move h{handle} w{window_id} {x},{y}"));
+    }
 }
 
 fn margined(id: u32) -> WindowInfo {
@@ -3257,10 +3261,141 @@ fn local_windows_register_application_desktop_toolbars() {
     assert_eq!(lw.backend().log.last().unwrap(), "toolbar+ h1 Some(2)");
 }
 
+fn end_pdu(window_id: u32, x: i16, y: i16) -> LocalMoveSize {
+    LocalMoveSize {
+        window_id,
+        start: false,
+        move_size_type: wmsz::MOVE,
+        x,
+        y,
+    }
+}
+
 #[test]
-#[ignore = "not implemented: adjusting the local window from a Server Move/Size End PDU and hit testing across windows in Z-order are not modelled; what the End PDU's position and the Z-order list measure is unverified"]
-fn move_size_end_and_desktop_hit_testing() {
-    unreachable!("not modelled");
+fn move_size_end_moves_the_local_window_to_the_top_left_corner() {
+    // 3.2.5.2.7.4: the client moves the local window to TopLeftX and TopLeftY. The position goes to the
+    // backend as it came, negative values included; nothing else about the window is touched.
+    let mut t = table();
+    let mut lw = locals(LocalWindowPolicy::default());
+    lw.apply(&mut t, &WindowOrder::Window(new_window(1)))
+        .unwrap();
+    let before = lw.backend().log.len();
+
+    assert_eq!(
+        lw.move_size_end(&end_pdu(1, -30, 44)),
+        LocalEvent::MovedToEnd {
+            window_id: 1,
+            x: -30,
+            y: 44
+        }
+    );
+    assert_eq!(lw.backend().log.len(), before + 1);
+    assert_eq!(lw.backend().log.last().unwrap(), "move h1 w1 -30,44");
+
+    // No local window for the id: ignored (3.2.5.2.7.4), and the backend hears nothing.
+    assert_eq!(
+        lw.move_size_end(&end_pdu(9, 1, 2)),
+        LocalEvent::Ignored("no local window")
+    );
+    // A Start PDU is not an End PDU.
+    let start = LocalMoveSize {
+        start: true,
+        ..end_pdu(1, 5, 6)
+    };
+    assert_eq!(
+        lw.move_size_end(&start),
+        LocalEvent::Ignored("not a move/size end")
+    );
+    assert_eq!(lw.backend().log.len(), before + 1);
+
+    // Once the window is destroyed there is nothing to move.
+    lw.apply(&mut t, &WindowOrder::DeletedWindow { window_id: 1 })
+        .unwrap();
+    assert_eq!(
+        lw.move_size_end(&end_pdu(1, 0, 0)),
+        LocalEvent::Ignored("no local window")
+    );
+}
+
+#[test]
+fn desktop_hit_testing_follows_the_z_order_list() {
+    let mut t = table();
+    let mut lw = locals(LocalWindowPolicy::default());
+    // Window 1 covers x 10..310, y 20..220; window 2 covers x 100..400, y 100..300, margins none;
+    // window 3 has margins (5, 7, 3, 9) around the same area as window 1 moved to the right.
+    lw.apply(&mut t, &WindowOrder::Window(new_window(1)))
+        .unwrap();
+    lw.apply(
+        &mut t,
+        &WindowOrder::Window(WindowInfo {
+            window_offset: Some((100, 100)),
+            ..new_window(2)
+        }),
+    )
+    .unwrap();
+    lw.apply(
+        &mut t,
+        &WindowOrder::Window(WindowInfo {
+            window_offset: Some((500, 20)),
+            ..margined(3)
+        }),
+    )
+    .unwrap();
+    let desk = |ids: &[u32]| {
+        WindowOrder::Desktop(MonitoredDesktop {
+            window_ids: Some(ids.to_vec()),
+            ..MonitoredDesktop::default()
+        })
+    };
+
+    // No list yet: nothing is hit.
+    assert_eq!(lw.hit_test_desktop(&t, 150, 150, ZOrderFront::First), None);
+
+    lw.apply(&mut t, &desk(&[2, 1, 3, 77])).unwrap();
+    // The overlap belongs to whichever end the caller says is in front.
+    assert_eq!(
+        lw.hit_test_desktop(&t, 150, 150, ZOrderFront::First),
+        Some((2, HitTest::Window))
+    );
+    assert_eq!(
+        lw.hit_test_desktop(&t, 150, 150, ZOrderFront::Last),
+        Some((1, HitTest::Window))
+    );
+    // A point in one window only is that window's either way.
+    assert_eq!(
+        lw.hit_test_desktop(&t, 12, 25, ZOrderFront::First),
+        Some((1, HitTest::Window))
+    );
+    assert_eq!(
+        lw.hit_test_desktop(&t, 390, 290, ZOrderFront::Last),
+        Some((2, HitTest::Window))
+    );
+    // Window 3's margin is hit-testable and reports its edge; 77 is named but not held and is skipped.
+    assert_eq!(
+        lw.hit_test_desktop(&t, 497, 100, ZOrderFront::First),
+        Some((
+            3,
+            HitTest::Margin(Edges {
+                left: true,
+                right: false,
+                top: false,
+                bottom: false
+            })
+        ))
+    );
+    // Outside every window.
+    assert_eq!(
+        lw.hit_test_desktop(&t, 5000, 5000, ZOrderFront::First),
+        None
+    );
+
+    // A window the list does not name is not tested, though the table holds it.
+    lw.apply(&mut t, &desk(&[1])).unwrap();
+    assert_eq!(lw.hit_test_desktop(&t, 390, 290, ZOrderFront::First), None);
+    assert_eq!(
+        lw.hit_test_desktop(&t, 150, 150, ZOrderFront::Last),
+        Some((1, HitTest::Window))
+    );
 }
 
 #[test]
