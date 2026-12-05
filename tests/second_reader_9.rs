@@ -1143,20 +1143,20 @@ fn udp_datagram_layouts_2_2_2_network_byte_order() {
     );
     assert_eq!(d.encode().unwrap(), data);
     // Elements: the two high bits are the state (0 received, 3 not yet received), the low six
-    // bits the length.
+    // bits the length less one (live reading, `docs/notes/live-udp.md`).
     assert_eq!(
         decode_ack_vector(&[0x02, 0xc1, 0x03]).unwrap(),
         vec![
-            (VectorState::Received, 2),
-            (VectorState::NotYetReceived, 1),
-            (VectorState::Received, 3)
+            (VectorState::Received, 3),
+            (VectorState::NotYetReceived, 2),
+            (VectorState::Received, 4)
         ]
     );
     assert_eq!(
         encode_ack_vector(&[
-            (VectorState::Received, 2),
-            (VectorState::NotYetReceived, 1),
-            (VectorState::Received, 3)
+            (VectorState::Received, 3),
+            (VectorState::NotYetReceived, 2),
+            (VectorState::Received, 4)
         ]),
         [0x02, 0xc1, 0x03]
     );

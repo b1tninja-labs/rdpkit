@@ -77,14 +77,16 @@ pub const MTU_MAX: u16 = 1232;
 /// The largest ACK vector, octets (2.2.2.7).
 pub const MAX_ACK_VECTOR_BYTES: usize = 2048;
 
-/// Bytes of ACK vector elements a data datagram carries at most: the crate's choice. A longer
-/// vector is cut at its old end (the sender reads the vector from its newest end, see
-/// `docs/notes/udp.md`).
+/// Bytes of ACK vector elements a data datagram carries at most: the crate's choice. The vector is
+/// written newest run first, so a longer one loses its oldest runs (`docs/notes/live-udp.md`).
 const ACK_VEC_BUDGET: usize = 60;
 /// The octets a data datagram can spend on headers: the fixed header (8), the longest vector this
 /// crate puts in a data datagram (2 + 60), the ACK-of-ACKs header (4), the FEC payload header (12)
 /// and the 2 octet FEC length prefix, rounded up.
 const DATA_OVERHEAD: usize = 92;
+/// The octets a received Source Packet datagram spends on the fixed header (8) and the source payload header (8) at
+/// least: the most payload a datagram within the MTU can carry.
+const SOURCE_RX_OVERHEAD: usize = 16;
 /// The window the FEC history and the recovery search look back over, packets.
 const HISTORY: usize = 256;
 /// An ACK-of-ACKs header goes out after this many Source Packets (2.2.2.6: "SHOULD be sent after
@@ -526,8 +528,14 @@ pub enum VectorState {
     NotYetReceived,
 }
 
-/// Pack runs into ACK vector elements: the state in the two high bits, the run length in the six
-/// low bits, so a longer run is several elements. A run of length zero is dropped.
+/// Pack runs into ACK vector elements: the state in the two high bits and the run length **less one** in the
+/// six low bits, so a run of 1 to 64 positions is one element and a longer run is several. A run of length zero
+/// is dropped. The runs are written in the order given, which for a vector on the wire is newest first (the
+/// first element describes the position `snSourceAck`, the next one the positions before it).
+///
+/// Both conventions were read from a Windows Server 2025 and differ from the text (`docs/notes/live-udp.md`):
+/// 2.2.2.7.1 says the six bits are "the length of a continuous sequence", which would make a run of one
+/// datagram unwritable, and Windows sends `0x00` for one datagram received and `0x01` for two.
 #[must_use]
 pub fn encode_ack_vector(runs: &[(VectorState, u32)]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -538,16 +546,17 @@ pub fn encode_ack_vector(runs: &[(VectorState, u32)]) -> Vec<u8> {
         };
         let mut left = len;
         while left > 0 {
-            let n = left.min(63);
+            let n = left.min(64);
             #[allow(clippy::cast_possible_truncation)] // at most 63
-            out.push(bits | n as u8);
+            out.push(bits | (n - 1) as u8);
             left -= n;
         }
     }
     out
 }
 
-/// Unpack ACK vector elements into `(state, length)` runs.
+/// Unpack ACK vector elements into `(state, length)` runs, in the order of the vector (newest first), the
+/// length being the six bits plus one (see [`encode_ack_vector`]).
 ///
 /// # Errors
 /// [`Error::Invalid`] for the reserved states 1 and 2 (2.2.1.1).
@@ -560,7 +569,7 @@ pub fn decode_ack_vector(elements: &[u8]) -> Result<Vec<(VectorState, u8)>, Erro
                 3 => VectorState::NotYetReceived,
                 _ => return Err(Error::Invalid("ACK vector state")),
             };
-            Ok((state, e & 0x3F))
+            Ok((state, (e & 0x3F) + 1))
         })
         .collect()
 }
@@ -1638,7 +1647,11 @@ impl Connection {
                 data,
                 ..
             } => {
-                if data.len() > self.mtu_rx.saturating_sub(DATA_OVERHEAD) {
+                // What this end reserves for headers when it sends (`DATA_OVERHEAD`) is its own choice: a Windows
+                // Server 2025 fills a datagram to the MTU (a 1218 octet datagram with an ACK vector, a 1232 octet
+                // one is possible), so only the fixed header and the source payload header (16 octets) are
+                // subtracted here (`docs/notes/live-udp.md`).
+                if data.len() > self.mtu_rx.saturating_sub(SOURCE_RX_OVERHEAD) {
                     return Err(Error::Invalid("payload larger than the MTU allows"));
                 }
                 self.accept_source(now, *sn_source_start, data.clone(), false);
@@ -1660,9 +1673,10 @@ impl Connection {
         if total == 0 {
             return Ok(());
         }
-        // The vector is read from its newest end: its last position is snSourceAck. The receiver
-        // encodes from the start it chose; cutting the old end cannot change what the sender reads.
-        let mut sn = h.sn_source_ack.wrapping_sub(total).wrapping_add(1);
+        // The vector is read from its newest end: its first position is snSourceAck and each later position
+        // is one number lower (a Windows Server 2025 writes it that way: `docs/notes/live-udp.md`). The
+        // receiver encodes from the start it chose; cutting the old end cannot change what the sender reads.
+        let mut sn = h.sn_source_ack;
         let first_sn = self.cum_acked.wrapping_add(1);
         let mut newly = 0u32;
         let mut best: Option<usize> = None;
@@ -1670,7 +1684,7 @@ impl Connection {
         for (state, n) in runs {
             for _ in 0..n {
                 let idx = sn.wrapping_sub(first_sn);
-                sn = sn.wrapping_add(1);
+                sn = sn.wrapping_sub(1);
                 if state != VectorState::Received {
                     continue;
                 }
@@ -1972,11 +1986,11 @@ impl Connection {
             sn = sn.wrapping_add(1);
             left -= 1;
         }
+        // Newest first, the order a Windows Server 2025 writes and reads: the oldest runs are the ones that
+        // fall off the end when the vector is cut to fit.
+        runs.reverse();
         let mut el = encode_ack_vector(&runs);
-        if el.len() > max {
-            let cut = el.len() - max;
-            el.drain(..cut);
-        }
+        el.truncate(max);
         el
     }
 

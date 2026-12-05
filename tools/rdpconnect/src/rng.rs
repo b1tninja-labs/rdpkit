@@ -47,6 +47,18 @@ impl Random for SharedRng {
     }
 }
 
+/// The DTLS 1.2 engine's trait (`tlskit::tls12::Random`) cannot report a failure. A generator that fails must not
+/// hand out a repeatable value, so the connection attempt ends by a panic with fixed text (the multitransport thread
+/// of this tool is the only user).
+impl tlskit::tls12::Random for SharedRng {
+    fn fill(&mut self, out: &mut [u8]) {
+        assert!(
+            fill_random(out).is_ok(),
+            "the operating system generator failed"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

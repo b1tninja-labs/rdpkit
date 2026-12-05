@@ -32,6 +32,7 @@ pub mod driver;
 pub mod gfx;
 pub mod kdc;
 pub mod liveprobe;
+pub mod multitransport;
 pub mod nla;
 pub mod orderdraw;
 pub mod output;

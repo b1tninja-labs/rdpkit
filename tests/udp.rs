@@ -104,8 +104,11 @@ fn source_packet_dump() {
         }
     );
     assert_eq!(dg.encode().unwrap(), wire, "re-encodes to the same octets");
+    // The text annotates 0x04 as "four datagrams received". A Windows Server 2025 writes the length less one (it sends
+    // 0x00 for one datagram and 0x01 for two: `docs/notes/live-udp.md`), so the same octet is five here; the octets of
+    // the dump are the specification's, the count is the peer's.
     let runs = udp::decode_ack_vector(&[0x04]).unwrap();
-    assert_eq!(runs, vec![(VectorState::Received, 4)]);
+    assert_eq!(runs, vec![(VectorState::Received, 5)]);
 }
 
 /// MS-RDPEUDP 4.2.2: the FEC packet (the header of the dump; the annotation of the text repeats the
@@ -175,13 +178,22 @@ fn ack_vector_is_padded_to_a_dword_and_elements_pack() {
         assert_eq!(wire.len(), 8 + 2 + n + pad, "n = {n}");
         assert_eq!(Datagram::decode(&wire).unwrap(), dg);
     }
-    // a run longer than 63 is several elements; state in the two high bits
+    // a run longer than 64 is several elements (the six bits hold the length less one); state in the two high bits
     let el = udp::encode_ack_vector(&[
         (VectorState::Received, 130),
         (VectorState::NotYetReceived, 5),
         (VectorState::Received, 0),
     ]);
-    assert_eq!(el, vec![63, 63, 4, 0xC5]);
+    assert_eq!(el, vec![63, 63, 1, 0xC4]);
+    // one datagram is the element 0x00: what a Windows Server 2025 sends after one Source Packet
+    assert_eq!(
+        udp::encode_ack_vector(&[(VectorState::Received, 1)]),
+        vec![0x00]
+    );
+    assert_eq!(
+        udp::decode_ack_vector(&[0x00, 0xC0]).unwrap(),
+        vec![(VectorState::Received, 1), (VectorState::NotYetReceived, 1)]
+    );
     // the reserved states 1 and 2 are refused
     assert!(udp::decode_ack_vector(&[0x41]).is_err());
     assert!(udp::decode_ack_vector(&[0x81]).is_err());
@@ -973,7 +985,8 @@ fn acks_are_one_per_two_datagrams_or_delayed_with_the_flag() {
     assert_eq!(s.next_timeout().map(|t| t <= 200), Some(true));
     let ack = Datagram::decode(&s.poll_transmit(200).unwrap()).unwrap();
     assert_eq!(ack.header.flags & FLAG_ACKDELAYED, FLAG_ACKDELAYED);
-    assert_eq!(ack.ack_vector, Some(vec![1]));
+    // one datagram received, written the way a Windows Server 2025 writes it (the length less one)
+    assert_eq!(ack.ack_vector, Some(vec![0]));
     // two datagrams: acknowledged at once, not flagged delayed
     c.send(&[2; 10]).unwrap();
     c.send(&[3; 10]).unwrap();
@@ -1228,8 +1241,209 @@ fn malformed_input_never_panics() {
 fn live_peer_handshake_and_data() {}
 
 #[test]
-#[ignore = "not implemented: the direction and anchoring of the ACK vector, and the absence of a vector on a SYN+ACK, are derived from the dumps of 4.2 and 4.1.2 and need a live peer"]
-fn ack_vector_anchoring_against_a_live_peer() {}
+#[ignore = "not implemented: the first snCoded of an FEC datagram (3.1.5.1.4 against 3.1.5.1.5) needs a peer that sends FEC; the Windows Server 2025 of 2026-12-05 sent none"]
+fn fec_numbering_against_a_live_peer() {}
+
+/// What a Windows Server 2025 (a lab guest, 2026-12-05, `docs/notes/live-udp.md`) did in the structure the tests below
+/// reproduce: its SYN+ACK had the flags 0x1005 (SYN, ACK, SYNEX) and a window of 64, no correlation identifier and no
+/// ACK vector; its ACK vector for one received Source Packet was the single element 0x00, for two 0x01, and for a gap
+/// (our first Source Packet lost, the second received) the two elements 0x00 0xC0 with `snSourceAck` at the second
+/// packet. The numbers here are not the capture's (those sequence numbers are random per connection).
+fn windows_peer() -> (Connection, u32) {
+    let ours = 0x1252_f0ff;
+    let theirs = 0x1f2d_49b4;
+    let mut cfg = Config::client(ours);
+    cfg.max_version = PROTOCOL_VERSION_2;
+    cfg.correlation_id = Some([
+        0x20, 3, 12, 0xad, 0x18, 0x4b, 0x0a, 0x4d, 0x9e, 9, 0xc4, 0x34, 0xc6, 0xc6, 0x3c, 0xb6,
+    ]);
+    let mut c = Connection::new(cfg).unwrap();
+    let syn = c.poll_transmit(0).unwrap();
+    assert_eq!(syn.len(), 1232, "the SYN is padded to the MTU");
+    let synack = Datagram {
+        header: Header {
+            sn_source_ack: ours,
+            receive_window: 64,
+            flags: FLAG_SYN | FLAG_ACK | FLAG_SYNEX,
+        },
+        syn: Some(SynData {
+            initial_sequence_number: theirs,
+            up_stream_mtu: 1232,
+            down_stream_mtu: 1232,
+        }),
+        ack_vector: None,
+        ack_of_acks: None,
+        correlation_id: None,
+        synex: Some(SynEx {
+            version: Some(PROTOCOL_VERSION_2),
+            cookie_hash: None,
+        }),
+        payload: Payload::None,
+    }
+    .encode_padded(1232)
+    .unwrap();
+    assert_eq!(
+        &synack[6..8],
+        &[0x10, 0x05],
+        "flags 0x1005 as the server sent them"
+    );
+    c.handle_datagram(10, &synack).unwrap();
+    match c.poll_event() {
+        Some(Event::Connected(n)) => {
+            assert_eq!(n.version, PROTOCOL_VERSION_2);
+            assert_eq!((n.up_mtu, n.down_mtu, n.lossy), (1232, 1232, false));
+        }
+        e => panic!("{e:?}"),
+    }
+    while c.poll_transmit(10).is_some() {}
+    (c, ours)
+}
+
+/// The Source sequence numbers of the first and second datagram this client sent, and the datagrams.
+fn two_source_packets(c: &mut Connection, now: u64) -> (u32, u32) {
+    let mut sns = Vec::new();
+    for i in 0..2u8 {
+        c.send(&[i; 20]).unwrap();
+        let d = Datagram::decode(&c.poll_transmit(now).unwrap()).unwrap();
+        let Payload::Source {
+            sn_source_start, ..
+        } = d.payload
+        else {
+            panic!("a source packet")
+        };
+        sns.push(sn_source_start);
+    }
+    (sns[0], sns[1])
+}
+
+fn ack_only(sn_source_ack: u32, window: u16, flags: u16, vector: &[u8]) -> Vec<u8> {
+    Datagram {
+        header: Header {
+            sn_source_ack,
+            receive_window: window,
+            flags: FLAG_ACK | flags,
+        },
+        syn: None,
+        ack_vector: Some(vector.to_vec()),
+        ack_of_acks: None,
+        correlation_id: None,
+        synex: None,
+        payload: Payload::None,
+    }
+    .encode()
+    .unwrap()
+}
+
+/// The first Source sequence number a client sends is its initial number plus one (a Windows server's first
+/// acknowledgment, `snSourceAck` = that number, was read as covering exactly that packet), and one datagram is the
+/// element 0x00: with the old reading (0x00 is no datagram) the first packet was retransmitted until the connection
+/// gave up.
+#[test]
+fn ack_vector_anchoring_against_a_live_peer() {
+    let (mut c, ours) = windows_peer();
+    let (first, second) = two_source_packets(&mut c, 20);
+    assert_eq!((first, second), (ours + 1, ours + 2));
+    // Two datagrams received: the single element 0x01 at snSourceAck = the second.
+    c.handle_datagram(30, &ack_only(second, 200, 0, &[0x01]))
+        .unwrap();
+    for t in [600, 1200, 2400, 6000] {
+        assert!(
+            c.poll_transmit(t).is_none() || c.stats().retransmits == 0,
+            "t {t}"
+        );
+    }
+    assert_eq!(c.stats().retransmits, 0, "both packets are acknowledged");
+    // Mutation check recorded in `docs/notes/live-udp.md`: reading the six bits as the length (0x01 is one datagram)
+    // leaves the first packet unacknowledged and it is sent again.
+}
+
+/// The vector is newest first: the first element is the position `snSourceAck`, the next elements are older. A
+/// Windows server that lost our first packet and got the second sent `0x00 0xC0` (one received, then one missing).
+#[test]
+fn a_windows_ack_vector_lists_the_newest_run_first() {
+    let (mut c, ours) = windows_peer();
+    let (first, second) = two_source_packets(&mut c, 20);
+    assert_eq!(first, ours + 1);
+    c.handle_datagram(30, &ack_only(second, 200, FLAG_ACKDELAYED, &[0x00, 0xC0]))
+        .unwrap();
+    // The first packet is not acknowledged: after the retransmit time-out it goes out again, the second does not.
+    let mut again = Vec::new();
+    for t in [400, 800, 1600] {
+        while let Some(d) = c.poll_transmit(t) {
+            if let Payload::Source {
+                sn_source_start, ..
+            } = Datagram::decode(&d).unwrap().payload
+            {
+                again.push(sn_source_start);
+            }
+        }
+    }
+    assert!(
+        !again.is_empty() && again.iter().all(|&sn| sn == first),
+        "{again:x?} vs {first:x}"
+    );
+}
+
+/// What this end writes is what a Windows server reads: newest first, the length less one. Four Source Packets with the
+/// third lost give `0x00` (the fourth), `0xC0` (the third missing), `0x01` (the first two).
+#[test]
+fn our_ack_vector_is_newest_first_with_the_length_less_one() {
+    let mut cc = Config::client(0);
+    cc.max_version = PROTOCOL_VERSION_2;
+    let (mut c, mut s) = pair_with(cc, Config::server(0));
+    let mut sent = Vec::new();
+    for i in 0..4u8 {
+        c.send(&[i; 10]).unwrap();
+        sent.push(c.poll_transmit(100).unwrap());
+    }
+    for (i, d) in sent.iter().enumerate() {
+        if i != 2 {
+            s.handle_datagram(100, d).unwrap();
+        }
+    }
+    let mut vectors = Vec::new();
+    while let Some(d) = s.poll_transmit(100) {
+        if let Some(v) = Datagram::decode(&d).unwrap().ack_vector {
+            vectors.push(v);
+        }
+    }
+    assert_eq!(
+        vectors.last().unwrap(),
+        &vec![0x00, 0xC0, 0x01],
+        "{vectors:x?}"
+    );
+}
+
+/// A Windows server fills a datagram to the MTU: a Source Packet datagram of 1218 octets with a four octet ACK vector
+/// carried 1198 octets of payload, which a limit of the MTU less this end's own 92 octet reserve refused.
+#[test]
+fn a_source_packet_filled_to_the_mtu_is_accepted() {
+    let (mut c, _ours) = windows_peer();
+    for (len, sn) in [(1198usize, 0x1f2d_49b5u32), (1216, 0x1f2d_49b6)] {
+        let wire = Datagram {
+            header: Header {
+                sn_source_ack: 0x1252_f0ff,
+                receive_window: 200,
+                flags: FLAG_ACK | FLAG_DATA,
+            },
+            syn: None,
+            ack_vector: if len == 1198 { Some(vec![0x00]) } else { None },
+            ack_of_acks: None,
+            correlation_id: None,
+            synex: None,
+            payload: Payload::Source {
+                sn_coded: sn,
+                sn_source_start: sn,
+                data: vec![0x5a; len],
+            },
+        }
+        .encode()
+        .unwrap();
+        assert!(wire.len() <= 1232);
+        c.handle_datagram(40, &wire).unwrap();
+        assert_eq!(drain(&mut c), vec![vec![0x5a; len]], "{len}");
+    }
+}
 
 #[test]
 #[ignore = "not implemented: the congestion window constants, the out-of-order timer of the best-effort mode and the ACK budget are this crate's choices; the text gives no values (needs a live peer to tune)"]

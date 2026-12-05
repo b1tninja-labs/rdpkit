@@ -122,6 +122,22 @@ states, `same_session_id`). Switches for the second connection: `--reconnect-bla
 The credentials from the environment are still read: under NLA `CredSSP` needs them whatever the Client Info says. What a Windows
 Server 2025 did with each combination is in `../../docs/notes/live-reconnect.md`.
 
+## Multitransport (`--multitransport r|l|both`)
+
+Advertises `CS_MULTITRANSPORT` (and `CS_MCS_MSGCHANNEL`, plus one static channel when none is hosted, the ECHO probe:
+a Windows Server 2025 gives a message channel of 0 otherwise), puts the correlation identifier in the Connection Request,
+accepts each Initiate Multitransport Request and runs `src/multitransport.rs`: a UDP socket to the server's port, the
+RDP-UDP handshake with `rdpkit::udp` (version 1, 2 or 3 and `udp2` after 3), TLS 1.3 or 1.2 by tlskit over the reliable
+stream (DTLS 1.2 over the best-effort one), the Tunnel Create Request, then the tunnel PDUs: the auto-detect results are
+answered by the session, the dynamic channel data goes to the `drdynvc` manager (`--echo`, `--egfx`, ...). `--mt-version
+1|2|3` (default 3), `--mt-preferred`, `--mt-softsync` (set both for `TRANSPORTTYPE_UDP_PREFERRED` and
+`SOFTSYNC_TCP_TO_UDP`; the data goes to the tunnel only with soft-sync), `--mt-udp-only`, `--mt-tls12`, `--mt-drop-rx N,M`
+(lose datagrams on purpose). `multitransport.txt` holds times, datagram flags and header words, TLS and DTLS record headers,
+tunnel PDU headers and the names of dynamic channel creates, never a cookie, key or payload octet. What a Windows Server
+2025 did: `../../docs/notes/live-udp.md` (reliable transport and tunnel at version 2: yes; version 3, the lossy transport
+and DTLS: not reached). Use `--connection-type 7 --early-flags 0x0080` to make the server send its auto-detect results in
+the tunnel.
+
 ## Gates
 
 From this directory: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (the loopback runs

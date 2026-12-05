@@ -1,0 +1,99 @@
+# Notes: the RDP-UDP reliable transport against a real Windows server (2026-12-05)
+
+`tools/rdpconnect --multitransport` against a Windows Server 2025 Datacenter Evaluation (build 26100) lab guest of one's own
+(a throwaway Hyper-V VM; the guest was set to "Use both UDP and TCP", `SelectTransport` 0 in
+`HKLM\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services`, with the `Remote Desktop - User Mode (UDP-In)` firewall rule
+on, which it was, and `TermService` restarted; the policy was also removed once, and the server behaved the same). The
+transport is the reliable one, RDP-UDP version 2 with TLS 1.3 above it and the MS-RDPEMT tunnel above that. Evidence is
+the tool's `multitransport.txt` (times, lengths, flags, header words and the names of dynamic channel creates; no cookie,
+key or payload), `pktmon` captures made in the guest (`UDP` port 3389, read as headers) and the guest's
+`Microsoft-Windows-RemoteDesktopServices-RdpCoreTS/Operational` log. One server, one build, one run series: this settles nothing
+about other servers.
+
+## What worked, in the order of the connection
+
+1. **The message channel needs a static channel.** The Initiate Multitransport Request travels on the MCS message channel
+   only (MS-RDPBCGR 2.2.15.1), and the server creates that channel when the Connect Initial carries `CS_MCS_MSGCHANNEL`
+   (2.2.1.3.7). With only that block, Core, Security and `CS_MULTITRANSPORT`, the Connect Response carried `SC_MCS_MSGCHANNEL`
+   with `MCSChannelID` **0**, which 2.2.1.4.5 says must not be joined, and the server then logged (RdpCoreTS event 130) that
+   it "initiated a multi-transport request to the client" that never arrived, ending in "UDP Handshake Timeout" (event 135
+   reason 4, after about 6 s). With one static channel in the Client Network Data (`--audio`, or the ECHO probe's `drdynvc`) the
+   message channel was 1005 and the request arrived. Why the server answers 0 without a static channel is not documented;
+   `rdpconnect` therefore asks for the ECHO probe when `--multitransport` is given with no channel. (The library joins the
+   message channel whenever its identifier is non-zero, as 3.2.5.3.8 says.) The tool also had to ask for the block at all:
+   `connect_initial_blocks` adds `CS_MCS_MSGCHANNEL`.
+2. **What the server offered.** `SC_MULTITRANSPORT.flags` was `0x0` for a client that asked for the lossy type only, `0x1`
+   (`TRANSPORTTYPE_UDPFECR`) for reliable and `0x201` or `0x301` with `SOFTSYNC_TCP_TO_UDP` and `TRANSPORTTYPE_UDP_PREFERRED`
+   set by the client. **The lossy type was never offered.** The log said, for the lossy tunnel, "transport type set to TCP:
+   Reason Code: 2 (Forced by Server Configuration)". With and without the policy, with and without `--egfx`. The binaries
+   hold a registry value `ForceDisableUDPL` and others (`UdpFecMode`, `UdpCongestionController`, ...), none of which exists in
+   this guest; I did not find what enables lossy. So **no DTLS handshake was ever run against a Windows peer** and the
+   best-effort mode of `udp` is untested live.
+3. **The SYN.** 1,232 octets, flags `0x1801` (SYN, correlation identifier, SYN extension), `snSourceAck` `0xffffffff`, window
+   1024, MTUs 1232 and 1232, the correlation identifier of the X.224 Connection Request (`RDP_NEG_CORRELATION_INFO`, flag
+   `0x08` in the Connection Request; the server's RdpBase logs "UDP SYN with invalid correlationID ... Ignoring connection
+   request", so the identifier is checked), the extension with version 2. The server answered at once: 1,232 octets, flags
+   `0x1005` (SYN, ACK, SYN extension) without a vector or a correlation identifier, `snSourceAck` = our initial number,
+   window **64**, MTUs 1232, extension version 2. `udp::Connection` accepted it unchanged. (It sends the first Source
+   Packet at our initial number plus one and the server acknowledged that number, as the crate had read 3.1.5.1.4.)
+4. **TLS over the stream.** TLS 1.3 (suite `0x1302`), the server's Remote Desktop certificate, the same one as on TCP (the same
+   SHA-256), accepted by the same pin. The server's flight arrived as one 1,218-octet datagram (1,198 octets of payload) and
+   one of 22: see "Defects" below. The ClientHello is 174 octets in one Source Packet.
+5. **The tunnel.** The Tunnel Create Request of MS-RDPEMT 2.2.2.1 (28 octets, the cookie of the Initiate Request), answered
+   by a Create Response with `HrResponse` 0 (action 1, payload 4, header 4). The server logged "accepted a new UDP connection"
+   and "transport type set to UDP".
+6. **What ran inside it.** With `SOFTSYNC_TCP_TO_UDP` on both sides (the client sent the Initiate Multitransport Response with
+   `S_OK`): the Soft-Sync Request, then Data PDUs of the ECHO channel (10 octets each) answered by the manager on the tunnel (the
+   guest log: "channel ECHO ... using transport tunnel: 1"), and with `--egfx` the graphics pipeline itself: 1,600-octet
+   Data PDUs (Surface and cache commands, ClearCodec and Progressive, seven frames acknowledged) came over the tunnel and
+   were decoded to the 1024x768 output. With `--connection-type 7` and the auto-detect early flag (`0x0080`) the server
+   sent its auto-detect traffic in the tunnel: 24 subheader-only data PDUs with `HeaderLength` 10 (Bandwidth Measure Start
+   `0x0014` and Stop `0x0429`), 5 with `HeaderLength` 18 and one with 22 (Network Characteristics Results: base and average
+   round-trip time, bandwidth and average, all three), and the client answered 12 Bandwidth Measure Results (`HeaderLength` 18)
+   on the same tunnel; the server then sent a result with the measured bandwidth. So the reading of MS-RDPEMT 2.2.1.1.1 that
+   the auto-detect structure *is* the subheader, written as "unverified" in `src/tunnel.rs`, is the layout Windows uses.
+7. **Keepalive.** The connection ran 45 s with a keepalive acknowledgment from the server every 15 s (flag `ACKDELAYED`,
+   12 octets) and ours at the 16.25 s the crate chose; nothing was retransmitted in the steady state.
+
+## Defects found and fixed (each has a regression test)
+
+| # | What the server did | What the crate did | Fix |
+| --- | --- | --- | --- |
+| 1 | Sent a Source Packet datagram of **1,218 octets** (payload 1,198, a 4 octet vector) | refused it as "payload larger than the MTU allows": the limit was the MTU less this end's 92 octet send reserve, which is a choice for what *we* send, not a limit on what a peer may send | the receive limit is the MTU less the fixed header and the source payload header (16): `udp::a_source_packet_filled_to_the_mtu_is_accepted`. Without it the TLS flight lost its first datagram and the handshake could not finish |
+| 2 | An ACK vector for one datagram is the element **`0x00`**, for two `0x01`: the six bits are the run length **less one** | read `0x00` as an empty run, so a lone acknowledged packet counted for nothing, and `0x01` as one position | decode adds one, encode subtracts one (`encode_ack_vector`, `decode_ack_vector`): `udp::ack_vector_anchoring_against_a_live_peer`. Without it our first Source Packet (the ClientHello) was sent again 4 times and the connection would have been closed on the fifth |
+| 3 | A gap (our first Source Packet lost, the second received) came as `0x00 0xC0` at `snSourceAck` = the second: **the newest run first** | read the vector oldest first with the last position at `snSourceAck` | the first element is the position `snSourceAck`, the following ones are older; the encoder writes newest first and the 60-octet cut drops the oldest runs: `udp::a_windows_ack_vector_lists_the_newest_run_first`, `udp::our_ack_vector_is_newest_first_with_the_length_less_one`. Confirmed in both directions: after the fix a datagram dropped on purpose (`--mt-drop-rx 5`) was **retransmitted by the server, exactly that Source Packet**, about 860 ms later; before it the server never resent it, because it read our vector as acknowledging everything |
+| 4 | Created and closed dynamic channels **on the tunnel** (Create Request for `Microsoft::Windows::RDS::Input`, priority 3; Close PDUs of 2 octets) once soft-sync had named it, and expects the answers there | `DvcManager::handle_routed` refused every PDU but data on a tunnel | `create_on_tunnel` and `close_on_tunnel` answer on the tunnel, the channel is then on that tunnel: `dvc_manager::a_create_and_a_close_on_the_tunnel_are_answered_on_the_tunnel`, `a_create_on_the_tunnel_for_an_unknown_name_is_refused_on_the_tunnel`. **This edit is in `src/dvc_manager.rs`, outside the transport modules; it was the only way to carry the Windows exchange** |
+
+Defects 2 and 3 contradict the text and the example of MS-RDPEUDP 4.2.1 ("`0x04` ... length of the vector, 4 datagrams
+received"); the octets of that dump decode and re-encode as before, the count a run stands for is the peer's reading.
+Which of "less one" and "the newest position is implicit" the server means cannot be told apart for a single run (`0x00`,
+`0x01`); the gap vector `0x00 0xC0` (one received, one missing, newest first) and the retransmission of exactly the lost packet
+settle that runs are `n - 1` and that the order is newest first.
+
+## What this does not settle
+
+- **Version 3 (RDP-UDP2).** A client SYN with version `0x0101` and a cookie hash was **silently dropped** by the server (nothing sent,
+  seen in `pktmon`), four retransmissions at 800 ms, "UDP Handshake Timeout". The same SYN with an all-zero hash was answered
+  at version 2 (the server treats it as a client without the hash). Every other hash tried was dropped too: the SHA-256 of
+  the 16 octet cookie (the reading of 2.2.2.9 and 3.1.5.1.1), of the 24 octet request body, of the request id and the cookie
+  in either order and byte order, of the cookie reversed, with each 4-octet word swapped, of its hex text in two cases,
+  of its 16-bit widening and the digest hashed twice, and the digest with each word swapped (the "8 values in network order"
+  reading). The server's strings include "UDP connection cookieHash mismatch" and a hash made with the Windows crypto API from a
+  structure it calls the "MT cookie" (`CreateHashFromMTCookie`), so what it hashes is not the bare 16 octets of the PDU or
+  any of the variants above. **`udp2` has therefore not run against a Windows peer**, and the rows stay open.
+- **The lossy transport and DTLS** (see 2 above).
+- **FEC**: the server sent none; no `snCoded` of an FEC datagram was seen.
+- **Version 1**, the congestion and timer constants, and a longer loss run (one lost packet recovered).
+- **Static virtual channels tunnelled over dynamic channels** (`TRANSPORTTYPE_UDP_PREFERRED` on both sides): the server's
+  flags came back `0x301` and `0x3xx`, the flag was accepted, but the tool does not hand static channels to the manager.
+- Other Windows versions, other clients, a NAT, IPv6.
+
+## What a person repeats this with
+
+    $env:RDP_USER = "Administrator"; $env:RDP_PASSWORD = "..."
+    rdpconnect --host <guest> --out <dir outside the repository> --trust-fingerprint <sha256> --hold-s 15 `
+        --multitransport r --mt-version 2 --mt-softsync --early-flags 0x0080 --connection-type 7 [--egfx]
+
+`multitransport.txt` shows the datagrams (flags and header words), the TLS records, the tunnel PDUs and the manager's answers.
+`--mt-drop-rx N` discards the Nth datagram received, `--mt-udp-only` stops after the RDP-UDP handshake, `--mt-version 3`
+offers version 3 (and is dropped by this server).

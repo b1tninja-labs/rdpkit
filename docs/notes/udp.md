@@ -90,12 +90,16 @@ The secure channel sits at step 4 and nowhere else in this crate.
 - **Byte order.** `udp` is big-endian (the dumps of 4.1 and 4.2 show it); `udp2` is little-endian with the bit order
   inside a byte low bit first (the 4.4 example fits it; 2.2.1.1 numbers the flag bits 0-11 and `A` 12-15 and the example
   header is 0xc018 on the wire as `18 c0`).
-- **ACK vector direction (derived, unverified).** The text says the vector captures the receiver's queue from a start
-  that is at least `snResetSeqNum`, and `snSourceAck` is the largest number seen. This crate reads the vector from its
-  newest end: the last position is `snSourceAck`, so an old end that was cut off to fit a datagram changes nothing the
-  sender reads. The receiver's start moves up with ACK of ACKs (`snResetSeqNum + 1`). A live peer is needed to confirm.
+- **ACK vector direction and run length (read from a Windows Server 2025, 2026-12-05, `docs/notes/live-udp.md`).** The text
+  says the vector captures the receiver's queue from a start that is at least `snResetSeqNum`, and `snSourceAck` is the
+  largest number seen. The first reading here (oldest first, the last position at `snSourceAck`, a run's length the six
+  bits) was **wrong in two ways**: Windows writes the vector **newest first** (the first element is the position
+  `snSourceAck`, later elements are older) and the six bits are the run length **less one** (`0x00` is one datagram, `0x01`
+  two; a gap is `0x00 0xC0`). Both directions now follow it. The receiver's start still moves up with ACK of ACKs
+  (`snResetSeqNum + 1`); a cut vector loses its oldest runs.
 - **No vector on a SYN+ACK.** The 4.1.2 dump has flags 0x0005 and no vector, so `ACK` on a SYN does not mean a vector is
-  present. Only a non-SYN `ACK` carries one.
+  present. Only a non-SYN `ACK` carries one. A Windows Server 2025 sent a SYN+ACK with flags 0x1005 (the SYN extension) and no
+  vector either.
 - **Cumulative start.** The first Source sequence number is the initial number plus one (3.1.5.1.4); the SYN+ACK's
   `snSourceAck` is the peer's initial number, so the cumulative acknowledgment starts there. The FEC section (3.1.5.1.5)
   says the first `snCoded` is the initial number itself; Source and FEC share one coded counter here and start at the
@@ -103,7 +107,9 @@ The secure channel sits at step 4 and nowhere else in this crate.
 - **MTU.** 3.1.1.3's equation adds "the maximum size of the `RDPUDP_ACK_VECTOR_HEADER`" to the minimum, which would leave the
   1132 to 1232 range that the same section and 2.2.2.5 require; it is not added. The MTU is the whole datagram (a SYN is
   padded to it, per 3.1.5.1.1 step 6 and 4.1.1). A data datagram reserves 92 octets for headers, so a Source payload is
-  at most the MTU less 92; the ACK vector in a data datagram is cut to 60 octets at its old end.
+  at most the MTU less 92 (what this end sends; what it accepts is the MTU less 16, because a Windows server fills the
+  datagram: a 1,218 octet datagram carried 1,198 octets); the ACK vector in a data datagram is cut to 60 octets, oldest
+  runs first.
 - **Version choice.** The server answers with the lower of the client's version and its own maximum; a version 3 SYN
   without a matching cookie hash is answered with version 2 (3.1.5.1.1 step 5). A server without a configured hash
   accepts a hash it cannot check ("SHOULD confirm"). The client refuses a SYN+ACK that raises the version or an MTU.

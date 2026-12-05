@@ -641,6 +641,18 @@ impl DvcManager {
             ));
         }
         let pdu = DvcPdu::decode(message, Sender::Server)?;
+        // A Windows Server 2025 creates (and closes) dynamic channels on the tunnel once soft-sync has named it: a Create
+        // Request for `Microsoft::Windows::RDS::Input` arrived as the payload of an `RDP_TUNNEL_DATA`
+        // (`docs/notes/live-udp.md`). The answer goes back on the tunnel the request came on.
+        match &pdu {
+            DvcPdu::CreateRequest {
+                channel_id,
+                priority,
+                name,
+            } => return self.create_on_tunnel(tunnel, *channel_id, *priority, name),
+            DvcPdu::Close { channel_id } => return self.close_on_tunnel(tunnel, *channel_id),
+            _ => {}
+        }
         let channel_id = match &pdu {
             DvcPdu::Data { channel_id, .. } | DvcPdu::DataFirst { channel_id, .. } => *channel_id,
             DvcPdu::DataCompressed { channel_id, .. }
@@ -662,6 +674,58 @@ impl DvcManager {
         }
         let mut out = Vec::new();
         self.data(channel_id, &pdu, &mut out)?;
+        Ok(out)
+    }
+
+    /// A Create Request that arrived on `tunnel`: answered there, and the channel is on that tunnel from now on (the
+    /// server writes it there; this side writes it there when the tunnel is ready).
+    fn create_on_tunnel(
+        &mut self,
+        tunnel: u32,
+        channel_id: u32,
+        priority: u8,
+        name: &[u8],
+    ) -> Result<Vec<Outbound>, Error> {
+        if self.is_open(channel_id) {
+            return Err(Error::Invalid("DVC channel id already open"));
+        }
+        let status = self.create(channel_id, priority, name);
+        let mut out = Vec::new();
+        out.push(Outbound {
+            route: Route::Tunnel(tunnel),
+            pdu: DvcPdu::CreateResponse { channel_id, status }.encode()?,
+        });
+        if status == 0 {
+            let usable = self.ready_tunnels.contains(&tunnel);
+            if let Some(o) = self.open.iter_mut().find(|o| o.id == channel_id) {
+                o.server_tunnel = Some(tunnel);
+                if usable {
+                    o.route = Route::Tunnel(tunnel);
+                }
+            }
+            self.after_handler(channel_id, true, &[], &mut out)?;
+        }
+        Ok(out)
+    }
+
+    /// A Close that arrived on `tunnel`: answered there for an open channel, ignored for any other
+    /// (MS-RDPEDYC 3.2.5.2).
+    fn close_on_tunnel(&mut self, tunnel: u32, channel_id: u32) -> Result<Vec<Outbound>, Error> {
+        let mut out = Vec::new();
+        if let Some(pos) = self.open.iter().position(|o| o.id == channel_id) {
+            if self.open[pos].server_tunnel != Some(tunnel) {
+                return Err(Error::Invalid(
+                    "DVC close on a tunnel the channel does not use",
+                ));
+            }
+            let o = self.open.remove(pos);
+            self.scheduler.remove_channel(channel_id);
+            self.handlers[o.handler].1.closed(channel_id);
+            out.push(Outbound {
+                route: Route::Tunnel(tunnel),
+                pdu: DvcPdu::Close { channel_id }.encode()?,
+            });
+        }
         Ok(out)
     }
 

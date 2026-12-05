@@ -109,6 +109,8 @@ pub struct Options {
     pub gfx: GfxOptions,
     /// Automatic reconnection (`--reconnect`, `reconnect.rs`).
     pub reconnect: crate::reconnect::ReconnectOptions,
+    /// The RDP-UDP side channels (`--multitransport`, `multitransport.rs`).
+    pub multitransport: Option<crate::multitransport::MtOptions>,
 }
 
 impl Options {
@@ -144,6 +146,7 @@ impl Options {
             large_pointer: None,
             gfx: GfxOptions::default(),
             reconnect: crate::reconnect::ReconnectOptions::default(),
+            multitransport: None,
         }
     }
 }
@@ -191,6 +194,24 @@ pub fn connect_initial_with(
     early_flags: u16,
     encryption_methods: u32,
     gfx: &GfxOptions,
+) -> ConnectInitial {
+    connect_initial_blocks(width, height, early_flags, encryption_methods, gfx, false)
+}
+
+/// [`connect_initial_with`], optionally with the `CS_MCS_MSGCHANNEL` block (MS-RDPBCGR 2.2.1.3.7): the server sends
+/// the Initiate Multitransport Request on the message channel only, and creates that channel only when asked
+/// (2.2.15.1, 2.2.1.4.5).
+///
+/// # Panics
+/// Never: the GCC encoding of these fixed blocks does not fail.
+#[must_use]
+pub fn connect_initial_blocks(
+    width: u16,
+    height: u16,
+    early_flags: u16,
+    encryption_methods: u32,
+    gfx: &GfxOptions,
+    message_channel: bool,
 ) -> ConnectInitial {
     let (high, mut supported, mut early) = match gfx.bpp {
         Some(16) => (16, 0x0002, 1),
@@ -242,15 +263,17 @@ pub fn connect_initial_with(
             ..ClientCoreOptional::default()
         },
     };
-    let request = ConferenceCreateRequest {
-        blocks: vec![
-            ClientBlock::Core(core),
-            ClientBlock::Security(ClientSecurityData {
-                encryption_methods,
-                ext_encryption_methods: 0,
-            }),
-        ],
-    };
+    let mut blocks = vec![
+        ClientBlock::Core(core),
+        ClientBlock::Security(ClientSecurityData {
+            encryption_methods,
+            ext_encryption_methods: 0,
+        }),
+    ];
+    if message_channel {
+        blocks.push(ClientBlock::MessageChannel);
+    }
+    let request = ConferenceCreateRequest { blocks };
     let params = |ch, us, tok, thr, pdu| DomainParameters {
         max_channel_ids: ch,
         max_user_ids: us,
@@ -276,17 +299,24 @@ pub fn connect_initial_with(
 /// name in the clear, before TLS).
 #[must_use]
 pub fn config(opts: &Options) -> Config {
+    let correlation_id = opts.multitransport.as_ref().map(|m| m.correlation_id);
     Config {
         connection_request: ConnectionRequest {
             src_ref: 0,
             routing: Vec::new(),
             neg_req: Some(NegReq {
-                flags: 0,
+                // MS-RDPBCGR 2.2.1.1.1: the correlation info follows the request when the flag says so; the
+                // RDP-UDP SYN carries the same identifier (MS-RDPEUDP 2.2.2.8).
+                flags: if correlation_id.is_some() {
+                    rdpkit::x224::CORRELATION_INFO_PRESENT
+                } else {
+                    0
+                },
                 requested_protocols: opts.protocols,
             }),
-            correlation_id: None,
+            correlation_id,
         },
-        connect_initial: connect_initial_with(
+        connect_initial: connect_initial_blocks(
             opts.width,
             opts.height,
             // The graphics pipeline is only created for a client that says it supports it (MS-RDPBCGR 2.2.1.3.2).
@@ -303,6 +333,7 @@ pub fn config(opts: &Options) -> Config {
                 METHODS_ALL
             },
             &opts.gfx,
+            opts.multitransport.is_some(),
         ),
         capabilities: if opts.gfx.changes_session() {
             opts.gfx
@@ -368,6 +399,12 @@ pub struct Outcome {
     pub cookie: Option<rdpkit::update::ArcScPrivatePacket>,
     /// The session id of the last Logon Info Version 2 (MS-RDPBCGR 2.2.10.1.1.2).
     pub session_id: Option<u32>,
+    /// `--multitransport`: the lines of `multitransport.txt` (times, lengths, flags; no cookie, key or payload).
+    pub multitransport: Vec<String>,
+    /// `--multitransport`: one summary line per transport.
+    pub multitransport_summary: Vec<String>,
+    /// Request ids of the Initiate Multitransport Requests not yet taken up by the transport driver.
+    mt_requests: Vec<u32>,
     /// The user channel, I/O channel and share identifiers, for the PDUs this driver builds itself.
     ids: Ids,
 }
@@ -551,6 +588,9 @@ fn new_session(opts: &Options) -> Result<Session, rdpkit::Error> {
         Password::new(c.expose_password().to_string()),
     );
     opts.gfx.apply_info(&mut info);
+    if let Some(m) = &opts.multitransport {
+        session.set_multitransport_request(m.flags)?;
+    }
     crate::reconnect::apply(&opts.reconnect, &mut session, &mut info)?;
     session.set_client_info(info)?;
     if let Some(order) = opts.gfx.rdp6_order {
@@ -604,6 +644,9 @@ fn drain_events(
         }
         if let Event::SessionInfo(info) = &ev {
             crate::reconnect::note_session_info(info, &mut out.cookie, &mut out.session_id);
+        }
+        if let Event::Multitransport(req) = &ev {
+            out.mt_requests.push(req.request_id);
         }
         // A hosted channel consumes the data of its own channel; the screen sees the rest.
         if let Some(ch) = channels.as_mut() {
@@ -665,9 +708,12 @@ pub fn run(
         events: Vec::new(),
         update_stats: opts.gfx.stats.then(UpdateStats::default),
         order_draw: opts.gfx.render_orders.then(Default::default),
+        multitransport: Vec::new(),
+        multitransport_summary: Vec::new(),
+        mt_requests: Vec::new(),
     };
     // A script paces its input in milliseconds, so the read must not hold the loop for 100.
-    let poll = if opts.script.is_some() {
+    let poll = if opts.script.is_some() || opts.multitransport.is_some() {
         5
     } else if opts.churn > 0 || opts.refreshes > 0 {
         30
@@ -678,6 +724,17 @@ pub fn run(
     let mut churn_left = opts.churn;
     let mut refresh_left = opts.refreshes;
     let _ = stream.set_nodelay(true);
+    // The UDP transports go to the same host and port as the TCP connection (MS-RDPEUDP 2.1).
+    let mut mt = match (&opts.multitransport, stream.peer_addr()) {
+        (Some(m), Ok(peer)) => Some(crate::multitransport::Mt::new(
+            m.clone(),
+            opts.trust.clone(),
+            opts.server_name.clone(),
+            peer,
+            rng.clone(),
+        )),
+        _ => None,
+    };
     let mut session = match new_session(opts) {
         Ok(s) => s,
         Err(e) => {
@@ -716,6 +773,20 @@ pub fn run(
     loop {
         session.set_time_ms(now_ms());
         drain_events(&mut session, &mut out, &mut channels, now_ms);
+        if let Some(m) = mt.as_mut() {
+            for id in std::mem::take(&mut out.mt_requests) {
+                m.open(&mut session, id);
+            }
+            m.service(
+                &mut session,
+                channels.as_mut().and_then(Channels::dvc_channel_mut),
+            );
+            // What the transports made the session want to say (an Initiate Multitransport Response).
+            if let Err(e) = flush(&mut session, &mut link, &mut out, now_ms) {
+                out.error = Some(e);
+                break;
+            }
+        }
         // Checked before anything more is sent: the Connect Initial and, later, the Client Info must not go out in
         // the clear because the server chose Standard RDP Security.
         if out.selected_protocol == Some(0) && !opts.standard_security {
@@ -940,6 +1011,11 @@ pub fn run(
     }
     if let Link::Tls(c) = &mut link {
         c.close();
+    }
+    if let Some(mut m) = mt {
+        m.close();
+        out.multitransport_summary = m.summary();
+        out.multitransport = std::mem::take(&mut m.report);
     }
     // Whatever the last reads brought to the hosted channels.
     drain_events(&mut session, &mut out, &mut channels, now_ms);

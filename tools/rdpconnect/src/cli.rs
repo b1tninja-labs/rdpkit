@@ -104,7 +104,17 @@ automatic reconnection (see src/reconnect.rs; writes first/ and second/ under --
   --reconnect-wrong-cookie  in the second connection flip one bit of the cookie's random, so the verifier is wrong
   --reconnect-no-cookie     in the second connection send no cookie (a plain reconnection, for comparison)
   --reconnect-autologon     set INFO_AUTOLOGON in both Client Infos (needed to log on from the Client Info without NLA)
-  --reconnect-wait-s N      seconds between the two connections (default 2)";
+  --reconnect-wait-s N      seconds between the two connections (default 2)
+
+multitransport (RDP-UDP side channels; see src/multitransport.rs, writes multitransport.txt):
+  --multitransport r|l|both advertise the reliable (UDPFECR), lossy (UDPFECL) or both transports and accept the server's
+                            Initiate Multitransport Request: RDP-UDP, then TLS or DTLS, then the tunnel create request
+  --mt-version 1|2|3        highest RDP-UDP version to offer (default 3; 3 adds the SYN extension with the cookie hash)
+  --mt-preferred            also set TRANSPORTTYPE_UDP_PREFERRED (static channels tunnelled over dynamic channels)
+  --mt-softsync             also set SOFTSYNC_TCP_TO_UDP
+  --mt-udp-only             stop after the RDP-UDP handshake (no TLS or DTLS)
+  --mt-tls12                offer TLS 1.2 at most on the reliable tunnel
+  --mt-drop-rx N,M          discard the Nth and Mth datagram received from the server (loss on purpose)";
 
 /// Where the account comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,6 +193,23 @@ pub struct Cli {
     pub gfx: GfxOptions,
     /// `--reconnect` and its switches.
     pub reconnect: Option<crate::reconnect::ReconnectPlan>,
+    /// `--multitransport` and its switches.
+    pub multitransport: Option<MtSwitches>,
+}
+
+/// The `--multitransport` switches; the correlation identifier is drawn when the run starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MtSwitches {
+    /// The `flags` of the Client Multitransport Channel Data.
+    pub flags: u32,
+    /// The highest RDP-UDP version offered.
+    pub version: u16,
+    /// Stop after the RDP-UDP handshake.
+    pub udp_only: bool,
+    /// TLS 1.2 at most on the reliable tunnel.
+    pub tls12_only: bool,
+    /// Received datagrams to discard.
+    pub drop_rx: Vec<u32>,
 }
 
 fn parse_encryption(list: &str) -> Result<u32, String> {
@@ -236,6 +263,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
     let mut kerberos_on = false;
     let (mut kdc, mut realm, mut spn): (Option<String>, Option<String>, Option<String>) =
         (None, None, None);
+    let (mut mt_version, mut mt_extra, mut mt_udp_only, mut mt_tls12) = (None, 0u32, false, false);
+    let mut mt_drop: Vec<u32> = Vec::new();
     let mut krb_etypes: Option<Vec<i32>> = None;
     let mut krb_sname_type: Option<i32> = None;
     let mut krb_offset: i64 = 0;
@@ -274,6 +303,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
         large_pointer: None,
         gfx: GfxOptions::default(),
         reconnect: None,
+        multitransport: None,
     };
     while let Some(a) = args.next() {
         let mut value = |name: &str| {
@@ -367,6 +397,41 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
                 });
             }
             "--script" => cli.script = Some(PathBuf::from(value("--script")?)),
+            "--multitransport" => {
+                let f = match value("--multitransport")?.as_str() {
+                    "r" => crate::multitransport::FLAG_UDPFECR,
+                    "l" => crate::multitransport::FLAG_UDPFECL,
+                    "both" => {
+                        crate::multitransport::FLAG_UDPFECR | crate::multitransport::FLAG_UDPFECL
+                    }
+                    _ => return Err("--multitransport takes r, l or both".into()),
+                };
+                let m = cli.multitransport.get_or_insert(MtSwitches {
+                    flags: 0,
+                    version: rdpkit::udp::PROTOCOL_VERSION_3,
+                    udp_only: false,
+                    tls12_only: false,
+                    drop_rx: Vec::new(),
+                });
+                m.flags |= f;
+            }
+            "--mt-version" => {
+                mt_version = Some(match value("--mt-version")?.as_str() {
+                    "1" => 1,
+                    "2" => 2,
+                    "3" => rdpkit::udp::PROTOCOL_VERSION_3,
+                    _ => return Err("--mt-version takes 1, 2 or 3".into()),
+                });
+            }
+            "--mt-preferred" => mt_extra |= crate::multitransport::FLAG_UDP_PREFERRED,
+            "--mt-softsync" => mt_extra |= crate::multitransport::FLAG_SOFTSYNC,
+            "--mt-udp-only" => mt_udp_only = true,
+            "--mt-tls12" => mt_tls12 = true,
+            "--mt-drop-rx" => {
+                for n in value("--mt-drop-rx")?.split(',') {
+                    mt_drop.push(n.trim().parse().map_err(|_| "bad --mt-drop-rx")?);
+                }
+            }
             "--reconnect" => {
                 cli.reconnect.get_or_insert_with(Default::default);
             }
@@ -537,6 +602,28 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
         }
         cli.kerberos = Some(t);
     }
+    if let Some(m) = cli.multitransport.as_mut() {
+        // A Windows Server 2025 answers a Connect Initial without any static channel with a message channel of 0,
+        // which cannot be joined, and then never delivers the Initiate Multitransport Request
+        // (`docs/notes/live-udp.md`). The ECHO probe costs one channel and nothing else.
+        if !cli.channels.any() {
+            cli.channels.live.echo = true;
+        }
+        m.flags |= mt_extra;
+        m.udp_only = mt_udp_only;
+        m.tls12_only = mt_tls12;
+        m.drop_rx = std::mem::take(&mut mt_drop);
+        if let Some(v) = mt_version {
+            m.version = v;
+        }
+    } else if mt_version.is_some()
+        || mt_extra != 0
+        || mt_udp_only
+        || mt_tls12
+        || !mt_drop.is_empty()
+    {
+        return Err("the --mt-* switches need --multitransport".into());
+    }
     cli.trust = if insecure {
         TrustPolicy::InsecureAny
     } else if pins.is_empty() {
@@ -556,6 +643,45 @@ mod tests {
     }
 
     const FP: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    #[test]
+    fn the_multitransport_switches_build_the_flag_word_and_need_the_main_switch() {
+        let base = ["--host", "h", "--out", "o"];
+        let with = |extra: &[&str]| {
+            let mut a = base.to_vec();
+            a.extend_from_slice(extra);
+            p(&a)
+        };
+        assert_eq!(with(&[]).unwrap().multitransport, None);
+        let m = with(&[
+            "--multitransport",
+            "both",
+            "--mt-preferred",
+            "--mt-version",
+            "2",
+        ])
+        .unwrap()
+        .multitransport
+        .unwrap();
+        assert_eq!(m.flags, 0x01 | 0x04 | 0x100);
+        assert_eq!(m.version, 2);
+        let m = with(&["--multitransport", "l", "--mt-softsync", "--mt-udp-only"])
+            .unwrap()
+            .multitransport
+            .unwrap();
+        assert_eq!(m.flags, 0x04 | 0x200);
+        assert_eq!(m.version, rdpkit::udp::PROTOCOL_VERSION_3);
+        assert!(m.udp_only && !m.tls12_only && m.drop_rx.is_empty());
+        let m = with(&["--multitransport", "r", "--mt-drop-rx", "3, 5"])
+            .unwrap()
+            .multitransport
+            .unwrap();
+        assert_eq!(m.drop_rx, vec![3, 5]);
+        assert!(with(&["--multitransport", "r", "--mt-drop-rx", "x"]).is_err());
+        assert!(with(&["--mt-udp-only"]).is_err());
+        assert!(with(&["--multitransport", "x"]).is_err());
+        assert!(with(&["--multitransport", "r", "--mt-version", "4"]).is_err());
+    }
 
     #[test]
     fn the_default_trusts_nothing() {

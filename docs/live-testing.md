@@ -3,7 +3,7 @@
 How the crate has been run against a real Windows Server, what to do to repeat it, what the server did that the
 specification text does not say, and what has not been tested. Measured at commit `1400d0b`, 2026-12-05. Everything here
 comes from the per-run notes (`notes/live-nla.md`, `live-dvc.md`, `live-dvc2.md`, `live-input.md`, `live-channels.md`,
-`live-std-security.md`, `live-pixels.md`); where this page and a note disagree, the note is the record. The dated list of
+`live-std-security.md`, `live-pixels.md`, `live-udp.md`); where this page and a note disagree, the note is the record. The dated list of
 findings is [`history.md`](history.md); what is built and what is open is [`../ROADMAP.md`](../ROADMAP.md).
 
 **Scope of the claim.** One server product and build: Windows Server 2025 Datacenter Evaluation, build 26100. One client:
@@ -165,7 +165,9 @@ Against any Windows peer, none of the following has run (some are not reachable 
   `TextInput`, `Notify`) have no driver and are refused.
 - **Input:** the extended mouse buttons and the horizontal wheel were accepted but no application reacted; a user-initiated
   logoff inside the session was not seen; fast-path input at 20 ms and 60 ms spacing.
-- **Transports:** the Hyper-V socket transport (D4), RDP-UDP and RDP-UDP2, multitransport, the Remote Desktop Gateway.
+- **Transports:** the Hyper-V socket transport (D4), RDP-UDP version 3 and RDP-UDP2, the lossy transport and DTLS (the
+  server never offered it), the Remote Desktop Gateway. The reliable RDP-UDP transport at version 2 with TLS and the
+  multitransport tunnel ran against Windows Server 2025 on 2026-12-05 (`notes/live-udp.md`).
 - **Other servers and versions:** other Windows builds, Windows client editions, xrdp, FreeRDP's server, and the X.509 server
   certificate form under Standard RDP Security (Windows sent the proprietary form at every level).
 - **Pixel exactness of the Windows desktop beyond one desktop:** one account, one wallpaper, 716,800 of 786,432 pixels

@@ -524,13 +524,15 @@ fn a_tunnel_never_ends_the_manager_and_takes_only_what_it_was_given() {
     m.handle(&soft_sync(&[(TUNNELTYPE_UDPFECR, &[3])])).unwrap();
     let t = Route::Tunnel(TUNNELTYPE_UDPFECR);
     // Data for the channel that stayed on the static channel, a tunnel the request did not name, a
-    // PDU that is not data, garbage and a Data First over the cap: errors, and nothing ends.
+    // PDU that is not data or a create or a close, a close of a channel that stayed on the static
+    // channel, garbage and a Data First over the cap: errors, and nothing ends.
     assert!(m.handle_routed(t, &data_pdu(4, b"x")).is_err());
     assert!(
         m.handle_routed(Route::Tunnel(TUNNELTYPE_UDPFECL), &data_pdu(3, b"x"))
             .is_err()
     );
-    assert!(m.handle_routed(t, &CLOSE).is_err());
+    assert!(m.handle_routed(t, &[0x40, 0x04]).is_err());
+    assert!(m.handle_routed(t, &CAPS_RSP).is_err());
     assert!(m.handle_routed(t, &[0xA0]).is_err());
     assert!(m.handle_routed(t, &[]).is_err());
     assert!(!m.is_dead());
@@ -541,6 +543,85 @@ fn a_tunnel_never_ends_the_manager_and_takes_only_what_it_was_given() {
         m.handle_routed(t, &data_pdu(3, b"ok")).unwrap(),
         vec![route(t, data_pdu(3, b"ok"))]
     );
+}
+
+/// A Windows Server 2025 (2026-12-05, `docs/notes/live-udp.md`) sent a Create Request for
+/// `Microsoft::Windows::RDS::Input` and later Close PDUs as the payload of an `RDP_TUNNEL_DATA` once soft-sync had
+/// named the reliable tunnel. The answers go back on that tunnel, the channel then lives on it, and a close of it
+/// comes from there too.
+#[test]
+fn a_create_and_a_close_on_the_tunnel_are_answered_on_the_tunnel() {
+    let (mut m, log) = with_channels(CapsRequest::V3(CHARGES));
+    m.tunnel_ready(TUNNELTYPE_UDPFECR).unwrap();
+    m.handle(&soft_sync(&[(TUNNELTYPE_UDPFECR, &[3])])).unwrap();
+    let t = Route::Tunnel(TUNNELTYPE_UDPFECR);
+    // The create of a new channel id with the name of a registered handler, priority 3.
+    let create = enc(DvcPdu::CreateRequest {
+        channel_id: 7,
+        priority: 3,
+        name: b"testdvc".to_vec(),
+    });
+    assert_eq!(
+        m.handle_routed(t, &create).unwrap(),
+        vec![route(
+            t,
+            enc(DvcPdu::CreateResponse {
+                channel_id: 7,
+                status: 0
+            })
+        )]
+    );
+    assert_eq!(
+        m.route_of(7),
+        Some(t),
+        "the channel is written on the tunnel it was made on"
+    );
+    assert!(log.borrow().opened.contains(&(7, 3)));
+    // Its data is read from that tunnel, and not from the static channel.
+    assert_eq!(
+        m.handle_routed(t, &data_pdu(7, b"hi")).unwrap(),
+        vec![route(t, data_pdu(7, b"hi"))]
+    );
+    assert!(m.handle(&data_pdu(7, b"hi")).is_err());
+}
+
+#[test]
+fn a_create_on_the_tunnel_for_an_unknown_name_is_refused_on_the_tunnel() {
+    let (mut m, _) = with_channels(CapsRequest::V3(CHARGES));
+    m.tunnel_ready(TUNNELTYPE_UDPFECR).unwrap();
+    m.handle(&soft_sync(&[(TUNNELTYPE_UDPFECR, &[3])])).unwrap();
+    let t = Route::Tunnel(TUNNELTYPE_UDPFECR);
+    let create = enc(DvcPdu::CreateRequest {
+        channel_id: 9,
+        priority: 3,
+        name: b"Microsoft::Windows::RDS::Input".to_vec(),
+    });
+    assert_eq!(
+        m.handle_routed(t, &create).unwrap(),
+        vec![route(
+            t,
+            enc(DvcPdu::CreateResponse {
+                channel_id: 9,
+                status: CREATE_STATUS_FAILED
+            })
+        )]
+    );
+    assert!(!m.is_open(9));
+    assert!(!m.is_dead());
+    // The same id twice is a protocol error that does not end the manager.
+    let again = enc(DvcPdu::CreateRequest {
+        channel_id: 3,
+        priority: 0,
+        name: b"testdvc".to_vec(),
+    });
+    assert!(m.handle_routed(t, &again).is_err());
+    assert!(!m.is_dead());
+    // A close of a channel that is on this tunnel is answered on it.
+    assert_eq!(
+        m.handle_routed(t, &CLOSE).unwrap(),
+        vec![route(t, CLOSE.to_vec())]
+    );
+    assert!(!m.is_open(3));
 }
 
 #[test]

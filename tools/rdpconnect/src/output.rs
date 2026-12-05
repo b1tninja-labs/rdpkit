@@ -276,6 +276,12 @@ pub fn write_outputs(out: &Outcome, dir: &Path, format: ScreenFormat) -> io::Res
                 .into_bytes(),
         ));
     }
+    if !out.multitransport.is_empty() {
+        files.push((
+            "multitransport.txt",
+            out.multitransport.join("\n").into_bytes(),
+        ));
+    }
     if !out.events.is_empty() {
         files.push((
             "events.txt",

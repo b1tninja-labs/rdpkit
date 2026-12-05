@@ -119,6 +119,13 @@ fn real_main() -> Result<ExitCode, String> {
     opts.script = script;
     opts.large_pointer = cli.large_pointer;
     opts.gfx = cli.gfx.clone();
+    if let Some(m) = &cli.multitransport {
+        let mut o = rdpconnect::multitransport::MtOptions::new(m.flags, m.version, &rng)?;
+        o.udp_only = m.udp_only;
+        o.tls12_only = m.tls12_only;
+        o.drop_rx.clone_from(&m.drop_rx);
+        opts.multitransport = Some(o);
+    }
 
     let mut now = monotonic_ms();
     if let Some(plan) = &cli.reconnect {
@@ -151,6 +158,9 @@ fn real_main() -> Result<ExitCode, String> {
     }
     if let Some(report) = fingerprint_report(&outcome.observed) {
         println!("{report}");
+    }
+    for line in &outcome.multitransport_summary {
+        println!("{line}");
     }
     if !outcome.channels.requested.is_empty() {
         print!("{}", rdpconnect::output::channel_lines(&outcome.channels));

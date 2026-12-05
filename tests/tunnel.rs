@@ -410,6 +410,76 @@ fn the_reliable_tunnel_answers_0x0014_and_0x0429_the_same_way() {
     assert_eq!(out.replies.len(), 0);
 }
 
+/// What a Windows Server 2025 put on its reliable tunnel (2026-12-05, `docs/notes/live-udp.md`): the Tunnel Create
+/// Response of 4.2, then subheader-only data PDUs with a `HeaderLength` of 10 (the Bandwidth Measure Start 0x0014 and
+/// Stop 0x0429, 24 of them in one connection), of 18 (the Network Characteristics Result with the base and average
+/// round-trip times) and of 22 (the result with all three fields), and in return this client sent 12 PDUs of
+/// `HeaderLength` 18 (the Bandwidth Measure Results). The lengths are the capture's, the field values are not kept.
+#[test]
+fn the_pdu_sizes_seen_on_a_windows_reliable_tunnel_are_the_sizes_written_and_read() {
+    let mut c = opened(TunnelKind::Reliable);
+    let start_pdu = data(vec![start(1, BwStartKind::Continuous)], &[]);
+    let stop_pdu = data(vec![stop(2, BwStopKind::Continuous)], &[]);
+    for pdu in [&start_pdu, &stop_pdu] {
+        assert_eq!(
+            &pdu[1..4],
+            &[0x00, 0x00, 10],
+            "PayloadLength 0, HeaderLength 10"
+        );
+    }
+    c.handle(5, &start_pdu).unwrap();
+    let out = c.handle(9, &stop_pdu).unwrap();
+    assert_eq!(out.replies.len(), 1);
+    assert_eq!(
+        &out.replies[0][1..4],
+        &[0x00, 0x00, 18],
+        "the results go back in a 14 octet subheader"
+    );
+    let netchar = |form| {
+        data(
+            vec![Subheader::AutoDetectRequest(
+                AutoDetectRequest::NetCharResult {
+                    sequence_number: 1,
+                    form,
+                },
+            )],
+            &[],
+        )
+    };
+    let rtt = netchar(NetCharForm::BaseAndAverageRtt {
+        base_rtt: 3,
+        average_rtt: 50,
+    });
+    let all = netchar(NetCharForm::All {
+        base_rtt: 3,
+        bandwidth: 512,
+        average_rtt: 50,
+    });
+    assert_eq!(rtt[3], 18);
+    assert_eq!(all[3], 22);
+    for (pdu, form) in [
+        (
+            rtt,
+            NetCharForm::BaseAndAverageRtt {
+                base_rtt: 3,
+                average_rtt: 50,
+            },
+        ),
+        (
+            all,
+            NetCharForm::All {
+                base_rtt: 3,
+                bandwidth: 512,
+                average_rtt: 50,
+            },
+        ),
+    ] {
+        let out = c.handle(20, &pdu).unwrap();
+        assert_eq!(out.events, vec![TunnelEvent::NetworkCharacteristics(form)]);
+        assert_eq!(out.replies.len(), 0);
+    }
+}
+
 #[test]
 fn requests_for_the_other_kind_of_tunnel_are_errors() {
     let mut lossy = opened(TunnelKind::Lossy);

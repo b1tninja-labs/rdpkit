@@ -781,6 +781,12 @@ impl Channels {
         format!(" gfx={}", ids.join(","))
     }
 
+    /// The `drdynvc` endpoint, when it is hosted: the multitransport driver hands the data of a tunnel to its manager
+    /// and takes what the manager routed to a tunnel.
+    pub fn dvc_channel_mut(&mut self) -> Option<&mut DvcChannel> {
+        self.host.endpoint_mut::<DvcChannel>(DvcChannel::NAME)
+    }
+
     /// The Display Control state, when it is hosted.
     #[must_use]
     pub fn disp_state(&self) -> Option<crate::script::DispShared> {
