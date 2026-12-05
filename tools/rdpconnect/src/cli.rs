@@ -55,6 +55,9 @@ channels (each is off unless its flag is given; none of them is logged beyond co
   --share-dir DIR           redirect DIR as one read-only drive (paths that leave it are refused)
   --audio                   host audio output: accept, count, confirm and drop the samples
   --egfx                    open the graphics pipeline and paint its output on the screen
+  --geometry                host the geometry tracking channel and count what the server maps (probe)
+  --video                   host the video optimized remoting channels, answer a presentation request, count samples (probe)
+  --echo                    host the ECHO channel: return every request (probe)
   --early-flags HEX         OR extra bits into the Client Core Data earlyCapabilityFlags (diagnostics)
   --dvc-trace               list each server drdynvc message (command, channel name, lengths; no content)";
 
@@ -296,6 +299,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
             "--audio" => cli.channels.audio = true,
             "--egfx" => cli.channels.egfx = true,
             "--dvc-trace" => cli.channels.dvc_trace = true,
+            "--geometry" => cli.channels.live.geometry = true,
+            "--video" => cli.channels.live.video = true,
+            "--echo" => cli.channels.live.echo = true,
             "--early-flags" => {
                 let v = value("--early-flags")?;
                 cli.channels.early_flags = u16::from_str_radix(v.trim_start_matches("0x"), 16)

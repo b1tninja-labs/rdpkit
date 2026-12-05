@@ -27,7 +27,7 @@ held here.
 | The `RGNDATA` is a 32-octet header (`dwSize` 32, `iType` 1, `nCount`, `nRgnSize`, `rcBound`) and `nCount` rectangles | the field names and values are the 4.1.1 example; the GDI structure document is not in the store; `nRgnSize` is not checked (the example writes 0 with one rectangle) |
 | An `RGNDATA` with octets after the last rectangle is invalid | chosen |
 | An ignorable region (zero rectangles, or none intersecting `rcBound`) is reported by `Region::is_ignorable` and the store keeps the update as sent | stated that it "MUST be ignored"; what a client then displays (the whole tracked rectangle is the reading) is unverified |
-| A clear (or the channel closing) removes the mapping; closing the channel drops every mapping | the clear is stated (3.1.3); dropping on close is chosen |
+| A clear (or the channel closing) removes the mapping; closing a channel drops the mappings that channel sent (several channels may be open, up to 16, each mapping owned by the channel that last updated it) | the clear is stated (3.1.3); dropping on close, the ownership and the bound are chosen; the concurrent channels were seen on Windows Server 2025 (`live-dvc2.md`) |
 | An invalid message is dropped with an event; sixteen of them close the channel | chosen |
 | Bounds: 4096 rectangles per region, 1024 mappings (a new id beyond the bound is rejected, a known id is still replaced), 256 events | chosen |
 | The client sends nothing | stated ("None", 3.2.5) |

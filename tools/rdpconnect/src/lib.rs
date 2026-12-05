@@ -28,6 +28,7 @@
 pub mod channels;
 pub mod cli;
 pub mod driver;
+pub mod liveprobe;
 pub mod nla;
 pub mod output;
 pub mod png;

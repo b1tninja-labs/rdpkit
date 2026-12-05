@@ -326,6 +326,103 @@ fn closing_the_channel_drops_every_mapping() {
     assert!(r.client.take_events().contains(&Event::Dropped(2)));
 }
 
+/// Captured from Windows Server 2025, 2026-12-05: the server creates the Geometry channel (priority 0) with channel
+/// ids 11 and 12 within a millisecond of each other, and again later, while the first is still open. A client that
+/// refuses every create after the first loses the channel the server then uses.
+#[test]
+fn several_channels_are_open_at_once_and_each_close_drops_only_its_mappings() {
+    let mut r = Rig::new(GeometryLimits::default());
+    r.send(update_for(1, 0));
+    let out = r
+        .manager
+        .handle(
+            &DvcPdu::CreateRequest {
+                channel_id: 12,
+                priority: 0,
+                name: CHANNEL_NAME.to_vec(),
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+    assert!(matches!(
+        DvcPdu::decode(&out[0], Sender::Client).unwrap(),
+        DvcPdu::CreateResponse { status: 0, .. }
+    ));
+    assert_eq!(r.client.channel_ids(), vec![CH, 12]);
+    assert_eq!(r.client.channel_id(), Some(CH));
+    r.manager
+        .handle(
+            &DvcPdu::Data {
+                channel_id: 12,
+                data: update_for(2, 0),
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(r.client.mapping_ids(), vec![1, 2]);
+    // Closing the second channel drops what it sent and keeps the first channel's mapping.
+    r.manager
+        .handle(&DvcPdu::Close { channel_id: 12 }.encode().unwrap())
+        .unwrap();
+    assert_eq!(r.client.mapping_ids(), vec![1]);
+    assert_eq!(r.client.channel_ids(), vec![CH]);
+    assert!(r.client.take_events().contains(&Event::Dropped(1)));
+    // A mapping replaced by the other channel belongs to the other channel from then on.
+    r.manager
+        .handle(
+            &DvcPdu::CreateRequest {
+                channel_id: 12,
+                priority: 0,
+                name: CHANNEL_NAME.to_vec(),
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+    r.manager
+        .handle(
+            &DvcPdu::Data {
+                channel_id: 12,
+                data: update_for(1, 5),
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+    r.manager
+        .handle(&DvcPdu::Close { channel_id: CH }.encode().unwrap())
+        .unwrap();
+    assert_eq!(r.client.mapping(1).unwrap().tracked.top, 5);
+}
+
+#[test]
+fn the_channel_limit_refuses_a_create_beyond_it() {
+    let r = Rig::new(GeometryLimits {
+        max_channels: 1,
+        ..GeometryLimits::default()
+    });
+    let mut r = r;
+    let out = r
+        .manager
+        .handle(
+            &DvcPdu::CreateRequest {
+                channel_id: 12,
+                priority: 0,
+                name: CHANNEL_NAME.to_vec(),
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+    assert!(matches!(
+        DvcPdu::decode(&out[0], Sender::Client).unwrap(),
+        DvcPdu::CreateResponse { status, .. } if status != 0
+    ));
+    assert_eq!(r.client.channel_ids(), vec![CH]);
+}
+
 #[test]
 fn the_mapping_limit_rejects_new_ids_but_not_replacements() {
     let limits = GeometryLimits {

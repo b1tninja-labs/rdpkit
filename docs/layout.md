@@ -23,7 +23,7 @@ The list grows with the matrix; the crate documentation in `src/lib.rs` is the m
 | Session drivers | `session`, `server_session` |
 | Updates | `fastpath`, `update`, `orders`, `display`, `input`, `touch`, `update_server` |
 | Codecs | `nscodec`, `planar`, `rfx`, `progressive`, `clearcodec`, `bulk`, `egfx` |
-| Channels, clients and hosts | `channel`, `channel_host`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `clip`, `clip_session`, `disp`, `webauthn`, `usb`, `rdpsnd`, `rdpdr`, `rail`, `camera`, `rdpeai`, `rdpegt`, `rdpedc`, `rdpev`, `rdpevor`, `scard`, `rdpepc`, `rdpesp`, `rdpepnp`, `rdpexps` |
+| Channels, clients and hosts | `channel`, `channel_host`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `clip`, `clip_session`, `disp`, `webauthn`, `usb`, `rdpsnd`, `rdpdr`, `rail`, `camera`, `rdpeai`, `rdpeeco`, `rdpegt`, `rdpedc`, `rdpev`, `rdpevor`, `scard`, `rdpepc`, `rdpesp`, `rdpepnp`, `rdpexps` |
 | Channels, servers | `server_channel_host`, `dvc_server`, `egfx_server`, `rdpdr_server`, `rail_server`, `camera_server`, `rdpeai_server`, `rdpegt_server`, `rdpev_server`, `rdpevor_server`, `scard_server`, `rdpepc_server`, `rdpesp_server`, `rdpepnp_server`, `rdpexps_server` |
 | Datagram transport | `udp`, `udp2` |
 | Authentication | `credssp`, `credssp_server`, `spnego`, `kerberos`, `rdstls`, `rdsaad`, `licensing_server` |
@@ -118,6 +118,7 @@ notes file is added):
 - `rdpeai.md`: audio input redirection, the MS-RDPEAI PDUs and the client driver (`rdpeai`).
 - `rdpeai-server.md`: the audio input server driver, the initialization, Open, format change and violation rules (`rdpeai_server`).
 - `rdpedc.md`: desktop composition remoting, the MS-RDPEDC alternate secondary orders and the client surface model (`rdpedc`).
+- `rdpeeco.md`: the echo channel (MS-RDPEECO) and the client driver (`rdpeeco`).
 - `rdpegt.md`: geometry tracking, the MS-RDPEGT PDU and the client mapping store (`rdpegt`).
 - `rdpegt-server.md`: the geometry tracking server driver and its tracked-window model, the validation rules and the chosen readings (`rdpegt_server`).
 - `rdsaad.md`: RDS AAD Auth (`PROTOCOL_RDSAAD`) JSON messages, the RDP Assertion and the client (`rdsaad`).

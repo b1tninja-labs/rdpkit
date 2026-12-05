@@ -78,7 +78,7 @@
 //! | Session drivers | [`session`], [`server_session`] |
 //! | Updates | [`fastpath`], [`update`], [`orders`], [`display`], [`input`], [`touch`], [`update_server`] |
 //! | Codecs | [`nscodec`], [`planar`], [`rfx`], [`progressive`], [`clearcodec`], [`bulk`], [`egfx`] |
-//! | Channels, clients and hosts | [`channel`], [`channel_host`], [`dvc`], [`dvc_manager`], [`tunnel`], [`egfx_client`], [`clip`], [`clip_session`], [`disp`], [`webauthn`], [`usb`], [`rdpsnd`], [`rdpdr`], [`rail`], [`camera`], [`rdpeai`], [`rdpegt`], [`rdpedc`], [`rdpev`], [`rdpevor`], [`scard`], [`rdpepc`], [`rdpesp`], [`rdpepnp`], [`rdpexps`] |
+//! | Channels, clients and hosts | [`channel`], [`channel_host`], [`dvc`], [`dvc_manager`], [`tunnel`], [`egfx_client`], [`clip`], [`clip_session`], [`disp`], [`webauthn`], [`usb`], [`rdpsnd`], [`rdpdr`], [`rail`], [`camera`], [`rdpeai`], [`rdpeeco`], [`rdpegt`], [`rdpedc`], [`rdpev`], [`rdpevor`], [`scard`], [`rdpepc`], [`rdpesp`], [`rdpepnp`], [`rdpexps`] |
 //! | Channels, servers | [`server_channel_host`], [`dvc_server`], [`egfx_server`], [`rdpdr_server`], [`rail_server`], [`camera_server`], [`rdpeai_server`], [`rdpegt_server`], [`rdpev_server`], [`rdpevor_server`], [`scard_server`], [`rdpepc_server`], [`rdpesp_server`], [`rdpepnp_server`], [`rdpexps_server`] |
 //! | Datagram transport | [`udp`], [`udp2`] |
 //! | Authentication | [`credssp`], [`credssp_server`], [`spnego`], [`kerberos`], [`rdstls`], [`rdsaad`], [`licensing_server`] |
@@ -231,6 +231,7 @@ pub mod rdpdr_server;
 pub mod rdpeai;
 pub mod rdpeai_server;
 pub mod rdpedc;
+pub mod rdpeeco;
 pub mod rdpegt;
 pub mod rdpegt_server;
 pub mod rdpepc;

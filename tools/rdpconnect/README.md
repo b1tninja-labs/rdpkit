@@ -51,6 +51,11 @@ channel id and name, lengths, the RDPGFX command ids of an uncompressed message;
 `egfx_event:` lines count what the server sent; `--early-flags HEX` ORs extra bits into `earlyCapabilityFlags`; `--hold-s N`
 keeps the session open for N seconds once active.
 
+Probes (opt-in, count only): `--geometry`, `--video` and `--echo` attach the geometry tracking, video optimized remoting
+(control and data) and echo drivers to the `drdynvc` manager (`src/liveprobe.rs`) and add `geometry:`, `geometry_event:`,
+`geometry_mapping:`, `video:`, `video_event:`, `video_presentation:`, `echo:` and `echo_lengths:` lines (ids, lengths and
+rectangles, no sample and no echoed octet). What Windows Server 2025 did with them: `../../docs/notes/live-dvc2.md`.
+
 `summary.txt` and standard output carry counts and lengths only (`channels:`, `clipboard:`, `drive:`, `audio:`, `egfx:`
 lines): never clipboard text, a file name, a file's contents or an audio octet. A driver refusal is listed as a
 `channel_error` with the library's static text. Clipboard text goes to `--clipboard-out` and nowhere else.

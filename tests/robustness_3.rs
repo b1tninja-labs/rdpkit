@@ -4054,6 +4054,7 @@ fn egt_run(msgs: &[Vec<u8>], at: usize, bytes: &[u8]) -> Option<String> {
         max_mappings: EGT_MAX_MAPPINGS,
         max_events: EGT_MAX_EVENTS,
         max_rejections: 3,
+        ..egt::GeometryLimits::default()
     });
     let mut rig = DvcRig::new();
     rig.register(egt::CHANNEL_NAME, client.handler());

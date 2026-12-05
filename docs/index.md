@@ -60,7 +60,8 @@ modules are almost all "against a real peer", because nothing in this crate has 
 | [`rdpdr_server`](../src/rdpdr_server.rs) | `RDPDR` server role: announce, capabilities, device list, I/O requests and completions | MS-RDPEFS | server | built | 6 / 0 | [`rdpdr.md`](notes/rdpdr.md) |
 | [`rdpeai`](../src/rdpeai.rs) | Audio input redirection PDUs and client driver | MS-RDPEAI | client | partly | 2 / 1 | [`rdpeai.md`](notes/rdpeai.md) |
 | [`rdpedc`](../src/rdpedc.rs) | Desktop composition alternate secondary orders and client surface model | MS-RDPEDC | client | partly | 2 / 1 | [`rdpedc.md`](notes/rdpedc.md) |
-| [`rdpegt`](../src/rdpegt.rs) | Geometry tracking PDU and client mapping store | MS-RDPEGT | client | partly | 2 / 1 | [`rdpegt.md`](notes/rdpegt.md) |
+| [`rdpeeco`](../src/rdpeeco.rs) | Echo channel client: the `ECHO` dynamic channel, every request returned | MS-RDPEECO | client | partly | 1 / 1 | [`rdpeeco.md`](notes/rdpeeco.md) |
+| [`rdpegt`](../src/rdpegt.rs) | Geometry tracking PDU and client mapping store | MS-RDPEGT | client | partly | 3 / 1 | [`rdpegt.md`](notes/rdpegt.md) |
 | [`rdpepc`](../src/rdpepc.rs) | Printer redirection: device data, printer cache, print job client over `RDPDR` | MS-RDPEPC | client | built | 6 / 0 | [`rdpepc.md`](notes/rdpepc.md) |
 | [`rdpepnp`](../src/rdpepnp.rs) | Plug and Play device redirection PDUs and client driver | MS-RDPEPNP | client | built | 7 / 0 | [`rdpepnp.md`](notes/rdpepnp.md) |
 | [`rdpesp`](../src/rdpesp.rs) | Serial and parallel port redirection over `RDPDR` | MS-RDPESP | client | built | 8 / 0 | [`rdpesp.md`](notes/rdpesp.md) |

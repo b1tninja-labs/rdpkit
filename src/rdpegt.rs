@@ -19,7 +19,9 @@
 //! creates the mapping or replaces the geometry of a known `MappingId`, a clear deletes it (and is
 //! ignored for an unknown one). [`GeometryClient`] keeps those mappings, bounded by
 //! [`GeometryLimits`], and nothing else: it renders nothing and sends nothing, since the client
-//! has no message in this protocol (3.2.5 says "None"). A message that does not validate is
+//! has no message in this protocol (3.2.5 says "None"). Several channels may be open at once, as
+//! Windows Server 2025 creates them (up to [`GeometryLimits::max_channels`]); a mapping belongs to
+//! the channel that last sent it and goes when that channel closes. A message that does not validate is
 //! dropped with an [`Event::Rejected`]; the channel is closed after
 //! [`GeometryLimits::max_rejections`] of them. The window handles and rectangles are not secret,
 //! and the `Debug` output shows them.
@@ -311,6 +313,9 @@ pub struct GeometryLimits {
     pub max_events: usize,
     /// Messages that may be rejected before the channel is closed.
     pub max_rejections: u32,
+    /// Most channels open at once; a create request beyond it is refused. Windows Server 2025 opens several
+    /// Geometry channels at the same time (captured 2026-12-05), so one is not enough.
+    pub max_channels: usize,
 }
 
 impl Default for GeometryLimits {
@@ -319,6 +324,7 @@ impl Default for GeometryLimits {
             max_mappings: 1024,
             max_events: 256,
             max_rejections: 16,
+            max_channels: 16,
         }
     }
 }
@@ -334,7 +340,7 @@ pub enum Event {
     Cleared(u64),
     /// A clear for a mapping that is not known, ignored (3.1.3).
     ClearIgnored(u64),
-    /// The channel closed and every mapping was dropped (the count is the number dropped).
+    /// A channel closed and the mappings it had sent were dropped (the count is the number dropped).
     Dropped(usize),
     /// A message was dropped: it did not validate, or the mapping limit was reached.
     Rejected(&'static str),
@@ -345,7 +351,10 @@ struct Store {
     maps: BTreeMap<u64, GeometryUpdate>,
     events: VecDeque<Event>,
     rejections: u32,
-    channel: Option<u32>,
+    /// The open channels, oldest first.
+    channels: Vec<u32>,
+    /// The channel that sent the current version of each mapping.
+    owner: BTreeMap<u64, u32>,
 }
 
 impl Store {
@@ -361,7 +370,7 @@ impl Store {
         self.push_event(Event::Rejected(what));
     }
 
-    fn message(&mut self, data: &[u8]) {
+    fn message(&mut self, channel_id: u32, data: &[u8]) {
         match Pdu::decode(data) {
             Err(e) => self.reject(match e {
                 Error::Truncated => "truncated message",
@@ -370,6 +379,7 @@ impl Store {
             }),
             Ok(Pdu::Clear { mapping_id }) => {
                 if self.maps.remove(&mapping_id).is_some() {
+                    self.owner.remove(&mapping_id);
                     self.push_event(Event::Cleared(mapping_id));
                 } else {
                     self.push_event(Event::ClearIgnored(mapping_id));
@@ -382,6 +392,7 @@ impl Store {
                     return;
                 }
                 let known = self.maps.insert(id, u).is_some();
+                self.owner.insert(id, channel_id);
                 self.push_event(if known {
                     Event::Updated(id)
                 } else {
@@ -401,28 +412,38 @@ impl DvcHandler for Handler {
         let Ok(mut s) = self.inner.try_borrow_mut() else {
             return false;
         };
-        if s.channel.is_some() {
+        if s.channels.contains(&channel_id) || s.channels.len() >= s.limits.max_channels {
             return false;
         }
-        s.channel = Some(channel_id);
-        s.rejections = 0;
+        if s.channels.is_empty() {
+            s.rejections = 0;
+        }
+        s.channels.push(channel_id);
         true
     }
 
-    fn message(&mut self, _channel_id: u32, data: &[u8]) -> Vec<Vec<u8>> {
+    fn message(&mut self, channel_id: u32, data: &[u8]) -> Vec<Vec<u8>> {
         if let Ok(mut s) = self.inner.try_borrow_mut() {
-            s.message(data);
+            s.message(channel_id, data);
         }
         Vec::new()
     }
 
-    fn closed(&mut self, _channel_id: u32) {
+    fn closed(&mut self, channel_id: u32) {
         if let Ok(mut s) = self.inner.try_borrow_mut() {
-            s.channel = None;
-            let n = s.maps.len();
-            if n > 0 {
-                s.maps.clear();
-                s.push_event(Event::Dropped(n));
+            s.channels.retain(|c| *c != channel_id);
+            let mine: Vec<u64> = s
+                .owner
+                .iter()
+                .filter(|(_, c)| **c == channel_id)
+                .map(|(m, _)| *m)
+                .collect();
+            for m in &mine {
+                s.maps.remove(m);
+                s.owner.remove(m);
+            }
+            if !mine.is_empty() {
+                s.push_event(Event::Dropped(mine.len()));
             }
         }
     }
@@ -469,7 +490,8 @@ impl GeometryClient {
                 maps: BTreeMap::new(),
                 events: VecDeque::new(),
                 rejections: 0,
-                channel: None,
+                channels: Vec::new(),
+                owner: BTreeMap::new(),
             })),
         }
     }
@@ -503,10 +525,19 @@ impl GeometryClient {
         self.inner.try_borrow().map_or(0, |s| s.maps.len())
     }
 
-    /// The id of the open channel.
+    /// The id of the channel opened first and still open.
     #[must_use]
     pub fn channel_id(&self) -> Option<u32> {
-        self.inner.try_borrow().ok()?.channel
+        self.inner.try_borrow().ok()?.channels.first().copied()
+    }
+
+    /// The ids of every open channel, oldest first.
+    #[must_use]
+    pub fn channel_ids(&self) -> Vec<u32> {
+        self.inner
+            .try_borrow()
+            .map(|s| s.channels.clone())
+            .unwrap_or_default()
     }
 
     /// Drain the event queue.

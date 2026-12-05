@@ -36,6 +36,7 @@ use rdpkit::rdpsnd::{self, AudioFormat, SndClient};
 use rdpkit::screen::Screen;
 use rdpkit::session::{Event, Session};
 
+use crate::liveprobe::{LiveDvc, LiveOptions, LiveReport};
 use crate::share::{ReadOnlyDir, ShareStats};
 
 /// `CF_TEXT`, Windows clipboard format 1 (the number is the Windows API's: `docs/unverified.md`).
@@ -70,6 +71,8 @@ pub struct ChannelOptions {
     pub early_flags: u16,
     /// Register the Display Control endpoint on `drdynvc` (set by a `--script` that resizes).
     pub disp: bool,
+    /// Live probes on the geometry, video and echo dynamic channels (`--geometry`, `--video`, `--echo`).
+    pub live: LiveOptions,
 }
 
 impl ChannelOptions {
@@ -82,6 +85,7 @@ impl ChannelOptions {
             || self.audio
             || self.egfx
             || self.disp
+            || self.live.any()
     }
 }
 
@@ -163,6 +167,8 @@ pub struct ChannelReport {
     pub egfx: EgfxReport,
     /// One line per server `drdynvc` message, when `--dvc-trace` was given: no payload content.
     pub dvc_trace: Vec<String>,
+    /// What the geometry, video and echo probes saw.
+    pub live: LiveReport,
     /// Drivers' refusals and file errors, in words that hold no content.
     pub errors: Vec<String>,
 }
@@ -196,6 +202,7 @@ pub fn text_of(format_id: u32, data: &[u8]) -> String {
 pub struct Channels {
     host: ChannelHost,
     egfx: Option<EgfxClient>,
+    live: Option<LiveDvc>,
     dvc_trace: bool,
     static_ids: Vec<u16>,
     dvc_names: Vec<(u32, String)>,
@@ -313,15 +320,23 @@ impl Channels {
             host.attach(SndChannel::NAME, Box::new(SndChannel::new(client)))
                 .map_err(|e| endpoint_text(&e))?;
         }
-        if opts.egfx {
-            let client = EgfxClient::new(egfx_config()?);
+        let mut live = None;
+        if opts.egfx || opts.live.any() {
             let mut manager = DvcManager::new(DvcLimits::default());
-            manager
-                .register(egfx::CHANNEL_NAME, client.handler_with_initial_messages())
-                .map_err(|e| format!("graphics pipeline registration: {e}"))?;
+            if opts.egfx {
+                let client = EgfxClient::new(egfx_config()?);
+                manager
+                    .register(egfx::CHANNEL_NAME, client.handler_with_initial_messages())
+                    .map_err(|e| format!("graphics pipeline registration: {e}"))?;
+                egfx = Some(client);
+            }
+            if opts.live.any() {
+                let probes = LiveDvc::new(&opts.live);
+                probes.register(&mut manager)?;
+                live = Some(probes);
+            }
             host.attach(DvcChannel::NAME, Box::new(DvcChannel::new(manager)))
                 .map_err(|e| endpoint_text(&e))?;
-            egfx = Some(client);
         }
         let mut disp = None;
         if opts.disp {
@@ -345,6 +360,7 @@ impl Channels {
         Ok(Some(Self {
             host,
             egfx,
+            live,
             dvc_trace: opts.dvc_trace,
             static_ids: Vec::new(),
             dvc_names: Vec::new(),
@@ -430,8 +446,9 @@ impl Channels {
                     format!("data_cont id={channel_id} len={len} remaining={}", p.1)
                 } else {
                     format!(
-                        "data id={channel_id}{} len={len}",
-                        self.gfx_summary(channel_id, &data)
+                        "data id={channel_id}{} len={len}{}",
+                        self.gfx_summary(channel_id, &data),
+                        self.name_suffix(channel_id)
                     )
                 }
             }
@@ -451,6 +468,9 @@ impl Channels {
                     data.len()
                 )
             }
+            Ok(DvcPdu::Close { channel_id }) => {
+                format!("close id={channel_id}{}", self.name_suffix(channel_id))
+            }
             Ok(other) => {
                 let s = format!("{other:?}");
                 s.split([' ', '(', '{']).next().unwrap_or("pdu").to_string()
@@ -458,6 +478,15 @@ impl Channels {
             Err(e) => format!("undecodable len={} ({e})", data.len()),
         };
         self.report.dvc_trace.push(format!("t={now_ms} rx {line}"));
+    }
+
+    /// ` name=...` of the most recent create request for `channel_id` (ids are reused), or nothing.
+    fn name_suffix(&self, channel_id: u32) -> String {
+        self.dvc_names
+            .iter()
+            .rev()
+            .find(|(i, _)| *i == channel_id)
+            .map_or_else(String::new, |(_, n)| format!(" name={n}"))
     }
 
     fn gfx_summary(&self, channel_id: u32, data: &[u8]) -> String {
@@ -533,6 +562,7 @@ impl Channels {
         self.service_drive();
         self.service_disp();
         let errors = self.service_egfx(screen);
+        self.service_live();
         if let Err(e) = self.host.pump(session) {
             self.refuse(&endpoint_text(&e));
         }
@@ -706,6 +736,20 @@ impl Channels {
         }
         if let Some(s) = &self.share_stats {
             self.report.drive.stats = s.get();
+        }
+    }
+
+    fn service_live(&mut self) {
+        let Some(live) = &mut self.live else {
+            return;
+        };
+        let Some(dvc) = self.host.endpoint_mut::<DvcChannel>(DvcChannel::NAME) else {
+            return;
+        };
+        let errors = live.service(dvc);
+        self.report.live = live.report.clone();
+        for e in errors {
+            self.refuse(&e);
         }
     }
 

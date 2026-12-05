@@ -224,6 +224,7 @@ pub fn channel_lines(c: &ChannelReport) -> String {
                 for (k, n) in &g.notes {
                     let _ = writeln!(s, "egfx_event: {k} x{n}");
                 }
+                s.push_str(&crate::liveprobe::lines(&c.live));
             }
             _ => {}
         }
