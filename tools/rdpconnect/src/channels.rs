@@ -51,6 +51,7 @@ pub const SHARE_NAME: &str = "rdpshare";
 
 /// Which channels to host. The default hosts none.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // independent command line switches
 pub struct ChannelOptions {
     /// Host the clipboard and write the text the server copies to this file.
     pub clipboard_out: Option<PathBuf>,
