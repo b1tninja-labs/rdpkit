@@ -797,7 +797,7 @@ fn echoed_protocols_must_match_a_tls_request() {
 }
 
 #[test]
-#[ignore = "not implemented: transport outside the codec core; no official Hyper-V document found"]
+#[ignore = "not implemented: a bridge exists (scripts/hvsock_bridge.py) but the Windows guest served no RDP over a Hyper-V socket (docs/notes/live-hvsocket.md)"]
 fn stream_reaches_active_session_over_hv_socket() {
     unimplemented!("rdp.transport: the Hyper-V socket route");
 }

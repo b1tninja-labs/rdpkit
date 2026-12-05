@@ -31,6 +31,10 @@ DER skeleton of every CredSSP `TSRequest` with contents elided: no NTLM response
 Output: `trace.txt`, `trace.json`, `summary.txt` (state, TLS version and suite, certificate fingerprints, CredSSP
 version; no host, address or credential) and with `--screen png|ppm|both` the picture.
 
+Over a Hyper-V socket: `python ../../scripts/hvsock_bridge.py --vm-id GUID --service-id GUID --listen-port 13389` listens on
+loopback and relays to the VM's `AF_HYPERV` service (std only, no `unsafe`), and the tool takes `--host 127.0.0.1:13389`.
+No service of the lab guest carried RDP (`../../docs/notes/live-hvsocket.md`).
+
 ## Channels (each an opt-in; none is on by default)
 
 With no channel flag the run requests no static channel, as before. Each flag below attaches one driver to
