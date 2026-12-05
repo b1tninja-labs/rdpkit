@@ -1806,6 +1806,17 @@ fn kerberos_gss_framing() {
     }
 }
 
+/// Contexts whose sender rotates as MS-KILE 3.4.5.4.1 reads (`EC` 16, rotation `RRC + EC`): the
+/// tests below that derive that reading from the specification pin it explicitly, because it is
+/// no longer the default (a Windows acceptor rejected it).
+fn contexts_literal(etype: i32) -> (GssContext, GssContext) {
+    let (i, a) = contexts(etype);
+    (
+        i.with_wrap_style(WrapStyle::MsKileLiteral),
+        a.with_wrap_style(WrapStyle::MsKileLiteral),
+    )
+}
+
 fn contexts(etype: i32) -> (GssContext, GssContext) {
     let key = key_of(etype, 150);
     (
@@ -1817,7 +1828,7 @@ fn contexts(etype: i32) -> (GssContext, GssContext) {
 #[test]
 fn kerberos_gss_token_layouts_derived() {
     // RFC 4121 4.2.6.1 and 4.2.6.2 layouts, checked field by field.
-    let (mut ini, mut acc) = contexts(18);
+    let (mut ini, mut acc) = contexts_literal(18);
     let mic = ini.get_mic(b"payload").unwrap();
     assert_eq!(mic.len(), 16 + 12);
     assert_eq!(&mic[..8], &hex("04 04 00 ff ff ff ff ff"));
@@ -1868,7 +1879,7 @@ fn kerberos_gss_wrap_sender_rotation_matches_ms_kile() {
     // the header is rotated right by RRC; MS-KILE says RRC+EC, the crate's default (44 sealed).
     // Undo it by hand and open the pieces with the key.
     let key = key_of(18, 150);
-    let (mut ini, _) = contexts(18);
+    let (mut ini, _) = contexts_literal(18);
     let w = ini.wrap(b"rotated", true, &conf_for(18, 1)).unwrap();
     assert_eq!(u16::from_be_bytes([w[4], w[5]]), 16, "EC");
     assert_eq!(u16::from_be_bytes([w[6], w[7]]), 28, "RRC");
@@ -2098,7 +2109,7 @@ fn kerberos_gss_key_usages_are_the_numbers_of_rfc4121_2() {
     // Derived from RFC 4121 2 and 4.2.4: open each token with the usage number written out, so a
     // swapped constant (consistent on both ends of this crate) is still caught.
     let key = key_of(18, 150);
-    let (mut ini, mut acc) = contexts(18);
+    let (mut ini, mut acc) = contexts_literal(18);
     // Sealed: encrypt(plaintext | header-with-RRC-0), seal usages 24 (initiator) and 22 (acceptor).
     for (ctx, seal_usage, sign_usage) in [(&mut ini, 24u32, 25u32), (&mut acc, 22, 23)] {
         let w = ctx.wrap(b"pinned", true, &conf_for(18, 1)).unwrap();
@@ -2788,6 +2799,7 @@ fn kerberos_gss_wrap_styles_are_all_accepted_by_the_receiver() {
             WrapStyle::MsKile,
             WrapStyle::Rfc4121Plain,
             WrapStyle::MsKileLiteral,
+            WrapStyle::WindowsSspi,
         ] {
             for seal in [true, false] {
                 let key = key_of(etype, 150);
@@ -2817,29 +2829,30 @@ fn kerberos_gss_wrap_styles_are_all_accepted_by_the_receiver() {
 }
 
 #[test]
-fn kerberos_gss_wrap_default_rotates_by_rrc_plus_ec() {
-    // MS-KILE 3.4.5.4.1 and 4.3: the trailer is rotated by RRC + EC (44 sealed), with the field
-    // still saying 28. A GssContext that was never told a style must send exactly that; flipping
-    // the default to the RFC 4121 field-only rotation (28) fails here. Live-peer question: whether
-    // Windows emits and accepts it.
+fn kerberos_gss_wrap_default_is_what_a_windows_initiator_sends() {
+    // Observed live (Windows Server 2025, `NegotiateStream` with `EncryptAndSign`, AES-256): a
+    // sealed token carries `EC` 0 and `RRC` 28 (header `05 04 06 ff 00 00 00 1c`) and a body that
+    // is RFC 4121 4.2.5 rotation by 28: the encrypted header copy and the checksum (28 octets)
+    // first, then the confounder and the data. A GssContext that was never told a style must send
+    // exactly that; the earlier default (`EC` 16, rotated by 44) was rejected by a Windows acceptor
+    // (`docs/notes/kerberos-live.md`).
     let key = key_of(18, 150);
     let mut def = GssContext::new(key.clone(), true, false, 1, 1).unwrap();
-    let mut field_only = GssContext::new(key, true, false, 1, 1)
+    let mut plain = GssContext::new(key, true, false, 1, 1)
         .unwrap()
-        .with_wrap_style(WrapStyle::MsKile);
-    let d = def.wrap(b"0123456789", true, &conf_for(18, 1)).unwrap();
-    let f = field_only
-        .wrap(b"0123456789", true, &conf_for(18, 1))
-        .unwrap();
-    assert_eq!(d[4..8], hex("00 10 00 1c"));
-    // Undo the field-only rotation of 28 to get the unrotated body, then rotate it right by 44.
-    let n = f.len() - 16;
-    let mut plain = f[16 + 28..].to_vec();
-    plain.extend_from_slice(&f[16..16 + 28]);
-    let mut expect = plain[n - 44..].to_vec();
-    expect.extend_from_slice(&plain[..n - 44]);
+        .with_wrap_style(WrapStyle::Rfc4121Plain);
+    let msg = [0x5au8; 32];
+    let d = def.wrap(&msg, true, &conf_for(18, 1)).unwrap();
+    let p = plain.wrap(&msg, true, &conf_for(18, 1)).unwrap();
+    assert_eq!(d[..8], hex("05 04 02 ff 00 00 00 1c")[..]);
+    // The size a Windows token had for 32 octets of data: 16 + (16 + 32 + 0 + 16) + 12.
+    assert_eq!(d.len(), 92);
+    // The unrotated body, rotated right by 28, is the Windows layout.
+    let body = &p[16..];
+    let mut expect = body[body.len() - 28..].to_vec();
+    expect.extend_from_slice(&body[..body.len() - 28]);
     assert_eq!(&d[16..], expect.as_slice());
-    assert_ne!(d[16..], f[16..]);
+    assert_eq!(d[8..16], p[8..16]);
 }
 
 #[test]
@@ -2857,6 +2870,8 @@ fn kerberos_gss_wrap_style_headers_and_rotation() {
         tok(WrapStyle::MsKileLiteral, true)[4..8],
         hex("00 10 00 1c")
     );
+    assert_eq!(tok(WrapStyle::WindowsSspi, true)[4..8], hex("00 00 00 1c"));
+    assert_eq!(tok(WrapStyle::WindowsSspi, false)[4..8], hex("00 0c 00 0c"));
     assert_eq!(tok(WrapStyle::MsKile, false)[4..8], hex("00 0c 00 0c"));
     assert_eq!(
         tok(WrapStyle::Rfc4121Plain, false)[4..8],

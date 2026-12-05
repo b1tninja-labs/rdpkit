@@ -29,6 +29,7 @@ pub mod channels;
 pub mod cli;
 pub mod driver;
 pub mod gfx;
+pub mod kdc;
 pub mod liveprobe;
 pub mod nla;
 pub mod orderdraw;

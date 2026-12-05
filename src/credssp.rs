@@ -19,8 +19,10 @@
 //! SPNEGO wrapping is optional ([`CredSsp::with_spnego`], tokens in [`crate::spnego`]).
 //!
 //! The Kerberos mechanism ([`CredSsp::with_kerberos`], [`KerberosConfig`]) is the client side only:
-//! the caller does the KDC exchanges and builds the AP-REQ. Nothing here was checked against a real
-//! KDC or Windows server.
+//! the caller does the KDC exchanges and builds the AP-REQ. The client side completed a CredSSP
+//! exchange with a Windows Server 2025 domain controller (KDC and RDP server in one machine) on
+//! 2026-12-05, for AES-256, AES-128 and RC4-HMAC session keys and versions 2 to 6
+//! (`docs/notes/kerberos-live.md`); the server side and the NTLM fallback have met no live peer.
 //!
 //! What is *not* here: the TLS handshake, KDC exchanges, a SPNEGO or `CredSSP` server side and
 //! mechanism fallback. See `docs/notes/credssp.md`.
@@ -2574,7 +2576,10 @@ pub fn subject_public_key(spki: &[u8]) -> Result<&[u8], Error> {
     }
 }
 
-/// Which form of the Kerberos mechanism OID the client offers first and frames its AP-REQ with.
+/// Which form of the Kerberos mechanism OID the client offers first in the `NegTokenInit` mechanism
+/// list. The GSS framing of the AP-REQ always names the standard OID: a Windows initiator does the
+/// same (a captured token), and a Windows acceptor answered an AP-REQ framed with the Microsoft OID
+/// with `STATUS_INSUFFICIENT_RESOURCES` (`docs/notes/kerberos-live.md`).
 ///
 /// MS-SPNG 3.1.5.2 says an implementation SHOULD use the standard OID; its product note 10 says
 /// Windows offers and accepts both, and that Windows clients fail when the acceptor accepts the
@@ -2865,14 +2870,17 @@ impl CredSsp {
     /// Falling back to NTLM when the acceptor picks another mechanism is opt-in:
     /// [`CredSsp::with_ntlm_fallback`]. Not built: delegation of a ticket (`TSRemoteGuardCreds`).
     ///
-    /// # Decision required before use against Windows
+    /// # Against Windows
     ///
-    /// The sealed tokens this side sends follow [`WrapStyle::MsKileLiteral`] by default (`EC` 16,
-    /// `RRC` 28, body rotated by `RRC + EC` = 44, as MS-KILE 3.4.5.4.1 and 4.3 say), which has never
-    /// met a Windows peer. RFC 4121 4.2.5 rotation by the field alone is [`WrapStyle::MsKile`]; the
-    /// third style, [`WrapStyle::Rfc4121Plain`], sends `EC` 0 and `RRC` 0. Only a live capture
-    /// against a Windows acceptor settles which one it accepts; choose with
-    /// [`CredSsp::with_kerberos_wrap_style`] if it does not take the default.
+    /// The sealed tokens this side sends follow [`WrapStyle::WindowsSspi`] by default (`EC` 0,
+    /// `RRC` 28, body rotated by 28), which is what a Windows initiator was captured sending and
+    /// what a Windows Server 2025 acceptor accepted. The earlier default,
+    /// [`WrapStyle::MsKileLiteral`] (`EC` 16, rotation 44, from the prose of MS-KILE 3.4.5.4.1 and
+    /// 4.3), and [`WrapStyle::MsKile`] (`EC` 16, rotation 28) were answered with a TLS
+    /// `InternalError` alert; [`WrapStyle::Rfc4121Plain`] (`EC` 0, `RRC` 0) was accepted. The
+    /// optimistic token is framed with the standard Kerberos OID whatever [`KerberosOid`] says
+    /// (the Microsoft OID there is refused with `0xC000009A`); that choice only orders the
+    /// mechanism list.
     #[must_use]
     pub fn with_kerberos(mut self, config: KerberosConfig) -> Self {
         if self.state == CsState::Start {
@@ -2912,9 +2920,9 @@ impl CredSsp {
     }
 
     /// How the Kerberos mechanism rotates the sealed tokens it sends ([`WrapStyle`]); the default
-    /// is MS-KILE's reading, rotation by `RRC + EC` ([`WrapStyle::MsKileLiteral`]). Call after
-    /// [`CredSsp::with_kerberos`] and before [`CredSsp::start`]. Only a live peer settles which
-    /// style a Windows acceptor reads; received tokens are accepted under either reading. This is a
+    /// is what a Windows initiator sends ([`WrapStyle::WindowsSspi`]). Call after
+    /// [`CredSsp::with_kerberos`] and before [`CredSsp::start`]. Received tokens are accepted
+    /// under every reading. This is a
     /// method rather than a [`KerberosConfig`] field so that existing struct literals keep compiling.
     #[must_use]
     pub fn with_kerberos_wrap_style(mut self, style: WrapStyle) -> Self {
@@ -3146,7 +3154,7 @@ impl CredSsp {
         }
         let init = NegTokenInit {
             mech_types,
-            mech_token: Some(gss_frame(chosen.content(), TOK_AP_REQ, &krb.config.ap_req)?),
+            mech_token: Some(gss_frame(OID_KERBEROS_V5, TOK_AP_REQ, &krb.config.ap_req)?),
             ..NegTokenInit::default()
         };
         self.mech_list = init.mech_list_der()?;

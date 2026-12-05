@@ -4439,24 +4439,25 @@ const UNSEALED_RRC: u16 = 12;
 ///
 /// # Default
 ///
-/// The default is [`WrapStyle::MsKileLiteral`]: MS-KILE 3.4.5.4.1 says the trailing meta-data is
-/// "rotated by RRC+EC bytes, which is different from RRC alone", and 4.3 lists the rotation
-/// as "(EC+RRC) count" and the signature buffer as `clearhdr + padding + enchdr + checksum +
-/// confounder`, which is the 44 octets of filler, encrypted header copy and checksum moved in
-/// front of the confounder. That is the only reading under which the filler lands where 4.3 puts
-/// it. RFC 4121 4.2.5 defines the field as the whole rotation, but MS-KILE is the document that
-/// describes what Windows builds, and it says in terms that its count differs. The default has
-/// still never met a Windows peer: whether Windows really emits 44 and accepts it is a live-peer
-/// question (`docs/notes/kerberos-interop.md` 2.2). The styles send different tokens for the same
+/// The default is [`WrapStyle::WindowsSspi`], the one style a live Windows acceptor was seen to
+/// accept: Windows Server 2025 (a domain controller, AES-256 session keys) completed the `CredSSP`
+/// exchange with sealed tokens of `EC` 0 and `RRC` 28 rotated by 28, and with `EC` 0 and `RRC` 0, and
+/// answered an `EC` 16 token (`RRC` 28, rotated by 28 or by 44) with a TLS `InternalError` alert
+/// (`docs/notes/kerberos-live.md`). A Windows initiator (`NegotiateStream`, `EncryptAndSign`) was
+/// captured sending `EC` 0, `RRC` 28 and a body whose layout is RFC 4121 4.2.5 rotation by 28. The
+/// reading of MS-KILE 3.4.5.4.1 that was the default before ("EC 16, rotated by RRC+EC") was a
+/// guess from prose and is wrong for this peer. The styles send different tokens for the same
 /// message:
 ///
-/// * [`WrapStyle::MsKileLiteral`] (default): sealed `EC` 16 and `RRC` 28, unsealed `RRC` 12; the
-///   body is rotated by `RRC + EC` (44 sealed, 24 unsealed).
+/// * [`WrapStyle::WindowsSspi`] (default): sealed `EC` 0 and `RRC` 28, rotated by 28; unsealed as
+///   [`WrapStyle::MsKile`] (never observed).
+/// * [`WrapStyle::MsKileLiteral`]: sealed `EC` 16 and `RRC` 28, unsealed `RRC` 12; the body is
+///   rotated by `RRC + EC` (44 sealed, 24 unsealed). Rejected by the Windows acceptor tried.
 /// * [`WrapStyle::MsKile`]: the same `EC` and `RRC` fields, rotated by the `RRC` field alone (28
-///   or 12), as RFC 4121 4.2.5 defines the field.
-/// * [`WrapStyle::Rfc4121Plain`]: sealed `EC` 0 and `RRC` 0, unsealed `RRC` 0; no rotation.
+///   or 12), as RFC 4121 4.2.5 defines the field. Rejected by the Windows acceptor tried (sealed).
+/// * [`WrapStyle::Rfc4121Plain`]: sealed `EC` 0 and `RRC` 0, unsealed `RRC` 0; no rotation. Accepted.
 ///
-/// The receiver accepts all three, so only the sending side depends on the choice (see
+/// The receiver accepts all of them, so only the sending side depends on the choice (see
 /// [`GssContext::with_wrap_style`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WrapStyle {
@@ -4466,10 +4467,15 @@ pub enum WrapStyle {
     /// RFC 4121 with nothing added: sealed `EC` 0 and `RRC` 0, unsealed `EC` the checksum length
     /// and `RRC` 0 (no rotation). Breaks MS-KILE's "EC must not be zero" if Windows enforces it.
     Rfc4121Plain,
-    /// The default: MS-KILE's numbers, rotated physically by `RRC + EC` (sealed 44) while the
-    /// field says `RRC` (MS-KILE 3.4.5.4.1 and 4.3).
-    #[default]
+    /// MS-KILE's numbers, rotated physically by `RRC + EC` (sealed 44) while the field says `RRC`
+    /// (MS-KILE 3.4.5.4.1 and 4.3). The earlier default; a Windows acceptor rejected it.
     MsKileLiteral,
+    /// What a Windows SSPI initiator was observed to send (Windows Server 2025, `NegotiateStream`
+    /// with `EncryptAndSign`, AES-256, 2026-12-05, `docs/notes/kerberos-live.md`): sealed `EC` 0,
+    /// `RRC` 28, the body rotated by the `RRC` field alone. An unsealed token follows
+    /// [`WrapStyle::MsKile`] (no Windows unsealed token was observed). The default.
+    #[default]
+    WindowsSspi,
 }
 
 /// RFC 4121 per-message tokens (4.2) over an AES key: `GSS_GetMIC`, `GSS_VerifyMIC`, `GSS_Wrap`
@@ -4681,9 +4687,14 @@ impl GssContext {
         let mut hdr = vec![0x05, 0x04, self.flags(seal), 0xff, 0, 0, 0, 0];
         hdr.extend_from_slice(&seq.to_be_bytes());
         let plain_style = self.style == WrapStyle::Rfc4121Plain;
+        let sspi_style = self.style == WrapStyle::WindowsSspi;
         let (body, rrc, ec) = if seal {
             // The encrypted copy of the header carries EC but RRC zero (RFC 4121 4.2.4).
-            let ec = if plain_style { 0 } else { SEAL_EC };
+            let ec = if plain_style || sspi_style {
+                0
+            } else {
+                SEAL_EC
+            };
             hdr[4..6].copy_from_slice(&ec.to_be_bytes());
             let mut plain = Scratch(data.to_vec());
             plain.0.extend_from_slice(&vec![0; usize::from(ec)]);

@@ -35,6 +35,15 @@ options:
                             4,096-packet key update of Standard RDP Security needs both
   --server-name NAME        TLS server_name (SNI) to send (none for an IP literal)
   --credssp-version N       CredSSP version to offer, 2 to 6 (default 6)
+  --kerberos                authenticate with Kerberos: needs --kdc HOST[:PORT] (TCP/88), --realm REALM and --spn
+                            SERVICE/HOST (for example TERMSRV/dc1.lab.test; the connect address is --host)
+  --krb-etypes LIST         encryption types, most preferred first: aes256,aes128,rc4 (default all three)
+  --krb-allow-rc4-preauth   let the KDC's hint choose RC4-HMAC for the pre-authentication timestamp
+  --krb-sname-type N        name type of the service principal: 1 principal, 2 srv-inst (default), 3 srv-hst
+  --krb-wrap-style S        how sealed Kerberos tokens are rotated: sspi, mskile, literal or rfc4121 (default: the library's)
+  --krb-clock-offset-s N    add N seconds to every timestamp sent to the KDC (to exercise the skew correction)
+  --krb-no-tgs-subkey       leave the authenticator subkey out of the TGS-REQ
+  --krb-standard-oid        frame the AP-REQ with the standard Kerberos OID (default: the Microsoft one)
   --no-spnego               send NTLM bare in negoTokens instead of inside SPNEGO
   --lenient-ntlm            do not require sealing, 128-bit keys, key exchange and extended session security
   --allow-no-ems            accept a TLS 1.2 server without the extended main secret
@@ -115,6 +124,8 @@ pub struct Cli {
     pub server_name: Option<String>,
     /// The `CredSSP` version.
     pub credssp_version: u32,
+    /// The Kerberos target (`--kerberos --kdc --realm --spn`), if Kerberos is wanted.
+    pub kerberos: Option<crate::kdc::KerberosTarget>,
     /// SPNEGO on or off.
     pub spnego: bool,
     /// Strict NTLM on or off.
@@ -211,6 +222,14 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
     let mut out = None;
     let mut pins: Vec<Fingerprint> = Vec::new();
     let mut insecure = false;
+    let mut kerberos_on = false;
+    let (mut kdc, mut realm, mut spn): (Option<String>, Option<String>, Option<String>) =
+        (None, None, None);
+    let mut krb_etypes: Option<Vec<i32>> = None;
+    let mut krb_sname_type: Option<i32> = None;
+    let mut krb_offset: i64 = 0;
+    let mut krb_wrap: Option<rdpkit::kerberos::WrapStyle> = None;
+    let (mut krb_rc4_preauth, mut krb_no_subkey, mut krb_standard_oid) = (false, false, false);
     let mut cli = Cli {
         host: String::new(),
         out: PathBuf::new(),
@@ -220,6 +239,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
         protocols: PROTOCOL_SSL | PROTOCOL_HYBRID,
         server_name: None,
         credssp_version: 6,
+        kerberos: None,
         spnego: true,
         strict_ntlm: true,
         allow_no_ems: false,
@@ -287,6 +307,31 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
                     .ok_or("--credssp-version takes 2 to 6")?;
             }
             "--no-spnego" => cli.spnego = false,
+            "--kerberos" => kerberos_on = true,
+            "--kdc" => kdc = Some(value("--kdc")?),
+            "--realm" => realm = Some(value("--realm")?),
+            "--spn" => spn = Some(value("--spn")?),
+            "--krb-etypes" => krb_etypes = Some(crate::kdc::parse_etypes(&value("--krb-etypes")?)?),
+            "--krb-allow-rc4-preauth" => krb_rc4_preauth = true,
+            "--krb-no-tgs-subkey" => krb_no_subkey = true,
+            "--krb-standard-oid" => krb_standard_oid = true,
+            "--krb-clock-offset-s" => {
+                krb_offset = value("--krb-clock-offset-s")?
+                    .parse()
+                    .map_err(|_| "bad --krb-clock-offset-s")?;
+            }
+            "--krb-wrap-style" => {
+                krb_wrap = Some(crate::kdc::parse_wrap_style(&value("--krb-wrap-style")?)?);
+            }
+            "--krb-sname-type" => {
+                krb_sname_type = Some(
+                    value("--krb-sname-type")?
+                        .parse()
+                        .ok()
+                        .filter(|v| (1..=3).contains(v))
+                        .ok_or("--krb-sname-type takes 1, 2 or 3")?,
+                );
+            }
             "--lenient-ntlm" => cli.strict_ntlm = false,
             "--allow-no-ems" => cli.allow_no_ems = true,
             "--screen" => cli.screen = ScreenFormat::parse(&value("--screen")?)?,
@@ -436,6 +481,26 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
     }
     if insecure && !pins.is_empty() {
         return Err("--insecure-trust-any and --trust-fingerprint exclude each other".into());
+    }
+    if kerberos_on {
+        let (Some(kdc), Some(realm), Some(spn)) = (kdc, realm, spn) else {
+            return Err("--kerberos needs --kdc, --realm and --spn".into());
+        };
+        let mut t = crate::kdc::KerberosTarget::new(&kdc, &realm, &spn);
+        if let Some(e) = krb_etypes {
+            t.etypes = e;
+        }
+        if let Some(n) = krb_sname_type {
+            t.sname_type = n;
+        }
+        t.wrap_style = krb_wrap;
+        t.clock_offset_s = krb_offset;
+        t.allow_rc4_preauth = krb_rc4_preauth;
+        t.tgs_subkey = !krb_no_subkey;
+        if krb_standard_oid {
+            t.oid = rdpkit::credssp::KerberosOid::Standard;
+        }
+        cli.kerberos = Some(t);
     }
     cli.trust = if insecure {
         TrustPolicy::InsecureAny

@@ -67,6 +67,8 @@ pub struct Options {
     pub server_name: Option<String>,
     /// The `CredSSP` version to offer (2 to 6).
     pub credssp_version: u32,
+    /// Authenticate with Kerberos (`--kerberos`): the KDC, realm and service name.
+    pub kerberos: Option<crate::kdc::KerberosTarget>,
     /// Carry NTLM in SPNEGO.
     pub spnego: bool,
     /// Refuse an NTLM server that clears sealing, 128-bit keys, key exchange or extended session security.
@@ -124,6 +126,7 @@ impl Options {
             trust: TrustPolicy::Refuse,
             server_name: None,
             credssp_version: 6,
+            kerberos: None,
             spnego: true,
             strict_ntlm: true,
             allow_no_extended_main_secret: false,
@@ -516,6 +519,7 @@ fn upgrade(
             strict_ntlm: u.opts.strict_ntlm,
             server_public_key: out.observed.leaf_public_key.clone(),
             workstation: "RDPCONNECT",
+            kerberos: u.opts.kerberos.as_ref(),
         };
         let r = run_credssp(&mut chan, &params, u.rng, u.expired);
         // The alerts and the wire trace are read after the exchange, so that an alert that ended CredSSP (the

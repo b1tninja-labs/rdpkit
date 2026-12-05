@@ -244,9 +244,11 @@ impl Acceptor {
         );
         self.mech_list = init.mech_list_der().unwrap();
         let g = gss_unframe(init.mech_token.as_ref().unwrap()).unwrap();
-        assert_eq!(g.mech, init.mech_types[0], "framed with the first OID");
+        // A Windows initiator and acceptor frame the GSS token with the standard OID whatever the
+        // list says; the acceptor's `supportedMech` is the first OID of the list.
+        assert_eq!(g.mech, OID_KERBEROS_V5, "framed with the standard OID");
         assert_eq!(g.tok_id, TOK_AP_REQ);
-        self.oid = g.mech.clone();
+        self.oid = init.mech_types[0].clone();
         let ap = ApReq::decode(&g.message).unwrap();
         let session = EncryptionKey::new(
             ap.ticket.enc_part.etype,
@@ -298,7 +300,7 @@ impl Acceptor {
                 &session,
                 auth.cusec,
                 self.asub.as_ref(),
-                &self.oid,
+                OID_KERBEROS_V5,
             )),
             mech_list_mic: mic,
         }
@@ -418,6 +420,10 @@ fn kerberos_credssp_exchange_with_an_rc4_session_key() {
 #[test]
 fn kerberos_credssp_first_token_shape() {
     let fx = Fixture::new(ETYPE_AES256_CTS_HMAC_SHA1_96, true);
+    // The mechanism list leads with the chosen OID, but the GSS framing of the token always names
+    // the standard Kerberos OID: a Windows acceptor answered a token framed with the Microsoft OID
+    // with STATUS_INSUFFICIENT_RESOURCES (0xC000009A) and accepted the standard one, which is what a
+    // Windows initiator sends too (`docs/notes/kerberos-live.md`).
     for (oid, first) in [
         (KerberosOid::Microsoft, OID_MS_KERBEROS_V5),
         (KerberosOid::Standard, OID_KERBEROS_V5),
@@ -428,7 +434,10 @@ fn kerberos_credssp_first_token_shape() {
         assert!(req.pub_key_auth.is_none() && req.auth_info.is_none());
         let init = decode_initial_context_token(&req.nego_tokens.unwrap()[0]).unwrap();
         assert_eq!(init.mech_types[0], first);
-        assert_eq!(gss_unframe(&init.mech_token.unwrap()).unwrap().mech, first);
+        assert_eq!(
+            gss_unframe(&init.mech_token.unwrap()).unwrap().mech,
+            OID_KERBEROS_V5
+        );
         assert!(init.mech_list_mic.is_none());
         // A second start is refused.
         assert!(c.start().is_err());
@@ -1052,6 +1061,7 @@ fn kerberos_credssp_wrap_style_is_switchable_and_every_style_completes() {
         WrapStyle::MsKile,
         WrapStyle::Rfc4121Plain,
         WrapStyle::MsKileLiteral,
+        WrapStyle::WindowsSspi,
     ] {
         let fx = Fixture::new(ETYPE_AES256_CTS_HMAC_SHA1_96, true);
         let mut c = client(6, fx.config(KerberosOid::Microsoft)).with_kerberos_wrap_style(style);
@@ -1062,6 +1072,8 @@ fn kerberos_credssp_wrap_style_is_switchable_and_every_style_completes() {
         let ec_rrc = TsRequest::decode(&second).unwrap().pub_key_auth.unwrap()[4..8].to_vec();
         let want: [u8; 4] = if style == WrapStyle::Rfc4121Plain {
             [0, 0, 0, 0]
+        } else if style == WrapStyle::WindowsSspi {
+            [0, 0, 0, 28]
         } else {
             [0, 16, 0, 28]
         };
@@ -1070,4 +1082,41 @@ fn kerberos_credssp_wrap_style_is_switchable_and_every_style_completes() {
         let third = c.receive(&r2).unwrap();
         a.step3(&third);
     }
+}
+
+#[test]
+fn kerberos_credssp_matches_the_exchange_observed_against_windows_server_2025() {
+    // The shape of a CredSSP exchange that a Windows Server 2025 domain controller completed
+    // (`docs/notes/kerberos-live.md`): the mechanism list leads with the Microsoft OID, the GSS
+    // framing of the AP-REQ names the standard OID, the acceptor answers `accept-completed` with
+    // `supportedMech` the Microsoft OID, the AP-REP (framed with the standard OID) and no
+    // `mechListMIC`, and the sealed `pubKeyAuth` it accepts has Sealed + AcceptorSubkey flags, `EC` 0
+    // and `RRC` 28. Nothing in this test is a captured secret; the keys are the fixture's.
+    let fx = Fixture::new(ETYPE_AES256_CTS_HMAC_SHA1_96, true);
+    let mut c = client(6, fx.config(KerberosOid::Microsoft));
+    let mut a = Acceptor::new(&fx, true);
+    a.shape = Shape::CompletedNoMic;
+    let first = c.start().unwrap();
+    let init =
+        decode_initial_context_token(&TsRequest::decode(&first).unwrap().nego_tokens.unwrap()[0])
+            .unwrap();
+    assert_eq!(init.mech_types, [OID_MS_KERBEROS_V5, OID_KERBEROS_V5]);
+    assert_eq!(
+        gss_unframe(&init.mech_token.unwrap()).unwrap().mech,
+        OID_KERBEROS_V5
+    );
+    let r1 = a.step1(&first, 6);
+    let resp = resp_of(&r1);
+    assert_eq!(resp.supported_mech.as_deref(), Some(OID_MS_KERBEROS_V5));
+    assert_eq!(resp.neg_state, Some(NegState::AcceptCompleted));
+    assert!(resp.mech_list_mic.is_none());
+    let second = c.receive(&r1.encode().unwrap()).unwrap();
+    let pka = TsRequest::decode(&second).unwrap().pub_key_auth.unwrap();
+    assert_eq!(pka[..8], [0x05, 0x04, 0x06, 0xff, 0, 0, 0, 28]);
+    // 16 header + (16 confounder + 32 hash + 0 filler + 16 header copy) + 12 checksum.
+    assert_eq!(pka.len(), 92);
+    let r2 = a.step2(&second).encode().unwrap();
+    let third = c.receive(&r2).unwrap();
+    assert!(c.is_complete());
+    a.step3(&third);
 }

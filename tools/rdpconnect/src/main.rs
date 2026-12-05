@@ -102,6 +102,7 @@ fn real_main() -> Result<ExitCode, String> {
     opts.trust = cli.trust;
     opts.server_name = cli.server_name;
     opts.credssp_version = cli.credssp_version;
+    opts.kerberos = cli.kerberos;
     opts.spnego = cli.spnego;
     opts.strict_ntlm = cli.strict_ntlm;
     opts.allow_no_extended_main_secret = cli.allow_no_ems;

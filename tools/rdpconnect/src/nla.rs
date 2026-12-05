@@ -136,6 +136,8 @@ pub struct NlaParams<'a> {
     pub server_public_key: Vec<u8>,
     /// The `NetBIOS` workstation name sent in the NTLM messages.
     pub workstation: &'a str,
+    /// Use Kerberos (SPNEGO with the Kerberos mechanism) instead of NTLM: the KDC, realm and service name.
+    pub kerberos: Option<&'a crate::kdc::KerberosTarget>,
 }
 
 /// The current time as a Windows FILETIME (100 ns ticks since 1601-01-01), the NTLM fallback timestamp.
@@ -239,6 +241,18 @@ pub fn run_credssp<S: io::Read + io::Write>(
     let mut cs = CredSsp::new(config)
         .map_err(|e| format!("CredSSP setup: {e}"))?
         .with_spnego(params.spnego);
+    if let Some(target) = params.kerberos {
+        let kc = crate::kdc::build_kerberos_config(
+            target,
+            params.credentials.user(),
+            params.credentials.expose_password(),
+            rng,
+        )?;
+        cs = cs.with_kerberos(kc);
+        if let Some(style) = target.wrap_style {
+            cs = cs.with_kerberos_wrap_style(style);
+        }
+    }
     if params.strict_ntlm {
         cs = cs.with_ntlm_policy(NtlmPolicy::strict());
     }
