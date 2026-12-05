@@ -669,7 +669,9 @@ mod bulk {
                 assert_eq!(back, data, "{order:?} alphabet packet {i}");
             }
         }
-        assert_eq!(dg, 0xef2b12370186afe3, "digest {dg:#018x}");
+        // Re-pinned 2026-12-05: the slide-back after PACKET_AT_FRONT keeps the octets that end at the write offset
+        // (docs/notes/live-pixels.md, fault 5), which changed the compressor's output for packets that slide.
+        assert_eq!(dg, 0x64d5d9b3fb958a39, "digest {dg:#018x}");
         let _ = PACKET_COMPR_TYPE_RDP6;
     }
 
