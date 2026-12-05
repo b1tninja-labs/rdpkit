@@ -79,14 +79,22 @@ No `openspecs_*` page was read for this change.
 
 ## Follow-ups (nothing here edits `server_session.rs`)
 
-1. **`VCChunkSize`.** `ServerSession::send_channel` cuts at 1600 octets and the session does not read the client's
-   `VCChunkSize` back (`server-session.md`, "Not built"). The host has no way to ask for a larger chunk. Hook wanted:
-   `ServerSession::set_chunk_size` or a `send_channel` that follows the negotiated value. `#[ignore]` stub:
-   `server_channel_host::server_output_uses_the_clients_chunk_size`.
-2. **Session end.** `ServerEvent::Disconnected` is ignored by the host. The drivers have an end of their own
-   (`rdpdr_server::Server::terminate`, `SndServer::close`, `DvcServerManager` being dead after an error) that an adapter
-   could call; the choice of which to call, and whether a failed session should send anything, is not made. `#[ignore]`
-   stub: `server_channel_host::drivers_are_terminated_when_the_session_ends`.
+1. **`VCChunkSize` (closed).** `ServerSession::send_channel` already follows the negotiated value
+   (`ServerSession::send_chunk_size`, `server-session.md`): MS-RDPBCGR 3.1.5.2.1 (read 2026-12-04) says the data on the wire
+   is at most 1,600 octets unless the server's Virtual Channel set carries `VCChunkSize` and the client's set carries the field
+   too, then at most the server's value; 2.2.7.1.10 says the client's value is ignored by the server. So the client does not
+   choose the size, the host needs no hook, and the host test
+   `server_channel_host::server_output_uses_the_servers_chunk_size_when_the_client_sent_one_too` counts the packets for
+   six server and client combinations through the host and the client `Session`. The session is unchanged.
+2. **Session end (closed).** `ServerChannelEndpoint::ended` is called once on every started driver when the host sees
+   `ServerEvent::Disconnected`, or finds the session `Disconnected` or `Failed` in `handle_event`, `poll` or `pump` (a local
+   `disconnect` and a failure raise no event). The `rdpdr` adapter calls `Server::terminate` (outstanding requests are
+   reported `Aborted` with `ChannelClosed`, MS-RDPEFS 3.1.5.1), the audio adapter calls `SndServer::close` and drops the Close
+   PDU (the transport is gone), the `rail` adapter, whose driver has no end, refuses sends and receives itself; the clipboard
+   and dynamic channel adapters keep the default (nothing). Afterwards the host starts, delivers, polls and sends nothing
+   and clears what was queued. Tests: `drivers_are_terminated_when_the_session_ends` (three ways of ending),
+   `the_remote_programs_driver_refuses_work_after_the_session_ends`. Whether a Windows server sends anything on a failed
+   session is not read.
 3. **Static channel compression and the Channel PDU Header on the server side** are the session's (`server-session.md`).
 4. **Reactivation.** `ServerSession` does not reactivate, so the host never restarts an endpoint; when it does, a second
    `Active` must restart the drivers (or leave them), which is a decision for that change.

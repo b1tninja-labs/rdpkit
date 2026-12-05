@@ -97,6 +97,10 @@ fn initial_dump() -> Vec<u8> {
 // ---------------------------------------------------------------------------------------------
 
 fn client_session(host: &ChannelHost) -> Session {
+    client_session_with(host, Vec::new())
+}
+
+fn client_session_with(host: &ChannelHost, capabilities: Vec<CapabilitySet>) -> Session {
     let initial = ConnectInitial::decode(&initial_dump()).unwrap();
     let config = Config {
         connection_request: ConnectionRequest {
@@ -109,7 +113,7 @@ fn client_session(host: &ChannelHost) -> Session {
             correlation_id: None,
         },
         connect_initial: initial,
-        capabilities: Vec::new(),
+        capabilities,
         source_descriptor: b"MSTSC\0".to_vec(),
     };
     let mut s = Session::new(config).unwrap();
@@ -1045,12 +1049,230 @@ fn enhanced_remote_app_follows_the_client_infos_hidef_flag() {
     }
 }
 
-// ---- not built --------------------------------------------------------------------------------
+// ---- the end of the session ------------------------------------------------------------------
+
+/// How the session ends in `drivers_are_terminated_when_the_session_ends`.
+#[derive(Clone, Copy, Debug)]
+enum End {
+    /// The client sends its Disconnect Provider Ultimatum: a `ServerEvent::Disconnected`.
+    ClientUltimatum,
+    /// The server disconnects itself: no event, the state changes.
+    ServerDisconnect,
+    /// The server session fails on octets it cannot read: no event, the state is `Failed`.
+    Failure,
+}
+
+fn make_the_session_end(r: &mut Rig, how: End) {
+    match how {
+        End::ClientUltimatum => {
+            r.client.disconnect().unwrap();
+            // The packets reach the session; its events go to the host.
+            r.run();
+        }
+        End::ServerDisconnect => r.server.disconnect().unwrap(),
+        End::Failure => {
+            assert!(r.server.feed(&[0xff; 64]).is_err());
+            assert_eq!(r.server.state(), ServerState::Failed);
+        }
+    }
+}
 
 #[test]
-#[ignore = "not implemented: terminating the rdpdr and rail drivers when the session disconnects or fails (the host ignores ServerEvent::Disconnected)"]
-fn drivers_are_terminated_when_the_session_ends() {}
+fn drivers_are_terminated_when_the_session_ends() {
+    for how in [End::ClientUltimatum, End::ServerDisconnect, End::Failure] {
+        let mut r = connected_rig();
+        // A request the client has not answered: it is outstanding when the session ends.
+        let mut create = rdpdr::CreateRequest {
+            desired_access: 0x80,
+            allocation_size: 0,
+            file_attributes: 0,
+            shared_access: 7,
+            create_disposition: 1,
+            create_options: 0,
+            path: vec![0, 0],
+        };
+        create.set_path("\\hello.txt");
+        let drive = r.shost.endpoint_mut::<DriveServerChannel>("RDPDR").unwrap();
+        drive.take_events();
+        let id = drive
+            .send_request(0, 3, 0, RequestBody::Create(create))
+            .unwrap();
+        assert_eq!(drive.server().state(), rdpdr_server::ServerState::Ready);
+        assert_ne!(
+            r.shost
+                .endpoint::<SndServerChannel>("RDPSND")
+                .unwrap()
+                .server()
+                .state(),
+            rdpsnd::ServerState::Terminated
+        );
+        assert!(!r.shost.is_ended());
+
+        make_the_session_end(&mut r, how);
+        // Whatever ended it, the host learns of it at its next call.
+        r.shost.pump(&mut r.server).unwrap();
+        assert!(r.shost.is_ended(), "{how:?}");
+
+        let drive = r.shost.endpoint_mut::<DriveServerChannel>("RDPDR").unwrap();
+        assert_eq!(
+            drive.server().state(),
+            rdpdr_server::ServerState::Terminated,
+            "{how:?}"
+        );
+        assert!(
+            drive
+                .take_events()
+                .contains(&rdpdr_server::ServerEvent::Aborted {
+                    device_id: 3,
+                    completion_id: id,
+                    reason: rdpdr_server::AbortReason::ChannelClosed,
+                }),
+            "{how:?}: the outstanding request is aborted"
+        );
+        assert_eq!(
+            r.shost
+                .endpoint::<SndServerChannel>("RDPSND")
+                .unwrap()
+                .server()
+                .state(),
+            rdpsnd::ServerState::Terminated,
+            "{how:?}"
+        );
+        // The Close PDU and the queued request are not sent: nothing is waiting, a later call
+        // does not end the drivers a second time and refuses nothing.
+        assert_eq!(r.shost.queued(), 0, "{how:?}");
+        r.shost.poll(&mut r.server, 10_000).unwrap();
+        r.shost.pump(&mut r.server).unwrap();
+        assert!(
+            r.shost
+                .endpoint_mut::<DriveServerChannel>("RDPDR")
+                .unwrap()
+                .take_events()
+                .is_empty(),
+            "{how:?}: the drivers are ended once"
+        );
+    }
+}
 
 #[test]
-#[ignore = "not implemented: ServerSession::send_channel cuts at 1600 octets and does not read VCChunkSize back (docs/notes/server-channel-host.md, follow-up 1)"]
-fn server_output_uses_the_clients_chunk_size() {}
+fn the_remote_programs_driver_refuses_work_after_the_session_ends() {
+    let mut r = rail_pair(true, false);
+    r.connect();
+    r.run();
+    let pdu = RailServerPdu::ExecResult(ExecResult {
+        flags: 0,
+        exec_result: rail::exec_result::S_OK,
+        raw_result: 0,
+        exe_or_file: WString::from_text("calc.exe"),
+    });
+    let rail = r.shost.endpoint_mut::<RailServerChannel>("RAIL").unwrap();
+    assert!(!rail.has_ended());
+    // Refused for its own reason while the session lives (no request to answer).
+    assert!(rail.send(&pdu).unwrap_err().0.contains("unsolicited"));
+    r.server.disconnect().unwrap();
+    r.shost.pump(&mut r.server).unwrap();
+    let rail = r.shost.endpoint_mut::<RailServerChannel>("RAIL").unwrap();
+    assert!(rail.has_ended());
+    assert!(rail.send(&pdu).unwrap_err().0.contains("session ended"));
+    assert!(
+        rail.receive(0, b"x")
+            .unwrap_err()
+            .0
+            .contains("session ended")
+    );
+    assert_eq!(r.shost.queued(), 0);
+}
+
+// ---- VCChunkSize ------------------------------------------------------------------------------
+
+/// A client endpoint that keeps every message it is given.
+#[derive(Default)]
+struct Record {
+    got: Vec<Vec<u8>>,
+}
+
+impl ChannelEndpoint for Record {
+    fn receive(&mut self, _now_ms: u64, m: &[u8]) -> Result<Vec<Vec<u8>>, EndpointError> {
+        self.got.push(m.to_vec());
+        Ok(Vec::new())
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+fn caps_with_chunk(chunk: Option<u32>) -> Vec<CapabilitySet> {
+    let mut caps = default_capabilities(1024, 768);
+    for c in &mut caps {
+        if let CapabilitySet::VirtualChannel(v) = c {
+            v.vc_chunk_size = chunk;
+        }
+    }
+    caps
+}
+
+#[test]
+fn server_output_uses_the_servers_chunk_size_when_the_client_sent_one_too() {
+    // MS-RDPBCGR 2.2.7.1.10 and 3.1.5.2.1: the server's VCChunkSize governs when the client's set
+    // carries the field too; the client's value is ignored, so a larger client value does not
+    // raise it and a smaller one does not lower it. (server, client, chunk size on the wire)
+    for (server, client, want) in [
+        (None, None, 1600usize),
+        (Some(8000), None, 1600),
+        (None, Some(8000), 1600),
+        (Some(8000), Some(4000), 8000),
+        (Some(4000), Some(16256), 4000),
+        (Some(16256), Some(1600), 16256),
+    ] {
+        let mut chost = ChannelHost::new();
+        chost.attach("RDPSND", Box::new(Record::default())).unwrap();
+        let mut shost = ServerChannelHost::new();
+        shost.attach("RDPSND", Box::new(snd_server(None))).unwrap();
+        let mut r = Rig::new(
+            chost,
+            shost,
+            ServerConfig {
+                capabilities: caps_with_chunk(server),
+                ..ServerConfig::default()
+            },
+        );
+        r.client = client_session_with(&r.chost, caps_with_chunk(client));
+        r.connect();
+        r.run();
+        assert_eq!(
+            r.server.send_chunk_size(),
+            want,
+            "server {server:?} client {client:?}"
+        );
+        // The driver's own message is the Server Audio Formats PDU, already delivered; this one is
+        // 20000 octets that the client's Record keeps whole.
+        let before = r.chost.endpoint::<Record>("RDPSND").unwrap().got.len();
+        let message: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+        r.shost
+            .endpoint_mut::<SndServerChannel>("RDPSND")
+            .unwrap()
+            .queue_raw(message.clone());
+        r.shost.pump(&mut r.server).unwrap();
+        let mut packets = Vec::new();
+        while let Some(p) = r.server.poll_transmit() {
+            packets.push(p);
+        }
+        // Every chunk carries at most `want` octets of data: the packets are the length over the
+        // chunk size (each adds headers, so a full chunk is longer than `want` on the wire).
+        assert_eq!(
+            packets.len(),
+            message.len().div_ceil(want),
+            "server {server:?} client {client:?}"
+        );
+        for p in &packets {
+            r.client.feed(p).unwrap();
+        }
+        r.run();
+        let rec = r.chost.endpoint::<Record>("RDPSND").unwrap();
+        assert_eq!(rec.got.len(), before + 1);
+        assert_eq!(rec.got.last().unwrap(), &message);
+    }
+}

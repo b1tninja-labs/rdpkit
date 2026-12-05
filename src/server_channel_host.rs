@@ -49,7 +49,12 @@
 //! * Multitransport tunnel traffic of the DVC manager is not routed:
 //!   [`DvcServerChannel::take_tunnel_outbound`] returns it for the caller's tunnel.
 //! * `VCChunkSize`, compression and the Channel PDU Header are the session's business
-//!   ([`ServerSession::send_channel`] chunks at 1600 octets, `docs/notes/server-session.md`).
+//!   ([`ServerSession::send_channel`] chunks at 1600 octets, or at the server's own `VCChunkSize`
+//!   when both Virtual Channel sets carry one, `docs/notes/server-session.md`); the host needs no hook.
+//! * When the session ends (a [`ServerEvent::Disconnected`], or [`ServerSession::state`] found
+//!   [`ServerState::Disconnected`] or [`ServerState::Failed`] by `handle_event`, `poll` or `pump`) the
+//!   started drivers are told once ([`ServerChannelEndpoint::ended`]) and nothing more is started,
+//!   delivered, polled or sent ([`ServerChannelHost::is_ended`]).
 //! * The `RDPDR` and `RAIL` channels need the user to be logged on and the client's capability sets;
 //!   the adapters take them from the session events (see each adapter). Other events are ignored.
 //!
@@ -122,6 +127,12 @@ pub trait ServerChannelEndpoint: Any {
         Ok(Vec::new())
     }
 
+    /// The session ended (the client's Disconnect Provider Ultimatum, a local disconnect, or a
+    /// failure of the session) after this driver was started: end the driver locally. Nothing can
+    /// be sent any more, so a driver with a closing message of its own does not produce it. The
+    /// default does nothing. Called once, by [`ServerChannelHost`], and only on started drivers.
+    fn ended(&mut self) {}
+
     /// For [`ServerChannelHost::endpoint`].
     fn as_any(&self) -> &dyn Any;
 
@@ -144,6 +155,8 @@ pub struct ServerChannelHost {
     outbox: VecDeque<(String, Vec<u8>)>,
     connected: bool,
     active: bool,
+    /// The session disconnected or failed and the started drivers were told.
+    ended: bool,
 }
 
 impl fmt::Debug for ServerChannelHost {
@@ -160,6 +173,7 @@ impl fmt::Debug for ServerChannelHost {
             .field("queued", &self.outbox.len())
             .field("connected", &self.connected)
             .field("active", &self.active)
+            .field("ended", &self.ended)
             .finish()
     }
 }
@@ -240,6 +254,13 @@ impl ServerChannelHost {
         self.slots.iter().any(|s| s.name == name && s.started)
     }
 
+    /// Whether the session ended (disconnected or failed) and the started drivers were told
+    /// ([`ServerChannelEndpoint::ended`]).
+    #[must_use]
+    pub fn is_ended(&self) -> bool {
+        self.ended
+    }
+
     /// Messages held back until the session can send them.
     #[must_use]
     pub fn queued(&self) -> usize {
@@ -285,14 +306,29 @@ impl ServerChannelHost {
             ServerEvent::ChannelData { name, data, .. } => {
                 consumed = self.deliver(name, now_ms, data)?;
             }
+            ServerEvent::Disconnected { .. } => self.end(),
             _ => {}
         }
         self.pump(session)?;
         Ok(consumed)
     }
 
+    /// The session is over: tell every started driver once, drop what was waiting to be sent.
+    fn end(&mut self) {
+        if self.ended {
+            return;
+        }
+        self.ended = true;
+        for slot in &mut self.slots {
+            if slot.started {
+                slot.endpoint.ended();
+            }
+        }
+        self.outbox.clear();
+    }
+
     fn start_all(&mut self, session: &ServerSession, now_ms: u64) -> Result<(), HostError> {
-        if !(self.connected && self.active) {
+        if self.ended || !(self.connected && self.active) {
             return Ok(());
         }
         for slot in &mut self.slots {
@@ -319,6 +355,10 @@ impl ServerChannelHost {
         let Some(slot) = self.slots.iter_mut().find(|s| s.name == name) else {
             return Ok(false);
         };
+        if self.ended {
+            // Attached, so consumed; the driver was ended and gets nothing more.
+            return Ok(true);
+        }
         let out = slot
             .endpoint
             .receive(now_ms, message)
@@ -338,8 +378,9 @@ impl ServerChannelHost {
     /// # Errors
     /// As [`Self::handle_event`].
     pub fn poll(&mut self, session: &mut ServerSession, now_ms: u64) -> Result<(), HostError> {
+        self.check_end(session);
         for slot in &mut self.slots {
-            if !slot.started {
+            if self.ended || !slot.started {
                 continue;
             }
             let out = slot
@@ -356,6 +397,17 @@ impl ServerChannelHost {
         self.pump(session)
     }
 
+    /// A session that is [`ServerState::Disconnected`] or [`ServerState::Failed`] has ended, whether
+    /// or not an event said so (a local disconnect and a failure raise none).
+    fn check_end(&mut self, session: &ServerSession) {
+        if matches!(
+            session.state(),
+            ServerState::Disconnected | ServerState::Failed
+        ) {
+            self.end();
+        }
+    }
+
     /// Collect what the drivers queued by direct calls and send everything that is waiting, in
     /// order, through [`ServerSession::send_channel`]. While the session is not
     /// [`ServerState::Active`] the messages stay queued.
@@ -364,6 +416,10 @@ impl ServerChannelHost {
     /// [`HostError::Session`] when the session refuses a message; that message is dropped and the
     /// rest stays queued. [`HostError::Endpoint`] when a driver cannot hand over its queue.
     pub fn pump(&mut self, session: &mut ServerSession) -> Result<(), HostError> {
+        self.check_end(session);
+        if self.ended {
+            return Ok(());
+        }
         for slot in &mut self.slots {
             let out = slot.endpoint.drain().map_err(|error| HostError::Endpoint {
                 channel: slot.name.clone(),
@@ -502,6 +558,13 @@ impl SndServerChannel {
 }
 
 impl ServerChannelEndpoint for SndServerChannel {
+    fn ended(&mut self) {
+        // The Close PDU cannot be sent: the driver is ended and the PDU dropped. An idle or already
+        // ended driver has nothing to close.
+        let _ = self.server.close();
+        self.outbox.clear();
+    }
+
     fn start(&mut self, now_ms: u64) -> Result<Vec<Vec<u8>>, EndpointError> {
         let pdu = self
             .server
@@ -622,6 +685,13 @@ impl DriveServerChannel {
 }
 
 impl ServerChannelEndpoint for DriveServerChannel {
+    fn ended(&mut self) {
+        // MS-RDPEFS 3.1.5.1: the outstanding requests end, reported as `Aborted`.
+        let out = self.server.terminate();
+        self.events.extend(out.events);
+        self.outbox.clear();
+    }
+
     fn start(&mut self, _now_ms: u64) -> Result<Vec<Vec<u8>>, EndpointError> {
         let mut out = self
             .server
@@ -684,6 +754,7 @@ pub struct RailServerChannel {
     outbox: Vec<Vec<u8>>,
     hidef: bool,
     confirmed: bool,
+    ended: bool,
 }
 
 impl RailServerChannel {
@@ -699,7 +770,15 @@ impl RailServerChannel {
             outbox: Vec::new(),
             hidef: false,
             confirmed: false,
+            ended: false,
         }
+    }
+
+    /// Whether the session ended after the driver was started: the adapter refuses every send and
+    /// receive from then on (`RailServer` has no end of its own).
+    #[must_use]
+    pub fn has_ended(&self) -> bool {
+        self.ended
     }
 
     /// The driver.
@@ -719,6 +798,7 @@ impl RailServerChannel {
     /// # Errors
     /// What [`RailServer::send`] refuses with.
     pub fn send(&mut self, pdu: &RailPdu) -> Result<(), EndpointError> {
+        self.check_live()?;
         let bytes = self
             .server
             .send(pdu)
@@ -732,11 +812,19 @@ impl RailServerChannel {
     /// # Errors
     /// What [`RailServer::window_order`] refuses with.
     pub fn window_order(&mut self, order: &WindowOrder) -> Result<(), EndpointError> {
+        self.check_live()?;
         let bytes = self
             .server
             .window_order(order)
             .map_err(|e| endpoint_error("rail", &e))?;
         self.outbox.push(bytes);
+        Ok(())
+    }
+
+    fn check_live(&self) -> Result<(), EndpointError> {
+        if self.ended {
+            return Err(EndpointError("rail: the session ended".into()));
+        }
         Ok(())
     }
 
@@ -758,6 +846,11 @@ fn unknown_set(cap_type: u16, data: &[u8]) -> Option<Vec<u8>> {
 }
 
 impl ServerChannelEndpoint for RailServerChannel {
+    fn ended(&mut self) {
+        self.ended = true;
+        self.outbox.clear();
+    }
+
     fn observe(&mut self, event: &ServerEvent) -> Result<(), EndpointError> {
         match event {
             ServerEvent::ClientInfo(info) => {
@@ -804,6 +897,7 @@ impl ServerChannelEndpoint for RailServerChannel {
     }
 
     fn receive(&mut self, now_ms: u64, message: &[u8]) -> Result<Vec<Vec<u8>>, EndpointError> {
+        self.check_live()?;
         let out = self
             .server
             .receive_octets(now_ms, message)
@@ -813,6 +907,7 @@ impl ServerChannelEndpoint for RailServerChannel {
     }
 
     fn poll(&mut self, now_ms: u64) -> Result<Vec<Vec<u8>>, EndpointError> {
+        self.check_live()?;
         let out = self
             .server
             .poll(now_ms)
