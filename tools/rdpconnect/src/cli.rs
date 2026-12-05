@@ -59,7 +59,8 @@ channels (each is off unless its flag is given; none of them is logged beyond co
   --video                   host the video optimized remoting channels, answer a presentation request, count samples (probe)
   --echo                    host the ECHO channel: return every request (probe)
   --early-flags HEX         OR extra bits into the Client Core Data earlyCapabilityFlags (diagnostics)
-  --dvc-trace               list each server drdynvc message (command, channel name, lengths; no content)";
+  --dvc-trace               list each server drdynvc message (command, channel name, lengths; no content)
+  --channel-trace           also write channel-trace.txt: the header words of the static channel messages, no payload";
 
 /// Where the account comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -307,6 +308,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
                 cli.channels.early_flags = u16::from_str_radix(v.trim_start_matches("0x"), 16)
                     .map_err(|_| "bad --early-flags (hex)")?;
             }
+            "--channel-trace" => cli.channels.trace = true,
             _ => return Err(format!("unknown argument\n{USAGE}")),
         }
     }

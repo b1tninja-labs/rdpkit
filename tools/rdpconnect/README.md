@@ -3,7 +3,8 @@
 Connects `rdpkit` to an RDP server over TCP with TLS (by `tlskit`) and CredSSP/NTLM, drives `Session` to the active
 state, writes a redacted trace and, on request, the screen as PNG or PPM. Standalone crate, empty `[workspace]`,
 `publish = false`, std only apart from the two path dependencies. One run has reached the active state against a
-Windows Server 2025 lab guest (`../../docs/notes/live-nla.md`); everything else is still unverified (`docs/unverified.md`).
+Windows Server 2025 lab guest (`../../docs/notes/live-nla.md`), and the clipboard, drive and audio drivers have run against
+it (`../../docs/notes/live-channels.md`); everything else is still unverified (`docs/unverified.md`).
 
 ## Run
 
@@ -42,6 +43,7 @@ With no channel flag the run requests no static channel, as before. Each flag be
 | `--share-dir DIR` | `RDPDR` | redirects `DIR` as one read-only drive named `rdpshare`; the library refuses `..`, `/`, `:` and device names before the backend is asked and the backend re-checks that every path stays under the canonical root once links are resolved; nothing is written or deleted |
 | `--audio` | `RDPSND` | accepts the server's samples, counts and confirms them, drops them (offers four PCM formats) |
 | `--egfx` | `drdynvc` | opens the graphics pipeline (`EgfxClient`, versions 10, 8.1 and 8, AVC never claimed) and paints its output surface on the screen with `Screen::apply_egfx_client`, so `--screen png` shows what the pipeline drew, not only Bitmap Updates |
+| `--channel-trace` | (all hosted) | writes `channel-trace.txt`: one line per static-channel message in both directions with its length and header words (no payload, name or content), at most 40 lines per kind |
 
 `--egfx` also sets `RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL` and `RNS_UD_CS_SUPPORT_NETCHAR_AUTODETECT` in the Client Core Data
 (`ChannelHost::early_capability_flags`) and `RNS_UD_32BPP_SUPPORT` in `supportedColorDepths`; Windows Server 2025 creates no

@@ -28,8 +28,8 @@ use rdpkit::channel::{
     CHANNEL_PACKET_COMPRESSED, ChannelPduHeader, Reassembler,
 };
 use rdpkit::channel_host::{
-    ChannelEndpoint, ChannelHost, ClipChannel, DEFAULT_CHANNEL_OPTIONS, DriveChannel, DvcChannel,
-    HostError, RailChannel, SndChannel,
+    CLIPRDR_CHANNEL_OPTIONS, ChannelEndpoint, ChannelHost, ClipChannel, DEFAULT_CHANNEL_OPTIONS,
+    DriveChannel, DvcChannel, HostError, RailChannel, SndChannel,
 };
 use rdpkit::clip::{CB_USE_LONG_FORMAT_NAMES, ClipPdu, LongFormatName};
 use rdpkit::clip_session::{self, ClipSession, Role};
@@ -676,7 +676,10 @@ fn send_channel_chunks_by_name_and_reassembles_what_the_server_sends() {
     assert_eq!(flags[0] & 3, CHANNEL_FLAG_FIRST);
     assert_eq!(flags[1] & 3, 0);
     assert_eq!(flags[2] & 3, CHANNEL_FLAG_LAST);
-    assert!(flags.iter().all(|f| f & 0x10 != 0));
+    // 3.1.5.2.1 says SHOW_PROTOCOL on every chunk; Windows Server 2025 ended a channel that got the flag
+    // without having asked for the option, so it goes out only for a channel that asked
+    // (`the_show_protocol_flag_follows_the_channel_option`).
+    assert!(flags.iter().all(|f| f & 0x10 == 0));
     // A message that fits is one chunk with FIRST and LAST.
     h.s.send_channel("alpha", b"x").unwrap();
     let one = h.s.poll_transmit().unwrap();
@@ -941,7 +944,7 @@ fn two_static_channels_and_a_dynamic_channel_run_end_to_end_through_the_host() {
         h.requested_channels(),
         vec![
             ("RDPSND".to_string(), DEFAULT_CHANNEL_OPTIONS),
-            ("CLIPRDR".to_string(), DEFAULT_CHANNEL_OPTIONS),
+            ("CLIPRDR".to_string(), CLIPRDR_CHANNEL_OPTIONS),
             ("drdynvc".to_string(), DEFAULT_CHANNEL_OPTIONS),
         ]
     );
@@ -1914,4 +1917,47 @@ fn the_host_asks_for_the_graphics_early_capability_flags_only_with_the_graphics_
     host.attach("drdynvc", Box::new(DvcChannel::new(m)))
         .unwrap();
     assert_eq!(host.early_capability_flags(), 0x0180);
+    }
+}
+
+#[test]
+#[ignore = "not implemented: file copy through the clipboard, Wave Encrypt, drive writes and notifications, and why RDPDR and RDPSND start only together need a live server (docs/notes/live-channels.md)"]
+fn live_clipboard_audio_and_drive_remaining() {}
+
+/// A Windows Server 2025 took `CHANNEL_FLAG_SHOW_PROTOCOL` on the chunks of a message literally on a
+/// channel whose definition did not ask for `CHANNEL_OPTION_SHOW_PROTOCOL`: an `RDPDR` completion of
+/// 1720 octets sent as two chunks with the flag ended the channel (the server logged `Channel rdpdr has
+/// been closed`, later requests failed with `The device is not connected`); the same completion
+/// without the flag was served, as were 1700, 3000, 9000 and 1500000 octet files (captured from
+/// Windows Server 2025, 2026-12-05, `docs/notes/live-channels.md`). The chunks carry the flag only for a
+/// channel that asked for the option, on a message of one chunk too (the clipboard channel, which the
+/// server's `rdpclip.exe` serves through the protocol header, was silent until its single-chunk messages
+/// carried the flag).
+#[test]
+fn the_show_protocol_flag_follows_the_channel_option() {
+    let mut h = joined(
+        &[("plain", 0), ("show", 0xC020_0000)],
+        &[1004, 1005],
+        &demand_active(vec![], None),
+    );
+    let big: Vec<u8> = (0..4000u32).map(|i| (i % 251) as u8).collect();
+    for (name, id, want) in [("plain", 1004u16, 0u32), ("show", 1005, 0x10)] {
+        h.s.send_channel(name, &big).unwrap();
+        let chunks = sent_chunks(&mut h.s, id);
+        assert_eq!(chunks.len(), 3);
+        assert!(
+            chunks.iter().all(|(hd, _)| hd.flags & 0x10 == want),
+            "{name}"
+        );
+        assert_eq!(chunks[0].0.flags & 3, CHANNEL_FLAG_FIRST);
+        assert_eq!(chunks[2].0.flags & 3, CHANNEL_FLAG_LAST);
+        assert_eq!(data_of(&chunks), big);
+        h.s.send_channel(name, b"x").unwrap();
+        let one = sent_chunks(&mut h.s, id);
+        assert_eq!(
+            one[0].0.flags,
+            CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST | want,
+            "{name}: one chunk"
+        );
+    }
 }

@@ -22,9 +22,9 @@ the scripted RDP stream) was written in this portfolio from the same specificati
 - **Licensing**: the session leaves licensing PDUs to the caller and this tool answers none; a server that requires a
   licence exchange will not reach the active state.
 - Clock use: the NTLM fallback timestamp and the session's `set_time_ms` come from `SystemTime` and `Instant`.
-- **Hosted channels** (`--clipboard-in/-out`, `--share-dir`, `--audio`): only tried against `rdpserve`. `--egfx` was run against a
-  Windows Server 2025 guest on 2026-12-05 (`docs/notes/live-dvc.md` of the library: ClearCodec and Progressive decoded, AVC never
-  offered; the pixel comparison with the real screen is not exact). A Windows
-  server's clipboard formats, directory queries, volume queries and planar and uncompressed graphics commands
-  are untested. The clipboard format ids 1 and 13 are the Windows API's, not read from a
-  specification page.
+- **Hosted channels**: `--clipboard-in/-out`, `--share-dir` and `--audio` ran against the Windows Server 2025 guest on
+  2026-12-05 (`../../docs/notes/live-channels.md`: text both ways, a 1.5 MB file read through `\\tsclient\rdpshare`, audio
+  blocks received and confirmed); clipboard files and other formats, writes, and a server that is not that one are untested.
+  `--egfx` was only tried against `rdpserve`: a Windows server's graphics codecs (AVC is never claimed; progressive and planar
+  content the library decodes) are untested. The clipboard format ids 1 and 13 are the Windows API's, not read from a
+  specification page (the live server used 13 for text).

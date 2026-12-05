@@ -816,6 +816,8 @@ const RAIL_CHANNEL_OPTIONS: u32 = 0xC000_0000;
 /// (2.2.1.3.4.1). The session compresses what it sends on such a channel when the server's Virtual
 /// Channel set carries `VCCAPS_COMPR_CS_8K` (3.1.5.2.1).
 const CHANNEL_OPTION_COMPRESS: u32 = 0x0040_0000;
+/// `CHANNEL_OPTION_SHOW_PROTOCOL` (MS-RDPBCGR 2.2.1.3.4.1).
+const CHANNEL_OPTION_SHOW_PROTOCOL: u32 = 0x0020_0000;
 /// `CHANNEL_OPTION_PRI_HIGH`.
 const CHANNEL_OPTION_PRI_HIGH: u32 = 0x0800_0000;
 /// `CHANNEL_OPTION_PRI_MED`.
@@ -2766,6 +2768,22 @@ impl Session {
         self.send_chunk
     }
 
+    /// Whether the channel was requested with `CHANNEL_OPTION_SHOW_PROTOCOL`, which decides whether the chunks it
+    /// sends carry `CHANNEL_FLAG_SHOW_PROTOCOL` ([`crate::channel::encode_chunks_with`]).
+    fn channel_wants_protocol(&self, channel_id: u16) -> bool {
+        let Some((_, name)) = self
+            .static_channels
+            .iter()
+            .find(|(id, _)| *id == channel_id)
+        else {
+            return false;
+        };
+        self.channel_defs
+            .iter()
+            .find(|d| d.name == *name)
+            .is_some_and(|d| d.options & CHANNEL_OPTION_SHOW_PROTOCOL != 0)
+    }
+
     /// The MCS `dataPriority` a PDU on `channel_id` goes out with: from the channel's
     /// `CHANNEL_OPTION_PRI_*` option (2.2.1.3.4.1), `high` when it has none.
     fn channel_priority(&self, channel_id: u16) -> u8 {
@@ -3086,7 +3104,8 @@ impl Session {
         }
         self.check_joined()?;
         let priority = self.channel_priority(channel_id);
-        for chunk in crate::channel::encode_chunks(message, self.send_chunk)? {
+        let show_protocol = self.channel_wants_protocol(channel_id);
+        for chunk in crate::channel::encode_chunks_with(message, self.send_chunk, show_protocol)? {
             let chunk = self.compress_chunk(channel_id, chunk)?;
             self.queue_protected_with(channel_id, 0, &chunk, priority)?;
         }

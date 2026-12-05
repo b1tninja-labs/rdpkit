@@ -675,8 +675,9 @@ pub struct DeviceAnnounce {
     pub device_id: u32,
     /// `PreferredDosName`: ASCII, NUL-terminated, at most 7 characters.
     pub preferred_dos_name: [u8; DOS_NAME_LEN],
-    /// `DeviceData`; for a drive announced with drive capability version 2, the full name as a
-    /// null-terminated UTF-16LE string (2.2.3.1).
+    /// `DeviceData`; for a drive announced with drive capability version 2, the full name: a
+    /// null-terminated 8-bit string when it is ASCII (what Windows Server 2025 reads, see
+    /// [`DeviceAnnounce::drive`]), otherwise the null-terminated UTF-16LE string 2.2.3.1 describes.
     pub device_data: Vec<u8>,
 }
 
@@ -706,7 +707,14 @@ pub fn dos_name_is_valid(name: &[u8; DOS_NAME_LEN]) -> bool {
 impl DeviceAnnounce {
     /// A file system device. `name` becomes the `PreferredDosName`, cut to seven characters with
     /// any character the field cannot hold replaced by `_`; `full_name` (when given) goes in
-    /// `DeviceData` as the null-terminated Unicode name that drive capability version 2 requires.
+    /// `DeviceData`.
+    ///
+    /// MS-RDPEFS 2.2.3.1 says the full name is a null-terminated Unicode string. A Windows Server 2025
+    /// (drive capability version 2) read it as an 8-bit string: with `Xyzzy` as UTF-16 the share became
+    /// `\\tsclient\X`, with `Xyzzy` and one NUL as 8-bit octets it became `\\tsclient\Xyzzy`
+    /// (`docs/notes/live-channels.md`). So an ASCII name goes out as null-terminated 8-bit octets, and
+    /// only a name with a non-ASCII character goes out as UTF-16 as the specification says (not tried
+    /// against a server: an 8-bit code page is not known here).
     ///
     /// # Errors
     /// [`Error::Invalid`] when `name` is empty or `full_name` holds a control character or one of
@@ -731,7 +739,11 @@ impl DeviceAnnounce {
                 {
                     return Err(Error::Invalid("drive name"));
                 }
-                utf16z(f)
+                if f.is_ascii() {
+                    f.bytes().chain(core::iter::once(0)).collect()
+                } else {
+                    utf16z(f)
+                }
             }
             None => Vec::new(),
         };
@@ -767,16 +779,23 @@ impl DeviceAnnounce {
         String::from_utf8_lossy(&self.preferred_dos_name[..end]).into_owned()
     }
 
-    /// The full name in `DeviceData`, when it holds one.
+    /// The full name in `DeviceData`, when it holds one: a null-terminated 8-bit string (one that has
+    /// no null before its last octet, read as Latin-1) or a UTF-16LE string.
     ///
     /// # Errors
-    /// [`Error::Invalid`] when `DeviceData` is not a UTF-16 string.
+    /// [`Error::Invalid`] when `DeviceData` is neither.
     pub fn full_name(&self) -> Result<Option<String>, Error> {
-        if self.device_data.is_empty() {
-            Ok(None)
-        } else {
-            utf16_string(&self.device_data).map(Some)
+        let d = &self.device_data;
+        if d.is_empty() {
+            return Ok(None);
         }
+        // A UTF-16 name of ASCII characters has a null in every second octet; an 8-bit name has none
+        // before its terminator.
+        let body = d.strip_suffix(&[0]).unwrap_or(d);
+        if d.last() == Some(&0) && !body.contains(&0) {
+            return Ok(Some(body.iter().map(|&b| char::from(b)).collect()));
+        }
+        utf16_string(d).map(Some)
     }
 
     fn encode_into(&self, v: &mut Vec<u8>) -> Result<(), Error> {
@@ -3531,7 +3550,10 @@ pub trait DriveBackend {
         Err(NtStatus::NOT_SUPPORTED)
     }
 
-    /// `FileAttributeTagInformation`.
+    /// `FileAttributeTagInformation`. The default answers with the attributes of
+    /// [`Self::query_basic`] and no reparse tag: a Windows Server 2025 asked for this class (35) while
+    /// copying a file from the redirected drive and ended the channel when the answer was
+    /// `STATUS_NOT_SUPPORTED` (`docs/notes/live-channels.md`).
     ///
     /// # Errors
     /// The status for the response.
@@ -3539,7 +3561,11 @@ pub trait DriveBackend {
         &mut self,
         handle: &mut Self::Handle,
     ) -> Result<FileAttributeTagInformation, NtStatus> {
-        Err(NtStatus::NOT_SUPPORTED)
+        let basic = self.query_basic(handle)?;
+        Ok(FileAttributeTagInformation {
+            file_attributes: basic.file_attributes,
+            reparse_tag: 0,
+        })
     }
 
     /// Set `FileBasicInformation` (MS-FSCC 2.4.7: a zero time or attribute word means "do not

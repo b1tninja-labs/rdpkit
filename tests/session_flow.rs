@@ -1719,7 +1719,8 @@ fn standard_security_runs_the_whole_sequence_for_every_method_and_split() {
                     h.srv.got[n - 1].channel_message(),
                     Some((
                         PLAIN_CHANNEL,
-                        channel::encode_chunks(b"client says hi", 1600).unwrap()[0].clone()
+                        channel::encode_chunks_with(b"client says hi", 1600, true).unwrap()[0]
+                            .clone()
                     ))
                 );
             }

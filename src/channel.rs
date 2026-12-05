@@ -117,6 +117,45 @@ impl ChannelPduHeader {
 /// # Errors
 /// [`Error::Invalid`] if `max_chunk` is zero; [`Error::TooLong`] if the message exceeds `u32::MAX`.
 pub fn encode_chunks(payload: &[u8], max_chunk: usize) -> Result<Vec<Vec<u8>>, Error> {
+    chunks(payload, max_chunk, 0, CHANNEL_FLAG_SHOW_PROTOCOL)
+}
+
+/// As [`encode_chunks`], with `show_protocol` saying whether `SHOW_PROTOCOL` goes on every chunk (`true`,
+/// a message that fits in one chunk included) or on none (`false`).
+///
+/// MS-RDPBCGR 3.1.5.2.1 says every chunk of chunked data MUST carry the flag, and 2.2.1.3.4.1 says the
+/// server ignores `CHANNEL_OPTION_SHOW_PROTOCOL`: the flag on the chunk is what makes the server hand
+/// the Channel PDU Header to its channel application. Two things were read from a Windows Server 2025
+/// (captured 2026-12-05, `docs/notes/live-channels.md`). The `RDPDR` application does not want the
+/// header: a 1720-octet completion sent as two chunks with the flag ended the channel, and the same
+/// message without it was served. The `CLIPRDR` application does: it answered nothing to messages
+/// without the flag and answered every one that carried it, single chunks included. The client session
+/// passes whether the channel was requested with the option, which is the client's own switch (as
+/// `mstsc` and `FreeRDP` use it) and which the server ignores.
+///
+/// # Errors
+/// As [`encode_chunks`].
+pub fn encode_chunks_with(
+    payload: &[u8],
+    max_chunk: usize,
+    show_protocol: bool,
+) -> Result<Vec<Vec<u8>>, Error> {
+    let flag = if show_protocol {
+        CHANNEL_FLAG_SHOW_PROTOCOL
+    } else {
+        0
+    };
+    chunks(payload, max_chunk, flag, flag)
+}
+
+/// The chunker: `single` is added to the flags of a message that fits in one chunk, `multi` to every chunk of
+/// a longer one.
+fn chunks(
+    payload: &[u8],
+    max_chunk: usize,
+    single: u32,
+    multi: u32,
+) -> Result<Vec<Vec<u8>>, Error> {
     if max_chunk == 0 {
         return Err(Error::Invalid("chunk size"));
     }
@@ -124,14 +163,14 @@ pub fn encode_chunks(payload: &[u8], max_chunk: usize) -> Result<Vec<Vec<u8>>, E
     if payload.len() <= max_chunk {
         return Ok(alloc::vec![chunk_pdu(
             length,
-            CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST,
+            CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST | single,
             payload
         )]);
     }
     let count = payload.len().div_ceil(max_chunk);
     let mut out = Vec::with_capacity(count);
     for (i, part) in payload.chunks(max_chunk).enumerate() {
-        let mut flags = CHANNEL_FLAG_SHOW_PROTOCOL;
+        let mut flags = multi;
         if i == 0 {
             flags |= CHANNEL_FLAG_FIRST;
         }

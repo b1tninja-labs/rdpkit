@@ -68,6 +68,10 @@ use crate::session::{Event, Session, State};
 /// priority bit is set, so the session sends at `high` priority. The value is this crate's choice.
 pub const DEFAULT_CHANNEL_OPTIONS: u32 = 0xC000_0000;
 
+/// [`DEFAULT_CHANNEL_OPTIONS`] with `CHANNEL_OPTION_SHOW_PROTOCOL` (`0x0020_0000`): what the clipboard channel is
+/// requested with. The value is this crate's choice, made from a live run (`docs/notes/live-channels.md`).
+pub const CLIPRDR_CHANNEL_OPTIONS: u32 = DEFAULT_CHANNEL_OPTIONS | 0x0020_0000;
+
 /// The channel name of the clipboard channel (MS-RDPECLIP 2.1).
 pub const CLIPRDR_NAME: &str = "CLIPRDR";
 /// The channel name of the dynamic virtual channel transport (MS-RDPEDYC).
@@ -175,7 +179,12 @@ pub struct ChannelHost {
     slots: Vec<Slot>,
     /// Messages waiting for the session to be able to send them: channel name and message.
     outbox: VecDeque<(String, Vec<u8>)>,
+    /// Called with the channel name and message just before each send (a diagnostic tap; see [`Self::set_send_tap`]).
+    send_tap: Option<SendTap>,
 }
+
+/// The type of the send tap.
+type SendTap = Box<dyn FnMut(&str, &[u8])>;
 
 impl fmt::Debug for ChannelHost {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -189,6 +198,7 @@ impl fmt::Debug for ChannelHost {
                     .collect::<Vec<_>>(),
             )
             .field("queued", &self.outbox.len())
+            .field("tap", &self.send_tap.is_some())
             .finish()
     }
 }
@@ -198,6 +208,13 @@ impl ChannelHost {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Call `tap` with the channel name and the whole message just before each message is handed to
+    /// [`Session::send_channel`]. For diagnostics (a tool that logs headers); the tap must not keep contents it was
+    /// not asked to.
+    pub fn set_send_tap(&mut self, tap: impl FnMut(&str, &[u8]) + 'static) {
+        self.send_tap = Some(Box::new(tap));
     }
 
     /// Attach `endpoint` to the static channel `name` (one to seven printable ASCII characters
@@ -385,6 +402,9 @@ impl ChannelHost {
             return Ok(());
         }
         while let Some((name, message)) = self.outbox.pop_front() {
+            if let Some(tap) = self.send_tap.as_mut() {
+                tap(&name, &message);
+            }
             session.send_channel(&name, &message)?;
         }
         Ok(())
@@ -690,6 +710,13 @@ impl ClipChannel {
 }
 
 impl ChannelEndpoint for ClipChannel {
+    /// `CHANNEL_OPTION_SHOW_PROTOCOL` as well: the session then puts `CHANNEL_FLAG_SHOW_PROTOCOL` on every chunk it
+    /// sends, which the clipboard application of a Windows Server 2025 needed before it answered anything
+    /// ([`CLIPRDR_CHANNEL_OPTIONS`]).
+    fn options(&self) -> u32 {
+        CLIPRDR_CHANNEL_OPTIONS
+    }
+
     fn start(&mut self, _now_ms: u64) -> Result<Vec<Vec<u8>>, EndpointError> {
         let pdus = self
             .session

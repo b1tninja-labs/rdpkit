@@ -281,6 +281,18 @@ pub fn write_outputs(out: &Outcome, dir: &Path, format: ScreenFormat) -> io::Res
                 .into_bytes(),
         ));
     }
+    if !out.channels.trace.is_empty() {
+        files.push((
+            "channel-trace.txt",
+            out.channels
+                .trace
+                .join(
+                    "
+",
+                )
+                .into_bytes(),
+        ));
+    }
     if matches!(format, ScreenFormat::Png | ScreenFormat::Both) {
         if let Some(bytes) = screen_png(&out.screen) {
             files.push(("screen.png", bytes));

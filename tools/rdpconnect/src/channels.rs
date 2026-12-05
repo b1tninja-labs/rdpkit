@@ -16,9 +16,11 @@
 //! **Contents are never logged.** The report holds counts and lengths. Clipboard text goes to the file named by
 //! `--clipboard-out` and nowhere else; file contents served to the server are not kept; audio is dropped.
 //!
-//! Every reading of a channel protocol is the library's. Nothing here has been tried against a Windows server.
+//! Every reading of a channel protocol is the library's. The three static channel drivers (clipboard, audio, drive) ran
+//! against one Windows Server 2025 on 2026-12-05 (`docs/notes/live-channels.md`); the graphics pipeline has not.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -73,6 +75,8 @@ pub struct ChannelOptions {
     pub disp: bool,
     /// Live probes on the geometry, video and echo dynamic channels (`--geometry`, `--video`, `--echo`).
     pub live: LiveOptions,
+    /// Keep a header-only log of the static channel messages in both directions (`channel-trace.txt`).
+    pub trace: bool,
 }
 
 impl ChannelOptions {
@@ -171,6 +175,205 @@ pub struct ChannelReport {
     pub live: LiveReport,
     /// Drivers' refusals and file errors, in words that hold no content.
     pub errors: Vec<String>,
+    /// The header-only log of `--channel-trace`: direction, channel, length and the header fields, never a payload.
+    pub trace: Vec<String>,
+}
+
+/// The most lines `--channel-trace` keeps for one kind of message (direction, channel and header words).
+const TRACE_PER_KIND: u32 = 40;
+
+/// The header fields of one static channel message, as words: lengths and identifiers, no payload.
+///
+/// `CLIPRDR` (`msgType`, `msgFlags`, `dataLen`), `RDPDR` (`Component`, `PacketId`, and for a device I/O request or
+/// completion the identifiers and the function) and `RDPSND` (`msgType`, `BodySize`); other channels give the length.
+#[must_use]
+#[allow(clippy::too_many_lines)] // one flat arm per channel and message type, as in the specifications
+pub fn describe_header(channel: &str, m: &[u8]) -> String {
+    let u16_at = |i: usize| m.get(i..i + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let u32_at = |i: usize| {
+        m.get(i..i + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let hex = |v: Option<u32>| v.map_or("-".to_string(), |v| format!("{v:#x}"));
+    let mut s = format!("{channel} len={}", m.len());
+    match channel {
+        "CLIPRDR" => {
+            let _ = write!(
+                s,
+                " msgType={} msgFlags={} dataLen={}",
+                hex(u16_at(0).map(u32::from)),
+                hex(u16_at(2).map(u32::from)),
+                u32_at(4).map_or("-".to_string(), |v| v.to_string())
+            );
+            match u16_at(0) {
+                // Format List with long format names: the format ids (not the names).
+                Some(2) if m.len() > 8 => {
+                    let mut ids = Vec::new();
+                    let mut at = 8usize;
+                    while let Some(id) = u32_at(at) {
+                        ids.push(id.to_string());
+                        at += 4;
+                        while u16_at(at).is_some_and(|u| u != 0) {
+                            at += 2;
+                        }
+                        at += 2;
+                    }
+                    let _ = write!(s, " formats=[{}]", ids.join(","));
+                }
+                // Format Data Request: the format id.
+                Some(4) => {
+                    let _ = write!(
+                        s,
+                        " formatId={}",
+                        u32_at(8).map_or("-".into(), |v| v.to_string())
+                    );
+                }
+                _ => {}
+            }
+        }
+        "RDPDR" => {
+            let _ = write!(
+                s,
+                " Component={} PacketId={}",
+                hex(u16_at(0).map(u32::from)),
+                hex(u16_at(2).map(u32::from))
+            );
+            match u16_at(2) {
+                Some(0x4952) => {
+                    let _ = write!(
+                        s,
+                        " DeviceId={} FileId={} CompletionId={} Major={} Minor={}",
+                        hex(u32_at(4)),
+                        hex(u32_at(8)),
+                        hex(u32_at(12)),
+                        hex(u32_at(16)),
+                        hex(u32_at(20))
+                    );
+                    if matches!(u32_at(16), Some(5 | 6 | 0xA | 0xB | 0xC)) {
+                        // Query and set information, query and set volume information, directory control: the
+                        // information class.
+                        let _ = write!(
+                            s,
+                            " FsInformationClass={}",
+                            u32_at(24).map_or("-".into(), |v| v.to_string())
+                        );
+                    }
+                    if u32_at(16) == Some(3) || u32_at(16) == Some(4) {
+                        // Read and write requests: the length and the offset (low half).
+                        let _ = write!(s, " Length={} Offset={}", hex(u32_at(24)), hex(u32_at(28)));
+                    }
+                }
+                Some(0x5350 | 0x4350) => {
+                    // Core Capability Request or Response: the capability types and versions.
+                    let count = u16_at(4).unwrap_or(0);
+                    let mut at = 8usize;
+                    let mut sets = Vec::new();
+                    for _ in 0..count {
+                        let (Some(t), Some(len), Some(v)) =
+                            (u16_at(at), u16_at(at + 2), u32_at(at + 4))
+                        else {
+                            break;
+                        };
+                        sets.push(format!("{t}:v{v}"));
+                        at += usize::from(len).max(8);
+                    }
+                    let _ = write!(s, " caps=[{}]", sets.join(","));
+                }
+                Some(0x4943) => {
+                    let _ = write!(
+                        s,
+                        " DeviceId={} CompletionId={} IoStatus={}",
+                        hex(u32_at(4)),
+                        hex(u32_at(8)),
+                        hex(u32_at(12))
+                    );
+                }
+                _ => {}
+            }
+        }
+        "RDPSND" => {
+            let _ = write!(
+                s,
+                " msgType={} BodySize={}",
+                hex(m.first().map(|b| u32::from(*b))),
+                u16_at(2).map_or("-".to_string(), |v| v.to_string())
+            );
+            let num = |v: Option<u16>| v.map_or("-".to_string(), |v| v.to_string());
+            match m.first() {
+                // Audio Formats and Version (either direction): the format count and the version.
+                Some(0x07) => {
+                    let _ = write!(
+                        s,
+                        " dwFlags={} NumberOfFormats={} Version={}",
+                        hex(u32_at(4)),
+                        num(u16_at(18)),
+                        num(u16_at(21))
+                    );
+                }
+                // Training and Training Confirm: the pack size.
+                Some(0x06) => {
+                    let _ = write!(s, " wPackSize={}", num(u16_at(6)));
+                }
+                // Wave2: the format number and the block number.
+                Some(0x0D) => {
+                    let _ = write!(
+                        s,
+                        " wFormatNo={} cBlockNo={}",
+                        num(u16_at(6)),
+                        m.get(8).map_or("-".to_string(), ToString::to_string)
+                    );
+                }
+                // Wave Confirm: the confirmed block.
+                Some(0x05) => {
+                    let _ = write!(
+                        s,
+                        " cConfirmedBlockNo={}",
+                        m.get(6).map_or("-".to_string(), ToString::to_string)
+                    );
+                }
+                // Quality Mode.
+                Some(0x0C) => {
+                    let _ = write!(s, " wQualityMode={}", num(u16_at(4)));
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    s
+}
+
+/// The shared line buffer behind `--channel-trace`.
+#[derive(Default)]
+struct TraceLog {
+    lines: Vec<String>,
+    kinds: std::collections::HashMap<String, u32>,
+}
+
+impl TraceLog {
+    fn add(&mut self, dir: &str, channel: &str, m: &[u8]) {
+        // The kind: the words that name the message type (the identifiers differ every time).
+        let kind = match channel {
+            "CLIPRDR" => format!("{dir} {channel} {:?}", m.get(..2)),
+            "RDPDR" => format!(
+                "{dir} {channel} {:?} {:?} {:?}",
+                m.get(2..4),
+                m.get(16..24)
+                    .filter(|_| m.get(2..4) == Some(&[0x52, 0x49][..])),
+                // A completion's status: every distinct status is worth a line.
+                m.get(12..16)
+                    .filter(|_| m.get(2..4) == Some(&[0x43, 0x49][..]))
+            ),
+            "RDPSND" => format!("{dir} {channel} {:?}", m.first()),
+            _ => format!("{dir} {channel}"),
+        };
+        let n = self.kinds.entry(kind).or_insert(0);
+        *n += 1;
+        if *n <= TRACE_PER_KIND {
+            self.lines
+                .push(format!("{dir} {}", describe_header(channel, m)));
+        }
+    }
 }
 
 /// The clipboard text as the UTF-16LE with a terminating NUL that `CF_UNICODETEXT` carries.
@@ -212,6 +415,7 @@ pub struct Channels {
     clip_in: Option<String>,
     clip_out: Option<PathBuf>,
     clip_out_created: bool,
+    trace: Option<Rc<RefCell<TraceLog>>>,
     clip_announced: bool,
     /// What happened.
     pub report: ChannelReport,
@@ -358,6 +562,13 @@ impl Channels {
             disp = Some(state);
         }
         report.requested = host.requests().into_iter().map(|(n, _)| n).collect();
+        let trace = opts
+            .trace
+            .then(|| Rc::new(RefCell::new(TraceLog::default())));
+        if let Some(log) = &trace {
+            let log = Rc::clone(log);
+            host.set_send_tap(move |name, m| log.borrow_mut().add("tx", name, m));
+        }
         Ok(Some(Self {
             host,
             egfx,
@@ -371,6 +582,7 @@ impl Channels {
             clip_in,
             clip_out: opts.clipboard_out.clone(),
             clip_out_created: false,
+            trace,
             clip_announced: false,
             report,
         }))
@@ -390,6 +602,11 @@ impl Channels {
     pub fn handle_event(&mut self, session: &mut Session, now_ms: u64, event: &Event) -> bool {
         if self.dvc_trace {
             self.trace_dvc(event, now_ms);
+        }
+        if let (Some(log), Event::ChannelData { channel_id, data }) = (&self.trace, event) {
+            if let Some(name) = session.static_channel_name(*channel_id) {
+                log.borrow_mut().add("rx", &name, data);
+            }
         }
         match self.host.handle_event(session, now_ms, event) {
             Ok(consumed) => consumed,
@@ -567,6 +784,9 @@ impl Channels {
         if let Err(e) = self.host.pump(session) {
             self.refuse(&endpoint_text(&e));
         }
+        if let Some(log) = &self.trace {
+            self.report.trace.clone_from(&log.borrow().lines);
+        }
         errors
     }
 
@@ -710,6 +930,9 @@ impl Channels {
             }
         }
         for c in confirms {
+            if let Some(log) = &self.trace {
+                log.borrow_mut().add("tx", SndChannel::NAME, &c);
+            }
             if let Err(e) = session.send_channel(SndChannel::NAME, &c) {
                 errors.push(format!("rdpsnd: {e}"));
             }
@@ -958,5 +1181,132 @@ mod tests {
         );
         assert!(t[2].contains("data id=7 gfx=0x000b/12 len=12"), "{t:?}");
         assert!(!t.join(" ").to_lowercase().contains("aa"), "{t:?}");
+    }
+
+    fn le16(v: u16) -> [u8; 2] {
+        v.to_le_bytes()
+    }
+    fn le32(v: u32) -> [u8; 4] {
+        v.to_le_bytes()
+    }
+
+    /// The Server Core Capability Request of the Windows Server 2025 run (2026-12-05): five sets, versions 2, 1,
+    /// 1, 2 and 1 (the general set is 44 octets long, the others 8).
+    #[test]
+    fn the_header_log_lists_the_capability_sets_of_the_servers_request() {
+        let mut m = b"rDPS".to_vec();
+        m.extend_from_slice(&le16(5));
+        m.extend_from_slice(&le16(0));
+        for (t, v) in [(1u16, 2u32), (2, 1), (3, 1), (4, 2), (5, 1)] {
+            let len: u16 = if t == 1 { 44 } else { 8 };
+            m.extend_from_slice(&le16(t));
+            m.extend_from_slice(&le16(len));
+            m.extend_from_slice(&le32(v));
+            m.extend_from_slice(&vec![0; usize::from(len) - 8]);
+        }
+        let d = describe_header("RDPDR", &m);
+        assert!(
+            d.contains("PacketId=0x5350 caps=[1:v2,2:v1,3:v1,4:v2,5:v1]"),
+            "{d}"
+        );
+    }
+
+    #[test]
+    fn the_header_log_names_the_io_request_fields_and_never_the_payload() {
+        // A read: IRP header, then Length 0x10000 and Offset 0 (the request Windows sent for `copy`).
+        let mut m = b"rDRI".to_vec();
+        for v in [1u32, 0x14, 0, 3, 0, 0x10000, 0, 0] {
+            m.extend_from_slice(&le32(v));
+        }
+        m.extend_from_slice(&[0xAB; 20]);
+        let d = describe_header("RDPDR", &m);
+        assert!(
+            d.contains(
+                "DeviceId=0x1 FileId=0x14 CompletionId=0x0 Major=0x3 Minor=0x0 Length=0x10000 Offset=0x0"
+            ),
+            "{d}"
+        );
+        assert!(!d.to_lowercase().contains("ab"), "{d}");
+        // Query information: the class that Windows asked for after the basic and standard ones.
+        let mut q = b"rDRI".to_vec();
+        for v in [1u32, 0x14, 0, 5, 0, 35] {
+            q.extend_from_slice(&le32(v));
+        }
+        assert!(describe_header("RDPDR", &q).contains("Major=0x5 Minor=0x0 FsInformationClass=35"));
+        // A completion: its status.
+        let mut c = b"rDCI".to_vec();
+        for v in [1u32, 0, 0xC000_00BB] {
+            c.extend_from_slice(&le32(v));
+        }
+        assert!(describe_header("RDPDR", &c).contains("IoStatus=0xc00000bb"));
+        // Short or unknown input never panics.
+        for n in 0..m.len() {
+            let _ = describe_header("RDPDR", &m[..n]);
+            let _ = describe_header("CLIPRDR", &m[..n]);
+            let _ = describe_header("RDPSND", &m[..n]);
+        }
+        assert_eq!(describe_header("other", b"abc"), "other len=3");
+    }
+
+    #[test]
+    #[allow(clippy::many_single_char_names)]
+    fn the_header_log_gives_clipboard_format_ids_and_audio_counts_without_names_or_samples() {
+        // A Format List with long names: CF_UNICODETEXT with no name, and a private format with a name.
+        let mut l = vec![2, 0, 0, 0];
+        let mut body = Vec::new();
+        body.extend_from_slice(&le32(13));
+        body.extend_from_slice(&[0, 0]);
+        body.extend_from_slice(&le32(0xC004));
+        for u in "Native".encode_utf16() {
+            body.extend_from_slice(&le16(u));
+        }
+        body.extend_from_slice(&[0, 0]);
+        l.extend_from_slice(&le32(u32::try_from(body.len()).unwrap()));
+        l.extend_from_slice(&body);
+        let d = describe_header("CLIPRDR", &l);
+        assert!(d.ends_with("formats=[13,49156]"), "{d}");
+        assert!(!d.contains("Native"));
+        let r = [4, 0, 0, 0, 4, 0, 0, 0, 13, 0, 0, 0];
+        assert!(describe_header("CLIPRDR", &r).ends_with("formatId=13"));
+        // Server Audio Formats and Version: two formats, version 8.
+        let mut f = vec![7, 0, 0, 0];
+        f.extend_from_slice(&[0; 12]);
+        f.extend_from_slice(&le16(0));
+        f.extend_from_slice(&le16(2));
+        f.push(0);
+        f.extend_from_slice(&le16(8));
+        f.push(0);
+        let d = describe_header("RDPSND", &f);
+        assert!(d.contains("NumberOfFormats=2 Version=8"), "{d}");
+        // Wave2: the format number and the block number.
+        let w = [
+            0x0D, 0, 0, 0, 0, 0, 1, 0, 9, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4,
+        ];
+        assert!(describe_header("RDPSND", &w).contains("wFormatNo=1 cBlockNo=9"));
+    }
+
+    #[test]
+    fn the_trace_keeps_the_first_lines_of_each_kind_and_every_distinct_status() {
+        let mut log = TraceLog::default();
+        let completion = |status: u32| {
+            let mut c = b"rDCI".to_vec();
+            for v in [1u32, 0, status] {
+                c.extend_from_slice(&le32(v));
+            }
+            c
+        };
+        for _ in 0..100 {
+            log.add("tx", "RDPDR", &completion(0));
+        }
+        log.add("tx", "RDPDR", &completion(0xC000_0022));
+        assert_eq!(
+            log.lines.len(),
+            usize::try_from(TRACE_PER_KIND).unwrap() + 1
+        );
+        assert!(
+            log.lines
+                .last()
+                .is_some_and(|l| l.contains("IoStatus=0xc0000022"))
+        );
     }
 }

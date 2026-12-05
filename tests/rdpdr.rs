@@ -3878,3 +3878,118 @@ fn a_session_with_attached_devices_runs_on_the_drive_channel() {
         SessionError::NotAvailable("pending request")
     );
 }
+
+/// A Windows Server 2025 (drive capability version 2) named the share after the first octet of
+/// `DeviceData` when the name came as UTF-16 (`\\tsclient\X` for `Xyzzy`) and after the whole string
+/// when it came as null-terminated 8-bit octets (`\\tsclient\Xyzzy`), captured from Windows Server
+/// 2025, 2026-12-05 (`docs/notes/live-channels.md`). MS-RDPEFS 2.2.3.1 says Unicode; the octets that
+/// the live server read as the name are what this test pins.
+#[test]
+fn drive_full_name_goes_out_as_8_bit_octets_when_ascii() {
+    let d = DeviceAnnounce::drive(1, "Xyzzy", Some("Xyzzy")).unwrap();
+    assert_eq!(d.device_data, b"Xyzzy\0");
+    assert_eq!(d.full_name().unwrap().as_deref(), Some("Xyzzy"));
+    // The DOS name is unchanged: seven characters at most, NUL terminated.
+    assert_eq!(&d.preferred_dos_name, b"Xyzzy\0\0\0");
+    // A name with a non-ASCII character keeps the specified form, null-terminated UTF-16LE.
+    let u = DeviceAnnounce::drive(2, "Caf\u{e9}", Some("Caf\u{e9}")).unwrap();
+    assert_eq!(u.device_data, b"C\0a\0f\0\xe9\0\0\0");
+    assert_eq!(u.full_name().unwrap().as_deref(), Some("Caf\u{e9}"));
+    // Both forms decode, including the one-character names that look alike.
+    for (data, want) in [
+        (&b"A\0"[..], "A"),
+        (&b"A\0\0\0"[..], "A"),
+        (&b"AB\0"[..], "AB"),
+        (&b"A\0B\0\0\0"[..], "AB"),
+    ] {
+        let mut a = d.clone();
+        a.device_data = data.to_vec();
+        assert_eq!(a.full_name().unwrap().as_deref(), Some(want), "{data:?}");
+    }
+    // The encoded PDU carries the 8-bit form after its length, 6.
+    let b = Pdu::DeviceListAnnounce(vec![d.clone()]).encode().unwrap();
+    assert_eq!(&b[b.len() - 10..], b"\x06\0\0\0Xyzzy\0");
+    assert_eq!(Pdu::decode(&b).unwrap(), Pdu::DeviceListAnnounce(vec![d]));
+}
+
+/// A Windows Server 2025 copying a file from the redirected drive (`copy \\tsclient\rdpshare\f.bin`)
+/// asked for `FileAttributeTagInformation` (class 35) after the basic and standard classes and ended
+/// the channel when the answer was `STATUS_NOT_SUPPORTED` (captured from Windows Server 2025,
+/// 2026-12-05, `docs/notes/live-channels.md`). A backend that implements `query_basic` and nothing
+/// else for attributes now answers it, with the attributes and no reparse tag.
+#[test]
+fn the_attribute_tag_class_is_answered_from_the_basic_information() {
+    struct Basic;
+    impl DriveBackend for Basic {
+        type Handle = ();
+        fn open(&mut self, _: &OpenRequest) -> Result<(), NtStatus> {
+            Ok(())
+        }
+        fn close(&mut self, (): (), _: bool) -> Result<(), NtStatus> {
+            Ok(())
+        }
+        fn read(&mut self, (): &mut (), _: u64, _: u32) -> Result<Vec<u8>, NtStatus> {
+            Ok(Vec::new())
+        }
+        fn write(&mut self, (): &mut (), _: WriteOffset, _: &[u8]) -> Result<u32, NtStatus> {
+            Ok(0)
+        }
+        fn query_basic(&mut self, (): &mut ()) -> Result<FileBasicInformation, NtStatus> {
+            Ok(FileBasicInformation {
+                file_attributes: 0x20,
+                ..FileBasicInformation::default()
+            })
+        }
+    }
+    fn attribute_tag<B: DriveBackend>(backend: B) -> IoCompletion {
+        let mut g = Session::new(backend, policy(), vec![spec(true)]).unwrap();
+        for p in [
+            hex(SERVER_ANNOUNCE),
+            hex(SERVER_CAPS),
+            hex(SERVER_CLIENTID_CONFIRM),
+            hex("72444c55"),
+        ] {
+            g.receive(&p).unwrap();
+        }
+        let o = g
+            .receive(&req(1, 0, create_body("\\f.bin", 1, 0, 1)))
+            .unwrap();
+        let CompletionBody::Create { file_id, .. } =
+            IoCompletion::decode(&o.send[0], CompletionKind::Create)
+                .unwrap()
+                .body
+        else {
+            panic!()
+        };
+        let body = RequestBody::QueryInformation {
+            class: code::FILE_ATTRIBUTE_TAG_INFORMATION,
+            buffer: vec![],
+        };
+        let o = g.receive(&req(2, file_id, body)).unwrap();
+        IoCompletion::decode(&o.send[0], CompletionKind::QueryInformation).unwrap()
+    }
+    let c = attribute_tag(Basic);
+    assert_eq!(c.io_status, NtStatus::SUCCESS);
+    assert_eq!(
+        c.body,
+        CompletionBody::QueryInformation(vec![0x20, 0, 0, 0, 0, 0, 0, 0])
+    );
+    // A backend with nothing for the basic class still says it is not supported.
+    struct Nothing;
+    impl DriveBackend for Nothing {
+        type Handle = ();
+        fn open(&mut self, _: &OpenRequest) -> Result<(), NtStatus> {
+            Ok(())
+        }
+        fn close(&mut self, (): (), _: bool) -> Result<(), NtStatus> {
+            Ok(())
+        }
+        fn read(&mut self, (): &mut (), _: u64, _: u32) -> Result<Vec<u8>, NtStatus> {
+            Ok(Vec::new())
+        }
+        fn write(&mut self, (): &mut (), _: WriteOffset, _: &[u8]) -> Result<u32, NtStatus> {
+            Ok(0)
+        }
+    }
+    assert_eq!(attribute_tag(Nothing).io_status, NtStatus::NOT_SUPPORTED);
+}
