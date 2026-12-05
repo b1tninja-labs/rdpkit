@@ -1232,9 +1232,12 @@ fn the_tls13_client_hello_offers_psk_dhe_ke_because_windows_server_2025_requires
     assert_eq!(modes[0].1, vec![1, 1], "one mode, psk_dhe_ke");
     // No server name was set, so no `server_name` goes out for the placeholder name (an IP literal).
     assert!(with.iter().all(|(t, _)| *t != 0), "{with:?}");
-    // The switch and TLS 1.2 leave it out.
+    // tlskit now offers it in every TLS 1.3 hello (commit 3cf9123), so the ticket switch no longer removes it; the
+    // workaround in this tool is redundant but harmless. TLS 1.2 has no such extension.
     let off = client_hello_extensions(|o| o.request_tickets = false);
-    assert!(off.iter().all(|(t, _)| *t != 45), "{off:?}");
+    let off_modes: Vec<_> = off.iter().filter(|(t, _)| *t == 45).collect();
+    assert_eq!(off_modes.len(), 1, "{off:?}");
+    assert_eq!(off_modes[0].1, vec![1, 1], "one mode, psk_dhe_ke");
     let t12 = client_hello_extensions(|o| o.tls12_only = true);
     assert!(t12.iter().all(|(t, _)| *t != 45), "{t12:?}");
 }
