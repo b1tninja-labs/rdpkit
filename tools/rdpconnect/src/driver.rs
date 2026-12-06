@@ -111,6 +111,9 @@ pub struct Options {
     pub reconnect: crate::reconnect::ReconnectOptions,
     /// The RDP-UDP side channels (`--multitransport`, `multitransport.rs`).
     pub multitransport: Option<crate::multitransport::MtOptions>,
+    /// The interactive viewer (`--view`, `view/`): the screen goes to it, its input to the server, and the run lasts
+    /// until a side leaves instead of for `hold`.
+    pub view: Option<std::sync::Arc<crate::view::Hub>>,
 }
 
 impl Options {
@@ -147,6 +150,7 @@ impl Options {
             gfx: GfxOptions::default(),
             reconnect: crate::reconnect::ReconnectOptions::default(),
             multitransport: None,
+            view: None,
         }
     }
 }
@@ -432,6 +436,8 @@ pub struct Outcome {
     pub multitransport_summary: Vec<String>,
     /// Request ids of the Initiate Multitransport Requests not yet taken up by the transport driver.
     mt_requests: Vec<u32>,
+    /// `inputFlags` of the server's Input capability set, for the input the viewer sends.
+    server_input_flags: u16,
     /// The user channel, I/O channel and share identifiers, for the PDUs this driver builds itself.
     ids: Ids,
 }
@@ -658,6 +664,13 @@ fn drain_events(
         if let Event::ConnectionConfirmed { selected_protocol } = &ev {
             out.selected_protocol = Some(*selected_protocol);
         }
+        if let Event::ServerCapabilities { capabilities, .. } = &ev {
+            for c in capabilities {
+                if let rdpkit::caps::CapabilitySet::Input(i) = c {
+                    out.server_input_flags = i.input_flags;
+                }
+            }
+        }
         match &ev {
             Event::ServerCertificate { .. } => out.certificate_form = Some("x509"),
             Event::UserAttached { user_id } => out.ids.user = *user_id,
@@ -706,14 +719,65 @@ fn drain_events(
     }
 }
 
+/// The most `events.txt` lines kept for a viewer run, which has no natural end.
+const MAX_VIEW_EVENTS: usize = 2000;
+
+/// One turn of the viewer: the connection state and the screen to it; its input and clipboard text to the session.
+fn serve_viewer(
+    viewer: &mut crate::view::Bridge,
+    session: &mut Session,
+    out: &mut Outcome,
+    channels: &mut Option<Channels>,
+    now: u64,
+) -> Result<(), String> {
+    out.events.truncate(MAX_VIEW_EVENTS);
+    let active = session.state() == State::Active;
+    viewer.publish(&mut out.screen, now, false);
+    if active {
+        viewer.hub().set_connection(crate::view::Connection::Active);
+    }
+    if let Some(ch) = channels.as_mut() {
+        if let Some(text) = ch.take_view_clipboard() {
+            viewer.hub().set_remote_clipboard(text);
+        }
+        if let Some(text) = viewer.hub().take_local_clipboard() {
+            ch.set_view_clipboard(text);
+        }
+    }
+    if let (true, Some((w, h))) = (active, out.screen.size()) {
+        let size = (
+            u16::try_from(w).unwrap_or(u16::MAX),
+            u16::try_from(h).unwrap_or(u16::MAX),
+        );
+        viewer
+            .send_input(session, now, size, out.server_input_flags)
+            .map_err(|e| format!("viewer input: {e}"))?;
+    }
+    Ok(())
+}
+
 /// Run one connection on `stream` to `State::Active`, then keep reading for `opts.hold`.
 ///
 /// `now_ms` is the caller's monotonic clock in milliseconds; it is the trace's tick and the session's clock. The
 /// stream's read timeout is set by this function.
 #[must_use]
+pub fn run(
+    stream: TcpStream,
+    opts: &Options,
+    rng: &SharedRng,
+    now_ms: &mut dyn FnMut() -> u64,
+) -> Outcome {
+    let out = connect_and_hold(stream, opts, rng, now_ms);
+    // Said here as well, so that a run that stopped before its loop tells a waiting page.
+    if let Some(hub) = &opts.view {
+        hub.set_connection(crate::view::Connection::Ended);
+    }
+    out
+}
+
 // One loop that reads top to bottom as the connection does; splitting it would scatter the exit conditions.
 #[allow(clippy::too_many_lines)]
-pub fn run(
+fn connect_and_hold(
     stream: TcpStream,
     opts: &Options,
     rng: &SharedRng,
@@ -747,9 +811,10 @@ pub fn run(
         multitransport: Vec::new(),
         multitransport_summary: Vec::new(),
         mt_requests: Vec::new(),
+        server_input_flags: 0,
     };
     // A script paces its input in milliseconds, so the read must not hold the loop for 100.
-    let poll = if opts.script.is_some() || opts.multitransport.is_some() {
+    let poll = if opts.script.is_some() || opts.multitransport.is_some() || opts.view.is_some() {
         5
     } else if opts.churn > 0 || opts.refreshes > 0 {
         30
@@ -805,6 +870,10 @@ pub fn run(
         .as_ref()
         .map(|(steps, dir)| crate::script::Runner::new(steps.clone(), dir));
     let mut script_done_at: Option<u64> = None;
+    let mut viewer = opts
+        .view
+        .as_ref()
+        .map(|hub| crate::view::Bridge::new(std::sync::Arc::clone(hub)));
     let mut buf = vec![0u8; 16 * 1024];
     loop {
         session.set_time_ms(now_ms());
@@ -896,6 +965,27 @@ pub fn run(
                 now_ms()
             ));
             break;
+        }
+        if let Some(v) = viewer.as_mut() {
+            let served = serve_viewer(v, &mut session, &mut out, &mut channels, now_ms())
+                .and_then(|()| flush(&mut session, &mut link, &mut out, now_ms));
+            if let Err(e) = served {
+                out.error = Some(e);
+                break;
+            }
+            if v.hub().disconnect_requested() {
+                // As `disconnect` in a script: the Ultimatum, then the socket is closed.
+                if state == State::Active {
+                    let sent = session
+                        .disconnect()
+                        .map_err(|e| format!("disconnect: {e}"))
+                        .and_then(|()| flush(&mut session, &mut link, &mut out, now_ms));
+                    out.error = sent.err();
+                }
+                out.events
+                    .push(format!("t={} disconnect asked for in the viewer", now_ms()));
+                break;
+            }
         }
         match state {
             State::Disconnected => break,
@@ -1004,6 +1094,7 @@ pub fn run(
         };
         let over = match hold_from {
             _ if churn_left > 0 || refresh_left > 0 => false,
+            Some(_) if viewer.is_some() => false,
             Some(t) => now.saturating_sub(t) >= millis(opts.hold),
             // The connect deadline ends the wait for the active state, not a script that is still running.
             None => active_at.is_none() && now >= deadline,
@@ -1055,6 +1146,9 @@ pub fn run(
     }
     // Whatever the last reads brought to the hosted channels.
     drain_events(&mut session, &mut out, &mut channels, now_ms);
+    if let Some(v) = viewer.as_mut() {
+        v.publish(&mut out.screen, now_ms(), true);
+    }
     out.final_state = session.state();
     if let Some(st) = out.update_stats.as_mut() {
         st.set_bulk(session.bulk_stats());

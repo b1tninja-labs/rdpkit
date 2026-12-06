@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rdpconnect viewer</title>
+<link rel="icon" href="data:,">
+<style nonce="__NONCE__">
+  html, body { height: 100%; margin: 0; }
+  body { display: flex; flex-direction: column; background: #202225; color: #e6e6e6; font: 14px system-ui, sans-serif; }
+  header { display: flex; gap: 8px; align-items: center; padding: 6px 10px; background: #2c2f33; flex-wrap: wrap; }
+  #state { margin-right: auto; }
+  button { font: inherit; padding: 2px 10px; }
+  #clip { display: flex; gap: 8px; padding: 6px 10px; background: #26282c; }
+  #clip textarea { flex: 1; height: 4em; }
+  [hidden] { display: none !important; }
+  main { flex: 1; min-height: 0; overflow: auto; display: flex; }
+  canvas { margin: auto; display: block; outline: none; background: #000; }
+  main.fit { overflow: hidden; }
+  main.fit canvas { max-width: 100%; max-height: 100%; }
+  canvas:focus { box-shadow: 0 0 0 2px #5b9dd9; }
+</style>
+</head>
+<body>
+<header>
+  <span id="state" role="status">connecting</span>
+  <label><input type="checkbox" id="fit" checked> fit to window</label>
+  <button id="cad" type="button">Ctrl+Alt+Del</button>
+  <button id="cliptoggle" type="button" hidden>Clipboard</button>
+  <button id="disconnect" type="button">Disconnect</button>
+</header>
+<div id="clip" hidden>
+  <textarea id="cliptext" aria-label="clipboard text" spellcheck="false"></textarea>
+  <button id="clipsend" type="button">Send to remote</button>
+</div>
+<main id="main" class="fit"><canvas id="screen" width="640" height="480" tabindex="0"></canvas></main>
+<script nonce="__NONCE__">
+"use strict";
+const $ = (id) => document.getElementById(id);
+const canvas = $("screen");
+const g = canvas.getContext("2d", { alpha: false });
+const NAMES = ["connecting", "connected", "disconnected"];
+let seq = 0, ptr = 0, clip = 0, state = 0, viewOnly = false, over = false;
+
+function show(text) { $("state").textContent = text; }
+
+function finished(text) {
+  over = true;
+  show(text);
+  for (const id of ["cad", "disconnect", "clipsend"]) $(id).disabled = true;
+  canvas.style.cursor = "default";
+}
+
+// ---- picture ----
+
+async function pointer() {
+  const buf = await (await fetch("pointer")).arrayBuffer();
+  const v = new DataView(buf);
+  const kind = v.getUint8(0);
+  if (kind === 1) { canvas.style.cursor = "none"; return; }
+  const w = v.getUint16(2, true), h = v.getUint16(4, true);
+  if (kind !== 2 || !w || !h || buf.byteLength < 10 + w * h * 4) { canvas.style.cursor = "default"; return; }
+  const c = document.createElement("canvas");
+  c.width = w;
+  c.height = h;
+  c.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(buf, 10, w * h * 4), w, h), 0, 0);
+  const x = Math.min(v.getUint16(6, true), w - 1), y = Math.min(v.getUint16(8, true), h - 1);
+  canvas.style.cursor = `url(${c.toDataURL()}) ${x} ${y}, default`;
+}
+
+async function frame() {
+  const r = await fetch(`frame?since=${seq}&ptr=${ptr}&clip=${clip}&state=${state}`);
+  if (!r.ok) throw new Error("refused");
+  const buf = await r.arrayBuffer();
+  const v = new DataView(buf);
+  const width = v.getUint16(8, true), height = v.getUint16(10, true);
+  if (width && (canvas.width !== width || canvas.height !== height)) {
+    canvas.width = width;
+    canvas.height = height;
+  }
+  let at = 24;
+  for (let n = v.getUint16(14, true); n > 0; n--) {
+    const x = v.getUint16(at, true), y = v.getUint16(at + 2, true);
+    const w = v.getUint16(at + 4, true), h = v.getUint16(at + 6, true);
+    at += 8;
+    g.putImageData(new ImageData(new Uint8ClampedArray(buf, at, w * h * 4), w, h), x, y);
+    at += w * h * 4;
+  }
+  seq = v.getUint32(4, true);
+  state = v.getUint8(12);
+  viewOnly = (v.getUint8(13) & 1) !== 0;
+  const hasClip = (v.getUint8(13) & 2) !== 0;
+  $("cliptoggle").hidden = !hasClip;
+  $("cad").hidden = viewOnly;
+  $("clipsend").hidden = viewOnly;
+  show(NAMES[state] + (viewOnly ? " (view only)" : "") + (width ? ` ${width}x${height}` : ""));
+  const newPtr = v.getUint32(16, true), newClip = v.getUint32(20, true);
+  if (newPtr !== ptr) { ptr = newPtr; await pointer(); }
+  if (newClip !== clip) { clip = newClip; $("cliptext").value = await (await fetch("clipboard")).text(); }
+}
+
+async function watch() {
+  let failures = 0;
+  while (!over) {
+    try {
+      await frame();
+      failures = 0;
+      if (state === 2) finished("disconnected");
+    } catch (e) {
+      if (++failures > 4) finished("the viewer has stopped");
+      else await new Promise((done) => setTimeout(done, 500));
+    }
+  }
+}
+
+// ---- input: one request at a time, so that order is kept ----
+
+let waiting = [], sending = false, synced = false;
+const held = new Set();
+let buttons = 0;
+
+function put(line) {
+  if (viewOnly || over) return;
+  if (line.startsWith("m ") && waiting.length && waiting[waiting.length - 1].startsWith("m ")) waiting.pop();
+  waiting.push(line);
+  pump();
+}
+
+async function pump() {
+  if (sending) return;
+  sending = true;
+  while (waiting.length && !over) {
+    const batch = waiting.splice(0, 256);
+    try {
+      const r = await fetch("input", { method: "POST", body: batch.join("\n") });
+      if (r.status === 503) {
+        waiting.unshift(...batch);
+        await new Promise((done) => setTimeout(done, 100));
+      }
+    } catch (e) {
+      waiting = [];
+    }
+  }
+  sending = false;
+}
+
+function release() {
+  held.clear();
+  buttons = 0;
+  synced = false;
+  put("r");
+}
+
+function position(e) {
+  const r = canvas.getBoundingClientRect();
+  const clamp = (v, max) => Math.max(0, Math.min(max - 1, Math.floor(v)));
+  return clamp((e.clientX - r.left) * canvas.width / r.width, canvas.width) + " " +
+    clamp((e.clientY - r.top) * canvas.height / r.height, canvas.height);
+}
+
+canvas.addEventListener("mousemove", (e) => put("m " + position(e)));
+window.addEventListener("mousemove", (e) => { if (buttons && e.target !== canvas) put("m " + position(e)); });
+canvas.addEventListener("mousedown", (e) => {
+  e.preventDefault();
+  canvas.focus();
+  buttons |= 1 << e.button;
+  put(`b d ${e.button} ${position(e)}`);
+});
+window.addEventListener("mouseup", (e) => {
+  if (!(buttons & (1 << e.button))) return;
+  e.preventDefault();
+  buttons &= ~(1 << e.button);
+  put(`b u ${e.button} ${position(e)}`);
+});
+canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+canvas.addEventListener("auxclick", (e) => e.preventDefault());
+
+// One notch of a wheel is about 100 pixels or 3 lines here and 120 units there.
+const rest = { v: 0, h: 0 };
+canvas.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  const scale = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 120 : 1.2;
+  for (const [axis, delta] of [["v", -e.deltaY], ["h", e.deltaX]]) {
+    rest[axis] += delta * scale;
+    const units = Math.max(-255, Math.min(255, Math.trunc(rest[axis])));
+    if (units) {
+      rest[axis] = 0;
+      put(`w ${axis} ${units} ${position(e)}`);
+    }
+  }
+}, { passive: false });
+
+const LOCKS = ["CapsLock", "NumLock", "ScrollLock"];
+canvas.addEventListener("keydown", (e) => {
+  e.preventDefault();
+  if (!e.code) return;
+  // The first key after the focus came tells the server the lock keys. It also means "all keys up" there, so it is
+  // not sent while anything is held.
+  if (!synced && !held.size && !buttons && !LOCKS.includes(e.code)) {
+    const m = (k) => (e.getModifierState(k) ? 1 : 0);
+    put(`s ${m("ScrollLock") | (m("NumLock") << 1) | (m("CapsLock") << 2)}`);
+    synced = true;
+  }
+  held.add(e.code);
+  put("k d " + e.code);
+});
+canvas.addEventListener("keyup", (e) => {
+  e.preventDefault();
+  if (!e.code) return;
+  held.delete(e.code);
+  put("k u " + e.code);
+});
+canvas.addEventListener("blur", release);
+window.addEventListener("blur", release);
+document.addEventListener("visibilitychange", () => { if (document.hidden) release(); });
+window.addEventListener("pagehide", () => {
+  if (!viewOnly && !over) fetch("input", { method: "POST", body: "r", keepalive: true }).catch(() => {});
+});
+
+// ---- buttons ----
+
+$("fit").addEventListener("change", (e) => $("main").classList.toggle("fit", e.target.checked));
+$("cad").addEventListener("click", () => { put("cad"); canvas.focus(); });
+$("cliptoggle").addEventListener("click", () => { $("clip").hidden = !$("clip").hidden; });
+$("clipsend").addEventListener("click", () => {
+  fetch("clipboard", { method: "POST", body: $("cliptext").value })
+    .then((r) => { if (!r.ok) show("the clipboard text was refused (64 KiB at most)"); })
+    .catch(() => {});
+});
+$("disconnect").addEventListener("click", () => {
+  release();
+  fetch("disconnect", { method: "POST" }).catch(() => {});
+});
+
+watch();
+canvas.focus();
+</script>
+</body>
+</html>

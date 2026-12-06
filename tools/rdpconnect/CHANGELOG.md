@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `--view [PORT]` (with `--view-only`, `--view-clipboard`): an interactive viewer. The desktop in a browser on the same
+  machine, mouse, keyboard, Ctrl+Alt+Del and Disconnect, the remote pointer shape and clipboard text; a std-only web
+  server on `127.0.0.1` with a per-run token and `Host` and `Origin` checks; one self-contained page, no library. Checked
+  against `rdpserve` and once against a Windows Server 2025 (README, "What was verified"). `--out` is optional with it.
 `rdgprobe` (RD Gateway HTTP transport and RDGUDP probe) and `rpcprobe` (endpoint mapper probe); the TLS loop ignores the
 `CertificateStatus` event of current `tlskit`.
 

@@ -41,6 +41,30 @@ fn load_script(cli: &mut cli::Cli) -> Result<Script, String> {
     Ok(Some((steps, cli.out.clone())))
 }
 
+/// Starts the `--view` server and prints its URL. Without a way to trust the certificate the run only fetches the
+/// fingerprint, so no viewer is started for it.
+fn start_viewer(
+    view: Option<cli::ViewOptions>,
+    opts: &mut Options,
+) -> Result<Option<rdpconnect::view::Server>, String> {
+    let Some(view) = view else {
+        return Ok(None);
+    };
+    if matches!(opts.trust, TrustPolicy::Refuse) && !opts.standard_security {
+        println!("no viewer: pin the certificate first (--trust-fingerprint)");
+        return Ok(None);
+    }
+    let hub = rdpconnect::view::Hub::new(view.view_only, opts.channels.view_clipboard);
+    let server = rdpconnect::view::Server::start(view.port, std::sync::Arc::clone(&hub))
+        .map_err(|e| format!("--view: {}", e.kind()))?;
+    println!(
+        "viewer (this machine only; the URL is a key to the session): {}",
+        server.url()
+    );
+    opts.view = Some(hub);
+    Ok(Some(server))
+}
+
 #[allow(clippy::too_many_lines)] // one flat pass over the options
 fn real_main() -> Result<ExitCode, String> {
     let cli = cli::parse(std::env::args().skip(1))?;
@@ -52,8 +76,12 @@ fn real_main() -> Result<ExitCode, String> {
                 .map_err(|e| format!("reading the account: {}", e.kind()))?
         }
     };
-    std::fs::create_dir_all(&cli.out).map_err(|e| format!("output directory: {}", e.kind()))?;
-    if !cli.allow_inside_repo && inside_git_repo(&cli.out) {
+    // With --view and no --out nothing is written.
+    let writes = !cli.out.as_os_str().is_empty();
+    if writes {
+        std::fs::create_dir_all(&cli.out).map_err(|e| format!("output directory: {}", e.kind()))?;
+    }
+    if writes && !cli.allow_inside_repo && inside_git_repo(&cli.out) {
         return Err(
             "the output directory is inside a git repository; choose one outside it \
                     (or pass --allow-inside-repo for a throwaway)"
@@ -144,13 +172,21 @@ fn real_main() -> Result<ExitCode, String> {
         let r = rdpconnect::reconnect::run_plan(&mut connect, &opts, plan, &rng, &mut now)?;
         return rdpconnect::reconnect::report(&r, &cli.out, cli.screen);
     }
+    let viewer = start_viewer(cli.view, &mut opts)?;
     let outcome = run(stream, &opts, &rng, &mut now);
-    let files = write_outputs(&outcome, &cli.out, cli.screen)
-        .map_err(|e| format!("writing output: {}", e.kind()))?;
+    if let Some(server) = viewer {
+        server.finish(Duration::from_secs(3));
+    }
+    let files = if writes {
+        write_outputs(&outcome, &cli.out, cli.screen)
+            .map_err(|e| format!("writing output: {}", e.kind()))?
+    } else {
+        Vec::new()
+    };
     for f in &files {
         println!("wrote {}", f.display());
     }
-    if let Some(stats) = &outcome.update_stats {
+    if let Some(stats) = outcome.update_stats.as_ref().filter(|_| writes) {
         let path = cli.out.join("update-stats.txt");
         std::fs::write(&path, stats.render())
             .map_err(|e| format!("writing update-stats.txt: {}", e.kind()))?;

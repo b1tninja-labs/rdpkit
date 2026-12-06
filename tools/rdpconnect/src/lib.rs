@@ -46,6 +46,7 @@ pub mod script;
 pub mod share;
 pub mod tlschan;
 pub mod trust;
+pub mod view;
 pub mod wiretrace;
 
 pub use driver::{Options, Outcome, fingerprint_report, monotonic_ms, run};

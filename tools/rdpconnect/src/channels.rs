@@ -202,6 +202,8 @@ pub struct ChannelOptions {
     pub clipboard_out: Option<PathBuf>,
     /// Host the clipboard and announce the text of this file (UTF-8) as the clipboard.
     pub clipboard_in: Option<PathBuf>,
+    /// Host the clipboard for the interactive viewer (`--view-clipboard`): text both ways through the page.
+    pub view_clipboard: bool,
     /// Redirect this directory, read only.
     pub share_dir: Option<PathBuf>,
     /// Host audio output: accept, count, confirm and drop samples.
@@ -238,6 +240,7 @@ impl ChannelOptions {
     pub fn any(&self) -> bool {
         self.clipboard_out.is_some()
             || self.clipboard_in.is_some()
+            || self.view_clipboard
             || self.share_dir.is_some()
             || self.audio
             || self.egfx
@@ -588,6 +591,8 @@ pub struct Channels {
     clip_in: Option<String>,
     clip_out: Option<PathBuf>,
     clip_out_created: bool,
+    view_clipboard: bool,
+    view_clip_received: Option<String>,
     trace: Option<Rc<RefCell<TraceLog>>>,
     clip_announced: bool,
     rig: Option<crate::devices::DeviceRig>,
@@ -684,7 +689,7 @@ impl Channels {
         let mut share_stats = None;
         let mut clip_in = None;
 
-        if opts.clipboard_out.is_some() || opts.clipboard_in.is_some() {
+        if opts.clipboard_out.is_some() || opts.clipboard_in.is_some() || opts.view_clipboard {
             if let Some(p) = &opts.clipboard_in {
                 clip_in = Some(read_clip_in(p)?);
             }
@@ -850,6 +855,8 @@ impl Channels {
             share_stats,
             clip_in,
             clip_out: opts.clipboard_out.clone(),
+            view_clipboard: opts.view_clipboard,
+            view_clip_received: None,
             clip_out_created: false,
             trace,
             clip_announced: false,
@@ -1359,8 +1366,8 @@ impl Channels {
         let mut errors: Vec<String> = Vec::new();
         for list in &format_lists {
             self.report.clipboard.format_lists += 1;
-            // Only worth asking for when the text is going to a file.
-            if self.clip_out.is_some() {
+            // Only worth asking for when the text is going to a file or to the viewer.
+            if self.clip_out.is_some() || self.view_clipboard {
                 let pick = [CF_UNICODETEXT, CF_TEXT]
                     .into_iter()
                     .find(|want| list.iter().any(|f| f.id == *want));
@@ -1418,6 +1425,22 @@ impl Channels {
         }
         if let Some(text) = to_write {
             self.write_clipboard(&text);
+            if self.view_clipboard {
+                self.view_clip_received = Some(text);
+            }
+        }
+    }
+
+    /// The text the server copied since the last call, when the clipboard is hosted for the viewer.
+    pub fn take_view_clipboard(&mut self) -> Option<String> {
+        self.view_clip_received.take()
+    }
+
+    /// Makes `text` the clipboard of this side: it is announced at the next [`Self::service`] and served when asked.
+    pub fn set_view_clipboard(&mut self, text: String) {
+        if self.view_clipboard && text.len() <= MAX_CLIPBOARD {
+            self.clip_in = Some(text);
+            self.clip_announced = false;
         }
     }
 

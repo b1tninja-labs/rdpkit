@@ -9,7 +9,7 @@ repository = "https://github.com/b1tninja-labs/rdpkit"
 readme = "README.md"
 keywords = ["rdp", "remote-desktop", "lab", "testing", "tls"]
 categories = ["command-line-utilities", "network-programming"]
-include = ["src/**/*.rs", "README.md", "CHANGELOG.md", "LICENSE", "Cargo.toml"]
+include = ["src/**/*.rs", "src/view/page.html", "README.md", "CHANGELOG.md", "LICENSE", "Cargo.toml"]
 publish = false
 
 # Standalone: not a member of any workspace, so `cargo test` in the repository root never builds it and the

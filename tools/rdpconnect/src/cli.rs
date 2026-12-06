@@ -13,6 +13,13 @@ use crate::trust::{Fingerprint, TrustPolicy};
 /// The usage text.
 pub const USAGE: &str = "\
 usage: rdpconnect --host HOST[:PORT] --out DIR [options]
+       rdpconnect --host HOST[:PORT] --view [PORT] [--out DIR] [options]
+
+interactive viewer (the desktop in a browser on this machine; the run lasts until a side leaves):
+  --view [PORT]             serve it on 127.0.0.1 (any free port when none is given) and print its URL, which carries a
+                            per-run token; --out is optional then (nothing is written without it)
+  --view-only               show the desktop; take no keyboard, mouse or clipboard from the page
+  --view-clipboard          host the clipboard: the page shows the text the server copies and can send text
 
 trust (one is needed to get past the certificate; with neither, the run prints the fingerprint and stops):
   --trust-fingerprint HEX   accept a leaf certificate with this SHA-256 fingerprint (repeatable)
@@ -136,13 +143,22 @@ pub enum CredentialSource {
     Prompt,
 }
 
+/// The interactive viewer's switches (`--view`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ViewOptions {
+    /// The loopback port; 0 for any free one.
+    pub port: u16,
+    /// Take nothing from the page but the Disconnect button.
+    pub view_only: bool,
+}
+
 /// A parsed command line.
 #[allow(clippy::struct_excessive_bools)] // independent command line switches
 #[derive(Debug, Clone)]
 pub struct Cli {
     /// `HOST` or `HOST:PORT`.
     pub host: String,
-    /// The output directory.
+    /// The output directory; empty with `--view` and no `--out`, which writes nothing.
     pub out: PathBuf,
     /// The certificate policy.
     pub trust: TrustPolicy,
@@ -174,6 +190,8 @@ pub struct Cli {
     pub connect_timeout: Duration,
     /// Hold time.
     pub hold: Duration,
+    /// The interactive viewer, when asked for.
+    pub view: Option<ViewOptions>,
     /// Permit an output directory inside a repository.
     pub allow_inside_repo: bool,
     /// Write the redacted wire trace.
@@ -266,7 +284,8 @@ fn parse_protocols(list: &str) -> Result<u32, String> {
 /// A message naming the problem, followed by the usage text for a missing or unknown option.
 #[allow(clippy::too_many_lines)] // one arm per option
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
-    let mut args = args.into_iter();
+    let mut args = args.into_iter().peekable();
+    let (mut view_only, mut view_clipboard) = (false, false);
     let mut host = None;
     let mut out = None;
     let mut pins: Vec<Fingerprint> = Vec::new();
@@ -282,6 +301,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
     let mut krb_wrap: Option<rdpkit::kerberos::WrapStyle> = None;
     let (mut krb_rc4_preauth, mut krb_no_subkey, mut krb_standard_oid) = (false, false, false);
     let mut cli = Cli {
+        view: None,
         host: String::new(),
         out: PathBuf::new(),
         trust: TrustPolicy::Refuse,
@@ -317,6 +337,29 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
         multitransport: None,
     };
     while let Some(a) = args.next() {
+        match a.as_str() {
+            "--view" => {
+                // The port is optional: the next argument is one only when it is not another option.
+                let port = match args.next_if(|v| !v.starts_with("--")) {
+                    Some(v) => v.parse().map_err(|_| "--view takes a port number")?,
+                    None => 0,
+                };
+                cli.view = Some(ViewOptions {
+                    port,
+                    view_only: false,
+                });
+                continue;
+            }
+            "--view-only" => {
+                view_only = true;
+                continue;
+            }
+            "--view-clipboard" => {
+                view_clipboard = true;
+                continue;
+            }
+            _ => {}
+        }
         let mut value = |name: &str| {
             args.next()
                 .ok_or_else(|| format!("{name} needs a value\n{USAGE}"))
@@ -667,7 +710,22 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
         }
     }
     cli.host = host.ok_or_else(|| format!("--host is required\n{USAGE}"))?;
-    cli.out = out.ok_or_else(|| format!("--out is required\n{USAGE}"))?;
+    if let Some(v) = &mut cli.view {
+        v.view_only = view_only;
+        cli.channels.view_clipboard = view_clipboard;
+        if cli.reconnect.is_some() || cli.script.is_some() {
+            return Err("--view excludes --reconnect and --script".into());
+        }
+        if out.is_none() && (cli.screen != ScreenFormat::None || cli.gfx.stats) {
+            return Err("--screen and --update-stats need --out".into());
+        }
+        cli.out = out.unwrap_or_default();
+    } else {
+        if view_only || view_clipboard {
+            return Err("--view-only and --view-clipboard need --view".into());
+        }
+        cli.out = out.ok_or_else(|| format!("--out is required\n{USAGE}"))?;
+    }
     if cli.gfx.no_fast_path_output && (cli.gfx.codecs != Codecs::None || cli.gfx.surface_commands) {
         return Err("--no-fast-path-output excludes surface commands and codecs".into());
     }

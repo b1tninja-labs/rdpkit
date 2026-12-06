@@ -234,6 +234,9 @@ fn build13(identity: &Identity) -> Result<Server13<Signer13Any>, String> {
         PrivateKey::Rsa(k) => Signer13Any::Pss(RsaPssSigner::new(k, random::boxed())),
         PrivateKey::P256(k) => Signer13Any::Ec(EcdsaSigner::p256(k)),
         PrivateKey::P384(k) => Signer13Any::Ec(EcdsaSigner::p384(k)),
+        // A newer `tlskit-pki` knows key types this lab server has no signer for.
+        #[allow(unreachable_patterns)]
+        _ => return Err("the private key type is not supported".into()),
     };
     let cfg = Config13 {
         certificate_chain: identity.chain().to_vec(),
@@ -249,6 +252,8 @@ fn build12(identity: &Identity, tls13_capable: bool) -> Result<(Server12, Random
         PrivateKey::Rsa(k) => Box::new(RsaPkcs1Signer::new(k)),
         PrivateKey::P256(k) => Box::new(EcdsaSigner::p256(k)),
         PrivateKey::P384(k) => Box::new(EcdsaSigner::p384(k)),
+        #[allow(unreachable_patterns)]
+        _ => return Err("the private key type is not supported".into()),
     };
     let mut cfg = Config12::new(vec![Credential::ecdhe(identity.chain().to_vec(), signer)]);
     cfg.tls13_capable = tls13_capable;

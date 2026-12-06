@@ -28,3 +28,8 @@ the scripted RDP stream) was written in this portfolio from the same specificati
   `--egfx` was only tried against `rdpserve`: a Windows server's graphics codecs (AVC is never claimed; progressive and planar
   content the library decodes) are untested. The clipboard format ids 1 and 13 are the Windows API's, not read from a
   specification page (the live server used 13 for text).
+- **The viewer (`--view`)** met `rdpserve` and, once, a Windows Server 2025 (2026-12-06). The scancode table of
+  `src/view/input.rs` is the PC set 1 numbering from the author's knowledge: MS-RDPBCGR says `keyCode` is a scancode and
+  names the extended keys, and gives no table. Only the keys listed in the README's verification paragraph and those the
+  scripted input used have been seen to arrive as meant. The browser's `KeyboardEvent.code` names are the W3C UI Events
+  ones, not read through a tool here.

@@ -6,8 +6,8 @@ CredSSP with NTLM (Kerberos is optional), drives the session to the active state
 screen as PNG or PPM. It has no third-party dependency and no `unsafe` code in this crate.
 
 **Use it only against servers you own or are authorised to test.** It is a measurement tool for the library, not a
-general-purpose remote desktop client: it has no window, no interactive input and it deliberately logs counts, lengths and
-header words rather than content.
+general-purpose remote desktop client: it has no window of its own (`--view` shows the desktop in a browser on the same
+machine), and it deliberately logs counts, lengths and header words rather than content.
 
 ## Install
 
@@ -75,6 +75,36 @@ CredSSP version; no host, address or credential), `events.txt` for scripted runs
 `--out` must be outside a git repository unless `--allow-inside-repo`; a screenshot of a server shows account names and
 whatever was open, so treat captures as private.
 
+## Interactive viewer
+
+`--view [PORT]` connects as every other run does, serves one page on `127.0.0.1` and prints its URL. Open it in a browser
+on the same machine: the desktop is drawn on a canvas; mouse (move, buttons, wheel), keyboard and a **Ctrl+Alt+Del**
+button go to the server; the header shows the connection state and has a **Disconnect** button. The run lasts until
+Disconnect, the server leaving, or Ctrl+C (`--hold-s` does not apply).
+
+    rdpconnect --host HOST --view --trust-fingerprint FP
+    rdpconnect --host HOST --view 8777 --view-clipboard --trust-fingerprint FP --out DIR
+    rdpconnect --host HOST --view --view-only --trust-fingerprint FP
+
+- `--view-only` takes no keyboard, mouse or clipboard from the page (Disconnect still works).
+- `--view-clipboard` hosts the clipboard channel. The page has a text box that shows what the server copied, and a button
+  that makes its contents the clipboard the server may paste (64 KiB at most from the page). It does not touch this
+  machine's clipboard.
+- `--out` is optional with `--view`; without it nothing is written to disk. `--script` and `--reconnect` are not allowed.
+- `--egfx` and the other output flags work as usual; the viewer shows what the screen holds.
+
+**Security of the viewer.** It listens on `127.0.0.1` only. The URL carries 128 random bits from the operating system,
+required on every request: anyone on this machine who has the URL (shoulder, terminal log, browser history) controls the
+session until the run ends. A request whose `Host` is not the loopback address, or whose `Origin` is another site, is
+refused; request sizes and connections are bounded. The account stays in the tool: the page has no password field and is
+never sent a credential. There is no TLS between the browser and the tool, so it does not guard against an account on the
+same machine that can read loopback traffic. Do not forward the port to another machine.
+
+**Limits.** Keys are sent as US-keyboard-position scancodes, so the server's layout decides the character; the browser
+and the operating system keep some combinations for themselves (Ctrl+W, Alt+Tab, the Windows key on some systems); no
+IME or touch input; the browser does not resize the remote desktop; no sound; pointer images larger than the browser's
+cursor limit show as the default arrow.
+
 ## Flags
 
 `rdpconnect --help` prints the full list. The main ones:
@@ -100,6 +130,7 @@ whatever was open, so treat captures as private.
 | `--audio-input` (with `--audio-input-refuse HEX`, `--audio-input-version N`, `--audio-input-packets N`), `--compdesk` | the `AUDIO_INPUT` channel with a made-up microphone (`audio-input.txt`); the Desktop Composition capability set and `compdesk.txt`. Neither was offered by the server tried |
 | `--printer NAME`, `--smartcard`, `--serial`, `--parallel`, `--pnp` | redirect a fake device (no hardware is touched) |
 | `--script FILE` | run scripted input, resize and disconnect steps once active |
+| `--view [PORT]`, `--view-only`, `--view-clipboard` | the interactive viewer (see above) |
 | `--update-stats`, `--bpp N`, `--codecs LIST`, `--orders`, `--connection-type N`, `--compression N` | measure the classic output path |
 | `--reconnect` (and `--reconnect-*`) | connect, take the auto-reconnect cookie, disconnect and reconnect with it |
 | `--multitransport r\|l\|both`, `--mt-version 1\|2\|3`, `--mt-*` | RDP-UDP side channels |
@@ -137,6 +168,20 @@ lossy UDP transport and DTLS, RDP-UDP version 3, the Hyper-V socket transport, w
 in the repository were written from the same specifications as this client, so a shared misreading passes the loopback tests
 (see [unverified.md](https://github.com/b1tninja-labs/rdpkit/blob/main/tools/rdpconnect/docs/unverified.md)). A pass shows
 that one server accepted what the library sent; it is not a conformance claim.
+
+The viewer (`--view`) has unit and socket tests of the refusals, the rectangle encoding and the key and mouse mapping, and
+an end-to-end test against `rdpserve` (`tools/rdpserve/tests/viewer.rs`) in which an HTTP client rebuilt the server's
+picture exactly, posted input the server counted, round-tripped clipboard text and disconnected. On 2026-12-06 it was also
+run once from a Chromium-based browser against a **Windows Server 2025** guest (NLA, 1024x768, no `--egfx`): the desktop
+was drawn; clicks and a right-click context menu, Win+R, typing into Notepad with Shift, Home, Shift+End, Delete,
+Ctrl+C and Ctrl+V, clipboard text both ways, the wheel (up scrolls up), the **Ctrl+Alt+Del** button (the Windows security
+screen appeared), a pointer image set as the canvas cursor and Disconnect all worked. The key and wheel events were
+dispatched to the page by script, not typed on a physical keyboard.
+
+Not verified: any other browser; a physical keyboard, and so non-US layouts, AltGr and what the browser keeps for itself;
+the extra mouse buttons and the horizontal wheel; the lock-key synchronisation's effect; `--egfx` with a Windows server;
+a resolution change during the session; long sessions and frame rate. How the pointer images look was not judged: pixels
+that invert the screen are drawn transparent (the library's rule), so a text cursor can be faint or invisible.
 
 ## Gateway and RPC probes
 
