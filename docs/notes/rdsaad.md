@@ -80,3 +80,28 @@ Authentication Request, the Authentication Result). Figure 18 is an image and wa
   (it holds neither: the assertion passes straight into the client's encoder).
 
 Tests: `tests/session_auth.rs`. Live behaviour stays the open row `RDS AAD Auth against a real server and tenant`.
+
+## Hostile input where the text is silent (2026-12-05)
+
+(`tests/rdsaad.rs`, row `RDS AAD Auth hostile input where the text is silent`.) The messages are JSON with no length
+prefix, so a lie is a prefix, a bad token or a message that never ends.
+
+- Every strict prefix of every message (the Server Nonce, the request, the result in string and number form, a message
+  with escapes and unknown members) is `Truncated`, and fed one octet at a time the client reports nothing before the last
+  octet.
+- **One decoder changed.** `authentication_result` was parsed by the standard integer parsers after a `-` or `0x`, which
+  accept a second sign and a leading plus: `{"authentication_result":"--5"}` decoded as the code 5, `"+5"` and `"0x+5"` as
+  5. A code is now one optional minus and decimal digits, or `0x` and hexadecimal digits, and nothing else; a stacked or
+  leading plus, an exponent, a fraction, white space and an out-of-range value are refused. The forms the code is accepted
+  in (a JSON number or a string, decimal signed or unsigned, hexadecimal) are unchanged and still a reading of a text that
+  gives none.
+- Refused: bad or short escapes, a lone or reversed surrogate, control characters, bad UTF-8, a byte order mark, a
+  misplaced comma, trailing members and octets, a wrong or missing member type or name (the match is exact and
+  case-sensitive), `tru` and `nul`. Unknown members of any shape and white space around the object are skipped. A duplicate
+  member: **the first is used** (pinned, not specified).
+- A string, an array or a nesting that never closes, or a run of white space, ends the client at the buffer limit
+  (`TooLong`) or the depth limit; corrupted copies and random strings of the reader's own alphabet never panic, and a
+  corrupted message never decodes to the original.
+
+Mutations tried and caught: the digit check removed in each of the three forms. One survivor, equivalent: the check that a
+number at the very end of the buffer is unfinished (the missing closing brace gives `Truncated` anyway).

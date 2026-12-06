@@ -291,6 +291,313 @@ fn no_credential_reaches_debug_or_errors() {
     assert!(!format!("{e} {e:?}").contains("SECRET"));
 }
 
+// ---------------------------------------------------------------------------------------------
+// Hostile input where the text is silent (`docs/notes/rdsaad.md`, "Hostile input")
+// ---------------------------------------------------------------------------------------------
+
+/// Every strict prefix of every message is unfinished, never a different message and never a panic.
+#[test]
+fn every_prefix_of_every_message_is_unfinished() {
+    let long_assertion = Assertion::new("eyJhbGciOiJSUzI1NiJ9.e30.c2ln".into());
+    let messages: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "nonce",
+            ServerNonce {
+                ts_nonce: "n\u{e9}\u{1f600}\"\\".into(),
+            }
+            .encode(),
+        ),
+        (
+            "request",
+            AuthRequest {
+                assertion: long_assertion,
+            }
+            .encode(),
+        ),
+        (
+            "result string",
+            AuthResult {
+                code: result::STATUS_LOGON_FAILURE,
+            }
+            .encode(),
+        ),
+        (
+            "result number",
+            br#"{"authentication_result":-2146893048}"#.to_vec(),
+        ),
+        (
+            "nonce with escapes",
+            br#"{"ts_nonce":"a\tb\\n","x":[1,{"y":null}]}"#.to_vec(),
+        ),
+    ];
+    for (name, wire) in &messages {
+        for cut in 0..wire.len() {
+            let p = &wire[..cut];
+            assert_eq!(
+                ServerNonce::decode(p),
+                Err(Error::Truncated),
+                "{name} {cut}"
+            );
+            assert_eq!(
+                AuthRequest::decode(p),
+                Err(Error::Truncated),
+                "{name} {cut}"
+            );
+            assert_eq!(AuthResult::decode(p), Err(Error::Truncated), "{name} {cut}");
+        }
+    }
+    // and the whole of each decodes as what it is (so the loop above was not vacuous)
+    assert!(ServerNonce::decode(&messages[0].1).is_ok());
+    assert!(AuthRequest::decode(&messages[1].1).is_ok());
+    assert!(AuthResult::decode(&messages[2].1).is_ok());
+    assert!(AuthResult::decode(&messages[3].1).is_ok());
+    assert!(ServerNonce::decode(&messages[4].1).is_ok());
+}
+
+/// The same, fed to the client one octet at a time: no event before the last octet, and the event
+/// is the right one at it.
+#[test]
+fn the_client_waits_for_the_last_octet_of_each_message() {
+    let nonce = ServerNonce {
+        ts_nonce: "abc".into(),
+    }
+    .encode();
+    let mut c = Client::new();
+    for (i, b) in nonce.iter().enumerate() {
+        let ev = c.feed(&[*b]).unwrap();
+        if i + 1 < nonce.len() {
+            assert_eq!(ev, None, "octet {i}");
+        } else {
+            assert!(matches!(ev, Some(Event::ServerNonce(_))));
+        }
+    }
+    c.send_assertion(&Assertion::new("a.b.c".into())).unwrap();
+    let ok = AuthResult { code: result::S_OK }.encode();
+    for (i, b) in ok.iter().enumerate() {
+        let ev = c.feed(&[*b]).unwrap();
+        assert_eq!(ev.is_some(), i + 1 == ok.len(), "octet {i}");
+    }
+    assert_eq!(c.state(), State::Authenticated);
+}
+
+/// The forms of `authentication_result` the text does not fix: what is accepted and what is not.
+/// A sign or a prefix is never stacked, and no token that is not one plain number is a number.
+#[test]
+fn authentication_result_number_tokens_are_strict() {
+    for text in [
+        r#""--5""#,
+        r#""-+5""#,
+        r#""+5""#,
+        r#""- 5""#,
+        r#""5 ""#,
+        r#"" 5""#,
+        r#""""#,
+        r#""-""#,
+        r#""0x""#,
+        r#""0x-5""#,
+        r#""0x+5""#,
+        r#""0x100000000""#,
+        r#""0xGG""#,
+        r#""1e3""#,
+        r#""1.0""#,
+        r#""99999999999999999999""#,
+        r#""-99999999999999999999""#,
+        r#""-2147483649""#,
+        r#""4294967296""#,
+        "--5",
+        "+5",
+        "1e3",
+        "1.0",
+        "-",
+        "1-2",
+        "00x5",
+        r"[0]",
+        r#"{"a":0}"#,
+        "true",
+        "null",
+    ] {
+        let msg = format!(r#"{{"authentication_result":{text}}}"#);
+        assert!(
+            AuthResult::decode(msg.as_bytes()).is_err(),
+            "{msg} must not be accepted"
+        );
+    }
+    for (text, code) in [
+        (r#""-2147483648""#, 0x8000_0000u32),
+        (r#""2147483648""#, 0x8000_0000),
+        (r#""4294967295""#, 0xFFFF_FFFF),
+        (r#""0xFFFFFFFF""#, 0xFFFF_FFFF),
+        (r#""0Xffffffff""#, 0xFFFF_FFFF),
+        (r#""-0""#, 0),
+        ("-2147483648", 0x8000_0000),
+        ("4294967295", 0xFFFF_FFFF),
+    ] {
+        let msg = format!(r#"{{"authentication_result":{text}}}"#);
+        assert_eq!(
+            AuthResult::decode(msg.as_bytes()).unwrap().code,
+            code,
+            "{msg}"
+        );
+    }
+}
+
+/// Lies inside the JSON: escapes, surrogates, control characters, bad UTF-8, duplicate and
+/// misplaced members, nesting and trailing octets.
+#[test]
+fn json_lies_are_refused_without_panic() {
+    let bad: &[&[u8]] = &[
+        br#"{"ts_nonce":"\u12"}"#,
+        br#"{"ts_nonce":"\u12G4"}"#,
+        br#"{"ts_nonce":"\ud800"}"#,
+        br#"{"ts_nonce":"\ud800x"}"#,
+        br#"{"ts_nonce":"\ud800A"}"#,
+        br#"{"ts_nonce":"\udc00"}"#,
+        br#"{"ts_nonce":"\udc00\ud800"}"#,
+        br#"{"ts_nonce":"\x"}"#,
+        b"{\"ts_nonce\":\"a\x01b\"}",
+        b"{\"ts_nonce\":\"a\x00b\"}",
+        b"{\"ts_nonce\":\"\xC3\"}",
+        b"{\"ts_nonce\":\"\xFF\xFE\"}",
+        b"{\"ts_nonce\":\"\xED\xA0\x80\"}",
+        b"\xEF\xBB\xBF{\"ts_nonce\":\"a\"}",
+        br#"{"ts_nonce":"a",}"#,
+        br#"{,"ts_nonce":"a"}"#,
+        br#"{"ts_nonce" "a"}"#,
+        br#"{ts_nonce:"a"}"#,
+        br"{'ts_nonce':'a'}",
+        br#"{"ts_nonce":"a"}}"#,
+        br#"{"ts_nonce":"a"}{"ts_nonce":"b"}"#,
+        br#"["ts_nonce","a"]"#,
+        br#""ts_nonce""#,
+        br#"{"ts_nonce":1}"#,
+        br#"{"ts_nonce":null}"#,
+        br#"{"ts_nonce":["a"]}"#,
+        br#"{"Ts_Nonce":"a"}"#,
+        br#"{"ts_nonce ":"a"}"#,
+        br"{}",
+        b"",
+        b" ",
+        b"{",
+    ];
+    for m in bad {
+        assert!(
+            ServerNonce::decode(m).is_err(),
+            "{:?}",
+            String::from_utf8_lossy(m)
+        );
+        let _ = AuthRequest::decode(m);
+        let _ = AuthResult::decode(m);
+    }
+    // a duplicate member: the first one is the one used
+    assert_eq!(
+        ServerNonce::decode(br#"{"ts_nonce":"first","ts_nonce":"second"}"#)
+            .unwrap()
+            .ts_nonce,
+        "first"
+    );
+    // unknown members of any shape are skipped, and white space around the object is tolerated
+    assert_eq!(
+        ServerNonce::decode(b" \r\n{ \"a\" : [ 1 , 2.5e3 , \"x\" , true , false , null , {} , [] ] , \"ts_nonce\" : \"ok\" }\n ")
+            .unwrap()
+            .ts_nonce,
+        "ok"
+    );
+    // a literal that is a prefix of another is not that other
+    assert!(ServerNonce::decode(br#"{"a":tru,"ts_nonce":"x"}"#).is_err());
+    assert!(ServerNonce::decode(br#"{"a":nul,"ts_nonce":"x"}"#).is_err());
+}
+
+/// A message announces no length, so the lie is the one the bound catches: a string, an array or
+/// a run of white space that never ends is cut at the buffer limit, and a nesting that only
+/// closes after the limit is cut at the depth limit.
+#[test]
+fn a_message_that_never_ends_is_bounded_in_every_shape() {
+    for filler in [
+        &b"{\"ts_nonce\":\""[..],
+        &b"{\"a\":["[..],
+        &b"{\"a\":{\"b\":"[..],
+        &b"                "[..],
+    ] {
+        let mut c = Client::new();
+        let mut r = c.feed(filler);
+        for _ in 0..40 {
+            if r.is_err() {
+                break;
+            }
+            r = c.feed(&[b'a'; 4096]);
+        }
+        assert!(
+            matches!(r, Err(Error::TooLong(_) | Error::Invalid(_))),
+            "{:?}: {r:?}",
+            String::from_utf8_lossy(filler)
+        );
+        assert_eq!(c.state(), State::Failed);
+    }
+    // nesting beyond the depth limit inside an otherwise small message
+    let mut deep = br#"{"ts_nonce":"x","a":"#.to_vec();
+    deep.extend(core::iter::repeat_n(b'[', 100));
+    deep.extend(core::iter::repeat_n(b']', 100));
+    deep.push(b'}');
+    assert!(matches!(ServerNonce::decode(&deep), Err(Error::Invalid(_))));
+}
+
+/// Random octet strings and single-octet corruptions of valid messages never panic; a corrupted
+/// message is either refused or decodes to something other than the original.
+#[test]
+fn corrupted_messages_never_panic_and_never_decode_to_the_original_by_accident() {
+    let originals: Vec<Vec<u8>> = vec![
+        ServerNonce {
+            ts_nonce: "nonce-value".into(),
+        }
+        .encode(),
+        AuthRequest {
+            assertion: Assertion::new("h.p.s".into()),
+        }
+        .encode(),
+        AuthResult { code: result::S_OK }.encode(),
+    ];
+    for (k, wire) in originals.iter().enumerate() {
+        for i in 0..wire.len() {
+            for flip in [0x01u8, 0x20, 0x80, 0xFF] {
+                let mut m = wire.clone();
+                m[i] ^= flip;
+                let a = ServerNonce::decode(&m);
+                let b = AuthRequest::decode(&m);
+                let c = AuthResult::decode(&m);
+                // the member name or the structure is hit, or the value changes
+                match k {
+                    0 => assert!(
+                        a.as_ref().map_or(true, |v| v.ts_nonce != "nonce-value"),
+                        "{i} {flip}"
+                    ),
+                    1 => assert!(
+                        b.as_ref().map_or(true, |v| v.assertion.as_str() != "h.p.s"),
+                        "{i} {flip}"
+                    ),
+                    _ => assert!(
+                        c.as_ref().map_or(true, |v| v.code != result::S_OK),
+                        "{i} {flip}"
+                    ),
+                }
+            }
+        }
+    }
+    let mut x = 0x1234_5678_9abc_def0u64;
+    for _ in 0..3000 {
+        let mut m = Vec::new();
+        for _ in 0..(x % 70) {
+            x = x
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            // draw from the characters that matter to the reader
+            m.push(b"{}[]\":,\\u0123456789abcdefnulltrue- \x00\xff"[(x >> 33) as usize % 36]);
+        }
+        let _ = ServerNonce::decode(&m);
+        let _ = AuthRequest::decode(&m);
+        let _ = AuthResult::decode(&m);
+    }
+}
+
 #[test]
 #[ignore = "not implemented: needs a real Windows server and an Azure AD tenant to prove the assertion layout"]
 fn live_rds_aad_logon() {}

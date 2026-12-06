@@ -25,7 +25,7 @@ The list grows with the matrix; the crate documentation in `src/lib.rs` is the m
 | Codecs | `nscodec`, `planar`, `rfx`, `progressive`, `clearcodec`, `bulk`, `egfx` |
 | Channels, clients and hosts | `channel`, `channel_host`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `clip`, `clip_session`, `disp`, `webauthn`, `usb`, `rdpsnd`, `rdpdr`, `rail`, `camera`, `rdpeai`, `rdpeeco`, `rdpegt`, `rdpedc`, `rdpev`, `rdpevor`, `scard`, `rdpepc`, `rdpesp`, `rdpepnp`, `rdpexps` |
 | Channels, servers | `server_channel_host`, `dvc_server`, `egfx_server`, `rdpdr_server`, `rail_server`, `camera_server`, `rdpeai_server`, `rdpegt_server`, `rdpev_server`, `rdpevor_server`, `scard_server`, `rdpepc_server`, `rdpesp_server`, `rdpepnp_server`, `rdpexps_server` |
-| Datagram transport | `udp`, `udp2` |
+| Datagram transport | `udp`, `udp2`, `udp2cc` |
 | Authentication | `credssp`, `credssp_server`, `spnego`, `kerberos`, `rdstls`, `rdsaad`, `licensing_server` |
 | Gateway | `tsgu`, `tsgu_rpc`, `rpce`, `ndr`, `rdgudp` |
 | Support | `error` (private; `Error` is re-exported), `provenance`, `screen`, `trace` |

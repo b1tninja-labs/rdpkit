@@ -57,7 +57,7 @@
 //!   requests and routes the traffic both ways; [`server_channel_host`] does the same for the server
 //!   drivers on a [`server_session::ServerSession`].
 //! * **Datagram transport:** [`udp`] (MS-RDPEUDP: datagram layouts, FEC, the handshake and the version 1 and 2 data
-//!   transfer) and [`udp2`] (MS-RDPEUDP2, the version 3 data transfer), sans-I/O state machines whose octets are the
+//!   transfer) and [`udp2`] (MS-RDPEUDP2, the version 3 data transfer, with [`udp2cc`], an opt-in congestion window), sans-I/O state machines whose octets are the
 //!   (D)TLS stream of a [`tunnel`]; the secure channel itself is not in the crate.
 //! * **Authentication:** [`credssp`] (the `TSRequest` and the NTLM messages), [`credssp_server`]
 //!   (the server side: NTLM, SPNEGO with mechanism fallback and Kerberos AP-REQ acceptance),
@@ -92,7 +92,7 @@
 //! | Codecs | [`nscodec`], [`planar`], [`rfx`], [`progressive`], [`clearcodec`], [`bulk`], [`egfx`] |
 //! | Channels, clients and hosts | [`channel`], [`channel_host`], [`dvc`], [`dvc_manager`], [`tunnel`], [`egfx_client`], [`clip`], [`clip_session`], [`disp`], [`webauthn`], [`usb`], [`rdpsnd`], [`rdpdr`], [`rail`], [`camera`], [`rdpeai`], [`rdpeeco`], [`rdpegt`], [`rdpedc`], [`rdpev`], [`rdpevor`], [`scard`], [`rdpepc`], [`rdpesp`], [`rdpepnp`], [`rdpexps`] |
 //! | Channels, servers | [`server_channel_host`], [`dvc_server`], [`egfx_server`], [`rdpdr_server`], [`rail_server`], [`camera_server`], [`rdpeai_server`], [`rdpegt_server`], [`rdpev_server`], [`rdpevor_server`], [`scard_server`], [`rdpepc_server`], [`rdpesp_server`], [`rdpepnp_server`], [`rdpexps_server`] |
-//! | Datagram transport | [`udp`], [`udp2`] |
+//! | Datagram transport | [`udp`], [`udp2`], [`udp2cc`] |
 //! | Authentication | [`credssp`], [`credssp_server`], [`spnego`], [`kerberos`], [`rdstls`], [`rdsaad`], [`licensing_server`] |
 //! | Gateway | [`tsgu`], [`tsgu_rpc`], [`rpce`], [`ndr`], [`rdgudp`] |
 //! | Support | [`provenance`], [`screen`], [`trace`] |
@@ -280,6 +280,7 @@ pub mod tsgu_rpc;
 pub mod tunnel;
 pub mod udp;
 pub mod udp2;
+pub mod udp2cc;
 pub mod update;
 pub mod update_server;
 pub mod usb;

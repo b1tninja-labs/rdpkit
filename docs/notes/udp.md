@@ -135,12 +135,92 @@ The secure channel sits at step 4 and nowhere else in this crate.
   one declared lost is lost too (3.1.1.2.3). The numbers are the crate's choice. A lost packet is resent under a new
   sequence number with the same channel sequence number; a dummy packet is not. AckOfAcks goes on every packet until an
   acknowledgment passes it.
-- **`udp2` window.** The sender is limited by the peer's announced window (`1 << LogWindowSize` packets) only; there is no
-  congestion controller (see open points).
+- **`udp2` window.** The sender is limited by the peer's announced window (`1 << LogWindowSize` packets), and, when
+  `Config::congestion_control` is set (off by default), by the window of `udp2cc` as well (next section).
 - **`PacketPrefixByte` length field.** 2.2.1.3 and 3.1.1.1.5 say 7 for a packet longer than 7 octets; both examples
   (3.1.1.1.5.1, 4.4.5) show 0. `LongLength` chooses what is sent (default 7); a receiver accepts both.
 - **No credential in a log.** `SynEx`, `Config` and `Config::cookie_hash` print the hash as `<redacted>`, `Connection`
   prints no payload, and no error carries input data.
+
+## Congestion control for RDP-UDP2 (`udp2cc`) and the chosen constants
+
+Read through `openspecs_read` on 2026-12-05 (`openspecs_search` was broken that day: the index has schema 2 and the tool
+reads 1; the outline and the reads by reference worked). Nothing below is a layout, so no vector exists; the tests are
+simulations (`tests/udp2cc.rs`) and prove the algorithm does what it is chosen to do, not that a peer likes it.
+
+| Source | Status | Facts taken |
+| --- | --- | --- |
+| MS-RDPEUDP2 3.1.1.2.1 | read | The sender window's higher layers SHOULD include a Reliability Controller, a Congestion Controller "for inferring the runtime network conditions", and the consumers of the payload. No algorithm, no constant |
+| MS-RDPEUDP2 3.1.1.2.3 | read | Loss by reordering (a set amount, fixed or variable) or by time-out (a set time, possibly variable); a lost packet also loses every lower Pending packet; an AckOfAcks SHOULD follow |
+| MS-RDPEUDP 1.7 | read | Version 3 "improves performance on networks with inherent loss by using a delay-based rate control algorithm". That sentence is all there is |
+| MS-RDPEUDP 3.1.1.8 | read | The sender MUST implement some form of congestion control, a NewReno variant is acceptable (RFC 3782, which `rfc_info` shows obsoleted by RFC 6582), it reacts to a loss at most once per round-trip time. CN, CWR and the 3.1.1.8 flags belong to version 1 and 2 |
+| MS-RDPEUDP 3.1.1.1, 3.1.6.1 | read | The best-effort out-of-order timer is a SHOULD with no value; the retransmit time-out has a minimum (500 ms, 300 ms) but no congestion window anywhere |
+| MS-RDPEUDP2 2.2.1.2.1 | read again | The table puts `numDelayedAcks` at bits 16-19 and `delayAckTimeScale` at bits 20-23 of the row, which is the crate's order; the open row stays open because the numbering convention is itself the reading |
+
+### The controller
+
+`udp2cc::Controller` is a window in packets, driven by three calls: `on_ack(now_us, acked, in_flight, rtt_us)`,
+`on_loss(now_us, lost)` and `on_blackout(now_us)`. It holds no clock and no random source; a clock that goes backwards
+stands still. `udp2::Connection` calls it when `Config::congestion_control` is set, from the acknowledgment and
+acknowledgment vector handlers (newly Received nodes and a round-trip sample, the delay the peer reports subtracted), from
+the reordering and time-out loss detection (the Pending packets that became Lost), and a time-out that takes **every**
+outstanding packet is a blackout. `can_send_data` also asks the controller about the Pending count. It is off by default so
+that the endpoint behaves as it did; turning it on is the caller's decision until a peer has seen it.
+
+- **Estimate.** The base round trip is the smallest sample of the last one to two epochs. The queue this sender has built
+  is `window x (latest - base) / latest` packets (a Vegas-style estimate; no specification stands behind it).
+- **Per round** (one round trip, the last round's, or 100 ms before any sample): in slow start the window doubles while the
+  estimate is under `GAMMA`; when it passes, or the window reaches the threshold, the window becomes what the pipe held
+  (`window x base / latest`) plus `ALPHA`. After slow start, an estimate under `ALPHA` adds one packet, an estimate over
+  `BETA` sets the window to the pipe plus `ALPHA` but by at most half. Neither grows the window unless three quarters of it
+  was in flight at some point of the round (an application that sends little does not inflate the window).
+- **Loss** reacts when the last judged round estimated at least `BETA` packets of queue (or none was judged yet), at most
+  once per round trip, by 7/8; otherwise it is counted and ignored (the "inherent loss" reading of MS-RDPEUDP 1.7: delay is
+  the signal, a loss alone is not). **Blackout** sets the window to the minimum and the threshold to half the old window.
+
+### Findings from the simulation (all fixed in the controller; each is a test)
+
+- Reacting to every loss by 7/8 once per round trip still held only 25 packets of a 400 packet pipe under 1% random loss:
+  at 400 packets a round trip has several losses, so a cut every round trip beats the one packet of growth. Gating the
+  reaction on the queue estimate fixed it (`random_loss_does_not_collapse_the_rate`, and `losses_ignored`).
+- Judging a round by its **smallest** round-trip sample hides a queue that formed during the round and the window sat at
+  3x the pipe; the latest sample is used.
+- Falling by one packet per round from 1,250 packets to a pipe of 400 takes minutes; the fall goes to the estimated pipe.
+- A mutation of the additive step (+2), of the once-per-round-trip guard, of the loss gating, of the half-bound, of the
+  threshold and of the blackout/loss split each fail a test (`tests/udp2cc.rs`, mutated by hand and reverted).
+
+### The constants
+
+Every number is a **chosen reading** (named in `src/udp2cc.rs`, none read from a text or a peer):
+
+| Constant | Value | Why this and not another |
+| --- | --- | --- |
+| `INITIAL_WINDOW` | 10 packets | The same ten as the RDP-UDP machine (`udp`), so the two endpoints start alike; a packet is at most 1,232 octets, so ten is at most 12 KB at once |
+| `MIN_WINDOW` | 2 packets | With one packet in flight a receiver that acknowledges every second packet (note 4 of the product behavior of MS-RDPEUDP, not normative) would always wait for its delay timer; two avoid that |
+| `MAX_WINDOW` | 32,768 packets | The largest receive window a peer can announce (`LogWindowSize` 15); the peer's window limits the sender anyway |
+| `ALPHA`, `BETA`, `GAMMA` | 2, 4, 1 packets | The queue this sender tolerates is a few packets: small enough not to add delay, large enough that a one-millisecond clock does not flap the window |
+| `LOSS_NUMERATOR` / `LOSS_DENOMINATOR` | 7 / 8 | A reaction that does not halve, for a path whose loss is "inherent"; a queue (the gate above) is what justifies a reaction at all |
+| `BASE_RTT_EPOCH_US` | 10 s | The base follows a route change within 10 to 20 s and is not fooled by one long round trip |
+| `FALLBACK_RTT_US` | 100 ms | The length of the first round, before a sample exists |
+| `MIN_ROUND_US` | 1 ms | No round is shorter than the clock tick a caller is likely to have |
+| `UTILISATION_NUM` / `DEN` | 3 / 4 | Growth only when the window is in use |
+
+Not modelled: pacing (`pacing_rate_pps` gives a rate for a caller that paces; the endpoint sends in bursts up to the window),
+ECN, a separate rate for the receiver's acknowledgments, and any interaction with the peer's own controller. The endpoint counts the Pending packets by a walk of the sender window each time it asks the controller
+(linear in the window, only when the controller is on); a caller with windows of many thousands of packets should know.
+
+### Chosen constants of the RDP-UDP machine (`udp`, versions 1 and 2)
+
+These were in the code and in "Unverified" above; they are now pinned by tests (row `RDP-UDP chosen constants, named and
+pinned`) so a change is a decision, not an accident:
+
+| Constant | Value | Justification |
+| --- | --- | --- |
+| `INITIAL_CWND` | 10 packets | As above; the text gives no number (3.1.1.8 only says NewReno-like) |
+| `MIN_CWND` | 2 packets | A timer retransmit sets the window to this and the threshold to half the old window (3.1.1.8 says CWR on a timer retransmit and reducing; not how far) |
+| `lossy_reorder_ms` | 100 ms | 3.1.1.1: the out-of-order timer of the best-effort mode SHOULD exist, no value; 100 ms is a few round trips on the networks the protocol is for and well under a human-visible stall |
+| `ACK_VEC_BUDGET` | 60 octets | A data datagram carries a vector too (3.1.5.1.4); 60 element octets (up to 3,840 positions as long runs) keep the datagram's own headers within `DATA_OVERHEAD`, and the cut drops the oldest runs because the vector is newest first |
+| the datagram-loss rule | 3 later acknowledged datagrams | **The text's** (3.1.1.4.1), not a choice |
 
 ## Inconsistencies in the specification
 
@@ -175,6 +255,7 @@ The secure channel sits at step 4 and nowhere else in this crate.
 
 - A live Windows peer: handshake, a TLS tunnel over RDP-UDP-R and over RDP-UDP2, then DTLS over RDP-UDP-L (rows left
   `[open]` with `#[ignore]` stubs).
-- A congestion controller for `udp2`: the text names the component and no algorithm.
+- `udp2cc` is a chosen reading of the congestion controller the text names without describing; no peer has run version 3,
+  so nothing says a Windows peer is content with it (row `Congestion control for RDP-UDP2, what only a peer can settle`).
 - Selective acknowledgment of more than one vector per packet at a very long gap is sent as later packets, not several in one
   flush.

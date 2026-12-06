@@ -546,17 +546,32 @@ impl AuthResult {
     }
 }
 
+/// Digits of `radix` and nothing else: the standard parsers also take a leading `+` (and, for the
+/// negative form below, a second sign), which no token of this message may carry.
+fn plain_digits(text: &str, radix: u32) -> bool {
+    !text.is_empty() && text.chars().all(|c| c.is_digit(radix))
+}
+
 fn parse_code(text: &str) -> Result<u32, Error> {
     let bad = Error::Invalid("authentication_result");
     if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        if !plain_digits(hex, 16) {
+            return Err(bad);
+        }
         return u32::from_str_radix(hex, 16).map_err(|_| bad);
     }
     if let Some(neg) = text.strip_prefix('-') {
+        if !plain_digits(neg, 10) {
+            return Err(bad);
+        }
         let v: i64 = neg.parse().map_err(|_| bad)?;
         let v = -v;
         return i32::try_from(v)
             .map(|x| u32::from_le_bytes(x.to_le_bytes()))
             .map_err(|_| Error::Invalid("authentication_result"));
+    }
+    if !plain_digits(text, 10) {
+        return Err(bad);
     }
     text.parse::<u32>().map_err(|_| bad)
 }

@@ -30,7 +30,10 @@
 //! said by the text read (`docs/notes/udp.md`).
 //!
 //! The specification gives no congestion controller for this protocol beyond saying a Congestion
-//! Controller "SHOULD" exist above the window; this endpoint is limited by the peer's window only.
+//! Controller "SHOULD" exist above the window (and, in MS-RDPEUDP 1.7, a delay-based rate control).
+//! [`crate::udp2cc`] is a chosen reading of one; it limits the packets in flight when
+//! [`Config::congestion_control`] is set, and by default this endpoint is limited by the peer's
+//! window only.
 //! Constants the text does not give are the crate's choice and are listed as unverified in
 //! `docs/notes/udp.md`. Two endpoints in the tests talk to each other: that is self-consistency,
 //! not interoperability.
@@ -39,6 +42,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
 use crate::Error;
+use crate::udp2cc::Controller;
 
 /// Header flag ACK: an [`Ack`] follows. Excludes [`FLAG_ACKVEC`].
 pub const FLAG_ACK: u16 = 0x001;
@@ -686,6 +690,10 @@ pub struct Config {
     pub long_length: LongLength,
     /// Bounds and timers.
     pub limits: Limits,
+    /// Limit the packets in flight by the delay-based window of [`crate::udp2cc`] as well as by
+    /// the peer's window. Off by default: the controller's constants are this crate's choices and
+    /// no peer has confirmed them (`docs/notes/udp.md`).
+    pub congestion_control: bool,
 }
 
 impl Config {
@@ -700,6 +708,7 @@ impl Config {
             first_channel_seq: 1,
             long_length: LongLength::Seven,
             limits: Limits::default(),
+            congestion_control: false,
         }
     }
 }
@@ -767,6 +776,7 @@ pub struct Connection {
     resend: VecDeque<(u16, Vec<u8>)>,
     aoa: Option<u64>,
     srtt_us: Option<u64>,
+    cc: Option<Controller>,
     // receiver window (3.1.1.2.2) and reliability controller (3.1.1.2.4.2)
     rx_next: u64,
     rx_high: Option<u64>,
@@ -842,6 +852,7 @@ impl Connection {
             resend: VecDeque::new(),
             aoa: None,
             srtt_us: None,
+            cc: cfg.congestion_control.then(Controller::new),
             rx_next: cfg.peer_initial_seq,
             rx_high: None,
             rx_states: VecDeque::new(),
@@ -870,6 +881,22 @@ impl Connection {
             stats: Stats::default(),
             cfg,
         })
+    }
+
+    /// The congestion window in packets, when [`Config::congestion_control`] is on.
+    #[must_use]
+    pub fn congestion_window(&self) -> Option<u32> {
+        self.cc.as_ref().map(Controller::window)
+    }
+
+    /// Packets sent and neither acknowledged nor declared lost.
+    fn pending_count(&self) -> u32 {
+        let n = self
+            .snd_nodes
+            .iter()
+            .filter(|n| n.state == NodeState::Pending)
+            .count();
+        u32::try_from(n).unwrap_or(u32::MAX)
     }
 
     /// Counters.
@@ -1039,9 +1066,19 @@ impl Connection {
         }
         if let Some(i) = newest_lost {
             // 3.1.1.2.3: every Pending packet below one declared lost is lost too.
+            let before = self.pending_count();
+            let mut lost = 0u32;
             for n in self.snd_nodes.iter_mut().take(i + 1) {
                 if n.state == NodeState::Pending {
                     n.state = NodeState::Lost;
+                    lost += 1;
+                }
+            }
+            if let Some(c) = self.cc.as_mut() {
+                if lost >= before {
+                    c.on_blackout(now_us);
+                } else {
+                    c.on_loss(now_us, lost);
                 }
             }
             self.advance_sender();
@@ -1108,9 +1145,16 @@ impl Connection {
             return;
         };
         let mut sample = None;
+        let in_flight = if self.cc.is_some() {
+            self.pending_count()
+        } else {
+            0
+        };
+        let mut acked = 0u32;
         for (i, n) in self.snd_nodes.iter_mut().enumerate().take(top + 1) {
             if n.state == NodeState::Pending {
                 n.state = NodeState::Received;
+                acked += 1;
                 if i == top && a.send_ack_time_gap < ACK_VEC_GAP_INVALID {
                     let gap = u64::from(a.send_ack_time_gap) * 1000;
                     sample = Some(now.saturating_sub(n.sent_us).saturating_sub(gap));
@@ -1118,6 +1162,9 @@ impl Connection {
             }
         }
         self.note_rtt(sample);
+        if let Some(c) = self.cc.as_mut() {
+            c.on_ack(now, acked, in_flight, sample);
+        }
         if let Some(w) = self.aoa {
             if seq >= w {
                 self.aoa = None;
@@ -1131,6 +1178,12 @@ impl Connection {
         let states = decode_ack_vector_states(&v.coded);
         let mut highest: Option<u64> = None;
         let mut sample = None;
+        let in_flight = if self.cc.is_some() {
+            self.pending_count()
+        } else {
+            0
+        };
+        let mut acked = 0u32;
         for (i, &got) in states.iter().enumerate() {
             let seq = base + i as u64;
             if !got {
@@ -1142,6 +1195,7 @@ impl Connection {
             let n = &mut self.snd_nodes[idx];
             if n.state == NodeState::Pending {
                 n.state = NodeState::Received;
+                acked += 1;
             }
             if n.state == NodeState::Received && highest.is_none_or(|h| seq > h) {
                 highest = Some(seq);
@@ -1156,6 +1210,9 @@ impl Connection {
             }
         }
         self.note_rtt(sample);
+        if let Some(c) = self.cc.as_mut() {
+            c.on_ack(now, acked, in_flight, sample);
+        }
         if let Some(h) = highest {
             // 3.1.1.2.3: a Pending packet well below the highest Received one is lost, and so is
             // every Pending packet below it.
@@ -1167,10 +1224,15 @@ impl Connection {
                 }
             }
             if let Some(i) = cut {
+                let mut lost = 0u32;
                 for n in self.snd_nodes.iter_mut().take(i + 1) {
                     if n.state == NodeState::Pending {
                         n.state = NodeState::Lost;
+                        lost += 1;
                     }
+                }
+                if let Some(c) = self.cc.as_mut() {
+                    c.on_loss(now, lost);
                 }
             }
         }
@@ -1439,6 +1501,10 @@ impl Connection {
 
     fn can_send_data(&self) -> bool {
         (self.snd_nodes.len() as u64) < (1u64 << self.peer_log_window)
+            && self
+                .cc
+                .as_ref()
+                .is_none_or(|c| c.can_send(self.pending_count()))
     }
 
     fn data_packet(&mut self, now: u64, chan: u16, data: Vec<u8>, keep: bool) -> Option<Vec<u8>> {

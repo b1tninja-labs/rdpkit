@@ -73,8 +73,8 @@ this crate's own peer has exercised, and the live runs of 2026-12-05 covered the
 | [`rdpevor`](../src/rdpevor.rs) | Video optimized remoting: control and data PDUs and client driver | MS-RDPEVOR | client | partly | 2 / 2 | [`rdpevor.md`](notes/rdpevor.md) |
 | [`rdpexps`](../src/rdpexps.rs) | XPS print channels: Printer Ticket and Printer Driver interfaces and client | MS-RDPEXPS | client | partly | 8 / 1 | [`rdpexps.md`](notes/rdpexps.md) |
 | [`rdpsnd`](../src/rdpsnd.rs) | Audio output channel (static and dynamic forms) PDUs and client state machine | MS-RDPEA | client | partly | 10 / 1 | [`rdpsnd.md`](notes/rdpsnd.md) |
-| [`rdsaad`](../src/rdsaad.rs) | RDS AAD Auth (`PROTOCOL_RDSAAD`) JSON messages, assertion and client | MS-RDPBCGR | client | partly | 5 / 1 | [`rdsaad.md`](notes/rdsaad.md) |
-| [`rdstls`](../src/rdstls.rs) | RDSTLS redirection credential PDUs and client | MS-RDPBCGR | client | partly | 4 / 1 | [`rdstls.md`](notes/rdstls.md) |
+| [`rdsaad`](../src/rdsaad.rs) | RDS AAD Auth (`PROTOCOL_RDSAAD`) JSON messages, assertion and client | MS-RDPBCGR | client | partly | 6 / 1 | [`rdsaad.md`](notes/rdsaad.md) |
+| [`rdstls`](../src/rdstls.rs) | RDSTLS redirection credential PDUs and client | MS-RDPBCGR | client | partly | 5 / 1 | [`rdstls.md`](notes/rdstls.md) |
 | [`redirect`](../src/redirect.rs) | Server Redirection, auto-detect, multitransport bootstrap, heartbeat, Deactivate All | MS-RDPBCGR | both | built | 3 / 0 | [`redirect.md`](notes/redirect.md) |
 | [`rfx`](../src/rfx.rs) | RemoteFX framing, RLGR, inverse DWT, colour step, tile encoder and message builders | MS-RDPRFX | both | partly | 5 / 3 | [`rfx.md`](notes/rfx.md) |
 | [`rpce`](../src/rpce.rs) | Connection-oriented RPC PDUs and a bind-and-call client | MS-RPCE; C706 | client | partly | 2 / 1 | [`rpce.md`](notes/rpce.md) |
@@ -90,8 +90,9 @@ this crate's own peer has exercised, and the live runs of 2026-12-05 covered the
 | [`tsgu`](../src/tsgu.rs) | Remote Desktop Gateway HTTP transport packets and client | MS-TSGU | client | partly | 7 / 2 | [`tsgu.md`](notes/tsgu.md) |
 | [`tsgu_rpc`](../src/tsgu_rpc.rs) | Remote Desktop Gateway RPC transport: `TsProxy*` calls and client | MS-TSGU; MS-RPCE | client | partly | 3 / 1 | [`tsgu_rpc.md`](notes/tsgu_rpc.md) |
 | [`tunnel`](../src/tunnel.rs) | Multitransport tunnel PDUs and the auto-detect answers inside them | MS-RDPEMT; MS-RDPBCGR | both | partly | 4 / 1 | [`tunnel.md`](notes/tunnel.md) |
-| [`udp`](../src/udp.rs) | RDP-UDP datagrams, handshake and version 1 and 2 data transfer | MS-RDPEUDP | both | partly | 9 / 3 | [`udp.md`](notes/udp.md) |
-| [`udp2`](../src/udp2.rs) | RDP-UDP2 version 3 data transfer | MS-RDPEUDP2 | both | partly | 6 / 3 | [`udp.md`](notes/udp.md) |
+| [`udp`](../src/udp.rs) | RDP-UDP datagrams, handshake and version 1 and 2 data transfer | MS-RDPEUDP | both | partly | 10 / 3 | [`udp.md`](notes/udp.md) |
+| [`udp2`](../src/udp2.rs) | RDP-UDP2 version 3 data transfer | MS-RDPEUDP2 | both | partly | 7 / 3 | [`udp.md`](notes/udp.md) |
+| [`udp2cc`](../src/udp2cc.rs) | Delay-based congestion window for the RDP-UDP2 sender (a chosen reading, opt-in) | MS-RDPEUDP2; MS-RDPEUDP | both | partly | 1 / 0 | [`udp.md`](notes/udp.md) |
 | [`update`](../src/update.rs) | Update PDU bodies: pointer, error info, keyboard, monitor layout, surface commands | MS-RDPBCGR; MS-RDPEGDI | both | built | 1 / 0 | [`update.md`](notes/update.md) |
 | [`update_server`](../src/update_server.rs) | Server update encoders: bitmap, pointer, surface commands, slow-path and fast-path builders | MS-RDPBCGR | server | partly | 12 / 2 | [`update-server.md`](notes/update-server.md) |
 | [`usb`](../src/usb.rs) | USB redirection channel messages | MS-RDPEUSB | client | partly | 2 / 1 | [`usb.md`](notes/usb.md) |

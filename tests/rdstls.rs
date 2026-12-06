@@ -243,6 +243,284 @@ fn credential_is_dropped_once_sent() {
     assert!(format!("{c:?}").contains("credential: None"));
 }
 
+// ---------------------------------------------------------------------------------------------
+// Hostile input where the text is silent (`docs/notes/rdstls.md`, "Hostile input")
+// ---------------------------------------------------------------------------------------------
+
+fn requests() -> Vec<(&'static str, Vec<u8>)> {
+    let mut big = creds();
+    big.user_name = vec![0xAA; 300];
+    big.password = vec![0xBB; 1000];
+    vec![
+        ("password", AuthRequest::Password(creds()).encode().unwrap()),
+        (
+            "password, big fields",
+            AuthRequest::Password(big).encode().unwrap(),
+        ),
+        (
+            "cookie",
+            AuthRequest::AutoReconnect(AutoReconnect {
+                session_id: 0x0102_0304,
+                cookie: vec![0xCC; 28],
+            })
+            .encode()
+            .unwrap(),
+        ),
+    ]
+}
+
+/// Every strict prefix of every PDU is `Truncated` (never another PDU, never a panic), and one
+/// octet more than the PDU is refused.
+#[test]
+fn every_prefix_of_every_pdu_is_truncated_and_a_longer_one_is_refused() {
+    for (name, wire) in requests() {
+        for cut in 0..wire.len() {
+            assert!(
+                AuthRequest::decode(&wire[..cut]).is_err(),
+                "{name}: prefix {cut} of {}",
+                wire.len()
+            );
+        }
+        let mut longer = wire.clone();
+        longer.push(0);
+        assert_eq!(
+            AuthRequest::decode(&longer),
+            Err(Error::Invalid("RDSTLS trailing octets")),
+            "{name}"
+        );
+        assert!(AuthRequest::decode(&wire).is_ok(), "{name}");
+    }
+    let caps = Capabilities::version_1().encode();
+    let resp = AuthResponse { result_code: 0 }.encode();
+    for cut in 0..caps.len() {
+        assert_eq!(Capabilities::decode(&caps[..cut]), Err(Error::Truncated));
+    }
+    for cut in 0..resp.len() {
+        assert_eq!(AuthResponse::decode(&resp[..cut]), Err(Error::Truncated));
+    }
+    let mut longer = caps.clone();
+    longer.push(0);
+    assert!(matches!(
+        Capabilities::decode(&longer),
+        Err(Error::Invalid(_))
+    ));
+    let mut longer = resp.clone();
+    longer.push(0);
+    assert!(matches!(
+        AuthResponse::decode(&longer),
+        Err(Error::Invalid(_))
+    ));
+}
+
+/// The two request layouts of 2.2.17.2 and 2.2.17.3 carry 16-bit lengths. Each one set to a lie
+/// (one more, 0xFFFF, or one fewer) is refused: the field would run past the PDU, or the rest of
+/// the PDU would no longer parse to its end. The fields are filled with octets that read as large
+/// lengths when misaligned, so a lie cannot land on a valid parse by luck.
+#[test]
+fn a_length_that_lies_is_refused() {
+    let lens_of = |wire: &[u8], kind: &str| -> Vec<usize> {
+        // the offsets of the length fields of this layout
+        let mut at = if kind == "cookie" { 10 } else { 6 };
+        let mut out = Vec::new();
+        let n = if kind == "cookie" { 1 } else { 4 };
+        for _ in 0..n {
+            out.push(at);
+            at += 2 + usize::from(u16::from_le_bytes([wire[at], wire[at + 1]]));
+        }
+        out
+    };
+    for (name, wire) in requests() {
+        let kind = if name == "cookie" {
+            "cookie"
+        } else {
+            "password"
+        };
+        for off in lens_of(&wire, kind) {
+            let len = u16::from_le_bytes([wire[off], wire[off + 1]]);
+            let mut lies = vec![len.wrapping_add(1), 0xFFFF, len.wrapping_add(0x100)];
+            if len > 0 {
+                lies.push(len - 1);
+            }
+            for lie in lies {
+                let mut m = wire.clone();
+                m[off..off + 2].copy_from_slice(&lie.to_le_bytes());
+                let got = AuthRequest::decode(&m);
+                assert!(
+                    got.is_err(),
+                    "{name}: length at {off} = {lie} (was {len}) gave {got:?}"
+                );
+            }
+        }
+    }
+    // the header fields lie too
+    let wire = AuthRequest::Password(creds()).encode().unwrap();
+    for (off, bad) in [(0usize, 2u8), (2, 1), (2, 3), (4, 0), (4, 3)] {
+        let mut m = wire.clone();
+        m[off] = bad;
+        assert!(
+            AuthRequest::decode(&m).is_err(),
+            "header octet {off} = {bad}"
+        );
+    }
+    // a header octet's high half lying is as bad as its low half
+    for off in [1usize, 3, 5] {
+        let mut m = wire.clone();
+        m[off] = 1;
+        assert!(AuthRequest::decode(&m).is_err(), "header octet {off}");
+    }
+}
+
+/// Every single octet of a Capabilities PDU and of an Authentication Response is checked, except
+/// the four of `ResultCode`, which carry any value (the text lists eight and says nothing of the
+/// others, so they are kept as received).
+#[test]
+fn every_octet_of_the_fixed_pdus_is_checked() {
+    let caps = Capabilities::version_1().encode();
+    for i in 0..caps.len() {
+        for flip in [0x01u8, 0x80, 0xFF] {
+            let mut m = caps.clone();
+            m[i] ^= flip;
+            assert!(
+                Capabilities::decode(&m).is_err(),
+                "capabilities octet {i} ^ {flip:#x}"
+            );
+        }
+    }
+    let resp = AuthResponse {
+        result_code: result::SUCCESS,
+    }
+    .encode();
+    for i in 0..resp.len() {
+        let mut m = resp.clone();
+        m[i] ^= 0xFF;
+        if (6..10).contains(&i) {
+            assert_eq!(
+                AuthResponse::decode(&m).unwrap().result_code,
+                0xFF << (8 * (i - 6))
+            );
+        } else {
+            assert!(AuthResponse::decode(&m).is_err(), "response octet {i}");
+        }
+    }
+    for code in [
+        0,
+        5,
+        0x52e,
+        0x530,
+        0x532,
+        0x533,
+        0x773,
+        0x775,
+        1,
+        0xFFFF_FFFF,
+        0x8000_0000,
+    ] {
+        let r = AuthResponse { result_code: code };
+        assert_eq!(AuthResponse::decode(&r.encode()).unwrap(), r);
+        assert_eq!(r.is_success(), code == 0);
+    }
+}
+
+/// The fields the text leaves open (the Unicode forms of `RedirectionGuid`, `UserName` and
+/// `Domain`, the terminator, the byte order) are passed through unread: an odd length, no
+/// terminator, an unpaired surrogate or a UTF-8 string go out and come back as given, and the
+/// largest field of 65 535 octets is carried while one more is refused.
+#[test]
+fn the_open_fields_are_opaque_octets() {
+    let weird = PasswordCreds {
+        redirection_guid: vec![0x00],
+        user_name: vec![0x00, 0xD8],
+        domain: b"ascii".to_vec(),
+        password: vec![0xFF; 65535],
+    };
+    let wire = AuthRequest::Password(weird.clone()).encode().unwrap();
+    assert_eq!(
+        AuthRequest::decode(&wire).unwrap(),
+        AuthRequest::Password(weird)
+    );
+    let empty = PasswordCreds {
+        redirection_guid: vec![],
+        user_name: vec![],
+        domain: vec![],
+        password: vec![],
+    };
+    let wire = AuthRequest::Password(empty.clone()).encode().unwrap();
+    assert_eq!(wire, [1, 0, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        AuthRequest::decode(&wire).unwrap(),
+        AuthRequest::Password(empty)
+    );
+    for field in 0..4 {
+        let mut c = creds();
+        let f = match field {
+            0 => &mut c.redirection_guid,
+            1 => &mut c.user_name,
+            2 => &mut c.domain,
+            _ => &mut c.password,
+        };
+        *f = vec![0; 65536];
+        assert!(
+            matches!(AuthRequest::Password(c).encode(), Err(Error::TooLong(_))),
+            "field {field}"
+        );
+    }
+    let mut cookie = AutoReconnect {
+        session_id: 1,
+        cookie: vec![0; 65535],
+    };
+    assert!(AuthRequest::AutoReconnect(cookie.clone()).encode().is_ok());
+    cookie.cookie.push(0);
+    assert!(matches!(
+        AuthRequest::AutoReconnect(cookie).encode(),
+        Err(Error::TooLong(_))
+    ));
+}
+
+/// The client fed one octet at a time, with a server PDU corrupted at each position in turn: it
+/// either finishes the exchange as it would have or fails for good, never panics, and never
+/// sends a second request.
+#[test]
+fn the_client_survives_a_corrupted_server_stream_at_every_position() {
+    let mut stream = Capabilities::version_1().encode();
+    stream.extend_from_slice(
+        &AuthResponse {
+            result_code: result::SUCCESS,
+        }
+        .encode(),
+    );
+    for i in 0..stream.len() {
+        let mut m = stream.clone();
+        m[i] ^= 0xFF;
+        let mut c = Client::new(Credential::Password(creds()));
+        let mut requests_sent = 0;
+        let mut failed = false;
+        for b in &m {
+            let Ok(out) = c.feed(&[*b]) else {
+                failed = true;
+                break;
+            };
+            requests_sent += out.send.len();
+        }
+        assert!(requests_sent <= 1, "octet {i}: {requests_sent} requests");
+        if i < 8 {
+            assert!(
+                failed && c.state() == State::Failed,
+                "capabilities octet {i}"
+            );
+            assert_eq!(
+                requests_sent, 0,
+                "nothing sent to a server that failed its capabilities"
+            );
+        } else if i < 14 {
+            assert!(failed, "response header octet {i}");
+        } else {
+            // a corrupted ResultCode is a refusal, not a failure
+            assert!(!failed, "result octet {i}");
+            assert!(matches!(c.state(), State::Rejected(_)), "octet {i}");
+        }
+    }
+}
+
 #[test]
 #[ignore = "not implemented: needs a real server redirection and a TLS stack"]
 fn live_redirection_with_a_windows_server() {}

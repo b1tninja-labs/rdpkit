@@ -1500,6 +1500,90 @@ fn a_source_packet_filled_to_the_mtu_is_accepted() {
 #[ignore = "not implemented: the congestion window constants, the out-of-order timer of the best-effort mode and the ACK budget are this crate's choices; the text gives no values (needs a live peer to tune)"]
 fn congestion_and_timer_constants_against_a_live_peer() {}
 
+fn data_datagrams_now(c: &mut Connection, now: u64) -> usize {
+    let mut n = 0;
+    while let Some(d) = c.poll_transmit(now) {
+        if Datagram::decode(&d).unwrap().header.flags & FLAG_DATA != 0 {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// The window constants the text does not give (`docs/notes/udp.md`, "Chosen constants"): a
+/// connection starts with ten packets in flight and, after a timer retransmit, falls to two.
+#[test]
+fn the_chosen_initial_and_minimum_windows_are_ten_and_two() {
+    let (mut c, _s) = pair_with(Config::client(0), Config::server(0));
+    for i in 0..40u8 {
+        c.send(&[i; 10]).unwrap();
+    }
+    assert_eq!(data_datagrams_now(&mut c, 0), 10, "the initial window");
+    // a lone lost datagram: the timer fires at 300 ms (version 2) and the window collapses; the
+    // retransmission is one in flight, so exactly one of the new packets fits under a window of 2
+    let (mut c, _s) = pair_with(Config::client(0), Config::server(0));
+    c.send(&[9; 10]).unwrap();
+    assert_eq!(data_datagrams_now(&mut c, 0), 1);
+    let re = Datagram::decode(&c.poll_transmit(300).unwrap()).unwrap();
+    assert_eq!(re.header.flags & FLAG_CWR, FLAG_CWR);
+    for i in 0..10u8 {
+        c.send(&[i; 10]).unwrap();
+    }
+    assert_eq!(data_datagrams_now(&mut c, 300), 1, "the minimum window");
+}
+
+/// The best-effort out-of-order timer (3.1.1.1 says "SHOULD" and gives no value) is 100 ms here.
+#[test]
+fn the_chosen_out_of_order_timer_is_100_ms() {
+    assert_eq!(udp::Limits::default().lossy_reorder_ms, 100);
+}
+
+/// The ACK vector in a datagram that carries data is cut to 60 element octets, oldest runs first;
+/// the text gives no budget. Alternate datagrams are lost so the receiver's vector is long.
+#[test]
+fn the_chosen_ack_vector_budget_in_a_data_datagram_is_60_octets() {
+    let (mut c, mut s) = pair_with(Config::client(0), Config::server(0));
+    let mut now = 0u64;
+    // clean traffic first, so that slow start opens the window far past 100 packets
+    for i in 0..600u32 {
+        c.send(&[(i & 0xff) as u8; 10]).unwrap();
+    }
+    for _ in 0..400 {
+        exchange(&mut c, &mut s, now, &mut no_loss);
+        now += 1;
+    }
+    assert_eq!(drain(&mut s).len(), 600);
+    // then a burst of which every second datagram is lost: 120 alternating runs for the receiver
+    for i in 0..240u32 {
+        c.send(&[(i & 0xff) as u8; 10]).unwrap();
+    }
+    let mut k = 0u32;
+    while let Some(d) = c.poll_transmit(now) {
+        k += 1;
+        if k % 2 == 0 {
+            s.handle_datagram(now, &d).unwrap();
+        }
+    }
+    assert!(k >= 100, "the window let {k} datagrams out");
+    // the server has data of its own, so that what it sends carries both
+    s.send(&[7; 10]).unwrap();
+    let mut data_vec = 0;
+    let mut ack_only_vec = 0;
+    while let Some(d) = s.poll_transmit(now) {
+        let dg = Datagram::decode(&d).unwrap();
+        let n = dg.ack_vector.as_ref().map_or(0, Vec::len);
+        if dg.header.flags & FLAG_DATA != 0 {
+            data_vec = data_vec.max(n);
+        } else {
+            ack_only_vec = ack_only_vec.max(n);
+        }
+    }
+    assert!(
+        (57..=60).contains(&data_vec),
+        "cut at 60 octets (dword padding allows a few fewer), saw {data_vec} (ack only: {ack_only_vec})"
+    );
+}
+
 #[test]
 fn three_later_acknowledgements_declare_a_datagram_lost_before_the_timer() {
     // Mutation audit (udp.rs 1733): 3.1.1.4.1, a datagram is lost once three with higher numbers are

@@ -7,7 +7,7 @@ in the repository; every live run was against one Windows Server 2025 build (261
 
 ## Unreleased
 
-Metadata and documentation only; no change under `src/` other than the crate-level documentation.
+Metadata and documentation, and the additions below under `src/` (all additive; nothing is on by default).
 
 - The crates.io description, which still said "Offline RDP codec ... X.224, MCS, MS-RDPBCGR PDUs", now says what the crate is.
 - README rewritten for crates.io: what has and has not met a real server, a minimal example, the module map by area, the safety
@@ -16,6 +16,13 @@ Metadata and documentation only; no change under `src/` other than the crate-lev
   update painted into `Screen`, a clipboard paste, a dynamic channel echo), run by `tests/examples_smoke.rs`. They and this
   file are in the package.
 - Category `encoding` added.
+- `udp2cc`: a deterministic, sans-I/O delay-based congestion window for the RDP-UDP2 sender, a chosen reading (the specification
+  names the component and gives no algorithm or constant), used by `udp2::Connection` only when `Config::congestion_control`
+  is set (a new field, `false` in `Config::new`). Constants named and justified in `docs/notes/udp.md`; tested over simulated
+  bottlenecks. No peer has run RDP-UDP2.
+- `rdsaad`: `authentication_result` is now strict: `"--5"`, `"+5"` and `"0x+5"` were accepted as 5 and are refused.
+- Tests only: the chosen constants of RDP-UDP are pinned, and RDSTLS and RDS AAD Auth have hostile-input tests (every prefix,
+  length lies, corruption).
 
 ## 0.1.0 - 2026-12-05
 

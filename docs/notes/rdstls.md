@@ -116,3 +116,25 @@ fail typed, with the event, the failed state and no RDSTLS request; no target co
 length, alphabet, three paddings, no DER element, truncated container, empty and oversize peer certificate, late calls).
 Mutations, each caught: comparison reduced to length, a missing peer certificate passing, the whole check off, the element
 encoding ignored, the padding not trimmed, the failure not entering `Failed`.
+
+## Hostile input where the text is silent (2026-12-05)
+
+No new reading of the text: these tests pin what the decoders already did against input a hostile server or a faulty
+stream can produce (`tests/rdstls.rs`, row `RDSTLS hostile input where the text is silent`).
+
+- Every strict prefix of every PDU is refused (`Truncated` for the fixed ones) and one octet more than the PDU is refused
+  (`Invalid`), so a PDU cannot be completed by what follows it.
+- Each 16-bit length of the password and cookie requests is set to a lie (one more, one fewer, 0xFFFF, 0x100 more) with the
+  fields filled so that a misaligned read sees large lengths: always refused, never a different valid PDU.
+- Every octet of the Capabilities PDU and of the first six octets of the Authentication Response is checked (a flipped
+  bit is refused); the four octets of `ResultCode` carry any value and a corrupted one is a refusal, not a failure (the
+  text lists eight codes and says nothing of the rest).
+- The open fields (`RedirectionGuid`, `UserName`, `Domain`, `Password`: Unicode form, terminator, byte order) are opaque
+  octets: odd lengths, lone surrogates and ASCII go out and come back as given; 65,535 octets fit, 65,536 is `TooLong`;
+  empty fields are valid and encode as four zero lengths.
+- The client fed a corrupted server stream one octet at a time, a corruption at every position: a bad Capabilities or
+  response header fails it for good before anything is sent, a bad `ResultCode` is a refusal, and it never sends a second
+  request.
+
+Mutations tried and caught: the trailing-octet checks removed one by one, the length read masked to its low octet, the
+`SessionID` masked. No decoder changed.
