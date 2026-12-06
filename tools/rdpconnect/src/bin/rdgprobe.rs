@@ -4,6 +4,8 @@
 //! [--ntlm-extended] [--no-rdp] [--path /remoteDesktopGateway/]`. The account comes from `RDP_USER`, `RDP_DOMAIN`
 //! (optional) and `RDP_PASSWORD`, never from an argument.
 
+#![allow(clippy::too_many_lines, clippy::semicolon_if_nothing_returned)]
+
 use std::process::ExitCode;
 
 use rdpconnect::gateway::{GatewayOptions, render, run};

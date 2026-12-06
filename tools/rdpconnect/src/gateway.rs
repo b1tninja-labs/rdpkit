@@ -10,6 +10,18 @@
 //! Std only; the NTLM exchange is [`rdpkit::credssp::NtlmClient`] and the TLS is `tlskit`. Credentials come from the
 //! caller ([`crate::nla::Credentials`]).
 
+// A lab probe: one long observation routine per experiment, option structs of independent switches, and wire octets
+// narrowed from lengths the caller has already bounded. The same allowances the other lab modules carry.
+#![allow(
+    clippy::many_single_char_names,
+    clippy::struct_excessive_bools,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::field_reassign_with_default,
+    clippy::too_many_lines,
+    clippy::let_and_return
+)]
+
 use std::fmt::Write as _;
 use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
