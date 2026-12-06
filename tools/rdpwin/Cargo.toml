@@ -1,0 +1,35 @@
+[package]
+name = "rdpwin"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "A native Windows window for a lab RDP session, on rdpconnect and rdpkit"
+license = "Apache-2.0"
+repository = "https://github.com/b1tninja-labs/rdpkit"
+readme = "README.md"
+publish = false
+
+# Standalone, like rdpconnect: the library's dependency graph (none) is unchanged.
+[workspace]
+
+[dependencies]
+# Connect, session and the viewer hub, by path. No third-party crate: the Win32 declarations are in `src/ffi.rs`.
+rdpconnect = { version = "0.1.0", path = "../rdpconnect" }
+
+[dev-dependencies]
+# Only to name the dirty rectangle in a test.
+rdpkit = { version = "0.1.0", path = "../.." }
+
+[lints.rust]
+# `deny`, not `forbid`: `src/ffi.rs` is the one module that allows it; `src/main.rs` forbids it in every other one.
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+
+[profile.dev.package."*"]
+opt-level = 2

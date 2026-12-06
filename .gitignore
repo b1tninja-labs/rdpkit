@@ -3,3 +3,4 @@
 *.out
 /tools/labrun/target
 /tools/rdpconnect/target
+/tools/rdpwin/target

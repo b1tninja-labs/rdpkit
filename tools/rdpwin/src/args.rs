@@ -1,0 +1,159 @@
+//! The command line. No option takes an account name or a password.
+
+use rdpconnect::{Fingerprint, TrustPolicy};
+
+/// The usage text.
+pub const USAGE: &str = "\
+rdpwin: a native window for an RDP session with a server you own or are authorised to test.
+
+usage: rdpwin [options]
+  --host HOST[:PORT]        the server (port 3389 by default); asked for in a window when absent
+  --trust-fingerprint HEX   accept a leaf certificate with this SHA-256 fingerprint (repeatable)
+  --insecure-trust-any      accept any certificate (lab hosts only)
+                            with neither, the fingerprint is shown and you are asked
+  --credentials env         RDP_USER, RDP_DOMAIN (optional) and the password variable (default);
+                            a connect window opens when they are not all there
+  --credentials prompt      read user, domain and password as three lines from standard input
+  --password-env NAME       the environment variable holding the password (default RDP_PASSWORD)
+  --size WxH                requested desktop size, 200x200 to 8192x8192 (default 1280x800)
+  --clipboard               share clipboard text with the server, both ways (off by default)
+  --view-only               send no keyboard, mouse or clipboard
+  --help                    this text
+";
+
+/// Where the account comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CredentialSource {
+    /// The environment, or the connect window.
+    #[default]
+    Env,
+    /// Three lines of standard input.
+    Prompt,
+}
+
+/// A parsed command line.
+#[derive(Clone, Debug)]
+pub struct Args {
+    /// `--host`.
+    pub host: Option<String>,
+    /// From `--trust-fingerprint` and `--insecure-trust-any`.
+    pub trust: TrustPolicy,
+    /// `--credentials`.
+    pub credentials: CredentialSource,
+    /// `--password-env`.
+    pub password_env: String,
+    /// Desktop width.
+    pub width: u16,
+    /// Desktop height.
+    pub height: u16,
+    /// `--clipboard`.
+    pub clipboard: bool,
+    /// `--view-only`.
+    pub view_only: bool,
+}
+
+fn size(s: &str) -> Result<(u16, u16), String> {
+    let bad = || "--size takes WxH, each side 200 to 8192".to_string();
+    let (w, h) = s.split_once(['x', 'X']).ok_or_else(bad)?;
+    let edge = |t: &str| {
+        t.parse::<u16>()
+            .ok()
+            .filter(|v| (200..=8192).contains(v))
+            .ok_or_else(bad)
+    };
+    Ok((edge(w)?, edge(h)?))
+}
+
+/// Parses the arguments after the program name. `Ok(None)` is `--help`.
+///
+/// # Errors
+/// A message naming the wrong option. It never repeats an unknown argument: it may be a secret typed by mistake.
+pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, String> {
+    let mut out = Args {
+        host: None,
+        trust: TrustPolicy::Refuse,
+        credentials: CredentialSource::Env,
+        password_env: "RDP_PASSWORD".into(),
+        width: 1280,
+        height: 800,
+        clipboard: false,
+        view_only: false,
+    };
+    let mut pins = Vec::new();
+    let mut insecure = false;
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        let mut value = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
+        match a.as_str() {
+            "--help" | "-h" => return Ok(None),
+            "--host" => out.host = Some(value("--host")?),
+            "--trust-fingerprint" => {
+                pins.push(Fingerprint::parse(&value("--trust-fingerprint")?)?);
+            }
+            "--insecure-trust-any" => insecure = true,
+            "--credentials" => {
+                out.credentials = match value("--credentials")?.as_str() {
+                    "env" => CredentialSource::Env,
+                    "prompt" => CredentialSource::Prompt,
+                    _ => return Err("--credentials takes env or prompt".into()),
+                }
+            }
+            "--password-env" => out.password_env = value("--password-env")?,
+            "--size" => (out.width, out.height) = size(&value("--size")?)?,
+            "--clipboard" => out.clipboard = true,
+            "--view-only" => out.view_only = true,
+            _ => return Err("unknown option (see --help)".into()),
+        }
+    }
+    if insecure && !pins.is_empty() {
+        return Err("--insecure-trust-any and --trust-fingerprint exclude each other".into());
+    }
+    if insecure {
+        out.trust = TrustPolicy::InsecureAny;
+    } else if !pins.is_empty() {
+        out.trust = TrustPolicy::Pin(pins);
+    }
+    Ok(Some(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(args: &[&str]) -> Result<Option<Args>, String> {
+        parse(args.iter().map(ToString::to_string))
+    }
+
+    #[test]
+    fn trust_is_refused_unless_said_otherwise() {
+        let fp = "ab".repeat(32);
+        assert_eq!(p(&[]).unwrap().unwrap().trust, TrustPolicy::Refuse);
+        let a = p(&["--trust-fingerprint", &fp]).unwrap().unwrap();
+        assert!(matches!(a.trust, TrustPolicy::Pin(ref v) if v.len() == 1));
+        let a = p(&["--insecure-trust-any"]).unwrap().unwrap();
+        assert_eq!(a.trust, TrustPolicy::InsecureAny);
+        assert!(p(&["--insecure-trust-any", "--trust-fingerprint", &fp]).is_err());
+        assert!(p(&["--trust-fingerprint", "abcd"]).is_err());
+    }
+
+    #[test]
+    fn no_option_takes_a_credential_and_the_error_does_not_repeat_it() {
+        for flag in ["--password", "--user", "--domain", "--pass", "/p:hunter2"] {
+            let e = p(&[flag, "hunter2"]).unwrap_err();
+            assert!(!e.contains("hunter2"), "{e}");
+        }
+    }
+
+    #[test]
+    fn size_and_switches() {
+        let a = p(&["--size", "800x600", "--clipboard", "--view-only"])
+            .unwrap()
+            .unwrap();
+        assert_eq!((a.width, a.height), (800, 600));
+        assert!(a.clipboard && a.view_only);
+        for bad in ["800", "1x1", "9000x600", "ax600"] {
+            assert!(p(&["--size", bad]).is_err(), "{bad}");
+        }
+        assert!(p(&["--help"]).unwrap().is_none());
+    }
+}

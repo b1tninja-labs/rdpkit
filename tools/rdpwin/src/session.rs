@@ -1,0 +1,203 @@
+//! One connection attempt: a thread that runs `rdpconnect`, and a thread that takes what the Hub publishes into
+//! [`Remote`] for the window.
+
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::Duration;
+
+use rdpconnect::view::{Connection, Hub, Seen};
+use rdpconnect::{Fingerprint, Options, SharedRng, monotonic_ms, run};
+
+use crate::framebuf::FrameBuf;
+
+/// How long one wait on the Hub lasts. Under the Hub's 15 seconds after which held keys count as abandoned.
+const WAIT: Duration = Duration::from_millis(500);
+
+/// How the attempt ended.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Ended {
+    /// Why it stopped early, in words that hold no credential.
+    pub error: Option<String>,
+    /// The server's leaf certificate, when it presented one.
+    pub fingerprint: Option<Fingerprint>,
+    /// Whether the desktop was ever live.
+    pub reached_active: bool,
+}
+
+/// What the window reads.
+#[derive(Default)]
+pub struct Remote {
+    /// The picture.
+    pub picture: FrameBuf,
+    /// The desktop is live.
+    pub active: bool,
+    /// A pointer message not yet taken (see `Hub::pointer`).
+    pub pointer: Option<Vec<u8>>,
+    /// Text the server copied, not yet taken.
+    pub clip: Option<String>,
+    /// Set once, when the connection thread is done.
+    pub ended: Option<Ended>,
+}
+
+/// A running attempt.
+pub struct Session {
+    /// Input and requests go here.
+    pub hub: Arc<Hub>,
+    remote: Arc<Mutex<Remote>>,
+}
+
+fn lock(remote: &Mutex<Remote>) -> MutexGuard<'_, Remote> {
+    remote.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `host` with the default port when it names none. A bare IPv6 address needs `[..]:port`.
+#[must_use]
+pub fn target(host: &str) -> String {
+    if host.contains(':') {
+        host.to_string()
+    } else {
+        format!("{host}:3389")
+    }
+}
+
+fn connect(host: &str, opts: &Options) -> Result<TcpStream, String> {
+    let addr = target(host)
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve: {}", e.kind()))?
+        .next()
+        .ok_or("the host did not resolve")?;
+    TcpStream::connect_timeout(&addr, opts.connect_timeout)
+        .map_err(|e| format!("connect: {}", e.kind()))
+}
+
+impl Session {
+    /// The shared state.
+    pub fn remote(&self) -> MutexGuard<'_, Remote> {
+        lock(&self.remote)
+    }
+
+    /// Starts connecting. `notify` is called from the other threads whenever [`Remote`] has news; it must only wake
+    /// the window.
+    #[must_use]
+    pub fn start(
+        host: String,
+        mut opts: Options,
+        view_only: bool,
+        notify: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        let hub = Hub::new(view_only, opts.channels.view_clipboard);
+        opts.view = Some(Arc::clone(&hub));
+        let remote = Arc::new(Mutex::new(Remote::default()));
+
+        {
+            let (hub, remote, notify) =
+                (Arc::clone(&hub), Arc::clone(&remote), Arc::clone(&notify));
+            thread::spawn(move || {
+                let ended = match connect(&host, &opts) {
+                    Ok(stream) => {
+                        let mut now = monotonic_ms();
+                        let out = run(stream, &opts, &SharedRng::os(), &mut now);
+                        Ended {
+                            error: out.error,
+                            fingerprint: out.observed.leaf(),
+                            reached_active: out.reached_active,
+                        }
+                    }
+                    Err(e) => Ended {
+                        error: Some(e),
+                        ..Ended::default()
+                    },
+                };
+                // `run` has said so already; a failed TCP connect has not.
+                hub.set_connection(Connection::Ended);
+                lock(&remote).ended = Some(ended);
+                notify();
+            });
+        }
+        {
+            let (hub, remote) = (Arc::clone(&hub), Arc::clone(&remote));
+            thread::spawn(move || pump(&hub, &remote, notify.as_ref()));
+        }
+        Self { hub, remote }
+    }
+}
+
+fn pump(hub: &Hub, remote: &Mutex<Remote>, notify: &(dyn Fn() + Send + Sync)) {
+    let mut seen = Seen::default();
+    loop {
+        let message = hub.frame(seen, WAIT);
+        let mut r = lock(remote);
+        let Some(head) = r.picture.apply(&message) else {
+            return;
+        };
+        let news = head.frame != seen.frame
+            || head.state != seen.state
+            || head.pointer != seen.pointer
+            || head.clip != seen.clip;
+        r.active = head.state == Connection::Active as u8;
+        if head.pointer != seen.pointer {
+            r.pointer = Some(hub.pointer());
+        }
+        if head.clip != seen.clip {
+            r.clip = Some(hub.clipboard_text());
+        }
+        drop(r);
+        seen = Seen {
+            frame: head.frame,
+            pointer: head.pointer,
+            clip: head.clip,
+            state: head.state,
+        };
+        if news {
+            notify();
+        }
+        // The window lost interest (the session was dropped) or the connection is over.
+        if head.state == Connection::Ended as u8 {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use rdpconnect::Credentials;
+
+    use super::*;
+
+    #[test]
+    fn the_default_port_is_added_only_when_none_is_named() {
+        assert_eq!(target("host"), "host:3389");
+        assert_eq!(target("127.0.0.1:33900"), "127.0.0.1:33900");
+        assert_eq!(target("[::1]:3389"), "[::1]:3389");
+    }
+
+    #[test]
+    fn a_refused_connection_ends_with_a_reason_and_no_secret() {
+        // A port that was just free.
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let notify = Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        });
+        let mut opts = Options::new(Credentials::new("", "user", "not-a-real-password"));
+        opts.connect_timeout = Duration::from_secs(5);
+        let s = Session::start(format!("127.0.0.1:{port}"), opts, false, notify);
+        let ended = loop {
+            rx.recv_timeout(Duration::from_secs(20)).unwrap();
+            if let Some(e) = s.remote().ended.clone() {
+                break e;
+            }
+        };
+        assert!(!ended.reached_active && ended.fingerprint.is_none());
+        let why = ended.error.unwrap();
+        assert!(why.starts_with("connect:"), "{why}");
+        assert!(!why.contains("password"));
+    }
+}
