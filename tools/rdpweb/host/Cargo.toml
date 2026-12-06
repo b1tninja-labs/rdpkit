@@ -1,0 +1,28 @@
+[package]
+name = "rdpweb-host"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Serves the rdpweb page on loopback and relays its TCP connection to the targets given on the command line"
+license = "Apache-2.0"
+publish = false
+
+# First-party only, by path.
+[dependencies]
+wasmbridge = { version = "0.1.0", path = "../../wasmbridge" }
+# The operating system's generator, for the per-run token.
+tlskit-io = { version = "0.1.0", path = "../../../../tlskit/tlskit-io" }
+
+# The end to end test: the module's logic as a native library against the lab server, through the host.
+[dev-dependencies]
+rdpweb-client = { path = "../client" }
+rdpserve = { path = "../../rdpserve" }
+rdpkit = { version = "0.1.0", path = "../../.." }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }

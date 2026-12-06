@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rdpweb</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <span id="state" role="status">loading</span>
+  <label><input type="checkbox" id="fit" checked> fit to window</label>
+  <button id="cad" type="button" disabled>Ctrl+Alt+Del</button>
+  <button id="disconnect" type="button" disabled>Disconnect</button>
+</header>
+<p id="error" role="alert" hidden></p>
+<section id="setup">
+  <div class="row">
+    <label>Server <select id="target"></select></label>
+    <button id="probe" type="button" disabled>Check server</button>
+  </div>
+  <div id="accept" hidden>
+    <p>The server presented a certificate with this SHA-256 fingerprint. Compare it with the one on the server itself
+      before going on: nothing else vouches for it.</p>
+    <p><code id="fingerprint"></code></p>
+    <div class="row">
+      <label>User <input id="user" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+      <label>Domain <input id="domain" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+      <label>Password <input id="password" type="password" autocomplete="off"></label>
+    </div>
+    <div class="row">
+      <label>Width <input id="width" type="number" min="200" max="4096" value="1024"></label>
+      <label>Height <input id="height" type="number" min="200" max="4096" value="768"></label>
+      <button id="connect" type="button">The fingerprint is right: sign in</button>
+    </div>
+  </div>
+</section>
+<main id="main" class="fit" hidden><canvas id="screen" width="640" height="480" tabindex="0"></canvas></main>
+<script src="wasmbridge.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

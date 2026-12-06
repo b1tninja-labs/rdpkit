@@ -1,0 +1,26 @@
+[package]
+name = "rdpweb-client"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "The rdpkit client as a WebAssembly module: session, screen, input, TLS and CredSSP in the browser"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# First-party only, by path.
+[dependencies]
+rdpkit = { version = "0.1.0", path = "../../.." }
+tlskit = { version = "0.1.0", path = "../../../../tlskit" }
+wasmbridge = { version = "0.1.0", path = "../../wasmbridge", default-features = false }
+
+# `deny`, not `forbid`: the `ffi` module alone lifts it, for the exported symbol names.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
