@@ -140,6 +140,8 @@ impl<S: Read + Write> TlsChannel<S> {
                     return Err("the engine asked for a deferred authentication".into());
                 }
                 Event::AlertSent(a) => self.alerts.sent = Some(a),
+                // Never requested by this tool (`request_certificate_status` is not set), so never reported.
+                Event::CertificateStatus { .. } => {}
             }
         }
         Ok(())

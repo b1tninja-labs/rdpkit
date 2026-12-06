@@ -845,6 +845,126 @@ fn client_limits_and_a_stream_cut_anywhere() {
     };
 }
 
+fn unhex(s: &str) -> Vec<u8> {
+    let s: String = s.split_whitespace().collect();
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// Read off a TCP connection to port 135 of a Windows Server 2025 Datacenter evaluation guest (build 26100) on
+/// 2026-12-06, by `rpcprobe` (`tools/rdpconnect`): the endpoint mapper interface (`e1af8308-5d1f-11c9-91a4-08002b14a0fa`
+/// version 3.0) bound with no security provider, then one `ept_lookup` (opnum 2). The client's bind and request are the
+/// ones the server accepted; the server's bind_ack and response are what the client must read. This settles the
+/// unauthenticated bodies of C706 12.6 (common header, bind, bind_ack with its secondary address, request, response)
+/// and the bind-time feature negotiation against a real peer; the `sec_trailer` of an authenticated bind is not in it
+/// (`docs/notes/live-gateway.md`).
 #[test]
-#[ignore = "not implemented: needs a capture from a Windows RPC peer to settle the C706 chapter 12 bodies; no `rpce::Auth` over the crate's own NTLM or Kerberos exists yet"]
-fn windows_capture_vectors() {}
+fn windows_capture_vectors() {
+    let epm = SyntaxId::new(
+        Uuid::from_fields(
+            0xe1af_8308,
+            0x5d1f,
+            0x11c9,
+            [0x91, 0xa4, 0x08, 0x00, 0x2b, 0x14, 0xa0, 0xfa],
+        ),
+        3,
+        0,
+    );
+    // No features offered: one context, the NDR transfer syntax, fragment sizes 5840 (0x16d0).
+    let mut c = Client::new(ClientConfig::new(epm), None).unwrap();
+    let bind = c.start().unwrap();
+    assert_eq!(
+        bind,
+        unhex(
+            "05000b03 10000000 4800 0000 01000000 d016 d016 00000000 01000000 0000 0100 \
+             0883afe11f5dc91191a408002b14a0fa 03000000 045d888aeb1cc9119fe808002b104860 02000000"
+        )
+    );
+    let ack = unhex(
+        "05000c03 10000000 3c00 0000 01000000 d016 d016 a2070000 0400 31333500 0000 01000000 \
+         00000000 045d888aeb1cc9119fe808002b104860 02000000",
+    );
+    let Pdu {
+        body: Body::BindAck(a),
+        ..
+    } = Pdu::decode(&ack).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        (a.max_xmit_frag, a.max_recv_frag, a.assoc_group_id),
+        (5840, 5840, 1954)
+    );
+    assert_eq!(a.sec_addr, b"135\0");
+    assert_eq!(a.results.len(), 1);
+    let out = c.feed(&ack).unwrap();
+    assert_eq!(
+        out.events,
+        vec![Event::Bound {
+            assoc_group_id: 1954,
+            features: 0
+        }]
+    );
+    // ept_lookup: alloc_hint 40, p_cont_id 0, opnum 2, then the stub.
+    let stub = unhex(
+        "00000000 00000000 00000000 01000000 00000000 00000000 00000000 00000000 00000000 01000000",
+    );
+    let (id, req) = c.call(2, &stub, CallKind::Normal).unwrap();
+    assert_eq!(id, 2);
+    assert_eq!(
+        req,
+        unhex(
+            "05000003 10000000 4000 0000 02000000 28000000 0000 0200 \
+             00000000 00000000 00000000 01000000 00000000 00000000 00000000 00000000 00000000 01000000"
+        )
+    );
+    let resp = unhex(
+        "0500020310000000c400000002000000ac0000000000000000000000aa89f2cfe8f3a24ea40ff17b85fa09e6\
+         01000000010000000000000001000000000000000000000000000000000000000100000000000000140000004e\
+         676320506f70204b65792053657276696365004b0000004b000000050013000dae27a2515b82f241b4a91ac955\
+         7a101801000200000013000d045d888aeb1cc9119fe808002b10486002000200000001000b020000000100070200\
+         c2000100090400c0a88cdd0000000000",
+    );
+    let out = c.feed(&resp).unwrap();
+    let [Event::Response { call_id, stub }] = &out.events[..] else {
+        panic!("{:?}", out.events)
+    };
+    assert_eq!((*call_id, stub.len()), (2, 172));
+    // The stub ends with the status (0) after the entries; num_ents is 1 at offset 20.
+    assert_eq!(stub[20..24], [1, 0, 0, 0]);
+    assert_eq!(stub[168..], [0, 0, 0, 0]);
+
+    // With both bind-time features offered: a second context element with the same abstract syntax and the 6cb71c2c
+    // transfer syntax carrying the bitmask (3), answered `negotiate_ack` with the bitmask in `reason`.
+    let mut cfg = ClientConfig::new(epm);
+    cfg.bind_time_features = 3;
+    let mut c = Client::new(cfg, None).unwrap();
+    assert_eq!(
+        c.start().unwrap(),
+        unhex(
+            "05000b03 10000000 7400 0000 01000000 d016 d016 00000000 02000000 \
+             0000 0100 0883afe11f5dc91191a408002b14a0fa 03000000 045d888aeb1cc9119fe808002b104860 02000000 \
+             0100 0100 0883afe11f5dc91191a408002b14a0fa 03000000 2c1cb76c12984045 0300000000000000 01000000"
+        )
+    );
+    let out = c
+        .feed(&unhex(
+            "05000c03 10000000 5400 0000 01000000 d016 d016 a3070000 0400 31333500 0000 02000000 \
+             00000000 045d888aeb1cc9119fe808002b104860 02000000 \
+             0300 0300 0000000000000000 0000000000000000 00000000",
+        ))
+        .unwrap();
+    assert_eq!(
+        out.events,
+        vec![Event::Bound {
+            assoc_group_id: 1955,
+            features: 3
+        }]
+    );
+}
+
+#[test]
+#[ignore = "not implemented, not settled: no `rpce::Auth` over the crate's own NTLM or Kerberos exists, so the `sec_trailer` padding of an authenticated bind was not seen against a Windows peer (TSGateway's port 3388 answers a plain bind with the text `ncacn_http/1.0`: it speaks RPC over HTTP RTS PDUs, which this crate does not)"]
+fn windows_authenticated_bind_sec_trailer() {}

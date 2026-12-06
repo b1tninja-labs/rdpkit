@@ -81,3 +81,12 @@ response only when negotiated; `E_PROXY_QUARANTINE_ACCESSDENIED` is reported and
 
 See the `RD Gateway ...` rows with status `[open]` in `ROADMAP.md`: RPC transport and RDGUDP against a gateway, live wire
 conventions, the PAA `fieldsPresent` reading.
+
+## Against a real gateway (2026-12-06)
+
+`docs/notes/live-gateway.md` records a run against the RD Gateway role of Windows Server 2025. It settles the little-endian
+fields, `packetLength` counting the header, the table order of the optional fields and one `clientName`, and it changes two readings
+above: the client name and the resource names are sent with their terminating NUL counted in `cbClientName` and `cbLen`
+(`utf16le_z`; the 4.2.1 example's 22 octets for `RDG-Client1` is refused with `E_UNEXPECTED`), and the OUT body begins with a ten
+octet preamble that the HTTP layer drops. The NTLM extended authentication phase and a gateway in pluggable authentication mode
+were not reached.

@@ -50,3 +50,9 @@ plaintext of each decrypted datagram to `Client::feed`, and encrypts every datag
 DTLS, the cookie signature, the server side (`AuthnCookieData` and `FragmentAssembler` are what a server needs), the
 MS-RDPEUDP data transfer inside `DATA_PKT` (the `udp` and `udp2` modules are that layer), and the retransmission timer. A gateway
 to confirm the readings above is the open row `RD Gateway UDP side channel against a gateway`.
+
+## Against a real gateway (2026-12-06)
+
+`docs/notes/live-gateway.md`: DTLS 1.2 and the two connect fragments were accepted by the RD Gateway role of Windows Server 2025,
+and its `CONNECT_PKT_RESP` has a four octet `result` (`pktLen` 12), which `Packet::decode` now reads beside the eight octet form
+of the text. The gateway could not reach its target over UDP, so the data path, `DISC_PKT` and the `discReason` width are unseen.

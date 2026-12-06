@@ -514,9 +514,89 @@ fn hostile_datagrams_are_errors_not_panics() {
     assert!(!f.contains("SECRET"));
 }
 
+fn unhex(s: &str) -> Vec<u8> {
+    let s: String = s.split_whitespace().collect();
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// Read off the wire between this crate's `rdgprobe` and the RD Gateway role of a Windows Server 2025 Datacenter
+/// evaluation guest (build 26100) on 2026-12-06: DTLS 1.2 to the `udpPort` of the channel response (a `HelloVerifyRequest`
+/// first), then the connect request in two `CONNECT_PKT_FRAGMENT` datagrams, answered by a `CONNECT_PKT_RESP`
+/// (`docs/notes/live-gateway.md`). The gateway parsed the request (it logged the user, the policies and an attempt on the
+/// target), so the layout below is the one it reads; the cookie is a credential and a zero filler of the same length
+/// stands in for it.
 #[test]
-#[ignore = "not implemented: needs an RD Gateway UDP server to settle byte order, the width of result and discReason, and the first-fragment padding"]
-fn live_gateway_wire_conventions() {}
+fn live_gateway_wire_conventions() {
+    let syn = AasynData {
+        up_stream_mtu: 1232,
+        down_stream_mtu: 1232,
+        lossy: true,
+        send_isn: -1,
+    };
+    let pkt = ConnectPkt {
+        port: 3389,
+        syn,
+        authn_cookie: Opaque(vec![0; 1407]),
+    };
+    // The whole request: pktID 1, pktLen 0x058f, port, cbAuthnCookieLen 0x057f, then the 12 octets of AASYNDATA
+    // (both MTUs, fLossy as four octets, snSendISN), then the cookie.
+    let whole = Packet::Connect(pkt.clone()).encode().unwrap();
+    assert_eq!(
+        whole[..20],
+        unhex("0100 8f05 3d0d 7f05 d004 d004 01000000 ffffffff")[..]
+    );
+    // Two fragments, the first padded with zeros to the datagram size of uUpStreamMtu - 100 (1132) and accepted so.
+    let frags = fragment_connect(&pkt, 1132).unwrap();
+    assert_eq!(frags.len(), 2);
+    assert_eq!(frags[0].len(), 1132);
+    assert_eq!(frags[1].len(), 437);
+    assert_eq!(frags[0][..10], unhex("0500 ee03 0000 0200 e803")[..]);
+    assert_eq!(frags[1][..10], unhex("0500 b101 0100 0200 ab01")[..]);
+    // The answer when the gateway could not reach the target over UDP (its log: error 23005): hdr (pktID 2, pktLen 12),
+    // SynResponse (the MTUs and snRecvISN -1) and a result of FOUR octets, 0x800759dd, where the text and its
+    // example say eight.
+    let resp = unhex("0200 0c00 d004 d004 ffffffff dd590780");
+    let Packet::ConnectResp(r) = Packet::decode(&resp).unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        r.syn_response,
+        AasynDataResp {
+            up_stream_mtu: 1232,
+            down_stream_mtu: 1232,
+            recv_isn: -1
+        }
+    );
+    assert_eq!(r.hresult(), 0x8007_59DD);
+    assert!(!r.succeeded());
+    // The client reports it as a refusal.
+    let mut c = Client::new(ClientConfig {
+        syn,
+        ..cfg(vec![0; 1407])
+    })
+    .unwrap();
+    c.start().unwrap();
+    assert_eq!(
+        c.feed(&resp).unwrap(),
+        Some(Event::Refused {
+            result: 0x8007_59DD
+        })
+    );
+    assert_eq!(c.state(), State::Failed);
+    // The eight-octet form of the text still reads.
+    let wide = unhex("0200 1000 d004 d004 ffffffff 00000000 00000000");
+    assert!(matches!(
+        Packet::decode(&wide).unwrap(),
+        Packet::ConnectResp(w) if w.succeeded()
+    ));
+}
+
+#[test]
+#[ignore = "not implemented, not settled: the gateway answered every connect request with a refusal (it could not reach the target over UDP), so DATA_PKT, DISC_PKT and the width of discReason were never seen, and whether the first fragment must be padded was not tried"]
+fn live_gateway_data_and_disconnect() {}
 
 #[test]
 fn fragment_connect_refuses_a_padding_size_no_datagram_can_have() {

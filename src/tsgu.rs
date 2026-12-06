@@ -151,12 +151,24 @@ impl fmt::Debug for Opaque {
 }
 
 /// Encode text as UTF-16LE without a terminator (the example in 4.2.1 has `cbClientName` 22 for the
-/// 11 characters of `RDG-Client1`).
+/// 11 characters of `RDG-Client1`; a Windows gateway refuses that, see [`utf16le_z`]).
 #[must_use]
 pub fn utf16le(text: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len() * 2);
     for u in text.encode_utf16() {
         out.extend_from_slice(&u.to_le_bytes());
+    }
+    out
+}
+
+/// Encode text as UTF-16LE with the terminating NUL a Windows gateway wants on the names a client sends: `cbLen` counts
+/// the terminator (observed against Windows Server 2025, `docs/notes/live-gateway.md`). A text that already ends in
+/// U+0000 is not given a second one.
+#[must_use]
+pub fn utf16le_z(text: &str) -> Vec<u8> {
+    let mut out = utf16le(text);
+    if !text.ends_with('\0') {
+        out.extend_from_slice(&[0, 0]);
     }
     out
 }
@@ -998,7 +1010,7 @@ impl Client {
         if cfg.alt_resources.len() > MAX_ALT_RESOURCES {
             return Err(Error::Invalid("TSGU numAltResources"));
         }
-        if utf16le(&cfg.client_name).len() > MAX_CLIENT_NAME {
+        if utf16le_z(&cfg.client_name).len() > MAX_CLIENT_NAME {
             return Err(Error::Invalid("TSGU clientName"));
         }
         Ok(Self {
@@ -1082,7 +1094,7 @@ impl Client {
             None
         };
         let bytes = Packet::TunnelAuth(TunnelAuth {
-            client_name: utf16le(&self.cfg.client_name),
+            client_name: utf16le_z(&self.cfg.client_name),
             statement_of_health: soh,
         })
         .encode()?;
@@ -1302,8 +1314,13 @@ impl Client {
                 let bytes = Packet::ChannelCreate(ChannelCreate {
                     port: self.cfg.port,
                     protocol: CHANNEL_PROTOCOL,
-                    resources: self.cfg.resources.iter().map(|s| utf16le(s)).collect(),
-                    alt_resources: self.cfg.alt_resources.iter().map(|s| utf16le(s)).collect(),
+                    resources: self.cfg.resources.iter().map(|s| utf16le_z(s)).collect(),
+                    alt_resources: self
+                        .cfg
+                        .alt_resources
+                        .iter()
+                        .map(|s| utf16le_z(s))
+                        .collect(),
                 })
                 .encode()?;
                 out.send.extend_from_slice(&bytes);

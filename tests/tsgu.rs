@@ -7,7 +7,7 @@ use rdpkit::tsgu::{
     ChannelCreate, ChannelResponse, Client, ClientConfig, E_PROXY_QUARANTINE_ACCESSDENIED, Event,
     HTTP_CAPABILITY_IDLE_TIMEOUT, HTTP_CAPABILITY_TYPE_QUAR_SOH, HTTP_EXTENDED_AUTH_PAA,
     HTTP_EXTENDED_AUTH_SSPI_NTLM, Opaque, Packet, SEC_E_LOGON_DENIED, SohRequest, State,
-    TunnelAuth, TunnelAuthResponse, TunnelCreate, TunnelResponse, utf16le,
+    TunnelAuth, TunnelAuthResponse, TunnelCreate, TunnelResponse, utf16le, utf16le_z,
 };
 
 fn cfg() -> ClientConfig {
@@ -315,7 +315,9 @@ fn client_runs_the_4_2_1_sequence() {
     let (Packet::TunnelAuth(a), _) = Packet::decode(&auth).unwrap() else {
         panic!()
     };
-    assert_eq!(a.client_name.len(), 22); // cbClientName = 22 for "RDG-Client1"
+    // 4.2.1 has cbClientName 22 for "RDG-Client1" (no terminator); a Windows gateway refuses that with E_UNEXPECTED and wants
+    // the terminator counted (`live_gateway_wire_conventions`), so the client sends 24.
+    assert_eq!(a.client_name.len(), 24);
     assert_eq!(a.statement_of_health, Some(Opaque(vec![1, 2, 3])));
 
     let out = c.feed(&enc(&auth_ok())).unwrap();
@@ -328,7 +330,7 @@ fn client_runs_the_4_2_1_sequence() {
     };
     assert_eq!(cc.port, 3389);
     assert_eq!(cc.protocol, 3);
-    assert_eq!(cc.resources, vec![utf16le("host1")]);
+    assert_eq!(cc.resources, vec![utf16le_z("host1")]);
 
     let out = c.feed(&enc(&chan_ok())).unwrap();
     assert!(matches!(
@@ -711,9 +713,218 @@ fn rdgudp_side_channel_packets() {
     assert_eq!(Packet::decode(&b).unwrap(), Packet::Connect(c));
 }
 
+fn unhex(s: &str) -> Vec<u8> {
+    let s: String = s.split_whitespace().collect();
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// Every octet string below was read off the wire between this crate's client (`rdpconnect`'s `rdgprobe`) and the RD
+/// Gateway role of a Windows Server 2025 Datacenter evaluation guest (build 26100) on 2026-12-06, over the HTTP
+/// transport; `docs/notes/live-gateway.md` has the session. The server's packets must decode to the values the gateway
+/// meant, and the client's packets are the ones the gateway accepted.
 #[test]
-#[ignore = "not implemented: needs a Windows RD Gateway to settle byte order, packetLength and optional-field order"]
-fn live_gateway_wire_conventions() {}
+#[allow(clippy::too_many_lines)]
+fn live_gateway_wire_conventions() {
+    // Handshake: the client's request (verMajor 1, verMinor 0, clientVersion 0, ExtendedAuth 0); the gateway's response
+    // names ExtendedAuth 7 (PAA, smart card and NTLM). Little-endian, and packetLength counts the 8 octet header.
+    let hs = unhex("010000000e000000 010000000000");
+    assert_eq!(
+        enc(&Packet::HandshakeRequest {
+            ver_major: 1,
+            ver_minor: 0,
+            extended_auth: 0
+        }),
+        hs
+    );
+    let resp = unhex("0200000012000000 00000000010000000700");
+    assert_eq!(Packet::decode(&resp).unwrap(), (hs_resp(7), 18));
+
+    // Tunnel creation without optional fields: capsFlags 0x1f, fieldsPresent 0, reserved 0.
+    let create = unhex("0400000010000000 1f00000000000000");
+    assert_eq!(
+        enc(&Packet::TunnelCreate(TunnelCreate {
+            caps_flags: 0x1f,
+            ..TunnelCreate::default()
+        })),
+        create
+    );
+    // The response: serverVersion 0, statusCode 0, fieldsPresent 3 (tunnelId, capsFlags in that order), reserved 0.
+    let tr = unhex("050000001a000000 0000 00000000 0300 0000 01000000 1f000000");
+    let (Packet::TunnelResponse(t), used) = Packet::decode(&tr).unwrap() else {
+        panic!()
+    };
+    assert_eq!(used, 26);
+    assert_eq!(
+        (t.status_code, t.tunnel_id, t.caps_flags),
+        (0, Some(1), Some(0x1f))
+    );
+    assert!(t.soh_request.is_none() && t.consent_msg.is_none());
+
+    // The authorization carries clientName once. The gateway answered E_UNEXPECTED (0x8000ffff) to a name without the
+    // terminator and accepted this one: cbClientName counts the terminating NUL (9 characters, 18 octets).
+    let auth = unhex("060000001e000000 0000 1200 520044004700500052004f00420045000000");
+    assert_eq!(
+        enc(&Packet::TunnelAuth(TunnelAuth {
+            client_name: utf16le_z("RDGPROBE"),
+            statement_of_health: None
+        })),
+        auth
+    );
+    let (Packet::TunnelAuthResponse(r), _) =
+        Packet::decode(&unhex("0700000010000000 ffff0080 0000 0000")).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(r.error_code, 0x8000_FFFF);
+    // The accepted answer: errorCode 0, fieldsPresent 3 (redirFlags, idleTimeout), HTTP_TUNNEL_REDIR_ENABLE_ALL.
+    let ok = unhex("0700000018000000 00000000 0300 0000 00000080 00000000");
+    let (Packet::TunnelAuthResponse(r), _) = Packet::decode(&ok).unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        (r.error_code, r.redir_flags, r.idle_timeout),
+        (0, Some(0x8000_0000), Some(0))
+    );
+
+    // Channel creation: numResources 1, numAltResources 0, port 3389, protocol 3, the name with its terminator (the
+    // gateway reset the connection on the same packet without the terminator).
+    let cc = unhex(
+        "0800000030000000 01 00 3d0d 0300 2000 3100390032002e003100360038002e003100340030002e003200320031000000",
+    );
+    assert_eq!(
+        enc(&Packet::ChannelCreate(ChannelCreate {
+            port: 3389,
+            protocol: 3,
+            resources: vec![utf16le_z("192.168.140.221")],
+            alt_resources: vec![],
+        })),
+        cc
+    );
+    // The channel response: fieldsPresent 7, channelId, udpPort, then cbLen and the 1407 octets of cookie. The cookie
+    // is a credential for the UDP side channel and is not kept here; a zero filler of the same length stands in.
+    let mut chan = unhex("09000000 97050000 00000000 0700 0000 01000000 3f0d 7f05");
+    chan.extend_from_slice(&[0u8; 1407]);
+    let (Packet::ChannelResponse(c), used) = Packet::decode(&chan).unwrap() else {
+        panic!()
+    };
+    assert_eq!(used, 0x597);
+    assert_eq!(
+        (c.error_code, c.channel_id, c.udp_port),
+        (0, Some(1), Some(3391))
+    );
+    assert_eq!(c.authn_cookie.as_ref().map(|k| k.0.len()), Some(1407));
+    assert_eq!(enc(&Packet::ChannelResponse(c)), chan);
+    // A refusal: E_PROXY_TS_CONNECTFAILED (0x800759dd), no optional fields.
+    let (Packet::ChannelResponse(c), _) =
+        Packet::decode(&unhex("0900000010000000 dd590780 0000 0000")).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!((c.error_code, c.channel_id), (0x8007_59DD, None));
+
+    // Data (cbDataLen then the data: an X.224 Connection Request and the gateway's Confirm), close and its response.
+    let data = unhex("0a0000001d000000 1300 030000130ee000000000000100080003000000");
+    assert_eq!(enc(&Packet::Data(Opaque(data[10..].to_vec()))), data);
+    let confirm = unhex("0a0000001d000000 1300 030000130ed00000123400022f080002000000");
+    assert_eq!(
+        Packet::decode(&confirm).unwrap().0,
+        Packet::Data(Opaque(confirm[10..].to_vec()))
+    );
+    assert_eq!(
+        enc(&Packet::CloseChannel { status_code: 0 }),
+        unhex("100000000c000000 00000000")
+    );
+    assert_eq!(
+        Packet::decode(&unhex("110000000c000000 00000000"))
+            .unwrap()
+            .0,
+        Packet::CloseChannelResponse { status_code: 0 }
+    );
+
+    // The client machine, fed the gateway's octets, writes the octets the gateway accepted.
+    let mut c = Client::new(ClientConfig {
+        version: (1, 0),
+        extended_auth: 0,
+        caps_flags: 0x1f,
+        paa_cookie: None,
+        reauth_tunnel_context: None,
+        client_name: "RDGPROBE".into(),
+        resources: vec!["192.168.140.221".into()],
+        alt_resources: vec![],
+        port: 3389,
+    })
+    .unwrap();
+    assert_eq!(c.start().unwrap(), hs);
+    assert_eq!(c.feed(&resp).unwrap().send, create);
+    c.feed(&tr).unwrap();
+    assert_eq!(c.authorize_tunnel(None).unwrap(), auth);
+    assert_eq!(c.feed(&ok).unwrap().send, cc);
+    c.feed(&chan).unwrap();
+    assert_eq!(c.state(), State::Connected);
+    assert_eq!(c.send_data(&data[10..]).unwrap(), data);
+    assert!(matches!(
+        c.feed(&confirm).unwrap().events[..],
+        [Event::Data(_)]
+    ));
+    assert_eq!(c.close().unwrap(), unhex("100000000c000000 00000000"));
+    let out = c.feed(&unhex("110000000c000000 00000000")).unwrap();
+    assert_eq!(out.events, vec![Event::Closed(0)]);
+}
+
+/// What a native-mode gateway (no pluggable authentication) answered to the experiments of `rdgprobe`: a handshake that
+/// asks for `ExtendedAuth` PAA is refused in the handshake response itself with `E_UNEXPECTED` (the version and
+/// `ExtendedAuth` 7 fields as always); a tunnel creation with a cookie is refused with
+/// `E_PROXY_UNSUPPORTED_AUTHENTICATION_METHOD` (0x800759f9) whether `fieldsPresent` is 1 (cookie only) or 3
+/// (`reauthTunnelContext` 0 and the cookie); a creation naming only a reauthentication context 0 is refused with
+/// `E_INVALIDARG`. So the gateway reads bit 0x1 as the cookie and bit 0x2 as the reauthentication context, as
+/// 2.2.5.3.6 has them. That is not the pluggable-authentication mode itself, which no gateway here could be put in.
+#[test]
+fn native_mode_gateway_refusals_of_the_authentication_experiments() {
+    let r = unhex("0200000012000000 ffff0080 01 00 0000 0700");
+    let mut c = Client::new(ClientConfig {
+        extended_auth: HTTP_EXTENDED_AUTH_PAA,
+        ..cfg()
+    })
+    .unwrap();
+    c.start().unwrap();
+    assert!(matches!(
+        c.feed(&r).unwrap().events[..],
+        [Event::Failed(0x8000_FFFF)]
+    ));
+
+    // The cookie alone: the client's packet is capsFlags, fieldsPresent 1, reserved, cbLen and the cookie.
+    let mut c = Client::new(ClientConfig {
+        paa_cookie: Some(b"DUMMYCOOKIE".to_vec()),
+        caps_flags: 0x1f,
+        ..cfg()
+    })
+    .unwrap();
+    c.start().unwrap();
+    let sent = c.feed(&enc(&hs_resp(7))).unwrap().send;
+    assert_eq!(
+        sent,
+        unhex("040000001d000000 1f000000 0100 0000 0b00 44554d4d59434f4f4b4945")
+    );
+    let refusal = unhex("0500000012000000 0000 f9590780 0000 0000");
+    assert!(matches!(
+        c.feed(&refusal).unwrap().events[..],
+        [Event::Failed(0x8007_59F9)]
+    ));
+    // Reauthentication context 0 alone is E_INVALIDARG.
+    let (Packet::TunnelResponse(t), _) =
+        Packet::decode(&unhex("0500000012000000 0000 57000780 0000 0000")).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(t.status_code, 0x8007_0057);
+}
+
+#[test]
+#[ignore = "not implemented, not settled: a handshake asking for NTLM extended authentication is answered E_UNEXPECTED by the Windows gateway tried, and the SSPI_NTLM scheme in the HTTP request is refused (401 in the header, a reset in the URL), so the end of the phase was never seen"]
+fn live_ntlm_extended_authentication() {}
 
 #[test]
 #[ignore = "not implemented: 3.7.5.2 step 1 says fieldsPresent 2 for PAA while 2.2.5.3.6 gives the PAA cookie 0x1; only a gateway can settle it"]

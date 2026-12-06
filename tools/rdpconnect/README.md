@@ -136,6 +136,16 @@ in the repository were written from the same specifications as this client, so a
 (see [unverified.md](https://github.com/b1tninja-labs/rdpkit/blob/main/tools/rdpconnect/docs/unverified.md)). A pass shows
 that one server accepted what the library sent; it is not a conformance claim.
 
+## Gateway and RPC probes
+
+Two further binaries, for a gateway or a Windows host you own. `rdgprobe --gateway HOST --target HOST --out DIR
+--trust-fingerprint FP` runs the RD Gateway HTTP transport (two TLS connections, `RDG_OUT_DATA` and `RDG_IN_DATA`, NTLM with
+`tls-server-end-point` channel bindings, then the RDGHTTP packets of MS-TSGU to a created channel, a first RDP exchange through it and a
+close) and writes `gateway-trace.txt`; `--udp` also tries the RDGUDP side channel. The account comes from `RDP_USER`, `RDP_DOMAIN`
+and `RDP_PASSWORD`. `rpcprobe HOST` binds the endpoint mapper over TCP port 135 and prints the PDUs. Both were run against one
+Windows Server 2025 guest (`docs/notes/live-gateway.md` in the repository); nothing about RPC over HTTP, pluggable authentication or
+the UDP data path is verified.
+
 ## Safety notes
 
 `--insecure-trust-any`, `--allow-weak-keys`, `--lenient-ntlm`, `--allow-no-ems` and Standard RDP Security are lab switches. The

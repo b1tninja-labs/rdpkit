@@ -29,6 +29,7 @@ pub mod channels;
 pub mod cli;
 pub mod devices;
 pub mod driver;
+pub mod gateway;
 pub mod gfx;
 pub mod kdc;
 pub mod liveprobe;

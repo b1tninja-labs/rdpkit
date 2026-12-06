@@ -101,8 +101,9 @@ impl fmt::Debug for ConnectPkt {
     }
 }
 
-/// `CONNECT_PKT_RESP` (2.2.11.4). The text types `result` as a `LONG` and sizes it at eight octets;
-/// the eight octets are kept and the low 32 bits read as the `HRESULT` (unverified).
+/// `CONNECT_PKT_RESP` (2.2.11.4). The text types `result` as a `LONG` and sizes it at eight octets; a Windows Server
+/// 2025 gateway sends four. The octets are kept (a four-octet form zero-extended) and the low 32 bits read as the
+/// `HRESULT`. `encode` writes the eight-octet form of the text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConnectPktResp {
     /// `SynResponse`.
@@ -260,11 +261,14 @@ impl Packet {
                 })
             }
             PKT_TYPE_CONNECT_RESP => {
-                if body.len() != AASYNDATARESP_LEN + 8 {
+                // The text sizes `result` at eight octets (and its 4.3.1 example sends eight); a Windows Server 2025
+                // gateway sends four (`pktLen` 12, `docs/notes/live-gateway.md`). Both are read, the four as a
+                // zero-extended 32-bit value.
+                if body.len() != AASYNDATARESP_LEN + 8 && body.len() != AASYNDATARESP_LEN + 4 {
                     return Err(Error::Invalid("CONNECT_PKT_RESP length"));
                 }
                 let mut r = [0u8; 8];
-                r.copy_from_slice(&body[8..16]);
+                r[..body.len() - AASYNDATARESP_LEN].copy_from_slice(&body[AASYNDATARESP_LEN..]);
                 Self::ConnectResp(ConnectPktResp {
                     syn_response: AasynDataResp {
                         up_stream_mtu: u16at(0),

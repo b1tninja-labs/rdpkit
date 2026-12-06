@@ -68,3 +68,8 @@ this list says, not that a Windows gateway does.
 The idle timer (the value is surfaced in minutes; the caller runs the timer), the session timeout and the reauthentication timer
 (server side), a server, `TSG_PACKET_QUARCONFIGREQUEST` handling beyond its encoding, and the HTTP carriage. A Windows capture to
 confirm the layouts is the open row `RD Gateway RPC transport against a Windows gateway`.
+
+## Against a real gateway (2026-12-06)
+
+Not reached: TSGateway's TCP 3388 answers a plain `ncacn_http` bind with the text `ncacn_http/1.0` (it speaks the RTS PDUs of
+MS-RPCH, which this crate does not build), and no NTLM security provider for the bind exists (`docs/notes/live-gateway.md`).

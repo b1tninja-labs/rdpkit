@@ -114,3 +114,9 @@ an error (MS-RPCE 3.1.1.5.3.3.1.2); a client assembles at most `max_stub` (4 MiB
 Security context multiplexing, keeping the connection after an orphaned PDU, `co_cancel`, callbacks, the verification trailer
 (2.2.2.13), the timers (3.3.2.2), the server side, connectionless RPC, NDR64, and an `Auth` over the crate's NTLM or Kerberos
 (the trait is the hook).
+
+## Against a real peer (2026-12-06)
+
+`rpcprobe` (`tools/rdpconnect`) bound the endpoint mapper of a Windows Server 2025 guest over TCP port 135 with no security
+provider and made one call; the bind, bind_ack, request and response octets are the vector of `windows_capture_vectors`
+(`docs/notes/live-gateway.md`). The `sec_trailer` of an authenticated bind was not seen.
