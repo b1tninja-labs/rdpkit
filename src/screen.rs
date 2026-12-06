@@ -797,8 +797,9 @@ impl Screen {
                 | Order::CacheGlyphV2(_)
                 | Order::CacheBrush(_)
                 | Order::SecondaryUnknown { .. } => Unsupported::CacheOrder,
-                // A frame marker draws nothing.
-                Order::FrameMarker { .. } => continue,
+                // A frame marker draws nothing; a windowing order describes windows, not pixels (a RAIL client applies
+                // it to its window table).
+                Order::FrameMarker { .. } | Order::Window(_) => continue,
                 // Composition orders change the surface manager's state, not the picture.
                 Order::CompDesk(c) => {
                     if self.composition.process(c).is_err() {

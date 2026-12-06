@@ -1326,14 +1326,50 @@ fn alternate_secondary_orders_without_spec_vectors() {
         (x.flags, x.cache_type, x.cache_index, x.total_size),
         (1, 4, 7, Some(9))
     );
-    // Windowing (0x0b) and desktop composition (0x0c) orders are in other documents.
-    assert!(matches!(
-        d.decode_order(&[0x2e, 0, 0]),
-        Err(Error::Unsupported(_))
-    ));
+    // Windowing (0x0b) orders are routed to `rail` (a cut one is refused there) and desktop composition (0x0c) to `rdpedc`.
+    assert_eq!(d.decode_order(&[0x2e, 0, 0]), Err(Error::Truncated));
     // Desktop composition orders are routed to `rdpedc` (see `rdpedc::orders_update_routes_compdesk_orders`):
     // three octets are less than its four-octet header.
     assert_eq!(d.decode_order(&[0x32, 0, 0]), Err(Error::Truncated));
+}
+
+#[test]
+fn windowing_orders_are_routed_to_rail_and_do_not_fail_the_update() {
+    // A Windows Server 2025 RemoteApp session sends windowing orders (alternate secondary class, `orderType` 0x0B, control
+    // octet 0x2E) in the same orders updates as drawing orders. Until 2026-12-05 the decoder refused them, which failed the
+    // whole update. SPEC 4.1.1.6 (a non-monitored desktop order) between two SPEC drawing orders (4.1.1 DstBlt, 4.1.5
+    // OpaqueRect).
+    let window = hex("2e 07 00 01 00 00 04");
+    let orders = [
+        hex("09 00 0c 48 00 37 01"),
+        window.clone(),
+        hex("09 0a 7c 00 04 00 03 73 02 06"),
+    ]
+    .concat();
+    let mut fast = vec![0x03, 0x00];
+    fast.extend_from_slice(&orders);
+    let v = OrderDecoder::new().decode_fast_path_update(&fast).unwrap();
+    assert_eq!(v.len(), 3);
+    assert_eq!(
+        v[1],
+        Order::Window(rdpkit::rail::WindowOrder::NonMonitoredDesktop)
+    );
+    // The window order carries no field history: the primary order after it still decodes against the one before.
+    assert!(matches!(
+        &v[2],
+        Order::Primary {
+            order: PrimaryOrder::OpaqueRect(_),
+            ..
+        }
+    ));
+    let mut out = Vec::new();
+    OrderEncoder::new().encode_order(&v[1], &mut out).unwrap();
+    assert_eq!(out, window);
+    // A cut-off windowing order is truncated, not unsupported.
+    assert_eq!(
+        OrderDecoder::new().decode_order(&window[..5]),
+        Err(Error::Truncated)
+    );
 }
 
 #[test]

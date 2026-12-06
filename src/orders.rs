@@ -105,7 +105,7 @@ pub mod altsec_type {
     pub const GDIP_CACHE_FIRST: u8 = 0x08;
     pub const GDIP_CACHE_NEXT: u8 = 0x09;
     pub const GDIP_CACHE_END: u8 = 0x0A;
-    /// MS-RDPERP windowing order; not decoded (layout is in another document).
+    /// MS-RDPERP windowing order, decoded by [`crate::rail::WindowOrder`].
     pub const WINDOW: u8 = 0x0B;
     /// MS-RDPEDC desktop composition order; not decoded.
     pub const COMPDESK_FIRST: u8 = 0x0C;
@@ -1770,6 +1770,8 @@ fn decode_altsec(ty: u8, rest: &[u8]) -> Result<(Order, usize), Error> {
         a::FRAME_MARKER => Order::FrameMarker { action: r.u32()? },
         // `COMPDESK_FIRST` never reaches here: `decode_order` hands those to `rdpedc`, whose
         // decoder reads the header byte this function is not given.
+        // `WINDOW` and `COMPDESK_FIRST` never reach here: `decode_order` hands them to `rail` and
+        // `rdpedc`, whose decoders read the header byte this function is not given.
         a::WINDOW | a::COMPDESK_FIRST => {
             return Err(Error::Unsupported("windowing order"));
         }
@@ -1820,6 +1822,10 @@ pub enum Order {
     /// A desktop composition alternate secondary order (`TS_ALTSEC_COMPDESK_FIRST`, MS-RDPEDC); the
     /// bytes are decoded and encoded by [`crate::rdpedc::Order`].
     CompDesk(crate::rdpedc::Order),
+    /// A windowing alternate secondary order (`TS_ALTSEC_WINDOW`, MS-RDPERP 2.2.1.3); decoded and encoded by
+    /// [`crate::rail::WindowOrder`]. Before 2026-12-05 the decoder refused these, which failed a whole update that
+    /// carried one.
+    Window(crate::rail::WindowOrder),
 }
 
 /// The stateful decoder: the last value of every field of every primary order, the last primary
@@ -1950,6 +1956,10 @@ impl OrderDecoder {
             // `TS_ALTSEC_COMPDESK_FIRST`; `rdpedc::Order::decode` reads from the header byte.
             TS_SECONDARY if ctrl >> 2 == altsec_type::COMPDESK_FIRST => {
                 crate::rdpedc::Order::decode(input).map(|(o, n)| (Order::CompDesk(o), n))
+            }
+            // MS-RDPERP 2.2.1.3: the windowing orders are alternate secondary orders of `TS_ALTSEC_WINDOW`.
+            TS_SECONDARY if ctrl >> 2 == altsec_type::WINDOW => {
+                crate::rail::WindowOrder::decode(input).map(|(o, n)| (Order::Window(o), n))
             }
             TS_SECONDARY => decode_altsec(ctrl >> 2, &input[1..]).map(|(o, n)| (o, n + 1)),
             _ => Err(Error::Invalid("drawing order class")),
@@ -3745,6 +3755,10 @@ impl OrderEncoder {
             Order::Primary { bounds, order } => self.encode(*bounds, order, out),
             Order::CompDesk(c) => {
                 out.extend_from_slice(&c.encode()?);
+                Ok(())
+            }
+            Order::Window(w) => {
+                out.extend_from_slice(&w.encode()?);
                 Ok(())
             }
             _ => Err(Error::Unsupported("encoding non-primary orders")),

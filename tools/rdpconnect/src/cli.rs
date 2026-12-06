@@ -70,6 +70,17 @@ channels (each is off unless its flag is given; none of them is logged beyond co
   --echo                    host the ECHO channel: return every request (probe)
   --early-flags HEX         OR extra bits into the Client Core Data earlyCapabilityFlags (diagnostics)
   --dvc-trace               list each server drdynvc message (command, channel name, lengths; no content)
+  --audio-input             host the AUDIO_INPUT dynamic channel with a made-up microphone; writes audio-input.txt
+  --audio-input-refuse HEX, --audio-input-version N, --audio-input-packets N
+                            after --audio-input: answer Open with this error HRESULT, advertise version 1 or 2, packets
+                            of silence to send once open (default 3)
+  --compdesk                advertise the Desktop Composition capability set and write compdesk.txt (the orders' octets)
+  --rail PROGRAM            RemoteApp: start PROGRAM (MS-RDPERP); writes rail.txt (PDU octets and driver events)
+  --rail-args S, --rail-dir S, --rail-level HEX, --rail-status HEX, --rail-flags HEX, --rail-hidef, --rail-probe,
+                            --rail-sysparams, --rail-exec-delay-ms N, --rail-build N, --rail-shell S,
+                            --rail-window-level N
+                            after --rail: Execute arguments and working directory, RailSupportLevel, Client Information
+                            flags, Execute flags, Enhanced RemoteApp, probe PDUs once a window exists
   --channel-trace           also write channel-trace.txt: the header words of the static channel messages, no payload
   --egfx-caps N             offer only graphics pipeline capability version 10, 81 (8.1) or 8 (diagnostics)
 
@@ -498,6 +509,87 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
                     .map_err(|_| "bad --early-flags (hex)")?;
             }
             "--channel-trace" => cli.channels.trace = true,
+            "--compdesk" => cli.channels.compdesk = true,
+            "--audio-input" => {
+                cli.channels.audio_input = Some(crate::channels::AudioInputOptions {
+                    refuse: None,
+                    version: 2,
+                    packets: 3,
+                });
+            }
+            "--audio-input-refuse" | "--audio-input-version" | "--audio-input-packets" => {
+                let name = a.clone();
+                let v = value(&name)?;
+                let o = cli
+                    .channels
+                    .audio_input
+                    .as_mut()
+                    .ok_or("--audio-input-* options follow --audio-input")?;
+                match name.as_str() {
+                    "--audio-input-refuse" => {
+                        o.refuse = Some(
+                            u32::from_str_radix(v.trim_start_matches("0x"), 16)
+                                .map_err(|_| "bad --audio-input-refuse (hex)")?,
+                        );
+                    }
+                    "--audio-input-version" => {
+                        o.version = v.parse().map_err(|_| "bad --audio-input-version")?;
+                    }
+                    _ => o.packets = v.parse().map_err(|_| "bad --audio-input-packets")?,
+                }
+            }
+            "--rail" => {
+                cli.channels.rail = Some(crate::channels::RailOptions::new(value("--rail")?));
+            }
+            "--rail-exec-delay-ms"
+            | "--rail-build"
+            | "--rail-window-level"
+            | "--rail-shell"
+            | "--rail-args"
+            | "--rail-dir"
+            | "--rail-level"
+            | "--rail-status"
+            | "--rail-flags" => {
+                let name = a.clone();
+                let v = value(&name)?;
+                let r = cli
+                    .channels
+                    .rail
+                    .as_mut()
+                    .ok_or("--rail-* options follow --rail")?;
+                let hex = |v: &str| {
+                    u32::from_str_radix(v.trim_start_matches("0x"), 16).map_err(|_| "bad hex value")
+                };
+                match name.as_str() {
+                    "--rail-exec-delay-ms" => {
+                        r.exec_delay_ms = v.parse().map_err(|_| "bad --rail-exec-delay-ms")?;
+                    }
+                    "--rail-build" => r.build = v.parse().map_err(|_| "bad --rail-build")?,
+                    "--rail-window-level" => {
+                        r.window_level = v.parse().map_err(|_| "bad --rail-window-level")?;
+                    }
+                    "--rail-shell" => r.shell = v,
+                    "--rail-args" => r.args = v,
+                    "--rail-dir" => r.dir = v,
+                    "--rail-level" => r.level = hex(&v)?,
+                    "--rail-status" => r.status = hex(&v)?,
+                    _ => r.exec_flags = u16::try_from(hex(&v)?).map_err(|_| "bad --rail-flags")?,
+                }
+            }
+            "--rail-hidef" | "--rail-probe" | "--rail-sysparams" => {
+                let r = cli
+                    .channels
+                    .rail
+                    .as_mut()
+                    .ok_or("--rail-* options follow --rail")?;
+                if a == "--rail-hidef" {
+                    r.hidef = true;
+                } else if a == "--rail-sysparams" {
+                    r.sysparams = true;
+                } else {
+                    r.probe = true;
+                }
+            }
             "--printer" => cli.channels.devices.printer = Some(value("--printer")?),
             "--printer-driver" => {
                 cli.channels.devices.printer_driver = Some(value("--printer-driver")?);

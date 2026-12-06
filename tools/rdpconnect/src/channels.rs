@@ -26,14 +26,17 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use rdpkit::channel_host::{
-    ChannelHost, ClipChannel, DriveChannel, DvcChannel, HostError, SndChannel,
+    ChannelHost, ClipChannel, DriveChannel, DvcChannel, HostError, RailChannel, SndChannel,
 };
 use rdpkit::clip::LongFormatName;
 use rdpkit::clip_session::{self, ClipSession, Policy as ClipPolicy, RemoteFormat, Role};
+use rdpkit::dvc_manager::DvcHandler;
 use rdpkit::dvc_manager::{DvcLimits, DvcManager};
 use rdpkit::egfx::{self, CAPS_FLAG_SMALL_CACHE, CapSet};
 use rdpkit::egfx_client::{EgfxClient, EgfxConfig};
+use rdpkit::rail::{self, RailClient, RemoteProgramsCaps, WString, WindowListCaps};
 use rdpkit::rdpdr::{self, DriveSpec};
+use rdpkit::rdpeai::{self, AudioInputBackend, AudioInputClient, OpenRequest};
 use rdpkit::rdpsnd::{self, AudioFormat, SndClient};
 use rdpkit::screen::Screen;
 use rdpkit::session::{Event, Session};
@@ -51,6 +54,145 @@ pub const MAX_CLIPBOARD: usize = 1 << 20;
 pub const SHARE_DEVICE_ID: u32 = 1;
 /// The name the drive is announced with.
 pub const SHARE_NAME: &str = "rdpshare";
+
+/// What `--audio-input` asks for: the `AUDIO_INPUT` dynamic channel with a made-up microphone (MS-RDPEAI).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioInputOptions {
+    /// Answer the server's Open with this error `HRESULT` instead of opening the device (`--audio-input-refuse`).
+    pub refuse: Option<u32>,
+    /// The highest version to advertise, 1 or 2 (`--audio-input-version`).
+    pub version: u32,
+    /// Packets of silence to send after the device opened.
+    pub packets: u32,
+}
+
+/// What the audio input channel did: one line per message (octets in hex) and per driver event, in order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AudioInputReport {
+    /// `rx <hex>`, `tx <hex>` and `event <debug>` lines.
+    pub lines: Vec<String>,
+}
+
+/// The microphone: opens when asked (or refuses with the configured `HRESULT`) and notes what it was asked.
+struct FakeMic {
+    log: Rc<RefCell<Vec<String>>>,
+    refuse: Option<u32>,
+}
+
+impl AudioInputBackend for FakeMic {
+    fn open(&mut self, r: &OpenRequest<'_>) -> Result<(), u32> {
+        self.log.borrow_mut().push(format!(
+            "backend open frames_per_packet={} initial_format={} encode={:?} capture={:?}",
+            r.frames_per_packet, r.initial_format, r.encode_format, r.capture_format
+        ));
+        self.refuse.map_or(Ok(()), Err)
+    }
+    fn close(&mut self) {
+        self.log.borrow_mut().push("backend close".into());
+    }
+}
+
+/// Logs the octets of every message either way and hands them to the library's handler.
+struct LoggedHandler {
+    inner: Box<dyn DvcHandler>,
+    log: Rc<RefCell<Vec<String>>>,
+}
+
+impl DvcHandler for LoggedHandler {
+    fn open(&mut self, channel_id: u32, priority: u8) -> bool {
+        let ok = self.inner.open(channel_id, priority);
+        self.log.borrow_mut().push(format!(
+            "open id={channel_id} priority={priority} accepted={ok}"
+        ));
+        ok
+    }
+    fn message(&mut self, channel_id: u32, data: &[u8]) -> Vec<Vec<u8>> {
+        self.log.borrow_mut().push(format!("rx {}", hex_of(data)));
+        let out = self.inner.message(channel_id, data);
+        for m in &out {
+            self.log.borrow_mut().push(format!("tx {}", hex_of(m)));
+        }
+        out
+    }
+    fn closed(&mut self, channel_id: u32) {
+        self.log
+            .borrow_mut()
+            .push(format!("closed id={channel_id}"));
+        self.inner.closed(channel_id);
+    }
+    fn initial_messages(&mut self, channel_id: u32) -> Vec<Vec<u8>> {
+        self.inner.initial_messages(channel_id)
+    }
+    fn close_requested(&mut self, channel_id: u32) -> bool {
+        self.inner.close_requested(channel_id)
+    }
+}
+
+/// What `--rail` asks for: a `RemoteApp` session that starts one program (MS-RDPERP).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RailOptions {
+    /// `ExeOrFile` of the Client Execute PDU.
+    pub program: String,
+    /// `Arguments` of the Client Execute PDU (empty: none).
+    pub args: String,
+    /// `WorkingDir` of the Client Execute PDU (empty: none).
+    pub dir: String,
+    /// Ask for Enhanced `RemoteApp` (`INFO_HIDEF_RAIL_SUPPORTED`).
+    pub hidef: bool,
+    /// The `RailSupportLevel` of the Confirm Active (and of the machine).
+    pub level: u32,
+    /// The `Flags` of the Client Information PDU.
+    pub status: u32,
+    /// The `exec_flag` bits of the Client Execute PDU.
+    pub exec_flags: u16,
+    /// After the first window arrives, send a Get Application ID request for it and an Activate (`--rail-probe`).
+    pub probe: bool,
+    /// Send the client's system parameters (drag full windows, keyboard cues and preference, button swap, work area,
+    /// display change, taskbar position) before the Client Execute PDU (`--rail-sysparams`).
+    pub sysparams: bool,
+    /// Milliseconds to wait after the server's handshake before the Client Execute PDU (`--rail-exec-delay-ms`).
+    pub exec_delay_ms: u64,
+    /// The `buildNumber` of the client's Handshake PDU (`--rail-build`).
+    pub build: u32,
+    /// `AlternateShell` of the Client Info PDU (`--rail-shell`; the specification says it is not used for RAIL).
+    pub shell: String,
+    /// `WndSupportLevel` of the Window List capability set (`--rail-window-level`, 0 to 2).
+    pub window_level: u32,
+}
+
+impl RailOptions {
+    /// The defaults of `--rail PROGRAM`.
+    #[must_use]
+    pub fn new(program: String) -> Self {
+        Self {
+            program,
+            args: String::new(),
+            dir: String::new(),
+            hidef: false,
+            level: rail::level::SUPPORTED
+                | rail::level::DOCKED_LANGBAR_SUPPORTED
+                | rail::level::LANGUAGE_IME_SYNC_SUPPORTED
+                | rail::level::SERVER_TO_CLIENT_IME_SYNC_SUPPORTED
+                | rail::level::HANDSHAKE_EX_SUPPORTED,
+            status: rail::client_status::ALLOWLOCALMOVESIZE | rail::client_status::ZORDER_SYNC,
+            exec_flags: 0,
+            probe: false,
+            sysparams: false,
+            exec_delay_ms: 0,
+            build: 0,
+            shell: String::new(),
+            window_level: rail::window_level::SUPPORTED,
+        }
+    }
+}
+
+/// What the RAIL channel did: one line per PDU (octets in hex) and per driver event, in order. The lines hold the
+/// server's window titles and program names; the run is a lab run.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RailReport {
+    /// `rx|tx RAIL <hex>`, `window-order <hex>` and `event <debug>` lines.
+    pub lines: Vec<String>,
+}
 
 /// Which channels to host. The default hosts none.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -82,6 +224,12 @@ pub struct ChannelOptions {
     pub egfx_caps: Option<u8>,
     /// Devices other than drives: printer, smart card, ports, Plug and Play (`src/devices.rs`).
     pub devices: crate::devices::DeviceOptions,
+    /// Start a `RemoteApp` program (`--rail`).
+    pub rail: Option<RailOptions>,
+    /// Host the audio input channel (`--audio-input`).
+    pub audio_input: Option<AudioInputOptions>,
+    /// Advertise the Desktop Composition capability set and log the composition orders (`--compdesk`).
+    pub compdesk: bool,
 }
 
 impl ChannelOptions {
@@ -96,6 +244,9 @@ impl ChannelOptions {
             || self.disp
             || self.live.any()
             || self.devices.any()
+            || self.rail.is_some()
+            || self.audio_input.is_some()
+            || self.compdesk
     }
 }
 
@@ -181,6 +332,12 @@ pub struct ChannelReport {
     pub live: LiveReport,
     /// What the printer, smart card, port and Plug and Play devices saw.
     pub devices: crate::devices::DeviceReport,
+    /// The RAIL channel's traffic and events.
+    pub rail: RailReport,
+    /// The audio input channel's traffic and events.
+    pub audio_input: AudioInputReport,
+    /// One line per desktop composition order (`--compdesk`): the octets in hex.
+    pub compdesk: Vec<String>,
     /// Drivers' refusals and file errors, in words that hold no content.
     pub errors: Vec<String>,
     /// The header-only log of `--channel-trace`: direction, channel, length and the header fields, never a payload.
@@ -409,7 +566,15 @@ pub fn text_of(format_id: u32, data: &[u8]) -> String {
     }
 }
 
+/// The audio input driver, its log and its options.
+type AudioInputRig = (
+    AudioInputClient,
+    Rc<RefCell<Vec<String>>>,
+    AudioInputOptions,
+);
+
 /// The hosted channels of one run.
+#[allow(clippy::struct_excessive_bools)] // independent progress flags of the opt-in drivers
 pub struct Channels {
     host: ChannelHost,
     egfx: Option<EgfxClient>,
@@ -427,6 +592,17 @@ pub struct Channels {
     clip_announced: bool,
     rig: Option<crate::devices::DeviceRig>,
     pnp: Option<crate::devices::PnpRig>,
+    audio_dvc: Option<rdpsnd::SndDvc>,
+    audio_in: Option<AudioInputRig>,
+    audio_in_sent: bool,
+    audio_in_channel: Option<u32>,
+    compdesk: bool,
+    rail_cfg: Option<RailOptions>,
+    rail_log: Rc<RefCell<Vec<String>>>,
+    rail_exec_sent: bool,
+    rail_handshake_ms: Option<u64>,
+    rail_probe_sent: bool,
+    rail_level_set: bool,
     /// What happened.
     pub report: ChannelReport,
 }
@@ -439,6 +615,14 @@ impl std::fmt::Debug for Channels {
             self.report.requested
         )
     }
+}
+
+fn hex_of(m: &[u8]) -> String {
+    let mut s = String::with_capacity(m.len() * 2);
+    for b in m {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
 }
 
 fn pcm_formats() -> Vec<AudioFormat> {
@@ -552,9 +736,22 @@ impl Channels {
             host.attach(SndChannel::NAME, Box::new(SndChannel::new(client)))
                 .map_err(|e| endpoint_text(&e))?;
         }
+        let rail_log = Rc::new(RefCell::new(Vec::new()));
+        if let Some(r) = &opts.rail {
+            let client = RailClient::new(rail::Policy {
+                build_number: r.build,
+                client_status: r.status,
+                rail_level: r.level,
+                ..rail::Policy::default()
+            });
+            host.attach(RailChannel::NAME, Box::new(RailChannel::new(client)))
+                .map_err(|e| endpoint_text(&e))?;
+        }
         let mut live = None;
         let mut pnp = None;
-        if opts.egfx || opts.live.any() || opts.devices.pnp {
+        let mut audio_in = None;
+        let mut audio_dvc = None;
+        if opts.egfx || opts.live.any() || opts.devices.pnp || opts.audio_input.is_some() {
             let mut manager = DvcManager::new(DvcLimits::default());
             if opts.devices.pnp {
                 pnp = Some(crate::devices::PnpRig::register(&mut manager)?);
@@ -565,6 +762,34 @@ impl Channels {
                     .register(egfx::CHANNEL_NAME, client.handler_with_initial_messages())
                     .map_err(|e| format!("graphics pipeline registration: {e}"))?;
                 egfx = Some(client);
+            }
+            if opts.audio {
+                // The server uses `AUDIO_PLAYBACK_DVC` when `drdynvc` is there, and the static `RDPSND` otherwise.
+                let dvc = rdpsnd::SndDvc::new(rdpsnd::Policy {
+                    formats: pcm_formats(),
+                    ..rdpsnd::Policy::default()
+                })
+                .map_err(|e| format!("audio configuration: {e}"))?;
+                dvc.register(&mut manager)
+                    .map_err(|e| format!("audio registration: {e}"))?;
+                audio_dvc = Some(dvc);
+            }
+            if let Some(a) = &opts.audio_input {
+                let log = Rc::new(RefCell::new(Vec::new()));
+                let mic = FakeMic {
+                    log: Rc::clone(&log),
+                    refuse: a.refuse,
+                };
+                let client = AudioInputClient::new(a.version, pcm_formats(), Box::new(mic))
+                    .map_err(|e| format!("audio input configuration: {e}"))?;
+                let handler = LoggedHandler {
+                    inner: client.handler(),
+                    log: Rc::clone(&log),
+                };
+                manager
+                    .register(rdpeai::CHANNEL_NAME, Box::new(handler))
+                    .map_err(|e| format!("audio input registration: {e}"))?;
+                audio_in = Some((client, log, a.clone()));
             }
             if opts.live.any() {
                 let probes = LiveDvc::new(&opts.live);
@@ -596,10 +821,15 @@ impl Channels {
         let trace = opts
             .trace
             .then(|| Rc::new(RefCell::new(TraceLog::default())));
-        if trace.is_some() || rig.is_some() {
+        if trace.is_some() || rig.is_some() || opts.rail.is_some() {
             let log = trace.clone();
             let rig = rig.clone();
+            let rail_on = opts.rail.is_some();
+            let rail_log = Rc::clone(&rail_log);
             host.set_send_tap(move |name, m| {
+                if rail_on && name == "RAIL" {
+                    rail_log.borrow_mut().push(format!("tx RAIL {}", hex_of(m)));
+                }
                 if let Some(log) = &log {
                     log.borrow_mut().add("tx", name, m);
                 }
@@ -625,6 +855,17 @@ impl Channels {
             clip_announced: false,
             rig,
             pnp,
+            audio_dvc,
+            audio_in,
+            audio_in_sent: false,
+            audio_in_channel: None,
+            compdesk: opts.compdesk,
+            rail_cfg: opts.rail.clone(),
+            rail_log,
+            rail_exec_sent: false,
+            rail_handshake_ms: None,
+            rail_probe_sent: false,
+            rail_level_set: false,
             report,
         }))
     }
@@ -635,7 +876,21 @@ impl Channels {
     /// # Errors
     /// What the session refuses with.
     pub fn configure(&self, session: &mut Session) -> Result<(), rdpkit::Error> {
-        self.host.configure(session)
+        self.host.configure(session)?;
+        if let Some(r) = &self.rail_cfg {
+            session.set_remote_programs(
+                RemoteProgramsCaps {
+                    rail_support_level: r.level,
+                },
+                WindowListCaps {
+                    wnd_support_level: r.window_level,
+                    num_icon_caches: 3,
+                    num_icon_cache_entries: 12,
+                },
+                r.hidef,
+            )?;
+        }
+        Ok(())
     }
 
     /// Offers one session event to the host. `true` when a hosted channel consumed it (the caller must not pass it on
@@ -652,6 +907,35 @@ impl Channels {
                     }
                     if let (Some(r), "RDPDR") = (&self.rig, name.as_str()) {
                         r.rx(data);
+                    }
+                }
+            }
+        }
+        if self.rail_cfg.is_some() {
+            self.rail_observe(session, event);
+        }
+        if self.compdesk {
+            if let Event::ServerCapabilities { capabilities, .. } = event {
+                let types: Vec<String> = capabilities
+                    .iter()
+                    .map(|c| format!("{:#06x}", c.cap_type()))
+                    .collect();
+                let comp = capabilities
+                    .iter()
+                    .find(|c| matches!(c, rdpkit::caps::CapabilitySet::CompDesk(_)))
+                    .map_or_else(|| "absent".to_string(), |c| format!("{c:?}"));
+                self.report.compdesk.push(format!(
+                    "server capability sets [{}], desktop composition: {comp}",
+                    types.join(",")
+                ));
+            }
+            if let Event::Orders(list) = event {
+                for o in list {
+                    if let rdpkit::orders::Order::CompDesk(c) = o {
+                        let octets = c.encode().map(|b| hex_of(&b)).unwrap_or_default();
+                        if self.report.compdesk.len() < 500 {
+                            self.report.compdesk.push(format!("t={now_ms} {octets}"));
+                        }
                     }
                 }
             }
@@ -818,6 +1102,211 @@ impl Channels {
         }
     }
 
+    /// Logs the RAIL channel's incoming octets and hands the windowing orders of the update stream to the driver.
+    fn rail_observe(&mut self, session: &Session, event: &Event) {
+        match event {
+            Event::ChannelData { channel_id, data } => {
+                if session.static_channel_name(*channel_id).as_deref() == Some("RAIL") {
+                    self.rail_log
+                        .borrow_mut()
+                        .push(format!("rx RAIL {}", hex_of(data)));
+                }
+            }
+            Event::Orders(list) => {
+                for o in list {
+                    let rdpkit::orders::Order::Window(w) = o else {
+                        continue;
+                    };
+                    let octets = w.encode().map(|b| hex_of(&b)).unwrap_or_default();
+                    self.rail_log
+                        .borrow_mut()
+                        .push(format!("window-order {octets}"));
+                    if let Some(rail) = self.host.endpoint_mut::<RailChannel>(RailChannel::NAME) {
+                        match rail.client_mut().window_order(w) {
+                            Ok(ev) => {
+                                for e in ev {
+                                    self.rail_log.borrow_mut().push(format!("event {e:?}"));
+                                }
+                            }
+                            Err(e) => self
+                                .rail_log
+                                .borrow_mut()
+                                .push(format!("window-order refused: {e:?}")),
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The playback channel over `drdynvc`: counts and confirms the samples like the static one.
+    fn service_audio_dvc(&mut self, now_ms: u64) {
+        let Some(dvc) = &self.audio_dvc else {
+            return;
+        };
+        dvc.set_time_ms(u32::try_from(now_ms & 0xFFFF_FFFF).unwrap_or(0));
+        for ev in dvc.take_events() {
+            match ev {
+                rdpsnd::Event::Negotiated { .. } => self.report.audio.negotiated = true,
+                rdpsnd::Event::Trained => self.report.audio.trained = true,
+                rdpsnd::Event::Closed => self.report.audio.closed = true,
+                rdpsnd::Event::Sample(s) => {
+                    self.report.audio.samples += 1;
+                    self.report.audio.bytes += s.data.len() as u64;
+                    let _ = dvc.confirm(s.block_no);
+                }
+                _ => {}
+            }
+        }
+        let out = dvc.take_outgoing();
+        if let (Some(id), Some(ch)) = (
+            dvc.channel_id(),
+            self.host.endpoint_mut::<DvcChannel>(DvcChannel::NAME),
+        ) {
+            for m in out {
+                let _ = ch.queue_message(id, &m);
+            }
+        }
+    }
+
+    /// Keeps the audio input driver's events in the report and, once the device is open, sends a few packets of silence.
+    fn service_audio_input(&mut self) {
+        let Some((client, log, cfg)) = &self.audio_in else {
+            return;
+        };
+        for e in client.take_events() {
+            log.borrow_mut().push(format!("event {e:?}"));
+        }
+        if self.audio_in_channel.is_none() {
+            self.audio_in_channel = client.channel_id();
+        }
+        if client.is_open() && !self.audio_in_sent {
+            self.audio_in_sent = true;
+            if let Some(open) = client.open_request() {
+                let len = open.expected_packet_len().unwrap_or(0);
+                for _ in 0..cfg.packets {
+                    if let Err(e) = client.push_audio(vec![0u8; len]) {
+                        log.borrow_mut().push(format!("push_audio refused: {e}"));
+                        break;
+                    }
+                }
+            }
+        }
+        let out = client.take_outgoing();
+        let id = self.audio_in_channel;
+        if let (Some(id), Some(dvc)) = (id, self.host.endpoint_mut::<DvcChannel>(DvcChannel::NAME))
+        {
+            for m in out {
+                log.borrow_mut().push(format!("tx {}", hex_of(&m)));
+                if let Err(e) = dvc.queue_message(id, &m) {
+                    log.borrow_mut().push(format!("queue refused: {e}"));
+                }
+            }
+        }
+        self.report.audio_input.lines.clone_from(&log.borrow());
+    }
+
+    /// Starts the program after the handshake and keeps the driver's events in the report.
+    fn service_rail(&mut self, session: &Session, now_ms: u64) {
+        let Some(cfg) = self.rail_cfg.clone() else {
+            return;
+        };
+        let Some(rail) = self.host.endpoint_mut::<RailChannel>(RailChannel::NAME) else {
+            return;
+        };
+        if !self.rail_level_set {
+            if let Some(caps) = session.server_remote_programs() {
+                rail.client_mut()
+                    .set_server_rail_level(caps.rail_support_level);
+                self.rail_level_set = true;
+                self.rail_log.borrow_mut().push(format!(
+                    "server remote programs level {:#x}, window list {:?}",
+                    caps.rail_support_level,
+                    session.server_window_list()
+                ));
+            }
+        }
+        let mut errors = Vec::new();
+        let mut handshook = false;
+        for ev in rail.take_events() {
+            if matches!(ev, rail::Event::Handshake { .. }) {
+                handshook = true;
+            }
+            self.rail_log.borrow_mut().push(format!("event {ev:?}"));
+        }
+        if handshook {
+            self.rail_handshake_ms = Some(now_ms);
+        }
+        if self
+            .rail_handshake_ms
+            .is_some_and(|t| now_ms >= t + cfg.exec_delay_ms)
+            && !self.rail_exec_sent
+        {
+            self.rail_exec_sent = true;
+            if cfg.sysparams {
+                let screen = rail::Rect16 {
+                    left: 0,
+                    top: 0,
+                    right: 1023,
+                    bottom: 767,
+                };
+                let work = rail::Rect16 {
+                    bottom: 727,
+                    ..screen
+                };
+                let bar = rail::Rect16 { top: 728, ..screen };
+                for p in [
+                    rail::ClientSysParam::DragFullWindows(false),
+                    rail::ClientSysParam::KeyboardCues(false),
+                    rail::ClientSysParam::KeyboardPref(false),
+                    rail::ClientSysParam::MouseButtonSwap(false),
+                    rail::ClientSysParam::WorkArea(work),
+                    rail::ClientSysParam::DisplayChange(screen),
+                    rail::ClientSysParam::TaskbarPos(bar),
+                ] {
+                    if let Err(e) = rail.send(now_ms, &rail::ClientPdu::SysParam(p)) {
+                        errors.push(format!("rail: {e}"));
+                    }
+                }
+            }
+            let pdu = rail::ClientPdu::Exec(rail::ClientExec {
+                flags: cfg.exec_flags,
+                exe_or_file: WString::from_text(&cfg.program),
+                working_dir: WString::from_text(&cfg.dir),
+                arguments: WString::from_text(&cfg.args),
+            });
+            if cfg.probe {
+                // A request the server must answer (MS-RDPERP 3.3.5.2.6.2): shows whether the channel is read at all.
+                let _ = rail.send(now_ms, &rail::ClientPdu::LangBar { status: 0 });
+            }
+            if let Err(e) = rail.send(now_ms, &pdu) {
+                errors.push(format!("rail: {e}"));
+            }
+        }
+        if cfg.probe && !self.rail_probe_sent {
+            if let Some(id) = rail.client().windows().window_ids().first().copied() {
+                self.rail_probe_sent = true;
+                for pdu in [
+                    rail::ClientPdu::GetAppId { window_id: id },
+                    rail::ClientPdu::Activate {
+                        window_id: id,
+                        enabled: true,
+                    },
+                ] {
+                    if let Err(e) = rail.send(now_ms, &pdu) {
+                        errors.push(format!("rail: {e}"));
+                    }
+                }
+            }
+        }
+        rail.poll(now_ms);
+        self.report.rail.lines.clone_from(&self.rail_log.borrow());
+        for e in errors {
+            self.refuse(&e);
+        }
+    }
+
     fn refuse(&mut self, why: &str) {
         if self.report.errors.len() < 32 {
             self.report.errors.push(why.to_string());
@@ -834,6 +1323,9 @@ impl Channels {
         self.service_drive();
         self.service_pnp();
         self.service_disp();
+        self.service_rail(session, now_ms);
+        self.service_audio_input();
+        self.service_audio_dvc(now_ms);
         let errors = self.service_egfx(screen);
         self.service_live();
         if let Err(e) = self.host.pump(session) {

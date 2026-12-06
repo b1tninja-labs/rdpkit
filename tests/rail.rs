@@ -2222,6 +2222,108 @@ fn counts_larger_than_the_data_are_errors() {
 // Open rows
 // ---------------------------------------------------------------------------------------------
 
+// LIVE: Windows Server 2025 Datacenter Evaluation (10.0.26100), 2026-12-05, `tools/rdpconnect --rail`,
+// `docs/notes/live-rail.md`. The octets are the RAIL channel messages of that run as logged in `rail.txt`.
+
+/// What a Windows Server 2025 session host sent on the `RAIL` channel, and what this client answered.
+#[test]
+fn live_windows_server_2025_handshake_and_system_parameters() {
+    // The server speaks first with a HandshakeEx (type 0x0013, length 12): build number 0 and the flags 0x7e, which are
+    // EXTENDED_SPI_SUPPORTED, SNAP_ARRANGE_SUPPORTED, TEXT_SCALE_SUPPORTED, CARET_BLINK_SUPPORTED, EXTENDED_SPI_2 and
+    // EXTENDED_SPI_3 without HIDEF. When the client had set INFO_HIDEF_RAIL_SUPPORTED the same server sent 0x7f.
+    srv_round(
+        "13 00 0c 00 00 00 00 00 7e 00 00 00",
+        &ServerPdu::HandshakeEx(HandshakeEx {
+            build_number: 0,
+            flags: 0x7e,
+        }),
+    );
+    srv_round(
+        "13 00 0c 00 00 00 00 00 7f 00 00 00",
+        &ServerPdu::HandshakeEx(HandshakeEx {
+            build_number: 0,
+            flags: 0x7f,
+        }),
+    );
+    // Right after the client's Client Information the server sent two system parameters, each a nine-octet PDU: the
+    // parameter number and ONE octet of body (the one-octet reading of 2.2.2.4.1 holds for the server's two).
+    srv_round(
+        "03 00 09 00 77 00 00 00 00",
+        &ServerPdu::SysParam(ServerSysParam::ScreenSaveSecure(false)),
+    );
+    srv_round(
+        "03 00 09 00 11 00 00 00 00",
+        &ServerPdu::SysParam(ServerSysParam::ScreenSaveActive(false)),
+    );
+    // The capability sets of its Demand Active (RAIL level 0xff, windowing level 2, 3 icon caches of 12 entries).
+    assert_eq!(
+        RemoteProgramsCaps::decode(&hex("17 00 08 00 ff 00 00 00")).unwrap(),
+        RemoteProgramsCaps {
+            rail_support_level: 0xff
+        }
+    );
+    assert_eq!(
+        WindowListCaps::decode(&hex("18 00 0b 00 02 00 00 00 03 0c 00")).unwrap(),
+        WindowListCaps {
+            wnd_support_level: 2,
+            num_icon_caches: 3,
+            num_icon_cache_entries: 12
+        }
+    );
+}
+
+#[test]
+fn live_windows_server_2025_session_through_the_client_machine() {
+    let mut c = RailClient::new(Policy {
+        client_status: client_status::ALLOWLOCALMOVESIZE | client_status::ZORDER_SYNC,
+        ..Policy::default()
+    });
+    c.set_server_rail_level(0xff);
+    c.start(0).unwrap();
+    let out = c
+        .receive_octets(1, &hex("13 00 0c 00 00 00 00 00 7e 00 00 00"))
+        .unwrap();
+    // The Handshake and the Client Information this client sent, which the server accepted (it answered with the
+    // two system parameters; it never answered the Client Execute below, see the notes).
+    assert_eq!(
+        out.send,
+        vec![
+            hex("05 00 08 00 00 00 00 00"),
+            hex("0b 00 08 00 05 00 00 00")
+        ]
+    );
+    assert!(!c.enhanced_remote_app());
+    assert_eq!(c.server_handshake_flags(), 0x7e);
+    for (octets, want) in [
+        (
+            "03 00 09 00 77 00 00 00 00",
+            ServerSysParam::ScreenSaveSecure(false),
+        ),
+        (
+            "03 00 09 00 11 00 00 00 00",
+            ServerSysParam::ScreenSaveActive(false),
+        ),
+    ] {
+        let out = c.receive_octets(2, &hex(octets)).unwrap();
+        assert!(out.send.is_empty());
+        assert_eq!(out.events, vec![Event::SysParam(want)]);
+    }
+    // The Client Execute sent for notepad.exe in System32 (lengths 0x3e, 0, 0).
+    let exec = ClientPdu::Exec(ClientExec {
+        flags: 0,
+        exe_or_file: ws(r"C:\Windows\System32\notepad.exe"),
+        working_dir: ws(""),
+        arguments: ws(""),
+    });
+    assert_eq!(
+        c.send(3, &exec).unwrap(),
+        hex(
+            "01 00 4a 00 00 00 3e 00 00 00 00 00 43 00 3a 00 5c 00 57 00 69 00 6e 00 64 00 6f 00 77 00 73 00 5c 00              53 00 79 00 73 00 74 00 65 00 6d 00 33 00 32 00 5c 00 6e 00 6f 00 74 00 65 00 70 00 61 00 64 00 2e 00              65 00 78 00 65 00"
+        )
+    );
+    assert_eq!(c.pending_executions(), 1);
+}
+
 #[test]
 #[ignore = "not implemented: the application-ID field width and the 2.2.2.4.1 body sizes are unverified against a real peer"]
 fn application_id_width_is_confirmed_by_a_real_peer() {

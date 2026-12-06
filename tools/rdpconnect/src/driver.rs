@@ -295,6 +295,28 @@ pub fn connect_initial_blocks(
     }
 }
 
+/// `--compdesk`: the Desktop Composition capability set (MS-RDPBCGR 2.2.7.2.8) at level 1 added to `sets`, which are the
+/// default sets when empty.
+fn with_compdesk(
+    opts: &Options,
+    mut sets: Vec<rdpkit::caps::CapabilitySet>,
+) -> Vec<rdpkit::caps::CapabilitySet> {
+    use rdpkit::caps::{CapabilitySet, CompDesk};
+    if !opts.channels.compdesk {
+        return sets;
+    }
+    if sets.is_empty() {
+        sets = rdpkit::session::CapabilityProfile::bitmap_only()
+            .build(opts.width, opts.height)
+            .unwrap_or_default();
+    }
+    sets.retain(|s| !matches!(s, CapabilitySet::CompDesk(_)));
+    sets.push(CapabilitySet::CompDesk(CompDesk {
+        comp_desk_support_level: 1,
+    }));
+    sets
+}
+
 /// The session `Config`: a Connection Request for `opts.protocols` and no cookie (the cookie would hold the user
 /// name in the clear, before TLS).
 #[must_use]
@@ -335,20 +357,23 @@ pub fn config(opts: &Options) -> Config {
             &opts.gfx,
             opts.multitransport.is_some(),
         ),
-        capabilities: if opts.gfx.changes_session() {
-            opts.gfx
-                .capabilities(opts.width, opts.height)
-                .unwrap_or_default()
-        } else {
-            opts.large_pointer
-                .and_then(|size| {
-                    rdpkit::session::CapabilityProfile::bitmap_only()
-                        .with_large_pointer(size)
-                        .build(opts.width, opts.height)
-                        .ok()
-                })
-                .unwrap_or_default()
-        },
+        capabilities: with_compdesk(
+            opts,
+            if opts.gfx.changes_session() {
+                opts.gfx
+                    .capabilities(opts.width, opts.height)
+                    .unwrap_or_default()
+            } else {
+                opts.large_pointer
+                    .and_then(|size| {
+                        rdpkit::session::CapabilityProfile::bitmap_only()
+                            .with_large_pointer(size)
+                            .build(opts.width, opts.height)
+                            .ok()
+                    })
+                    .unwrap_or_default()
+            },
+        ),
         source_descriptor: b"RDPCONNECT\0".to_vec(),
     }
 }
@@ -371,6 +396,8 @@ pub struct Outcome {
     pub screen_errors: u64,
     /// Whether the server sent a licensing PDU that the session leaves to the caller.
     pub license_pdu_seen: bool,
+    /// The licensing exchange this tool answered (`src/licclient.rs`).
+    pub license: crate::licclient::LicenseClient,
     /// The protocol the server selected, once it has.
     pub selected_protocol: Option<u32>,
     /// TLS version and suite, once negotiated.
@@ -588,6 +615,9 @@ fn new_session(opts: &Options) -> Result<Session, rdpkit::Error> {
         Password::new(c.expose_password().to_string()),
     );
     opts.gfx.apply_info(&mut info);
+    if let Some(r) = &opts.channels.rail {
+        info.alternate_shell.clone_from(&r.shell);
+    }
     if let Some(m) = &opts.multitransport {
         session.set_multitransport_request(m.flags)?;
     }
@@ -639,8 +669,13 @@ fn drain_events(
             }
             _ => {}
         }
-        if matches!(ev, Event::License(_)) {
+        if let Event::License(pdu) = &ev {
             out.license_pdu_seen = true;
+            for reply in out.license.on_pdu(pdu, &crate::rng::SharedRng::os()) {
+                if let Err(e) = session.send_license_pdu(reply) {
+                    out.license.log.push(format!("send refused: {e}"));
+                }
+            }
         }
         if let Event::SessionInfo(info) = &ev {
             crate::reconnect::note_session_info(info, &mut out.cookie, &mut out.session_id);
@@ -693,6 +728,7 @@ pub fn run(
         error: None,
         screen_errors: 0,
         license_pdu_seen: false,
+        license: crate::licclient::LicenseClient::default(),
         selected_protocol: None,
         tls: None,
         observed: Observed::default(),

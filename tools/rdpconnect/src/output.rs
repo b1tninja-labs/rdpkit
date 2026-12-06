@@ -305,6 +305,24 @@ pub fn write_outputs(out: &Outcome, dir: &Path, format: ScreenFormat) -> io::Res
                 .into_bytes(),
         ));
     }
+    if !out.license.log.is_empty() {
+        files.push(("license.txt", out.license.log.join("\n").into_bytes()));
+    }
+    if !out.channels.rail.lines.is_empty() {
+        files.push(("rail.txt", out.channels.rail.lines.join("\n").into_bytes()));
+    }
+    if !out.channels.audio_input.lines.is_empty() {
+        files.push((
+            "audio-input.txt",
+            out.channels.audio_input.lines.join("\n").into_bytes(),
+        ));
+    }
+    if !out.channels.compdesk.is_empty() {
+        files.push((
+            "compdesk.txt",
+            out.channels.compdesk.join("\n").into_bytes(),
+        ));
+    }
     if !out.channels.devices.lines.is_empty() {
         files.push((
             "device-trace.txt",

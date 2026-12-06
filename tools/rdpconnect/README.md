@@ -96,6 +96,8 @@ whatever was open, so treat captures as private.
 | `--clipboard-in FILE`, `--clipboard-out FILE` | clipboard text from and to a file (never overwrites) |
 | `--share-dir DIR` | redirect `DIR` as one read-only drive named `rdpshare` |
 | `--audio`, `--egfx`, `--geometry`, `--video`, `--echo` | host one channel (each is off unless given) |
+| `--rail PROGRAM` (with `--rail-args`, `--rail-dir`, `--rail-level`, `--rail-status`, `--rail-flags`, `--rail-hidef`, `--rail-probe`, `--rail-sysparams`, `--rail-exec-delay-ms`, `--rail-build`, `--rail-shell`, `--rail-window-level`) | RemoteApp: start PROGRAM; writes `rail.txt` (every RAIL message in hex, windowing orders, driver events). A Windows Server 2025 answered the handshake and nothing after it (`docs/notes/live-rail.md` in the rdpkit repository) |
+| `--audio-input` (with `--audio-input-refuse HEX`, `--audio-input-version N`, `--audio-input-packets N`), `--compdesk` | the `AUDIO_INPUT` channel with a made-up microphone (`audio-input.txt`); the Desktop Composition capability set and `compdesk.txt`. Neither was offered by the server tried |
 | `--printer NAME`, `--smartcard`, `--serial`, `--parallel`, `--pnp` | redirect a fake device (no hardware is touched) |
 | `--script FILE` | run scripted input, resize and disconnect steps once active |
 | `--update-stats`, `--bpp N`, `--codecs LIST`, `--orders`, `--connection-type N`, `--compression N` | measure the classic output path |

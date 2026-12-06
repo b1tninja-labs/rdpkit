@@ -32,6 +32,7 @@ pub mod driver;
 pub mod gateway;
 pub mod gfx;
 pub mod kdc;
+pub mod licclient;
 pub mod liveprobe;
 pub mod multitransport;
 pub mod nla;

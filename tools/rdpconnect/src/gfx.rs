@@ -360,6 +360,7 @@ impl UpdateStats {
             orders::Order::Primary { .. } => "primary",
             orders::Order::FrameMarker { .. }
             | orders::Order::CompDesk(_)
+            | orders::Order::Window(_)
             | orders::Order::SwitchSurface { .. }
             | orders::Order::CreateOffscreenBitmap(_)
             | orders::Order::StreamBitmapFirst(_)

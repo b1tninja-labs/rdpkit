@@ -5,6 +5,8 @@
 `rdgprobe` (RD Gateway HTTP transport and RDGUDP probe) and `rpcprobe` (endpoint mapper probe); the TLS loop ignores the
 `CertificateStatus` event of current `tlskit`.
 
+- `--rail`, `--audio-input` and `--compdesk` (RemoteApp, audio input and desktop composition probes), `AUDIO_PLAYBACK_DVC` when `--audio` runs beside a dynamic channel, and answers to a Session Host's licensing exchange (`license.txt`); a catch-all arm for events a newer `tlskit` adds.
+
 ## 0.1.0
 
 First release to crates.io. A lab tool built on `rdpkit` 0.1.0 and `tlskit` 0.1.0, with no third-party dependency. See the

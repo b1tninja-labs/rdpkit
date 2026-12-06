@@ -113,6 +113,7 @@ impl<S: Read + Write> TlsChannel<S> {
             .map_err(|e| format!("write failed: {}", e.kind()))
     }
 
+    #[allow(clippy::match_wildcard_for_single_variants)] // the wildcard arm is for a newer `tlskit`'s variants
     fn drain_events(&mut self) -> Result<(), String> {
         while let Some(ev) = self.client.poll_event() {
             match ev {
