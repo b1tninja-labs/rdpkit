@@ -1,8 +1,8 @@
-//! The exports of the wasm module: the `wb_*` set `wasmbridge.js` calls and the `rdp_*` set the page calls.
+//! The exports of the wasm module: the `wh_*` set `wasihost.js` calls and the `rdp_*` set the page calls.
 //!
 //! No export takes a pointer and nothing here dereferences one, so there is no `unsafe` block. Octets go in through a
-//! staging vector the module owns (`wb_stage` returns its address and the page writes there before the next call) and
-//! come out through another (`wb_out`). The one thing the `unsafe_code` lint flags is `no_mangle`, and each use says
+//! staging vector the module owns (`wh_stage` returns its address and the page writes there before the next call) and
+//! come out through another (`wh_out`). The one thing the `unsafe_code` lint flags is `no_mangle`, and each use says
 //! why it is sound.
 
 #![allow(unsafe_code)]
@@ -55,13 +55,13 @@ fn with<T>(f: impl FnOnce(&mut Module) -> T) -> T {
 /// The largest staging request: more than any message or form.
 const MAX_STAGE: u32 = 1 << 20;
 
-// SAFETY (for every `no_mangle` below): the attribute only fixes the symbol name. The names carry the `wb_` and `rdp_`
+// SAFETY (for every `no_mangle` below): the attribute only fixes the symbol name. The names carry the `wh_` and `rdp_`
 // prefixes, are defined once in this crate and collide with no symbol of `std` or a dependency; the signatures use
 // only integer, float and raw pointer values, which the C ABI of wasm32 passes by value.
 
 // SAFETY: unique symbol, see above. The pointer stays valid until the next call into the module.
 #[unsafe(no_mangle)]
-pub extern "C" fn wb_stage(len: u32) -> *mut u8 {
+pub extern "C" fn wh_stage(len: u32) -> *mut u8 {
     with(|m| {
         m.staged.fill(0);
         m.staged.clear();
@@ -72,25 +72,25 @@ pub extern "C" fn wb_stage(len: u32) -> *mut u8 {
 
 // SAFETY: unique symbol, see above.
 #[unsafe(no_mangle)]
-pub extern "C" fn wb_out() -> *const u8 {
+pub extern "C" fn wh_out() -> *const u8 {
     with(|m| m.out.as_ptr())
 }
 
 // SAFETY: unique symbol, see above.
 #[unsafe(no_mangle)]
-pub extern "C" fn wb_start() {
+pub extern "C" fn wh_start() {
     with(|m| m.app.start());
 }
 
 // SAFETY: unique symbol, see above.
 #[unsafe(no_mangle)]
-pub extern "C" fn wb_closed() {
+pub extern "C" fn wh_closed() {
     with(|m| m.app.closed());
 }
 
 // SAFETY: unique symbol, see above.
 #[unsafe(no_mangle)]
-pub extern "C" fn wb_receive(len: u32) {
+pub extern "C" fn wh_receive(len: u32) {
     with(|m| {
         let bytes = m.take(len);
         m.app.receive(&bytes);
@@ -99,7 +99,7 @@ pub extern "C" fn wb_receive(len: u32) {
 
 // SAFETY: unique symbol, see above.
 #[unsafe(no_mangle)]
-pub extern "C" fn wb_next() -> u32 {
+pub extern "C" fn wh_next() -> u32 {
     with(|m| {
         let next = m.app.next_message();
         m.put(next)
@@ -108,13 +108,13 @@ pub extern "C" fn wb_next() -> u32 {
 
 // SAFETY: unique symbol, see above.
 #[unsafe(no_mangle)]
-pub extern "C" fn wb_random_wanted() -> u32 {
+pub extern "C" fn wh_random_wanted() -> u32 {
     with(|m| u32::try_from(m.app.pool().wanted()).unwrap_or(0))
 }
 
 // SAFETY: unique symbol, see above.
 #[unsafe(no_mangle)]
-pub extern "C" fn wb_random(len: u32) {
+pub extern "C" fn wh_random(len: u32) {
     with(|m| {
         let mut bytes = m.take(len);
         m.app.pool().add(&bytes);
@@ -125,7 +125,7 @@ pub extern "C" fn wb_random(len: u32) {
 
 // SAFETY: unique symbol, see above.
 #[unsafe(no_mangle)]
-pub extern "C" fn wb_tick(now_ms: f64, unix_ms: f64) {
+pub extern "C" fn wh_tick(now_ms: f64, unix_ms: f64) {
     // `as` from a float saturates and maps NaN to 0.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let clock = Clock {

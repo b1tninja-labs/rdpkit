@@ -1,4 +1,4 @@
-//! The application in the module: one [`Rdp`] connection over a `wasmbridge` `tcp.connect` channel, driven by the
+//! The application in the module: one [`Rdp`] connection over a `wasihost` `tcp.connect` channel, driven by the
 //! page. No I/O: messages from the host go in ([`App::receive`]) and messages for it come out
 //! ([`App::next_message`]).
 //!
@@ -7,7 +7,7 @@
 
 use std::fmt::Write as _;
 
-use wasmbridge::client::{Client as Bridge, Event};
+use wasihost_client::{Client as Bridge, Event};
 
 use crate::rdp::{Clock, Credentials, Phase, Pool, Rdp};
 use crate::trust::Fingerprint;
@@ -339,7 +339,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wasmbridge::proto::{Message, Offer};
+    use wasihost_client::proto::{Message, Offer};
 
     fn welcomed() -> App {
         let mut app = App::default();

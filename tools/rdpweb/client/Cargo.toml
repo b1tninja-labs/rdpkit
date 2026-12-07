@@ -10,11 +10,11 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
-# First-party only, by path.
+# First-party only, by path. `tlskit` and `wasihost` are checkouts beside the repository.
 [dependencies]
 rdpkit = { version = "0.1.0", path = "../../.." }
 tlskit = { version = "0.1.0", path = "../../../../tlskit" }
-wasmbridge = { version = "0.1.0", path = "../../wasmbridge", default-features = false }
+wasihost-client = { version = "0.1.0", path = "../../../../wasihost/crates/wasihost-client" }
 
 # `deny`, not `forbid`: the `ffi` module alone lifts it, for the exported symbol names.
 [lints.rust]

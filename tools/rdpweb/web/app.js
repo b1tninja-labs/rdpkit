@@ -203,7 +203,7 @@ window.addEventListener("pagehide", () => {
   if (bridge) bridge.call((x) => x.rdp_disconnect());
 });
 
-wasmbridge.start({
+wasihost.start({
   wasm: "client.wasm",
   update: (why) => {
     if (why) {

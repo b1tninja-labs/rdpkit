@@ -1,7 +1,7 @@
 # rdpweb design
 
-`rdpweb` is the first user of [`tools/wasmbridge`](../wasmbridge/DESIGN.md), which has the host's design, the protocol
-and the capability trait. This file is the RDP side.
+`rdpweb` is the first user of `wasihost`, a sibling project checked out beside this repository, whose `DESIGN.md` has
+the host's design and the capability trait and whose `docs/protocol.md` has the wire format. This file is the RDP side.
 
 ## Who holds what
 
@@ -13,7 +13,7 @@ and the capability trait. This file is the RDP side.
 | TCP socket | no | yes, only to `--target` |
 
 The host sees the X.224 negotiation (no cookie, so no user name) and then TLS records. The module imports nothing:
-randomness and time are handed in by the page through `wasmbridge.js`. An empty or short entropy pool fails the
+randomness and time are handed in by the page through `wasihost.js`. An empty or short entropy pool fails the
 connection.
 
 ## Trust
@@ -42,5 +42,5 @@ of `rdpconnect`'s driver is blocking `std` code; `client/src/rdp.rs` is its sans
 | Smart card (`scard`) | a PC/SC capability in its own crate | the `scard` client over a request backend |
 | Audio (`rdpsnd`, `rdpeai`) | none: Web Audio | the channel drivers |
 
-None of these is built. `fs.read` exists and is tested in `wasmbridge`, but `rdpweb-host` does not offer it, since
+None of these is built. `fs.read` exists and is tested in `wasihost`, but `rdpweb-host` does not offer it, since
 nothing in the module would use it.

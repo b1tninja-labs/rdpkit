@@ -35,7 +35,7 @@ version = "0.1.0"
 dependencies = [
  "rdpkit",
  "tlskit",
- "wasmbridge",
+ "wasihost-client",
 ]
 
 [[package]]
@@ -46,7 +46,7 @@ dependencies = [
  "rdpserve",
  "rdpweb-client",
  "tlskit-io",
- "wasmbridge",
+ "wasihost",
 ]
 
 [[package]]
@@ -70,7 +70,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "wasmbridge"
+name = "wasihost"
+version = "0.1.0"
+dependencies = [
+ "wasihost-proto",
+]
+
+[[package]]
+name = "wasihost-client"
+version = "0.1.0"
+dependencies = [
+ "wasihost-proto",
+]
+
+[[package]]
+name = "wasihost-proto"
 version = "0.1.0"
 
 [[package]]

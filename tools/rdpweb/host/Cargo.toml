@@ -7,9 +7,9 @@ description = "Serves the rdpweb page on loopback and relays its TCP connection 
 license = "Apache-2.0"
 publish = false
 
-# First-party only, by path.
+# First-party only, by path. `tlskit` and `wasihost` are checkouts beside the repository.
 [dependencies]
-wasmbridge = { version = "0.1.0", path = "../../wasmbridge" }
+wasihost = { version = "0.1.0", path = "../../../../wasihost/crates/wasihost" }
 # The operating system's generator, for the per-run token.
 tlskit-io = { version = "0.1.0", path = "../../../../tlskit/tlskit-io" }
 

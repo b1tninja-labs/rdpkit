@@ -1,11 +1,11 @@
 //! The RDP client that runs in the browser.
 //!
 //! Everything of the protocol is in the module: the `rdpkit` session, screen and input, TLS by `tlskit` and `CredSSP`
-//! with NTLM. The native host beside it (`wasmbridge`) moves TLS records to a TCP connection and never sees what is
+//! with NTLM. The native host beside it (`wasihost`) moves TLS records to a TCP connection and never sees what is
 //! inside them. The module imports nothing: randomness (`crypto.getRandomValues`) and time are handed in by the page.
 //!
 //! * [`rdp`]: one connection, sans-I/O;
-//! * [`app`]: the connection over a `wasmbridge` channel and what the page asks of it;
+//! * [`app`]: the connection over a `wasihost` channel and what the page asks of it;
 //! * `ffi`: the exports, the only place the `unsafe_code` lint is lifted.
 //!
 //! The key mapping and the certificate check are not copies: they are the source files of `tools/rdpconnect`.

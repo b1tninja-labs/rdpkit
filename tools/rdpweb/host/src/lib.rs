@@ -1,7 +1,7 @@
-//! The native side of `rdpweb`: a [`wasmbridge`] host with the page and the module, and `tcp.connect` for the targets
+//! The native side of `rdpweb`: a [`wasihost`] host with the page and the module, and `tcp.connect` for the targets
 //! given on the command line. It holds no RDP code and sees only TLS records after the X.224 negotiation.
 
-use wasmbridge::host::{Host, TcpConnect};
+use wasihost::{Host, TcpConnect};
 
 const PAGE: &str = include_str!("../../web/index.html");
 const SCRIPT: &str = include_str!("../../web/app.js");

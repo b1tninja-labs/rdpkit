@@ -15,7 +15,7 @@ use rdpweb_client::app::App;
 use rdpweb_client::rdp::Clock;
 use rdpweb_client::trust::Fingerprint;
 use tlskit_io::random::OsRandom;
-use wasmbridge::host::ws;
+use wasihost::ws;
 
 const USER: &str = "lab-user-xyz";
 const DOMAIN: &str = "LABDOM";

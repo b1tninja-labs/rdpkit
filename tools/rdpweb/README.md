@@ -7,7 +7,9 @@ connection to the server you name. A lab tool, `publish = false`; no third-party
 
 ## Run it (PowerShell)
 
-Needs the `wasm32-unknown-unknown` target and a `tlskit` checkout beside the `rdpkit` repository.
+Needs the `wasm32-unknown-unknown` target, and `tlskit` and `wasihost` checkouts beside the `rdpkit` repository.
+`wasihost` (the host, protocol and client that carry the connection) is a **local sibling project with no remote yet**:
+it cannot be cloned from anywhere, so `rdpweb` builds only where that directory exists.
 
 ```powershell
 cd D:\code\rdpkit\tools\rdpweb
@@ -70,13 +72,16 @@ way. Scancodes are the US PC set 1 table of the viewer; the server's keyboard la
 
 Verified on 2026-12-06, on one Windows 11 machine:
 
-* tests: the host's refusals and framing (`tools/wasmbridge`), the module's logic natively, and an end to end run of
+* tests: the host's refusals and framing (now in `wasihost`), the module's logic natively, and an end to end run of
   the module's logic through the real host to `rdpserve` (fingerprint, wrong password, frozen picture pixel for pixel,
   input counted by the server, changed certificate refused, no password or account name in clear on the WebSocket);
 * once in the built-in (Chromium-based) browser pane against `rdpserve` on loopback: the fingerprint shown matched the
   server's, sign-in over TLS 1.3 and CredSSP, the moving test desktop at 800x600, keys, a click, the wheel and
   Ctrl+Alt+Del counted by the server, disconnect, nothing in browser storage;
 * `cargo +1.85 check --all-targets` on the host target.
+
+The browser run was before the host moved to `wasihost` and its script and exports were renamed; no browser has run it
+since.
 
 Not verified: any real Windows server (so also not the large screens, pointer shapes or timing one sends), TLS 1.2 from
 the browser build, other browsers, speed on a busy desktop, the wasm build on Rust 1.85, and the PowerShell
