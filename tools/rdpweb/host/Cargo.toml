@@ -11,7 +11,7 @@ publish = false
 [dependencies]
 wasihost = { version = "0.1.0", path = "../../../../wasihost/crates/wasihost" }
 # The operating system's generator, for the per-run token.
-tlskit-io = { version = "0.1.0", path = "../../../../tlskit/tlskit-io" }
+tlskit-io = { version = "0.2.0", path = "../../../../tlskit/tlskit-io" }
 
 # The end to end test: the module's logic as a native library against the lab server, through the host.
 [dev-dependencies]

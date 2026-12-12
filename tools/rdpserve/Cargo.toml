@@ -25,9 +25,9 @@ rdpkit = { version = "0.1.0", path = "../.." }
 # the SHA-256 pins, over the first-party `pemkit` and `x509kit` (named here for the PEM encoder, the object identifier
 # octets and the certificate reader the unit tests use). Those two need `berkit` beside them (see README.md, "Where
 # tlskit is found").
-tlskit = { version = "0.1.0", path = "../../../tlskit" }
-tlskit-io = { version = "0.1.0", path = "../../../tlskit/tlskit-io" }
-tlskit-pki = { version = "0.1.0", path = "../../../tlskit/tlskit-pki" }
+tlskit = { version = "0.2.0", path = "../../../tlskit" }
+tlskit-io = { version = "0.2.0", path = "../../../tlskit/tlskit-io" }
+tlskit-pki = { version = "0.2.0", path = "../../../tlskit/tlskit-pki" }
 pemkit = { version = "0.1.0", path = "../../../pemkit" }
 x509kit = { version = "0.1.0", path = "../../../x509kit" }
 

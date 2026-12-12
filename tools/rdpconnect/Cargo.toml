@@ -21,9 +21,9 @@ publish = false
 rdpkit = { version = "0.1.0", path = "../.." }
 # The portfolio's native TLS library, by path only (owner direction 2026-12-04: no third-party dependency, ever).
 # Local builds use the path (a sibling checkout); a package built for crates.io uses the published version.
-tlskit = { version = "0.1.0", path = "../../../tlskit" }
+tlskit = { version = "0.2.0", path = "../../../tlskit" }
 # Its operating-system entropy source (BCryptGenRandom, getrandom, getentropy), by path, first-party.
-tlskit-io = { version = "0.1.0", path = "../../../tlskit/tlskit-io" }
+tlskit-io = { version = "0.2.0", path = "../../../tlskit/tlskit-io" }
 
 [lints.rust]
 unsafe_code = "forbid"
