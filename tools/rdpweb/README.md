@@ -8,8 +8,8 @@ connection to the server you name. A lab tool, `publish = false`; no third-party
 ## Run it (PowerShell)
 
 Needs the `wasm32-unknown-unknown` target, and `tlskit` and `wasihost` checkouts beside the `rdpkit` repository.
-`wasihost` (the host, protocol and client that carry the connection) is a **local sibling project with no remote yet**:
-it cannot be cloned from anywhere, so `rdpweb` builds only where that directory exists.
+`wasihost` (the host, protocol and client that carry the connection) is a sibling project:
+<https://github.com/b1tninja-labs/wasihost>. Clone it next to `rdpkit`; `rdpweb` depends on it by path.
 
 ```powershell
 cd D:\code\rdpkit\tools\rdpweb
