@@ -393,8 +393,8 @@ the real one, outside any repository, and remove the link with `Remove-Item` on 
 
 `rdpserve` also needs `tlskit-io` and `tlskit-pki` (members of the tlskit workspace) and the first-party `pemkit` and `x509kit`
 (`../../../pemkit`, `../../../x509kit`), which in turn need `berkit` beside them; from a worktree link `pemkit`, `x509kit` and
-`berkit` the same way (`tools/rdpserve/README.md` has the four commands). tlskit moves: pin the commit you tested in your run notes.
-Source: `tools/rdpconnect/README.md`, "Where tlskit is found".
+`berkit` the same way. `rdpweb` also needs `wasihost`. `tlskit` takes its primitives from `cryptokit` on crates.io, so no
+`cryptokit` checkout is needed. tlskit moves: pin the commit you tested in your run notes.
 
 ### Credential rules (all three tools)
 
