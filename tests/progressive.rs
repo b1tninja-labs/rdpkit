@@ -1055,11 +1055,14 @@ mod encoder {
     )]
     use super::*;
     use progressive::{
-        Coeffs, ProgressiveQuant, Region, TileFirst, TileSimple, TileUpgrade, build_context,
-        build_frame_begin, build_frame_end, build_region, build_sync, build_tile,
-        encode_first_pass, encode_upgrade_pass, quantize_bands, tile_to_coefficients,
+        Coeffs, ProgressiveQuant, Region, SentCoeffs, TileEncoder, TileFirst, TileSimple,
+        TileUpgrade, build_context, build_frame_begin, build_frame_end, build_region, build_sync,
+        build_tile, encode_first_pass, encode_upgrade_pass, quantize_bands, tile_to_coefficients,
+        tile_to_coefficients_reduce_extrapolate,
     };
-    use rdpkit::rfx::{Band, Rect, TILE_COEFFS};
+    use rdpkit::rfx::{
+        Band, Rect, TILE_COEFFS, forward_dwt_reduce_extrapolate, inverse_dwt_reduce_extrapolate,
+    };
 
     struct Rng(u64);
 
@@ -1573,7 +1576,431 @@ mod encoder {
         );
     }
 
+    fn flat_quant(n: u8) -> ComponentQuant {
+        ComponentQuant {
+            ll3: n,
+            hl3: n,
+            lh3: n,
+            hh3: n,
+            hl2: n,
+            lh2: n,
+            hh2: n,
+            hl1: n,
+            lh1: n,
+            hh1: n,
+        }
+    }
+
+    /// The five frames of 4.1.2 through the encoder's reference state: `DwtQ` of the two frames
+    /// (4.1.2.1.1 and 4.1.2.1.3) in, the printed streams out, and the reference after each pass equal to
+    /// the `DecDwtQ` table of 4.1.2.2.x. The one stream that differs is the printed SRL stream of
+    /// 4.1.2.1.4, which is two codes short (`docs/notes/progressive.md`); the repaired one comes out.
     #[test]
-    #[ignore = "not implemented: the encoder writes original first passes only; a difference tile (RFX_TILE_DIFFERENCE, 3.3.8.2.1.1) needs the encoder to keep the reference, and the forward Reduce-Extrapolate DWT is not built (docs/notes/progressive.md)"]
-    fn encoder_difference_tiles_and_reduce_extrapolate_pixels() {}
+    fn the_stateful_encoder_reproduces_the_five_frames_of_4_1_2() {
+        const FRAME1: [i32; 14] = [-34, -13, 15, -3, 0, 0, -7, 5, -3, 9, 15, 17, -9, 12];
+        const FRAME2: [i32; 14] = [-2, -2, 3, -3, 1, 3, -7, 5, -2, 1, 24, 13, 18, 5];
+        let (at25, at50, full) = ([4u8, 3, 2], [0u8, 1, 2], [0u8, 0, 0]);
+        let trim = |printed: &[u8], ours: &[u8]| {
+            assert_eq!(ours, &printed[..ours.len()]);
+            assert!(
+                printed[ours.len()..].iter().all(|&b| b == 0),
+                "padding only"
+            );
+        };
+        let mut enc = SentCoeffs::new(14);
+        let mut dec = Coeffs::new(14);
+        let check = |enc: &SentCoeffs, dec: &Coeffs, table: [i32; 14]| {
+            assert_eq!(enc.reference(&EX_LAYOUT).unwrap(), table);
+            assert_eq!(dec.dwt, table);
+        };
+
+        let data = enc.first_pass(&EX_LAYOUT, &at25, &FRAME1, false).unwrap();
+        assert_eq!(data, F1_25_BYTES);
+        dec.first_pass(&EX_LAYOUT, &at25, &data, false).unwrap();
+        check(
+            &enc,
+            &dec,
+            [-32, 0, 0, 0, 0, 0, 0, 0, 0, 8, 12, 16, -12, 12],
+        );
+
+        let (srl, raw) = enc.upgrade_pass(&EX_LAYOUT, &at50).unwrap();
+        assert_eq!(raw, F1_50_RAW);
+        trim(&F1_50_SRL, &srl);
+        dec.upgrade_pass(&EX_LAYOUT, &at25, &at50, &srl, &raw)
+            .unwrap();
+        check(
+            &enc,
+            &dec,
+            [-34, -13, 15, -3, 0, 0, -6, 4, -2, 8, 12, 16, -12, 12],
+        );
+
+        // Frame 2 before frame 1 was complete: the difference is taken from the reference (8 for the
+        // last LH element), not from frame 1 (9).
+        let data = enc.first_pass(&EX_LAYOUT, &at25, &FRAME2, true).unwrap();
+        assert_eq!(data, F2_25_BYTES);
+        dec.first_pass(&EX_LAYOUT, &at25, &data, true).unwrap();
+        check(
+            &enc,
+            &dec,
+            [-2, -13, 15, -3, 0, 0, -6, 4, -2, 8, 24, 12, 16, 4],
+        );
+
+        let (srl, raw) = enc.upgrade_pass(&EX_LAYOUT, &at50).unwrap();
+        assert_eq!(raw, [0x00]);
+        assert_eq!(srl, bits(F2_50_SRL_REPAIRED_BITS)[..srl.len()]);
+        assert_ne!(srl, F2_50_SRL_PRINTED[..srl.len().min(5)]);
+        dec.upgrade_pass(&EX_LAYOUT, &at25, &at50, &srl, &raw)
+            .unwrap();
+        check(
+            &enc,
+            &dec,
+            [-2, -2, 3, -3, 1, 2, -6, 4, -2, 2, 24, 12, 16, 4],
+        );
+
+        let (srl, raw) = enc.upgrade_pass(&EX_LAYOUT, &full).unwrap();
+        assert_eq!(raw, F2_100_RAW);
+        trim(&F2_100_SRL, &srl);
+        dec.upgrade_pass(&EX_LAYOUT, &at50, &full, &srl, &raw)
+            .unwrap();
+        check(&enc, &dec, FRAME2);
+    }
+
+    /// One frame of one tile as a stream: a first pass or an upgrade in a region of its own.
+    fn frame_of(re: bool, quant: ComponentQuant, bp: u8, tile: Tile<'_>) -> Vec<u8> {
+        let mut s = build_frame_begin(0, 1);
+        s.extend(
+            build_region(&Region {
+                flags: u8::from(re),
+                rects: vec![Rect {
+                    x: 0,
+                    y: 0,
+                    width: 64,
+                    height: 64,
+                }],
+                quant_vals: vec![quant],
+                quant_prog_vals: vec![ProgressiveQuant {
+                    quality: 50,
+                    components: [flat_quant(bp); 3],
+                }],
+                tiles: vec![tile],
+            })
+            .unwrap(),
+        );
+        s.extend(build_frame_end());
+        s
+    }
+
+    /// Both sides of one tile; every step asserts that the reference of the encoder is the state of the
+    /// decoder.
+    struct Peer {
+        re: bool,
+        quant: ComponentQuant,
+        enc: TileEncoder,
+        dec: Decoder,
+    }
+
+    impl Peer {
+        fn same(&self, what: &str) {
+            let st = self.dec.tile(0, 0).unwrap();
+            for (c, component) in st.components.iter().enumerate() {
+                assert_eq!(
+                    component.dwt,
+                    self.enc.reference(c).unwrap(),
+                    "{what}: component {c}, reduce-extrapolate {}",
+                    self.re
+                );
+            }
+        }
+
+        fn first(&mut self, target: &[Vec<i32>; 3], bp: u8) -> bool {
+            let f = self
+                .enc
+                .first_pass(target, &[self.quant; 3], self.re, &[[bp; 10]; 3])
+                .unwrap();
+            let stream = frame_of(
+                self.re,
+                self.quant,
+                bp,
+                Tile::First(TileFirst {
+                    quant_idx: [0; 3],
+                    x_idx: 0,
+                    y_idx: 0,
+                    flags: u8::from(f.difference),
+                    progressive_quality: 0,
+                    data: [&f.data[0], &f.data[1], &f.data[2]],
+                    tail: &[],
+                }),
+            );
+            self.dec.process(&stream).unwrap();
+            self.same("first pass");
+            f.difference
+        }
+
+        fn upgrade(&mut self, bp: u8) {
+            let u = self.enc.upgrade_pass(&[[bp; 10]; 3]).unwrap();
+            let stream = frame_of(
+                self.re,
+                self.quant,
+                bp,
+                Tile::Upgrade(TileUpgrade {
+                    quant_idx: [0; 3],
+                    x_idx: 0,
+                    y_idx: 0,
+                    progressive_quality: 0,
+                    srl: [&u.srl[0], &u.srl[1], &u.srl[2]],
+                    raw: [&u.raw[0], &u.raw[1], &u.raw[2]],
+                }),
+            );
+            self.dec.process(&stream).unwrap();
+            self.same("upgrade");
+        }
+    }
+
+    /// The largest channel difference between two tiles.
+    fn worst(a: &[u32], b: &[u32]) -> i32 {
+        a.iter()
+            .zip(b)
+            .flat_map(|(a, b)| {
+                [16, 8, 0].map(|s| (((a >> s) & 255) as i32 - ((b >> s) & 255) as i32).abs())
+            })
+            .max()
+            .unwrap()
+    }
+
+    /// Row `rdp.progressive.encoder`: difference tiles against the reference the encoder holds, and pixels
+    /// through the forward Reduce-Extrapolate DWT, decoded by `Decoder`. Self-consistency only: no
+    /// specification vector carries progressive pixels.
+    #[test]
+    fn encoder_difference_tiles_and_reduce_extrapolate_pixels() {
+        let mut r = Rng(777);
+        let first_pixels = gradient_tile(&mut r);
+        // A small change: an 8 x 8 white square.
+        let mut second_pixels = first_pixels.clone();
+        for y in 20..28 {
+            for x in 30..38 {
+                second_pixels[y * 64 + x] = 0x00FF_FFFF;
+            }
+        }
+        // Unrelated content.
+        let third_pixels: Vec<u32> = (0..TILE_COEFFS)
+            .map(|_| r.next() as u32 & 0x00FF_FFFF)
+            .collect();
+        for re in [false, true] {
+            let quant = flat_quant(3);
+            let coefficients = |px: &[u32]| {
+                if re {
+                    tile_to_coefficients_reduce_extrapolate(px, &[quant; 3]).unwrap()
+                } else {
+                    tile_to_coefficients(px, &[quant; 3]).unwrap()
+                }
+            };
+            let mut peer = Peer {
+                re,
+                quant,
+                enc: TileEncoder::new(),
+                dec: Decoder::new(),
+            };
+            let finish = |peer: &Peer, target: &[Vec<i32>; 3], px: &[u32]| {
+                let st = peer.dec.tile(0, 0).unwrap();
+                assert!(st.complete());
+                assert_eq!(st.reduce_extrapolate, re);
+                for c in 0..3 {
+                    assert_eq!(st.components[c].dwt, target[c], "every bit delivered");
+                }
+                let err = worst(&st.pixels().unwrap(), px);
+                assert!(err <= 2, "reduce-extrapolate {re}: error {err}");
+            };
+
+            // Frame 1: an original tile, upgraded only part of the way.
+            let one = coefficients(&first_pixels);
+            assert!(!peer.first(&one, 4), "the first tile is original");
+            peer.upgrade(2);
+            assert_ne!(peer.dec.tile(0, 0).unwrap().components[0].dwt, one[0]);
+
+            // Frame 2 while the reference is still partial: a difference tile, then every bit.
+            let two = coefficients(&second_pixels);
+            assert!(
+                peer.first(&two, 3),
+                "a small change is sent as a difference"
+            );
+            peer.upgrade(1);
+            peer.upgrade(0);
+            finish(&peer, &two, &second_pixels);
+
+            // The same content again: a difference of zeros, which changes nothing.
+            assert!(peer.first(&two, 0));
+            finish(&peer, &two, &second_pixels);
+
+            // Unrelated content: the original has more zeros and replaces the reference.
+            let three = coefficients(&third_pixels);
+            let difference = peer.first(&three, 2);
+            assert!(!difference, "noise is sent as an original tile");
+            peer.upgrade(0);
+            finish(&peer, &three, &third_pixels);
+        }
+    }
+
+    #[test]
+    fn the_reference_stays_equal_over_many_random_frames() {
+        let mut r = Rng(0x1234_5678_9ABC_DEF1);
+        let quant = flat_quant(6);
+        for re in [false, true] {
+            let mut peer = Peer {
+                re,
+                quant,
+                enc: TileEncoder::new(),
+                dec: Decoder::new(),
+            };
+            let layout = tile_layout(re);
+            let mut target = [0, 1, 2].map(|_| random_target(&mut r, &layout));
+            let (mut differences, mut originals) = (0, 0);
+            for frame in 0..24 {
+                // Mostly small edits of the frame before, now and then a new picture.
+                if frame % 6 == 5 {
+                    target = [0, 1, 2].map(|_| random_target(&mut r, &layout));
+                } else {
+                    for t in &mut target {
+                        for _ in 0..40 {
+                            let i = r.below(TILE_COEFFS as u64) as usize;
+                            t[i] += r.below(41) as i32 - 20;
+                        }
+                    }
+                }
+                let mut bp = 2 + r.below(5) as u8;
+                if peer.first(&target, bp) {
+                    differences += 1;
+                } else {
+                    originals += 1;
+                }
+                // Some frames are abandoned before all their bits were sent.
+                while bp > 0 && r.below(3) != 0 {
+                    bp -= 1 + r.below(u64::from(bp)) as u8;
+                    peer.upgrade(bp);
+                }
+                if bp == 0 {
+                    for (c, want) in target.iter().enumerate() {
+                        assert_eq!(&peer.enc.reference(c).unwrap(), want);
+                    }
+                }
+            }
+            assert!(
+                differences > 5 && originals > 1,
+                "{differences} {originals}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_difference_decision_counts_zeros_of_luma_outside_ll3() {
+        let quant = [flat_quant(6); 3];
+        let bp = [[0u8; 10]; 3];
+        // Every coefficient nonzero, so an original tile has no zeros at all.
+        let plane = |v: i32| vec![v; TILE_COEFFS];
+        let ll3 = TILE_COEFFS - 64;
+        let start = [plane(5), plane(5), plane(5)];
+        let sent = |luma: Vec<i32>, q: &[ComponentQuant; 3], re: bool| {
+            let mut e = TileEncoder::new();
+            assert!(!e.first_pass(&start, &quant, false, &bp).unwrap().difference);
+            e.first_pass(&[luma, plane(5), plane(5)], q, re, &bp)
+                .unwrap()
+                .difference
+        };
+        // One unchanged non-LL luma coefficient is one zero more.
+        let mut one_same = plane(6);
+        one_same[0] = 5;
+        assert!(sent(one_same.clone(), &quant, false));
+        // A tie (no zero either way) is an original tile, however much of Cb, Cr and LL3 is unchanged.
+        let mut only_ll = plane(6);
+        only_ll[ll3..].fill(5);
+        assert!(!sent(only_ll, &quant, false));
+        // One zero in each is a tie too.
+        let mut tie = one_same.clone();
+        tie[1] = 0;
+        assert!(!sent(tie, &quant, false));
+        // Another region table or another DWT method: the reference is in the wrong units.
+        assert!(!sent(plane(5), &[flat_quant(7); 3], false));
+        assert!(!sent(plane(5), &quant, true));
+        assert!(sent(plane(5), &quant, false));
+        // A forgotten tile starts again.
+        let mut e = TileEncoder::new();
+        e.first_pass(&start, &quant, false, &bp).unwrap();
+        e.reset();
+        assert_eq!(e.reference(0), None);
+        assert!(!e.first_pass(&start, &quant, false, &bp).unwrap().difference);
+    }
+
+    #[test]
+    fn a_refused_pass_leaves_the_reference_alone() {
+        let quant = [flat_quant(6); 3];
+        let mut e = TileEncoder::new();
+        assert_eq!(
+            e.upgrade_pass(&[[0; 10]; 3]),
+            Err(Error::Invalid("progressive upgrade without a first pass"))
+        );
+        let mut s = SentCoeffs::new(14);
+        assert!(s.upgrade_pass(&EX_LAYOUT, &[0; 3]).is_err());
+        let target = [0, 1, 2].map(|_| vec![100; TILE_COEFFS]);
+        e.first_pass(&target, &quant, false, &[[3; 10]; 3]).unwrap();
+        let before = e.reference(0).unwrap();
+        // The third component cannot be encoded: nothing changes, the first two included.
+        let mut bad = target.clone();
+        bad[0][0] = 7;
+        bad[2][0] = i32::MAX;
+        assert!(e.first_pass(&bad, &quant, false, &[[0; 10]; 3]).is_err());
+        assert!(e.upgrade_pass(&[[0; 10], [0; 10], [4; 10]]).is_err());
+        assert_eq!(e.reference(0).unwrap(), before);
+        assert_eq!(e.reference(3), None);
+        assert!(e.upgrade_pass(&[[0; 10]; 3]).is_ok());
+        assert_eq!(e.reference(0).unwrap(), target[0]);
+        assert!(
+            e.first_pass(&[vec![0; 1], vec![], vec![]], &quant, false, &[[0; 10]; 3])
+                .is_err()
+        );
+    }
+
+    /// The bands of a ramp can be worked out by hand: a 5/3 high pass of a straight line is zero, the 65th
+    /// input `2 * x[63] - x[62]` continues the line, so every high band is zero up to the tile edge and each
+    /// low pass keeps every second sample. LL3 is then the ramp at positions 0, 8, ..., 64.
+    #[test]
+    fn a_ramp_has_no_high_band_in_the_reduce_extrapolate_dwt_derived() {
+        let ramp: Vec<i32> = (0..TILE_COEFFS)
+            .map(|i| 64 * (i % 64) as i32 + 128 * (i / 64) as i32)
+            .collect();
+        let bands = forward_dwt_reduce_extrapolate(&ramp).unwrap();
+        let ll3_at = TILE_COEFFS - 81;
+        assert!(bands[..ll3_at].iter().all(|&v| v == 0));
+        for r in 0..9 {
+            for c in 0..9 {
+                assert_eq!(bands[ll3_at + r * 9 + c], 512 * c as i32 + 1024 * r as i32);
+            }
+        }
+        assert_eq!(inverse_dwt_reduce_extrapolate(&bands), ramp);
+        assert!(forward_dwt_reduce_extrapolate(&ramp[1..]).is_err());
+    }
+
+    /// Forward then inverse of any plane: self-consistency, within the loss of the halved odd samples.
+    #[test]
+    fn the_forward_reduce_extrapolate_dwt_is_undone_by_the_inverse() {
+        let mut r = Rng(31);
+        for _ in 0..40 {
+            let plane: Vec<i32> = (0..TILE_COEFFS)
+                .map(|_| r.below(8161) as i32 - 4096)
+                .collect();
+            let bands = forward_dwt_reduce_extrapolate(&plane).unwrap();
+            let back = inverse_dwt_reduce_extrapolate(&bands);
+            let worst = plane
+                .iter()
+                .zip(&back)
+                .map(|(a, b)| (a - b).abs())
+                .max()
+                .unwrap();
+            // Seven units at most for these planes; one pixel level is 32 units of 11.5 fixed point.
+            assert!(worst <= 8, "round trip error {worst}");
+        }
+        // Hostile magnitudes saturate instead of overflowing.
+        let wild: Vec<i32> = (0..TILE_COEFFS)
+            .map(|i| if i % 3 == 0 { i32::MIN } else { i32::MAX })
+            .collect();
+        assert!(forward_dwt_reduce_extrapolate(&wild).is_ok());
+    }
 }

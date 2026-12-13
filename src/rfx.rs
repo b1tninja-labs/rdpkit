@@ -1132,6 +1132,112 @@ pub fn inverse_dwt_reduce_extrapolate(bands: &[i32]) -> Vec<i32> {
     idwt_level_re(&l1, hl1, lh1, hh1, 33, 31, true)
 }
 
+/// One forward 5/3 lifting pass of the Reduce-Extrapolate method over an odd number `2 * nl - 1` of
+/// samples, giving `nl` low and `high.len()` (at most `nl - 1`) high samples: the inverse of
+/// [`idwt_1d_re`], with the same mirroring. A high sample that is not stored is taken as zero, which
+/// at level 1 is the 32nd one: the 65th input makes it zero (3.2.8.1.2.2) and it is not sent.
+fn fdwt_1d_re(x: &[i32], low: &mut [i32], high: &mut [i32], pass: Pass) {
+    let n = low.len();
+    for (k, out) in high.iter_mut().enumerate() {
+        let a = i64::from(x[2 * k]);
+        let b = i64::from(x[2 * k + 2]);
+        let half = match pass {
+            Pass::Horizontal => half_toward_zero(a + b),
+            Pass::Vertical => half_toward_zero(a) + half_toward_zero(b),
+        };
+        *out = sat32((i64::from(x[2 * k + 1]) - half) >> 1);
+    }
+    let h = |i: usize| i64::from(high.get(i).copied().unwrap_or(0));
+    for k in 0..n {
+        let prev = if k == 0 { h(0) } else { h(k - 1) };
+        let next = if k + 1 < n { h(k) } else { h(n - 2) };
+        low[k] = sat32(i64::from(x[2 * k]) + ((prev + next + 1) >> 1));
+    }
+}
+
+/// Fill `line`, of `2 * nl - 1` samples, from the `w` given ones: at level 1 (`w` = 64) the 65th is
+/// extrapolated from the last two, `2 * x[63] - x[62]` (3.2.8.1.2.2).
+fn extrapolate(line: &mut [i32], w: usize) {
+    if line.len() > w {
+        line[w] = sat32(2 * i64::from(line[w - 1]) - i64::from(line[w - 2]));
+    }
+}
+
+/// One Reduce-Extrapolate level of the forward DWT: a `w x w` plane to `(ll, hl, lh, hh)`, with `n` low
+/// and `hn` high samples in each direction (33 and 31, 17 and 16, 9 and 8). Columns first, then rows.
+#[allow(clippy::many_single_char_names)]
+fn fdwt_level_re(x: &[i32], w: usize, n: usize, hn: usize) -> [Vec<i32>; 4] {
+    let mut l = vec![0i32; n * w];
+    let mut h = vec![0i32; hn * w];
+    let mut line = vec![0i32; 2 * n - 1];
+    let mut lc = vec![0i32; n];
+    let mut hc = vec![0i32; hn];
+    for c in 0..w {
+        for r in 0..w {
+            line[r] = x[r * w + c];
+        }
+        extrapolate(&mut line, w);
+        fdwt_1d_re(&line, &mut lc, &mut hc, Pass::Vertical);
+        for r in 0..n {
+            l[r * w + c] = lc[r];
+        }
+        for r in 0..hn {
+            h[r * w + c] = hc[r];
+        }
+    }
+    let mut ll = vec![0i32; n * n];
+    let mut hl = vec![0i32; n * hn];
+    let mut lh = vec![0i32; hn * n];
+    let mut hh = vec![0i32; hn * hn];
+    for r in 0..n {
+        line[..w].copy_from_slice(&l[r * w..(r + 1) * w]);
+        extrapolate(&mut line, w);
+        fdwt_1d_re(
+            &line,
+            &mut ll[r * n..(r + 1) * n],
+            &mut hl[r * hn..(r + 1) * hn],
+            Pass::Horizontal,
+        );
+    }
+    for r in 0..hn {
+        line[..w].copy_from_slice(&h[r * w..(r + 1) * w]);
+        extrapolate(&mut line, w);
+        fdwt_1d_re(
+            &line,
+            &mut lh[r * n..(r + 1) * n],
+            &mut hh[r * hn..(r + 1) * hn],
+            Pass::Horizontal,
+        );
+    }
+    [ll, hl, lh, hh]
+}
+
+/// The three-level forward Reduce-Extrapolate DWT (MS-RDPEGFX 3.2.8.1.2.2) of one 64 x 64 plane (11.5
+/// fixed point, row-major, level-shifted) to the 4096 sub-band values in the coefficient order of
+/// [`RE_BAND_LENS`]; the counterpart of [`inverse_dwt_reduce_extrapolate`].
+///
+/// What the text fixes: the 65th input `2 * x[63] - x[62]`, its mirroring, the sample counts (33 + 31,
+/// 17 + 16, 9 + 8), the dropped zero and the band sizes. What it does not: the rounding is the one of
+/// [`forward_dwt`], and no specification vector exists, so this is only checked against the inverse of
+/// this crate and against planes whose bands can be derived by hand.
+///
+/// # Errors
+///
+/// [`Error::Invalid`] when `plane` is not 4096 long.
+pub fn forward_dwt_reduce_extrapolate(plane: &[i32]) -> Result<Vec<i32>, Error> {
+    if plane.len() != TILE_COEFFS {
+        return Err(Error::Invalid("RemoteFX plane is not 4096 samples"));
+    }
+    let [ll1, hl1, lh1, hh1] = fdwt_level_re(plane, 64, 33, 31);
+    let [ll2, hl2, lh2, hh2] = fdwt_level_re(&ll1, 33, 17, 16);
+    let [ll3, hl3, lh3, hh3] = fdwt_level_re(&ll2, 17, RE_LL3, 8);
+    let mut out = Vec::with_capacity(TILE_COEFFS);
+    for band in [hl1, lh1, hh1, hl2, lh2, hh2, hl3, lh3, hh3, ll3] {
+        out.extend(band);
+    }
+    Ok(out)
+}
+
 // ---------------------------------------------------------------------------
 // Colour conversion (3.1.8.2.5) and tiles
 

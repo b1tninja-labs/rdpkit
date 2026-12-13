@@ -11,15 +11,16 @@
 //!   against the five frames of 4.1.2, whose coefficients are the vectors;
 //! * a [`Decoder`] holding the persistent state per tile (3.3.1.2, 3.3.1.3) under a tile budget.
 //!
-//! Not built: the inverse DWT of the Reduce-Extrapolate method (3.3.8.2.2; [`TileState::pixels`] says
-//! [`Error::Unsupported`] for it), and every pixel this module produces is unverified against a
-//! peer: the example of 4.1.2 stops at DWT coefficients. The mapping of the region's quantisation tables
-//! to bit positions, and the 12.4 versus 11.5 fixed-point question, are open (`docs/notes/progressive.md`).
+//! No specification vector carries progressive pixels (the example of 4.1.2 stops at DWT coefficients), so
+//! the pixel paths of both DWT methods are checked for self-consistency only. The mapping of the region's
+//! quantisation tables to bit positions, and the 12.4 versus 11.5 fixed-point question, are open
+//! (`docs/notes/progressive.md`).
 //!
 //! The encoder half inverts the passes and the parser: [`encode_first_pass`],
-//! [`encode_upgrade_pass`], [`tile_to_coefficients`] and the block builders ([`build_region`],
-//! [`build_tile`] and the fixed blocks). Decoding what it writes reproduces the coefficients
-//! through both passes. Difference tiles and the forward Reduce-Extrapolate DWT are not built.
+//! [`encode_upgrade_pass`], [`tile_to_coefficients`], [`tile_to_coefficients_reduce_extrapolate`] and
+//! the block builders ([`build_region`], [`build_tile`] and the fixed blocks). [`TileEncoder`] holds the
+//! reference state of a tile (3.1.8.1.4) across passes and frames, and chooses between an original and a
+//! difference tile (3.2.8.1.4). Decoding what it writes reproduces the reference after every pass.
 
 use alloc::collections::BTreeMap;
 use alloc::vec;
@@ -731,7 +732,7 @@ pub struct Segment {
 /// Without Reduce-Extrapolate this is the layout of [`rfx`] (32, 16 and 8 squared). With it the sizes follow
 /// the pass sizes of 3.2.8.1.2.2: 33 low and 31 high at level 1, 17 and 16 at level 2, 9 and 8 at level 3,
 /// so HL1 and LH1 are 31 x 33, HH1 31 x 31, HL2 and LH2 16 x 17, HH2 16 x 16, HL3 and LH3 8 x 9, HH3 8 x 8
-/// and LL3 9 x 9; these sum to 4096. Figure 3 of the specification, which draws them, was not seen.
+/// and LL3 9 x 9 (rows by columns, Figure 3 of the specification); these sum to 4096.
 #[must_use]
 pub fn tile_layout(reduce_extrapolate: bool) -> [Segment; 10] {
     let lens: [usize; 10] = if reduce_extrapolate {
@@ -1181,9 +1182,8 @@ impl Decoder {
 // (what `Coeffs::dwt` holds once every pass has been applied); a pass at bit positions `bp`
 // carries each band truncated to `bp` bits. Truncation is of the magnitude (toward zero) for a
 // band with a sign, and an arithmetic shift for LL (whose upgrade bits are unsigned), the
-// choices the decoder's add-and-multiply arithmetic implies. Not built: a difference first pass
-// (`RFX_TILE_DIFFERENCE`) and the forward Reduce-Extrapolate DWT; the coefficient passes work
-// with either layout.
+// choices 3.1.8.1.3 states. The passes work with either layout. A difference tile is the same
+// pair of passes applied to the difference from the reference (3.2.8.1.4), see `SentCoeffs`.
 
 /// The most elements the SRL and first-pass encoders accept: the size of one tile component.
 const MAX_ENCODE_ELEMENTS: usize = 4096;
@@ -1197,6 +1197,18 @@ fn check_layout(layout: &[Segment], len: usize, bit_pos: &[u8]) -> Result<(), Er
         return Err(Error::Invalid("progressive bit position above 15"));
     }
     Ok(())
+}
+
+/// `v` at bit position `bp` (3.1.8.1.3): the magnitude is shifted (rounding toward zero), except for
+/// LL, which is shifted arithmetically (toward minus infinity).
+fn prog_quantize(v: i64, bp: u8, ll: bool) -> i64 {
+    if ll {
+        v >> bp
+    } else if v < 0 {
+        -((-v) >> bp)
+    } else {
+        v >> bp
+    }
 }
 
 /// Encode the first pass (3.3.8.2.1.1) of one tile component: the bytes [`Coeffs::first_pass`]
@@ -1218,13 +1230,7 @@ pub fn encode_first_pass(
     for (seg, &bp) in layout.iter().zip(bit_pos) {
         let mut prev = 0i64;
         for i in at..at + seg.len {
-            let v = i64::from(target[i]);
-            let q = if seg.ll {
-                v >> bp
-            } else {
-                let m = v.abs() >> bp;
-                if v < 0 { -m } else { m }
-            };
+            let q = prog_quantize(i64::from(target[i]), bp, seg.ll);
             let c = if seg.ll {
                 let d = q - prev;
                 prev = q;
@@ -1341,6 +1347,258 @@ pub fn encode_upgrade_pass(
     Ok((srl.w.out, raw.out))
 }
 
+// --- the reference state of the encoder ---
+
+/// The encoder's side of one tile component across passes and frames: the counterpart of [`Coeffs`].
+///
+/// What is being sent is `SB` (3.2.8.1.5.1): the quantised coefficients of the frame for an original tile,
+/// their difference from the reference for a difference tile. The reference (`Ref`, 3.1.8.1.4) is what the
+/// decoder holds: the reference before the first pass (zero for an original tile, 3.2.8.1.4) plus `SB`
+/// quantised to the bit position of the last pass (`Ref = Ref + DTS`, 3.2.8.1.5.3). It is computed here
+/// from that formula, not by running the decoder. The upgrade passes send the remaining bits of `SB`, and
+/// a sign is "known" from `SB`, not from the reference (3.2.8.1.5.2, `DAS`).
+///
+/// The state assumes that every stream it returns reaches the decoder and is applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SentCoeffs {
+    base: Vec<i32>,
+    sent: Vec<i32>,
+    /// Empty until a first pass.
+    bit_pos: Vec<u8>,
+}
+
+impl SentCoeffs {
+    /// An empty reference of `n` elements.
+    #[must_use]
+    pub fn new(n: usize) -> Self {
+        Self {
+            base: vec![0; n],
+            sent: vec![0; n],
+            bit_pos: Vec::new(),
+        }
+    }
+
+    /// The reference, for the band layout of the last pass: what [`Coeffs::dwt`] is on a decoder that
+    /// applied every pass.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a layout that does not match.
+    pub fn reference(&self, layout: &[Segment]) -> Result<Vec<i32>, Error> {
+        if self.bit_pos.is_empty() {
+            return Ok(vec![0; self.base.len()]);
+        }
+        check_layout(layout, self.base.len(), &self.bit_pos)?;
+        let mut out = self.base.clone();
+        let mut at = 0;
+        for (seg, &bp) in layout.iter().zip(&self.bit_pos) {
+            for i in at..at + seg.len {
+                let q = prog_quantize(i64::from(self.sent[i]), bp, seg.ll);
+                out[i] = sat32(i64::from(out[i]) + q * (1i64 << bp));
+            }
+            at += seg.len;
+        }
+        Ok(out)
+    }
+
+    /// The first pass of a frame at `bit_pos` for the quantised coefficients `target` (`DwtQ`): the data
+    /// [`Coeffs::first_pass`] reads with `diff` equal to `difference`. A difference tile sends
+    /// `target - reference`.
+    ///
+    /// # Errors
+    ///
+    /// As [`encode_first_pass`]; the state is unchanged on error.
+    pub fn first_pass(
+        &mut self,
+        layout: &[Segment],
+        bit_pos: &[u8],
+        target: &[i32],
+        difference: bool,
+    ) -> Result<Vec<u8>, Error> {
+        check_layout(layout, target.len(), bit_pos)?;
+        if target.len() != self.base.len() {
+            return Err(Error::Invalid("progressive band layout"));
+        }
+        let base = if difference {
+            self.reference(layout)?
+        } else {
+            vec![0; target.len()]
+        };
+        let sent: Vec<i32> = target
+            .iter()
+            .zip(&base)
+            .map(|(&t, &r)| t.saturating_sub(r))
+            .collect();
+        let data = encode_first_pass(layout, bit_pos, &sent)?;
+        self.base = base;
+        self.sent = sent;
+        self.bit_pos = bit_pos.to_vec();
+        Ok(data)
+    }
+
+    /// An upgrade pass to `bit_pos`: returns `(srl, raw)`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] without a first pass; otherwise as [`encode_upgrade_pass`]. The state is
+    /// unchanged on error.
+    pub fn upgrade_pass(
+        &mut self,
+        layout: &[Segment],
+        bit_pos: &[u8],
+    ) -> Result<(Vec<u8>, Vec<u8>), Error> {
+        if self.bit_pos.is_empty() {
+            return Err(Error::Invalid("progressive upgrade without a first pass"));
+        }
+        let out = encode_upgrade_pass(layout, &self.bit_pos, bit_pos, &self.sent)?;
+        self.bit_pos = bit_pos.to_vec();
+        Ok(out)
+    }
+}
+
+/// The first pass of a tile, as [`TileEncoder::first_pass`] built it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodedFirstPass {
+    /// Whether this is a difference tile: the tile block's `flags` must then be [`RFX_TILE_DIFFERENCE`].
+    pub difference: bool,
+    /// `yData`, `cbData`, `crData`.
+    pub data: [Vec<u8>; 3],
+}
+
+/// An upgrade pass of a tile, as [`TileEncoder::upgrade_pass`] built it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodedUpgrade {
+    /// `ySrlData`, `cbSrlData`, `crSrlData`.
+    pub srl: [Vec<u8>; 3],
+    /// `yRawData`, `cbRawData`, `crRawData`.
+    pub raw: [Vec<u8>; 3],
+}
+
+#[derive(Debug, Clone)]
+struct SentTile {
+    components: [SentCoeffs; 3],
+    quant: [ComponentQuant; 3],
+    reduce_extrapolate: bool,
+}
+
+/// The encoder's state of one tile position (3.1.8.1.4): one per tile the peer's decoder keeps.
+///
+/// A tile is sent as a difference tile when that leaves more zeros in the non-LL bands of the Y component
+/// than the original would; a tie, a first frame, a changed DWT method or changed regular quantisation
+/// tables give an original tile. The tie and first-frame rules are 3.2.8.1.4; the last two are this
+/// crate's: the reference is a number in the domain of one region table and one band layout.
+///
+/// Call [`TileEncoder::reset`] when the peer forgets the tile (its surface or encoding context is gone).
+#[derive(Debug, Clone, Default)]
+pub struct TileEncoder {
+    state: Option<SentTile>,
+}
+
+impl TileEncoder {
+    /// A tile that has not been sent.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Forget the reference: the next tile is an original tile.
+    pub fn reset(&mut self) {
+        self.state = None;
+    }
+
+    /// The reference of one component (0 to 2), in the band order of the last pass; `None` before the first
+    /// pass or for a component that does not exist.
+    #[must_use]
+    pub fn reference(&self, component: usize) -> Option<Vec<i32>> {
+        let st = self.state.as_ref()?;
+        let layout = tile_layout(st.reduce_extrapolate);
+        st.components.get(component)?.reference(&layout).ok()
+    }
+
+    /// The first pass of a new frame of this tile.
+    ///
+    /// `target` is the quantised coefficients of Y, Cb and Cr in the domain of `quant`
+    /// ([`tile_to_coefficients`], or [`tile_to_coefficients_reduce_extrapolate`] with
+    /// `reduce_extrapolate`), and `bit_pos` the bit positions of the progressive stage (all zero for a
+    /// simple tile or full quality). The region that carries the result, and the regions of the upgrades
+    /// after it, must name these tables and this DWT method.
+    ///
+    /// # Errors
+    ///
+    /// As [`encode_first_pass`]; the state is unchanged on error.
+    pub fn first_pass(
+        &mut self,
+        target: &[Vec<i32>; 3],
+        quant: &[ComponentQuant; 3],
+        reduce_extrapolate: bool,
+        bit_pos: &[[u8; 10]; 3],
+    ) -> Result<EncodedFirstPass, Error> {
+        let layout = tile_layout(reduce_extrapolate);
+        if target.iter().any(|t| t.len() != TILE_COEFFS) {
+            return Err(Error::Invalid("progressive tile is not 4096 coefficients"));
+        }
+        let usable = self
+            .state
+            .as_ref()
+            .filter(|s| s.reduce_extrapolate == reduce_extrapolate && s.quant == *quant);
+        let difference = match usable {
+            Some(s) => {
+                let reference = s.components[0].reference(&layout)?;
+                let non_ll = TILE_COEFFS - layout[9].len;
+                let original = target[0][..non_ll].iter().filter(|&&v| v == 0).count();
+                let diff = target[0][..non_ll]
+                    .iter()
+                    .zip(&reference)
+                    .filter(|(t, r)| t == r)
+                    .count();
+                diff > original
+            }
+            None => false,
+        };
+        let mut components = match usable {
+            Some(s) => s.components.clone(),
+            None => [0, 1, 2].map(|_| SentCoeffs::new(TILE_COEFFS)),
+        };
+        let mut data = [Vec::new(), Vec::new(), Vec::new()];
+        for c in 0..3 {
+            data[c] = components[c].first_pass(&layout, &bit_pos[c], &target[c], difference)?;
+        }
+        self.state = Some(SentTile {
+            components,
+            quant: *quant,
+            reduce_extrapolate,
+        });
+        Ok(EncodedFirstPass { difference, data })
+    }
+
+    /// An upgrade pass to `bit_pos`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] without a first pass or for a raised bit position; the state is unchanged on error.
+    pub fn upgrade_pass(&mut self, bit_pos: &[[u8; 10]; 3]) -> Result<EncodedUpgrade, Error> {
+        let st = self
+            .state
+            .as_ref()
+            .ok_or(Error::Invalid("progressive upgrade without a first pass"))?;
+        let layout = tile_layout(st.reduce_extrapolate);
+        let mut components = st.components.clone();
+        let mut out = EncodedUpgrade {
+            srl: [Vec::new(), Vec::new(), Vec::new()],
+            raw: [Vec::new(), Vec::new(), Vec::new()],
+        };
+        for c in 0..3 {
+            let (srl, raw) = components[c].upgrade_pass(&layout, &bit_pos[c])?;
+            out.srl[c] = srl;
+            out.raw[c] = raw;
+        }
+        if let Some(st) = self.state.as_mut() {
+            st.components = components;
+        }
+        Ok(out)
+    }
+}
+
 /// Quantise the sub-bands of a plane (11.5 fixed point, the layout of [`rfx::Band::offset`], as
 /// [`rfx::forward_dwt`] gives) into the regular quantised domain of a region's `quantVals`: each
 /// value is divided by `2^(factor - 1)` rounding to nearest, the inverse of the shift in
@@ -1350,11 +1608,19 @@ pub fn encode_upgrade_pass(
 ///
 /// [`Error::Invalid`] for a `bands` that is not 4096 long or a factor of zero.
 pub fn quantize_bands(bands: &[i32], quant: &ComponentQuant) -> Result<Vec<i32>, Error> {
+    quantize(bands, quant, &tile_layout(false))
+}
+
+/// [`quantize_bands`] for either band layout.
+fn quantize(bands: &[i32], quant: &ComponentQuant, layout: &[Segment]) -> Result<Vec<i32>, Error> {
     if bands.len() != TILE_COEFFS {
         return Err(Error::Invalid("progressive bands are not 4096 values"));
     }
     let mut out = bands.to_vec();
-    for band in Band::ALL {
+    let mut at = 0;
+    for (band, seg) in Band::ALL.into_iter().zip(layout) {
+        let range = at..at + seg.len;
+        at += seg.len;
         let f = quant.get(band);
         if f == 0 {
             return Err(Error::Invalid("progressive quantization factor of zero"));
@@ -1363,7 +1629,7 @@ pub fn quantize_bands(bands: &[i32], quant: &ComponentQuant) -> Result<Vec<i32>,
         if shift == 0 {
             continue;
         }
-        for v in &mut out[band.offset()..band.offset() + band.side() * band.side()] {
+        for v in &mut out[range] {
             *v = sat32((i64::from(*v) + (1i64 << (shift - 1))) >> shift);
         }
     }
@@ -1371,7 +1637,7 @@ pub fn quantize_bands(bands: &[i32], quant: &ComponentQuant) -> Result<Vec<i32>,
 }
 
 /// The three quantised coefficient arrays of a 64 x 64 tile of `0x00RRGGBB` pixels (colour
-/// conversion, forward DWT of [`rfx`], [`quantize_bands`]), without Reduce-Extrapolate.
+/// conversion, the original forward DWT of [`rfx::forward_dwt`], [`quantize_bands`]).
 ///
 /// # Errors
 ///
@@ -1384,6 +1650,26 @@ pub fn tile_to_coefficients(
     let mut out: [Vec<i32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     for c in 0..3 {
         out[c] = quantize_bands(&rfx::forward_dwt(&planes[c])?, &quants[c])?;
+    }
+    Ok(out)
+}
+
+/// [`tile_to_coefficients`] for a Reduce-Extrapolate region: the forward DWT is
+/// [`rfx::forward_dwt_reduce_extrapolate`] and the bands are those of [`tile_layout`] with `true`.
+///
+/// # Errors
+///
+/// [`Error::Invalid`] for a pixel slice that is not 4096 long or a factor of zero.
+pub fn tile_to_coefficients_reduce_extrapolate(
+    pixels: &[u32],
+    quants: &[ComponentQuant; 3],
+) -> Result<[Vec<i32>; 3], Error> {
+    let planes = rfx::tile_to_planes(pixels)?;
+    let layout = tile_layout(true);
+    let mut out: [Vec<i32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for c in 0..3 {
+        let bands = rfx::forward_dwt_reduce_extrapolate(&planes[c])?;
+        out[c] = quantize(&bands, &quants[c], &layout)?;
     }
     Ok(out)
 }
