@@ -23,7 +23,7 @@ a sans-I/O drive client, `Session`, that calls a caller-supplied `DriveBackend`.
 | MS-RDPEPC 2.2.1.1, 2.2.2.2 to 2.2.2.6 | read | XPS mode and the four printer cache data PDUs |
 | MS-RDPEPC 2.2.2.1, 2.2.2.7 to 2.2.2.12, 3.x | not read | Printer device data and printer I/O |
 | MS-RDPESP, MS-RDPESC | not read here | Port and smart card layouts (their own notes) |
-| MS-FSCC 2.3 structures other than those listed under "Typed FSCTLs" below, MS-FSA 2.1.5.11 | not read | The FSCTLs left untyped; the notification algorithm MS-FSCC 2.7 names |
+| MS-FSCC 2.3 structures of FSCTLs that MS-RDPEFS does not list, MS-FSA 2.1.5.11 | not read | Untyped codes; the notification algorithm MS-FSCC 2.7 names |
 
 ## What the text states and what it leaves unclear
 
@@ -135,8 +135,7 @@ Written 2026-12-04. Everything below was read through `openspecs_read`; no speci
 - **The module.** `rdpdr::fsctl` (codes, `FsctlRequest`, `FsctlReply`, `FileObjectIdBuffer`, `AllocatedRange`) and
   `rdpdr::notify` (`filter`, `FileAction`, `FileNotifyInformation`), also re-exported from `rdpdr`. Typed: create or get, delete,
   get and set object id, set object id extended, get and set compression, set sparse, set zero data, set zero on
-  deallocation, recall file, query allocated ranges, is pathname valid, pipe wait. Every other code, listed by MS-RDPEFS or
-  not, is `FsctlRequest::Other` with the octets as sent.
+  deallocation, recall file, query allocated ranges, is pathname valid, pipe wait. The rest are in "The other structures" below.
 - **Opaque octets stay.** `RequestBody::DeviceControl` is unchanged. `DriveBackend::fsctl` is a new method whose default hands
   the request's code and raw input to `device_control` and returns the answer as `FsctlReply::Raw`, so an existing backend
   sees what it saw before (an empty `FSCTL_SET_SPARSE` input is not rewritten to one octet).
@@ -148,7 +147,7 @@ Written 2026-12-04. Everything below was read through `openspecs_read`; no speci
   per-FSCTL error tables only. The reply decoder is stricter than the request decoder where the text is: a compression
   state is 0 or 2 (the request may also be 1), and a reply range has a length above 0.
 - **Read-only drives** now serve `FSCTL_GET_OBJECT_ID`, `FSCTL_GET_COMPRESSION`, `FSCTL_QUERY_ALLOCATED_RANGES` and
-  `FSCTL_IS_PATHNAME_VALID` and refuse every other code, typed or not, with `STATUS_ACCESS_DENIED` (this crate's
+  `FSCTL_IS_PATHNAME_VALID` (and the queries listed under "The other structures") and refuse every other code, typed or not, with `STATUS_ACCESS_DENIED` (this crate's
   classification of which codes cannot change the file; `FSCTL_CREATE_OR_GET_OBJECT_ID` can, because it creates the id).
 - **Output size.** A reply longer than `OutputBufferLength` is `STATUS_BUFFER_TOO_SMALL` with an empty buffer, as before.
   2.3.52 describes `STATUS_BUFFER_OVERFLOW` with a partial list for allocated ranges; that is not modelled.
@@ -164,10 +163,33 @@ Written 2026-12-04. Everything below was read through `openspecs_read`; no speci
 - **Completing a notification.** `NotifyResult::Changes(records)` from the backend, and
   `Session::complete_notify_changes(device, completion, &records)`, encode the buffer; `complete_notify` still takes opaque
   octets and does not validate them. `CompletionBody::notify_changes(max)` reads a completion back.
-- **Not done.** The 13 numbered FSCTLs MS-RDPEFS lists that are not typed (reparse points, USN, retrieval pointers,
-  statistics, NTFS volume data, SIS copy, find files by SID, encryption, link tracking, pipe transceive) and the two it
-  lists without a number pass through as `Other`; MS-FSA 2.1.5.11 (which
-  changes occur) is the backend's business.
+
+### The other structures (2026-12-13)
+
+Read through `openspecs_read`: MS-FSCC 2.1.1, 2.1.2.1 to 2.1.2.5, 2.1.7, 2.1.8, 2.3.5, 2.3.6, 2.3.11, 2.3.12,
+2.3.12.1 to 2.3.12.4 (2.3.12.2.1 to 2.3.12.2.5 included), 2.3.15, 2.3.16, 2.3.21, 2.3.22, 2.3.27, 2.3.28, 2.3.31,
+2.3.32, 2.3.32.1, 2.3.37 (with 2.3.37.1 to 2.3.37.3.2), 2.3.38, 2.3.47, 2.3.48, 2.3.61, 2.3.62 (with 2.3.62.1 to
+2.3.62.3), 2.3.71, 2.3.72, 2.3.72.1, 2.3.81, 2.3.89, 2.3.90, 2.3.92, 2.3.93, product notes 25 and 56 to 61 in 6;
+2.4.41.1 (SIDs are sent little-endian); MS-DTYP 2.4.2.2; MS-RDPEFS 2.2.1.4, 2.2.2.7.1, 2.2.3.3.5, 3.2.5.2.11.
+
+- **Typed.** Reparse points (get, set, delete; symbolic link and mount point names), statistics, NTFS volume data,
+  retrieval pointers, USN record V2 and V3 and close record, SIS copy, find files by SID, encryption, pipe
+  transceive (the input has no structure). NFS and LX symlink reparse data stay octets: 2.1.2.1 says clients
+  SHOULD treat them as opaque.
+- **Link tracking stays `Other`.** 2.3.37 has an SMB and an SMB2 layout and nothing read says which a redirected
+  device receives. `fsctl::RemoteLinkTracking` encodes and decodes both for a caller who knows.
+- **Readings, unverified against a server.** `SizeOfCompleteStructure` is written as the total for all
+  processors, as 2.3.12.1 says and works through, and is ignored when read. A USN reply is one record whose
+  `RecordLength` is the buffer length. A zero `FileNameLength` in a find-by-SID reply is padding (product note
+  25). Symbolic link and mount point names are written without terminators. An unpaired surrogate in a name is
+  refused, though a file system can hold one.
+- **Behaviour change.** A backend now gets `STATUS_INVALID_PARAMETER` answered for it when the input of one of
+  these codes does not hold its structure; before, it saw the octets. Read-only drives now also pass get reparse
+  point, statistics, NTFS volume data, retrieval pointers, read USN data and find files by SID to the backend.
+- **Not defined by what was read.** MS-RDPEFS 2.2.1.4 gives no `MajorFunction` value and no layout for security,
+  cleanup, flush or shutdown requests; only the `ioCode1` bits of 2.2.2.7.1 name them. They stay
+  `RequestBody::Other`. `FSCTL_LMR_GET_LINK_TRACKING_INFORMATION` and `FSCTL_SET_SHORT_NAME_BEHAVIOR` have no
+  number in MS-FSCC 2.3. MS-FSA 2.1.5.11 (which changes occur) is the backend's business.
 
 ## The server role
 
@@ -220,5 +242,5 @@ according to 3.1.5.1" and were not each read). The PDUs are the existing `rdpdr`
   No attempt is made to check that a printer was announced.
 - **Not done.** Server-side builders for the smart card, printer and port device requests (the servers of MS-RDPESC, MS-RDPEPC
   and MS-RDPESP are other rows); the security requests (`IRP_MJ_QUERY_SECURITY`, `IRP_MJ_SET_SECURITY`) and the cleanup, flush
-  and shutdown majors, which `RequestBody` does not model; a restart of the exchange on the same `Server` (make a new one);
+  and shutdown majors, which `RequestBody` does not model (no value or layout is published in MS-RDPEFS 2.2.1.4); a restart of the exchange on the same `Server` (make a new one);
   checking a client's `ClientId` for uniqueness (the caller supplies the server's); a live Windows client.

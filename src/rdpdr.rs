@@ -1431,8 +1431,11 @@ impl DirectoryEntry {
 /// available as opaque octets ([`RequestBody::DeviceControl`]); [`FsctlRequest::decode`] reads them
 /// and [`FsctlReply::encode`] writes the `OutputBuffer`.
 ///
-/// Only the FSCTLs whose structures are small and fixed are typed. Every other code, whether or not
-/// MS-RDPEFS lists it, is [`FsctlRequest::Other`] with the octets untouched.
+/// Every FSCTL of that list whose number and layout MS-FSCC 2.3 publishes is typed, but one:
+/// `FSCTL_LMR_SET_LINK_TRACKING_INFORMATION` has one layout for SMB and another for SMB2
+/// (MS-FSCC 2.3.37) and nothing read says which a redirected device receives, so it stays opaque
+/// (both are offered as [`fsctl::RemoteLinkTracking`]). It, and every code the list does not hold,
+/// is [`FsctlRequest::Other`] with the octets untouched.
 pub mod fsctl {
     use alloc::string::String;
     use alloc::vec::Vec;
@@ -1478,6 +1481,27 @@ pub mod fsctl {
         pub const COMPRESSION_FORMAT_NONE: u16 = 0;
         pub const COMPRESSION_FORMAT_DEFAULT: u16 = 1;
         pub const COMPRESSION_FORMAT_LZNT1: u16 = 2;
+
+        // MS-FSCC 2.1.2.1 and 2.1.2.4.
+        pub const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+        pub const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+        pub const SYMLINK_FLAG_RELATIVE: u32 = 0x0000_0001;
+
+        // MS-FSCC 2.3.12.1.
+        pub const FILESYSTEM_STATISTICS_TYPE_NTFS: u16 = 1;
+        pub const FILESYSTEM_STATISTICS_TYPE_FAT: u16 = 2;
+        pub const FILESYSTEM_STATISTICS_TYPE_EXFAT: u16 = 3;
+        pub const FILESYSTEM_STATISTICS_TYPE_REFS: u16 = 4;
+
+        // MS-FSCC 2.3.71.
+        pub const FILE_SET_ENCRYPTION: u32 = 1;
+        pub const FILE_CLEAR_ENCRYPTION: u32 = 2;
+        pub const STREAM_SET_ENCRYPTION: u32 = 3;
+        pub const STREAM_CLEAR_ENCRYPTION: u32 = 4;
+
+        // MS-FSCC 2.3.89.
+        pub const COPYFILE_SIS_LINK: u32 = 1;
+        pub const COPYFILE_SIS_REPLACE: u32 = 2;
     }
 
     /// The FSCTLs MS-RDPEFS 2.2.3.3.5 lists whose numbers MS-FSCC 2.3 gives.
@@ -1654,6 +1678,44 @@ pub mod fsctl {
             /// The pipe name, without `\pipe\`.
             name: String,
         },
+        /// `FSCTL_GET_REPARSE_POINT`: no input (2.3.27).
+        GetReparsePoint,
+        /// `FSCTL_SET_REPARSE_POINT` with a reparse data buffer (2.3.81).
+        SetReparsePoint(ReparseData),
+        /// `FSCTL_DELETE_REPARSE_POINT` with a reparse data buffer that holds no data (2.3.5,
+        /// 2.3.6).
+        DeleteReparsePoint(ReparseData),
+        /// `FSCTL_FILESYSTEM_GET_STATISTICS`: no input (2.3.11).
+        FilesystemGetStatistics,
+        /// `FSCTL_GET_NTFS_VOLUME_DATA`: no input (2.3.21).
+        GetNtfsVolumeData,
+        /// `FSCTL_GET_RETRIEVAL_POINTERS`: a `STARTING_VCN_INPUT_BUFFER` (2.3.31).
+        GetRetrievalPointers {
+            /// `StartingVcn`, at least 0.
+            starting_vcn: i64,
+        },
+        /// `FSCTL_READ_FILE_USN_DATA` with its optional `READ_FILE_USN_DATA` (2.3.61).
+        ReadFileUsnData(Option<UsnVersions>),
+        /// `FSCTL_WRITE_USN_CLOSE_RECORD`: no input (2.3.92).
+        WriteUsnCloseRecord,
+        /// `FSCTL_SIS_COPYFILE`: an `SI_COPYFILE` (2.3.89).
+        SisCopyFile(SisCopyFile),
+        /// `FSCTL_FIND_FILES_BY_SID`: a `FIND_BY_SID_DATA` (2.3.15).
+        FindFilesBySid {
+            /// `Restart`: search from the beginning of the directory.
+            restart: bool,
+            /// The owner to look for.
+            sid: Sid,
+        },
+        /// `FSCTL_SET_ENCRYPTION`: an `ENCRYPTION_BUFFER` (2.3.71).
+        SetEncryption {
+            /// `EncryptionOperation`, 1 to 4.
+            operation: u32,
+            /// `Private`, meaningful only to the Encrypting File System.
+            private: u8,
+        },
+        /// `FSCTL_PIPE_TRANSCEIVE`: octets for the pipe, with no structure (2.3.47).
+        PipeTransceive(PipeData),
         /// Any other code: the octets as sent.
         Other {
             /// `IoControlCode`.
@@ -1683,6 +1745,7 @@ pub mod fsctl {
         /// [`Error::Truncated`] or [`Error::Invalid`] when the input of a typed code does not hold
         /// what the structure requires (a negative offset, a compression state that is not 0, 1 or
         /// 2, an odd-length name). The session answers such a request `STATUS_INVALID_PARAMETER`.
+        #[allow(clippy::too_many_lines)] // one arm per FSCTL, as in the specification
         pub fn decode(io_control_code: u32, input: &[u8]) -> Result<Self, Error> {
             let mut r = Reader::new(input);
             Ok(match io_control_code {
@@ -1746,6 +1809,56 @@ pub mod fsctl {
                         name: text(r.take(n)?, "pipe name")?,
                     }
                 }
+                code::FSCTL_GET_REPARSE_POINT => Self::GetReparsePoint,
+                code::FSCTL_SET_REPARSE_POINT => Self::SetReparsePoint(ReparseData::decode(input)?),
+                code::FSCTL_DELETE_REPARSE_POINT => {
+                    let data = ReparseData::decode(input)?;
+                    if !data.data().is_empty() {
+                        return Err(Error::Invalid("reparse data on delete"));
+                    }
+                    Self::DeleteReparsePoint(data)
+                }
+                code::FSCTL_FILESYSTEM_GET_STATISTICS => Self::FilesystemGetStatistics,
+                code::FSCTL_GET_NTFS_VOLUME_DATA => Self::GetNtfsVolumeData,
+                code::FSCTL_GET_RETRIEVAL_POINTERS => {
+                    let starting_vcn = r.i64()?;
+                    if starting_vcn < 0 {
+                        return Err(Error::Invalid("starting VCN"));
+                    }
+                    Self::GetRetrievalPointers { starting_vcn }
+                }
+                code::FSCTL_READ_FILE_USN_DATA => Self::ReadFileUsnData(if input.is_empty() {
+                    None
+                } else {
+                    Some(UsnVersions {
+                        min_major_version: r.u16()?,
+                        max_major_version: r.u16()?,
+                    })
+                }),
+                code::FSCTL_WRITE_USN_CLOSE_RECORD => Self::WriteUsnCloseRecord,
+                code::FSCTL_SIS_COPYFILE => Self::SisCopyFile(SisCopyFile::decode(input)?),
+                code::FSCTL_FIND_FILES_BY_SID => {
+                    let restart = r.u32()?;
+                    if restart > 1 {
+                        return Err(Error::Invalid("restart value"));
+                    }
+                    Self::FindFilesBySid {
+                        restart: restart == 1,
+                        sid: Sid::read(&mut r)?,
+                    }
+                }
+                code::FSCTL_SET_ENCRYPTION => {
+                    let operation = r.u32()?;
+                    let private = r.u8()?;
+                    r.skip(3)?;
+                    if !(code::FILE_SET_ENCRYPTION..=code::STREAM_CLEAR_ENCRYPTION)
+                        .contains(&operation)
+                    {
+                        return Err(Error::Invalid("encryption operation"));
+                    }
+                    Self::SetEncryption { operation, private }
+                }
+                code::FSCTL_PIPE_TRANSCEIVE => Self::PipeTransceive(PipeData(input.to_vec())),
                 _ => Self::Other {
                     code: io_control_code,
                     input: input.to_vec(),
@@ -1771,6 +1884,18 @@ pub mod fsctl {
                 Self::QueryAllocatedRanges(_) => code::FSCTL_QUERY_ALLOCATED_RANGES,
                 Self::IsPathnameValid(_) => code::FSCTL_IS_PATHNAME_VALID,
                 Self::PipeWait { .. } => code::FSCTL_PIPE_WAIT,
+                Self::GetReparsePoint => code::FSCTL_GET_REPARSE_POINT,
+                Self::SetReparsePoint(_) => code::FSCTL_SET_REPARSE_POINT,
+                Self::DeleteReparsePoint(_) => code::FSCTL_DELETE_REPARSE_POINT,
+                Self::FilesystemGetStatistics => code::FSCTL_FILESYSTEM_GET_STATISTICS,
+                Self::GetNtfsVolumeData => code::FSCTL_GET_NTFS_VOLUME_DATA,
+                Self::GetRetrievalPointers { .. } => code::FSCTL_GET_RETRIEVAL_POINTERS,
+                Self::ReadFileUsnData(_) => code::FSCTL_READ_FILE_USN_DATA,
+                Self::WriteUsnCloseRecord => code::FSCTL_WRITE_USN_CLOSE_RECORD,
+                Self::SisCopyFile(_) => code::FSCTL_SIS_COPYFILE,
+                Self::FindFilesBySid { .. } => code::FSCTL_FIND_FILES_BY_SID,
+                Self::SetEncryption { .. } => code::FSCTL_SET_ENCRYPTION,
+                Self::PipeTransceive(_) => code::FSCTL_PIPE_TRANSCEIVE,
                 Self::Other { code, .. } => *code,
             }
         }
@@ -1787,7 +1912,29 @@ pub mod fsctl {
                 | Self::GetObjectId
                 | Self::GetCompression
                 | Self::SetZeroOnDeallocation
-                | Self::RecallFile => {}
+                | Self::RecallFile
+                | Self::GetReparsePoint
+                | Self::FilesystemGetStatistics
+                | Self::GetNtfsVolumeData
+                | Self::WriteUsnCloseRecord
+                | Self::ReadFileUsnData(None) => {}
+                Self::SetReparsePoint(d) | Self::DeleteReparsePoint(d) => v = d.encode(),
+                Self::GetRetrievalPointers { starting_vcn } => pi64(&mut v, *starting_vcn),
+                Self::ReadFileUsnData(Some(u)) => {
+                    p16(&mut v, u.min_major_version);
+                    p16(&mut v, u.max_major_version);
+                }
+                Self::SisCopyFile(c) => v = c.encode()?,
+                Self::FindFilesBySid { restart, sid } => {
+                    p32(&mut v, u32::from(*restart));
+                    sid.write(&mut v);
+                }
+                Self::SetEncryption { operation, private } => {
+                    p32(&mut v, *operation);
+                    v.push(*private);
+                    v.extend_from_slice(&[0; 3]);
+                }
+                Self::PipeTransceive(d) => v.extend_from_slice(&d.0),
                 Self::SetObjectId(b) => v = b.encode(),
                 Self::SetObjectIdExtended(a) => v.extend_from_slice(a),
                 Self::SetCompression(s) => p16(&mut v, *s),
@@ -1828,8 +1975,10 @@ pub mod fsctl {
         }
 
         /// Whether the request cannot change the file, so that a read-only drive may serve it.
-        /// Creating an object id changes the file; the compression, sparse, zero, recall and
-        /// reparse requests change it; the rest are queries. An unknown code is not safe.
+        /// Creating an object id changes the file; the compression, sparse, zero, recall,
+        /// reparse set and delete, encryption, copy and USN close record requests change the file
+        /// or volume, and a pipe transceive writes; the rest are queries. An unknown code is not
+        /// safe.
         #[must_use]
         pub fn is_read_only_safe(&self) -> bool {
             matches!(
@@ -1838,6 +1987,12 @@ pub mod fsctl {
                     | Self::GetCompression
                     | Self::QueryAllocatedRanges(_)
                     | Self::IsPathnameValid(_)
+                    | Self::GetReparsePoint
+                    | Self::FilesystemGetStatistics
+                    | Self::GetNtfsVolumeData
+                    | Self::GetRetrievalPointers { .. }
+                    | Self::ReadFileUsnData(_)
+                    | Self::FindFilesBySid { .. }
             )
         }
     }
@@ -1852,6 +2007,24 @@ pub mod fsctl {
         Compression(u16),
         /// Zero or more `FILE_ALLOCATED_RANGE_BUFFER`s (2.3.52).
         AllocatedRanges(Vec<AllocatedRange>),
+        /// The reparse data buffer of `FSCTL_GET_REPARSE_POINT` (2.3.28).
+        ReparsePoint(ReparseData),
+        /// The `USN_RECORD_V2` or `V3` of `FSCTL_READ_FILE_USN_DATA` (2.3.62).
+        UsnRecord(UsnRecord),
+        /// The `Usn` of `FSCTL_WRITE_USN_CLOSE_RECORD` (2.3.93), at least 0.
+        Usn(i64),
+        /// The `RETRIEVAL_POINTERS_BUFFER` of `FSCTL_GET_RETRIEVAL_POINTERS` (2.3.32).
+        RetrievalPointers(RetrievalPointers),
+        /// The answer of `FSCTL_FILESYSTEM_GET_STATISTICS` (2.3.12).
+        Statistics(Statistics),
+        /// The `NTFS_VOLUME_DATA_BUFFER` of `FSCTL_GET_NTFS_VOLUME_DATA` (2.3.22).
+        NtfsVolumeData(NtfsVolumeData),
+        /// The relative path names of `FSCTL_FIND_FILES_BY_SID` (2.3.16). An empty name is not
+        /// written.
+        FoundFiles(Vec<String>),
+        /// `NoEncryptedStreams` of the `DECRYPTION_STATUS_BUFFER` that
+        /// `FSCTL_SET_ENCRYPTION` returns when an output buffer is given (2.3.72.1).
+        DecryptionStatus(bool),
         /// No output: the answer of the requests that have none, and of a valid path name.
         Empty,
         /// Octets as they go on the wire, for the codes that are not typed.
@@ -1867,6 +2040,27 @@ pub mod fsctl {
                     .debug_struct("AllocatedRanges")
                     .field("count", &r.len())
                     .finish(),
+                Self::ReparsePoint(d) => f
+                    .debug_struct("ReparsePoint")
+                    .field("tag", &d.tag())
+                    .field("len", &d.data().len())
+                    .finish(),
+                Self::UsnRecord(_) => f.write_str("UsnRecord"),
+                Self::Usn(u) => f.debug_tuple("Usn").field(u).finish(),
+                Self::RetrievalPointers(p) => f
+                    .debug_struct("RetrievalPointers")
+                    .field("count", &p.extents.len())
+                    .finish(),
+                Self::Statistics(s) => f
+                    .debug_struct("Statistics")
+                    .field("processors", &s.processors())
+                    .finish(),
+                Self::NtfsVolumeData(_) => f.write_str("NtfsVolumeData"),
+                Self::FoundFiles(n) => f
+                    .debug_struct("FoundFiles")
+                    .field("count", &n.len())
+                    .finish(),
+                Self::DecryptionStatus(b) => f.debug_tuple("DecryptionStatus").field(b).finish(),
                 Self::Empty => f.write_str("Empty"),
                 Self::Raw(b) => f.debug_struct("Raw").field("len", &b.len()).finish(),
             }
@@ -1888,6 +2082,14 @@ pub mod fsctl {
                     }
                     v
                 }
+                Self::ReparsePoint(d) => d.encode(),
+                Self::UsnRecord(u) => u.encode(),
+                Self::Usn(u) => u.to_le_bytes().to_vec(),
+                Self::RetrievalPointers(p) => p.encode(),
+                Self::Statistics(s) => s.encode(),
+                Self::NtfsVolumeData(d) => d.encode(),
+                Self::FoundFiles(names) => encode_found(names),
+                Self::DecryptionStatus(b) => alloc::vec![u8::from(*b)],
                 Self::Empty => Vec::new(),
                 Self::Raw(b) => b.clone(),
             }
@@ -1898,7 +2100,8 @@ pub mod fsctl {
         /// # Errors
         /// [`Error::Truncated`] or [`Error::Invalid`] for an output that is not what the structure
         /// allows: a range with a length of 0 or a negative offset, a compression state other than
-        /// 0 or 2, a size that is not a whole number of ranges.
+        /// 0 or 2, a size that is not a whole number of ranges, a length or count that does not
+        /// match the octets, a negative USN or VCN.
         pub fn decode(io_control_code: u32, output: &[u8]) -> Result<Self, Error> {
             Ok(match io_control_code {
                 code::FSCTL_CREATE_OR_GET_OBJECT_ID | code::FSCTL_GET_OBJECT_ID => {
@@ -1930,9 +2133,1249 @@ pub mod fsctl {
                     }
                     Self::AllocatedRanges(v)
                 }
+                code::FSCTL_GET_REPARSE_POINT => Self::ReparsePoint(ReparseData::decode(output)?),
+                code::FSCTL_READ_FILE_USN_DATA => Self::UsnRecord(UsnRecord::decode(output)?),
+                code::FSCTL_WRITE_USN_CLOSE_RECORD => {
+                    let usn = Reader::new(output).i64()?;
+                    if usn < 0 {
+                        return Err(Error::Invalid("negative USN"));
+                    }
+                    Self::Usn(usn)
+                }
+                code::FSCTL_GET_RETRIEVAL_POINTERS => {
+                    Self::RetrievalPointers(RetrievalPointers::decode(output)?)
+                }
+                code::FSCTL_FILESYSTEM_GET_STATISTICS => {
+                    Self::Statistics(Statistics::decode(output)?)
+                }
+                code::FSCTL_GET_NTFS_VOLUME_DATA => {
+                    Self::NtfsVolumeData(NtfsVolumeData::decode(output)?)
+                }
+                code::FSCTL_FIND_FILES_BY_SID => Self::FoundFiles(decode_found(output)?),
+                code::FSCTL_SET_ENCRYPTION if !output.is_empty() => {
+                    Self::DecryptionStatus(Reader::new(output).u8()? != 0)
+                }
                 _ if output.is_empty() => Self::Empty,
                 _ => Self::Raw(output.to_vec()),
             })
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Structures of the other requests and replies.
+    // -----------------------------------------------------------------------------------------
+
+    /// The octets of an `FSCTL_PIPE_TRANSCEIVE` input. `Debug` prints the length only.
+    #[derive(Clone, PartialEq, Eq)]
+    pub struct PipeData(pub Vec<u8>);
+
+    impl core::fmt::Debug for PipeData {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("PipeData")
+                .field("len", &self.0.len())
+                .finish()
+        }
+    }
+
+    /// A `REPARSE_DATA_BUFFER` (MS-FSCC 2.1.2.2), used by the tags with the high bit set, or a
+    /// `REPARSE_GUID_DATA_BUFFER` (2.1.2.3), used by the others.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ReparseData {
+        tag: u32,
+        guid: Option<[u8; 16]>,
+        data: Vec<u8>,
+    }
+
+    const MICROSOFT_TAG: u32 = 0x8000_0000;
+
+    impl ReparseData {
+        /// A buffer for `tag`. `guid` is given exactly when the high bit of `tag` is 0.
+        ///
+        /// # Errors
+        /// [`Error::Invalid`] when `guid` does not fit the tag, [`Error::TooLong`] when `data`
+        /// does not fit `ReparseDataLength`.
+        pub fn new(tag: u32, guid: Option<[u8; 16]>, data: Vec<u8>) -> Result<Self, Error> {
+            if guid.is_some() != (tag & MICROSOFT_TAG == 0) {
+                return Err(Error::Invalid("reparse GUID does not match the tag"));
+            }
+            if data.len() > usize::from(u16::MAX) {
+                return Err(Error::TooLong("reparse data"));
+            }
+            Ok(Self { tag, guid, data })
+        }
+
+        /// `ReparseTag`.
+        #[must_use]
+        pub fn tag(&self) -> u32 {
+            self.tag
+        }
+
+        /// `ReparseGuid`, present for a tag with the high bit clear.
+        #[must_use]
+        pub fn guid(&self) -> Option<[u8; 16]> {
+            self.guid
+        }
+
+        /// `DataBuffer`.
+        #[must_use]
+        pub fn data(&self) -> &[u8] {
+            &self.data
+        }
+
+        /// The octets, `Reserved` written as 0.
+        #[must_use]
+        pub fn encode(&self) -> Vec<u8> {
+            let mut v = Vec::new();
+            p32(&mut v, self.tag);
+            // `new` and `decode` keep the length within 16 bits.
+            p16(&mut v, u16::try_from(self.data.len()).unwrap_or(u16::MAX));
+            p16(&mut v, 0);
+            if let Some(g) = self.guid {
+                v.extend_from_slice(&g);
+            }
+            v.extend_from_slice(&self.data);
+            v
+        }
+
+        /// Decode a whole buffer.
+        ///
+        /// # Errors
+        /// [`Error::Truncated`] when the buffer is shorter than `ReparseDataLength` says,
+        /// [`Error::Invalid`] when octets follow the data.
+        pub fn decode(b: &[u8]) -> Result<Self, Error> {
+            let mut r = Reader::new(b);
+            let tag = r.u32()?;
+            let n = usize::from(r.u16()?);
+            r.skip(2)?;
+            let guid = if tag & MICROSOFT_TAG == 0 {
+                let mut g = [0u8; 16];
+                g.copy_from_slice(r.take(16)?);
+                Some(g)
+            } else {
+                None
+            };
+            let data = r.take(n)?.to_vec();
+            if r.remaining() != 0 {
+                return Err(Error::Invalid("octets after the reparse data"));
+            }
+            Ok(Self { tag, guid, data })
+        }
+
+        /// The data read as a symbolic link (2.1.2.4).
+        ///
+        /// # Errors
+        /// [`Error::Invalid`] for another tag, unknown flags or a name outside `PathBuffer`;
+        /// [`Error::Truncated`].
+        pub fn symbolic_link(&self) -> Result<SymbolicLink, Error> {
+            if self.tag != code::IO_REPARSE_TAG_SYMLINK {
+                return Err(Error::Invalid("not a symbolic link reparse tag"));
+            }
+            let mut r = Reader::new(&self.data);
+            let names = NameOffsets::read(&mut r)?;
+            let flags = r.u32()?;
+            if flags > code::SYMLINK_FLAG_RELATIVE {
+                return Err(Error::Invalid("symbolic link flags"));
+            }
+            let (substitute_name, print_name) = names.resolve(r.rest())?;
+            Ok(SymbolicLink {
+                substitute_name,
+                print_name,
+                relative: flags == code::SYMLINK_FLAG_RELATIVE,
+            })
+        }
+
+        /// The data read as a mount point (2.1.2.5).
+        ///
+        /// # Errors
+        /// [`Error::Invalid`] for another tag or a name outside `PathBuffer`;
+        /// [`Error::Truncated`].
+        pub fn mount_point(&self) -> Result<MountPoint, Error> {
+            if self.tag != code::IO_REPARSE_TAG_MOUNT_POINT {
+                return Err(Error::Invalid("not a mount point reparse tag"));
+            }
+            let mut r = Reader::new(&self.data);
+            let names = NameOffsets::read(&mut r)?;
+            let (substitute_name, print_name) = names.resolve(r.rest())?;
+            Ok(MountPoint {
+                substitute_name,
+                print_name,
+            })
+        }
+    }
+
+    /// The four offset and length fields the symbolic link and mount point buffers share.
+    struct NameOffsets {
+        substitute: (u16, u16),
+        print: (u16, u16),
+    }
+
+    impl NameOffsets {
+        fn read(r: &mut Reader<'_>) -> Result<Self, Error> {
+            Ok(Self {
+                substitute: (r.u16()?, r.u16()?),
+                print: (r.u16()?, r.u16()?),
+            })
+        }
+
+        fn resolve(&self, path_buffer: &[u8]) -> Result<(String, String), Error> {
+            let name = |(offset, length): (u16, u16)| {
+                if offset % 2 != 0 {
+                    return Err(Error::Invalid("odd name offset"));
+                }
+                let mut r = Reader::new(path_buffer);
+                r.skip(usize::from(offset))?;
+                text(r.take(usize::from(length))?, "reparse path name")
+            };
+            Ok((name(self.substitute)?, name(self.print)?))
+        }
+    }
+
+    /// The substitute name then the print name, without terminators, after their offsets and
+    /// lengths and `flags`.
+    fn link_data(
+        tag: u32,
+        substitute: &str,
+        print: &str,
+        flags: Option<u32>,
+    ) -> Result<ReparseData, Error> {
+        let (mut s, mut p) = (Vec::new(), Vec::new());
+        utf16_bytes(substitute, &mut s);
+        utf16_bytes(print, &mut p);
+        let short = |n: usize| u16::try_from(n).map_err(|_| Error::TooLong("reparse path name"));
+        let mut v = Vec::new();
+        p16(&mut v, 0);
+        p16(&mut v, short(s.len())?);
+        p16(&mut v, short(s.len())?);
+        p16(&mut v, short(p.len())?);
+        if let Some(f) = flags {
+            p32(&mut v, f);
+        }
+        v.extend_from_slice(&s);
+        v.extend_from_slice(&p);
+        ReparseData::new(tag, None, v)
+    }
+
+    /// The names of a symbolic link reparse point (MS-FSCC 2.1.2.4).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct SymbolicLink {
+        /// The path of the target.
+        pub substitute_name: String,
+        /// The path to show a user.
+        pub print_name: String,
+        /// `SYMLINK_FLAG_RELATIVE`: the substitute name is relative to the link's directory.
+        pub relative: bool,
+    }
+
+    impl SymbolicLink {
+        /// The reparse data buffer for this link.
+        ///
+        /// # Errors
+        /// [`Error::TooLong`].
+        pub fn to_reparse(&self) -> Result<ReparseData, Error> {
+            link_data(
+                code::IO_REPARSE_TAG_SYMLINK,
+                &self.substitute_name,
+                &self.print_name,
+                Some(u32::from(self.relative)),
+            )
+        }
+    }
+
+    /// The names of a mount point reparse point (MS-FSCC 2.1.2.5).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct MountPoint {
+        /// The path of the target.
+        pub substitute_name: String,
+        /// The path to show a user.
+        pub print_name: String,
+    }
+
+    impl MountPoint {
+        /// The reparse data buffer for this mount point.
+        ///
+        /// # Errors
+        /// [`Error::TooLong`].
+        pub fn to_reparse(&self) -> Result<ReparseData, Error> {
+            link_data(
+                code::IO_REPARSE_TAG_MOUNT_POINT,
+                &self.substitute_name,
+                &self.print_name,
+                None,
+            )
+        }
+    }
+
+    /// `READ_FILE_USN_DATA` (MS-FSCC 2.3.61): the record versions the sender accepts.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct UsnVersions {
+        /// `MinMajorVersion`.
+        pub min_major_version: u16,
+        /// `MaxMajorVersion`.
+        pub max_major_version: u16,
+    }
+
+    /// The file ids of a USN record, whose width is its major version.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum UsnFileIds {
+        /// `USN_RECORD_V2`: 64-bit ids (MS-FSCC 2.3.62.2).
+        V2 {
+            /// `FileReferenceNumber`.
+            file: u64,
+            /// `ParentFileReferenceNumber`.
+            parent: u64,
+        },
+        /// `USN_RECORD_V3`: 128-bit ids (2.3.62.3).
+        V3 {
+            /// `FileReferenceNumber`.
+            file: [u8; 16],
+            /// `ParentFileReferenceNumber`.
+            parent: [u8; 16],
+        },
+    }
+
+    /// A `USN_RECORD_V2` or `USN_RECORD_V3` (MS-FSCC 2.3.62.2, 2.3.62.3), minor version 0.
+    ///
+    /// 2.3.62.2 says `TimeStamp`, `Reason`, `SourceInfo` and `SecurityId` are 0 in a record this
+    /// FSCTL returns. That is the sender's duty; the values are kept as read.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct UsnRecord {
+        /// The major version and the two file ids.
+        pub ids: UsnFileIds,
+        /// `Usn`, at least 0.
+        pub usn: i64,
+        /// `TimeStamp`, 100 ns intervals since 1601 (2.1.1).
+        pub time_stamp: i64,
+        /// `Reason`.
+        pub reason: u32,
+        /// `SourceInfo`.
+        pub source_info: u32,
+        /// `SecurityId`.
+        pub security_id: u32,
+        /// `FileAttributes`.
+        pub file_attributes: u32,
+        file_name: String,
+    }
+
+    impl UsnRecord {
+        const V2_HEADER: u16 = 60;
+        const V3_HEADER: u16 = 76;
+
+        /// A record with every number zero.
+        ///
+        /// # Errors
+        /// [`Error::TooLong`] when the name does not fit `FileNameLength`.
+        pub fn new(ids: UsnFileIds, file_name: &str) -> Result<Self, Error> {
+            if file_name.encode_utf16().count() > usize::from(u16::MAX / 2) {
+                return Err(Error::TooLong("USN file name"));
+            }
+            Ok(Self {
+                ids,
+                usn: 0,
+                time_stamp: 0,
+                reason: 0,
+                source_info: 0,
+                security_id: 0,
+                file_attributes: 0,
+                file_name: String::from(file_name),
+            })
+        }
+
+        /// `FileName`.
+        #[must_use]
+        pub fn file_name(&self) -> &str {
+            &self.file_name
+        }
+
+        /// The record, the name directly after the fixed fields.
+        #[must_use]
+        pub fn encode(&self) -> Vec<u8> {
+            let mut name = Vec::new();
+            utf16_bytes(&self.file_name, &mut name);
+            let (major, header) = match self.ids {
+                UsnFileIds::V2 { .. } => (2u16, Self::V2_HEADER),
+                UsnFileIds::V3 { .. } => (3, Self::V3_HEADER),
+            };
+            let length = usize::from(header) + name.len();
+            let mut v = Vec::with_capacity(length);
+            // `new` and `decode` keep the name within 16 bits, so neither length saturates.
+            p32(&mut v, u32::try_from(length).unwrap_or(u32::MAX));
+            p16(&mut v, major);
+            p16(&mut v, 0);
+            match self.ids {
+                UsnFileIds::V2 { file, parent } => {
+                    super::p64(&mut v, file);
+                    super::p64(&mut v, parent);
+                }
+                UsnFileIds::V3 { file, parent } => {
+                    v.extend_from_slice(&file);
+                    v.extend_from_slice(&parent);
+                }
+            }
+            pi64(&mut v, self.usn);
+            pi64(&mut v, self.time_stamp);
+            p32(&mut v, self.reason);
+            p32(&mut v, self.source_info);
+            p32(&mut v, self.security_id);
+            p32(&mut v, self.file_attributes);
+            p16(&mut v, u16::try_from(name.len()).unwrap_or(u16::MAX));
+            p16(&mut v, header);
+            v.extend_from_slice(&name);
+            v
+        }
+
+        /// Decode one record that fills the buffer.
+        ///
+        /// # Errors
+        /// [`Error::Truncated`], or [`Error::Invalid`] for a `RecordLength` that is not the
+        /// buffer's length, another version, a negative USN or a name outside the record.
+        pub fn decode(b: &[u8]) -> Result<Self, Error> {
+            let mut r = Reader::new(b);
+            let record_length = r.u32()? as usize;
+            let major = r.u16()?;
+            if r.u16()? != 0 {
+                return Err(Error::Invalid("USN minor version"));
+            }
+            let (header, ids) = match major {
+                2 => (
+                    Self::V2_HEADER,
+                    UsnFileIds::V2 {
+                        file: r.u64()?,
+                        parent: r.u64()?,
+                    },
+                ),
+                3 => {
+                    let (mut file, mut parent) = ([0u8; 16], [0u8; 16]);
+                    file.copy_from_slice(r.take(16)?);
+                    parent.copy_from_slice(r.take(16)?);
+                    (Self::V3_HEADER, UsnFileIds::V3 { file, parent })
+                }
+                _ => return Err(Error::Invalid("USN major version")),
+            };
+            let usn = r.i64()?;
+            if usn < 0 {
+                return Err(Error::Invalid("negative USN"));
+            }
+            let time_stamp = r.i64()?;
+            let reason = r.u32()?;
+            let source_info = r.u32()?;
+            let security_id = r.u32()?;
+            let file_attributes = r.u32()?;
+            let length = usize::from(r.u16()?);
+            let offset = r.u16()?;
+            if record_length != b.len() {
+                return Err(Error::Invalid("USN record length"));
+            }
+            if offset < header {
+                return Err(Error::Invalid("USN file name offset"));
+            }
+            let mut name = Reader::new(b);
+            name.skip(usize::from(offset))?;
+            let file_name = text(name.take(length)?, "USN file name")?;
+            Ok(Self {
+                ids,
+                usn,
+                time_stamp,
+                reason,
+                source_info,
+                security_id,
+                file_attributes,
+                file_name,
+            })
+        }
+    }
+
+    /// One `EXTENTS` element (MS-FSCC 2.3.32.1).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Extent {
+        /// `NextVcn`: where the next extent begins.
+        pub next_vcn: i64,
+        /// `Lcn`; -1 for a compressed or sparse region.
+        pub lcn: i64,
+    }
+
+    /// `RETRIEVAL_POINTERS_BUFFER` (MS-FSCC 2.3.32).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct RetrievalPointers {
+        /// `StartingVcn`, at least 0.
+        pub starting_vcn: i64,
+        /// `Extents`.
+        pub extents: Vec<Extent>,
+    }
+
+    impl RetrievalPointers {
+        fn encode(&self) -> Vec<u8> {
+            let mut v = Vec::with_capacity(16 + self.extents.len() * 16);
+            let count = u32::try_from(self.extents.len()).unwrap_or(u32::MAX);
+            p32(&mut v, count);
+            p32(&mut v, 0);
+            pi64(&mut v, self.starting_vcn);
+            for e in &self.extents {
+                pi64(&mut v, e.next_vcn);
+                pi64(&mut v, e.lcn);
+            }
+            v
+        }
+
+        fn decode(b: &[u8]) -> Result<Self, Error> {
+            let mut r = Reader::new(b);
+            let count = r.u32()? as usize;
+            r.skip(4)?;
+            let starting_vcn = r.i64()?;
+            if starting_vcn < 0 {
+                return Err(Error::Invalid("starting VCN"));
+            }
+            // The count is checked against the octets before anything is allocated.
+            if count > r.remaining() / 16 {
+                return Err(Error::Truncated);
+            }
+            if r.remaining() != count * 16 {
+                return Err(Error::Invalid("octets after the extents"));
+            }
+            let mut extents = Vec::with_capacity(count);
+            for _ in 0..count {
+                extents.push(Extent {
+                    next_vcn: r.i64()?,
+                    lcn: r.i64()?,
+                });
+            }
+            Ok(Self {
+                starting_vcn,
+                extents,
+            })
+        }
+    }
+
+    /// `NTFS_VOLUME_DATA_BUFFER` (MS-FSCC 2.3.22): 96 octets.
+    #[allow(missing_docs)] // field names are the specification's own
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct NtfsVolumeData {
+        pub volume_serial_number: i64,
+        pub number_sectors: i64,
+        pub total_clusters: i64,
+        pub free_clusters: i64,
+        pub total_reserved: i64,
+        pub bytes_per_sector: u32,
+        pub bytes_per_cluster: u32,
+        pub bytes_per_file_record_segment: u32,
+        pub clusters_per_file_record_segment: u32,
+        pub mft_valid_data_length: i64,
+        pub mft_start_lcn: i64,
+        pub mft2_start_lcn: i64,
+        pub mft_zone_start: i64,
+        pub mft_zone_end: i64,
+    }
+
+    impl NtfsVolumeData {
+        /// The encoded size.
+        pub const LEN: usize = 96;
+
+        fn encode(&self) -> Vec<u8> {
+            let mut v = Vec::with_capacity(Self::LEN);
+            for x in [
+                self.volume_serial_number,
+                self.number_sectors,
+                self.total_clusters,
+                self.free_clusters,
+                self.total_reserved,
+            ] {
+                pi64(&mut v, x);
+            }
+            for x in [
+                self.bytes_per_sector,
+                self.bytes_per_cluster,
+                self.bytes_per_file_record_segment,
+                self.clusters_per_file_record_segment,
+            ] {
+                p32(&mut v, x);
+            }
+            for x in [
+                self.mft_valid_data_length,
+                self.mft_start_lcn,
+                self.mft2_start_lcn,
+                self.mft_zone_start,
+                self.mft_zone_end,
+            ] {
+                pi64(&mut v, x);
+            }
+            v
+        }
+
+        fn decode(b: &[u8]) -> Result<Self, Error> {
+            let mut r = Reader::new(b);
+            // Struct fields are evaluated in the order written, which is the wire order.
+            Ok(Self {
+                volume_serial_number: r.i64()?,
+                number_sectors: r.i64()?,
+                total_clusters: r.i64()?,
+                free_clusters: r.i64()?,
+                total_reserved: r.i64()?,
+                bytes_per_sector: r.u32()?,
+                bytes_per_cluster: r.u32()?,
+                bytes_per_file_record_segment: r.u32()?,
+                clusters_per_file_record_segment: r.u32()?,
+                mft_valid_data_length: r.i64()?,
+                mft_start_lcn: r.i64()?,
+                mft2_start_lcn: r.i64()?,
+                mft_zone_start: r.i64()?,
+                mft_zone_end: r.i64()?,
+            })
+        }
+    }
+
+    /// A fixed little-endian layout made of counters.
+    trait Wire: Sized {
+        const SIZE: usize;
+        fn read(r: &mut Reader<'_>) -> Result<Self, Error>;
+        fn write(&self, v: &mut Vec<u8>);
+    }
+
+    impl Wire for u16 {
+        const SIZE: usize = 2;
+        fn read(r: &mut Reader<'_>) -> Result<Self, Error> {
+            r.u16()
+        }
+        fn write(&self, v: &mut Vec<u8>) {
+            p16(v, *self);
+        }
+    }
+
+    impl Wire for u32 {
+        const SIZE: usize = 4;
+        fn read(r: &mut Reader<'_>) -> Result<Self, Error> {
+            r.u32()
+        }
+        fn write(&self, v: &mut Vec<u8>) {
+            p32(v, *self);
+        }
+    }
+
+    /// Two unused octets: written as 0, ignored when read.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct Padding2;
+
+    impl Wire for Padding2 {
+        const SIZE: usize = 2;
+        fn read(r: &mut Reader<'_>) -> Result<Self, Error> {
+            r.skip(2)?;
+            Ok(Self)
+        }
+        fn write(&self, v: &mut Vec<u8>) {
+            p16(v, 0);
+        }
+    }
+
+    /// A structure whose fields are the specification's counters, in wire order.
+    macro_rules! counters {
+        ($(#[$doc:meta])* $name:ident { $($field:ident: $ty:ty,)+ }) => {
+            $(#[$doc])*
+            #[allow(missing_docs)] // field names are the specification's own
+            #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+            pub struct $name {
+                $(pub $field: $ty,)+
+            }
+
+            impl $name {
+                /// The encoded size.
+                pub const LEN: usize = <Self as Wire>::SIZE;
+            }
+
+            impl Wire for $name {
+                const SIZE: usize = 0 $(+ <$ty as Wire>::SIZE)+;
+                fn read(r: &mut Reader<'_>) -> Result<Self, Error> {
+                    Ok(Self {
+                        $($field: <$ty as Wire>::read(r)?,)+
+                    })
+                }
+                fn write(&self, v: &mut Vec<u8>) {
+                    $(Wire::write(&self.$field, v);)+
+                }
+            }
+        };
+    }
+
+    counters! {
+        /// The counters of `FILESYSTEM_STATISTICS` (MS-FSCC 2.3.12.1) after its `FileSystemType`,
+        /// `Version` and `SizeOfCompleteStructure`, which [`Statistics`] writes.
+        FilesystemStatistics {
+            user_file_reads: u32,
+            user_file_read_bytes: u32,
+            user_disk_reads: u32,
+            user_file_writes: u32,
+            user_file_write_bytes: u32,
+            user_disk_writes: u32,
+            meta_data_reads: u32,
+            meta_data_read_bytes: u32,
+            meta_data_disk_reads: u32,
+            meta_data_writes: u32,
+            meta_data_write_bytes: u32,
+            meta_data_disk_writes: u32,
+        }
+    }
+
+    counters! {
+        /// `MftWritesUserLevel`, `Mft2WritesUserLevel` and `MftBitmapWritesUserLevel`
+        /// (MS-FSCC 2.3.12.2.1, 2.3.12.2.2, 2.3.12.2.4), which have one layout.
+        UserLevelWrites {
+            write: u16,
+            create: u16,
+            set_info: u16,
+            flush: u16,
+        }
+    }
+
+    counters! {
+        /// `BitmapWritesUserLevel` (MS-FSCC 2.3.12.2.3).
+        BitmapUserLevelWrites {
+            write: u16,
+            create: u16,
+            set_info: u16,
+        }
+    }
+
+    counters! {
+        /// The `Allocate` structure (MS-FSCC 2.3.12.2.5).
+        AllocateStatistics {
+            calls: u32,
+            clusters: u32,
+            hints: u32,
+            runs_returned: u32,
+            hints_honored: u32,
+            hints_clusters: u32,
+            cache: u32,
+            cache_clusters: u32,
+            cache_miss: u32,
+            cache_miss_clusters: u32,
+        }
+    }
+
+    counters! {
+        /// `NTFS_STATISTICS` (MS-FSCC 2.3.12.2): 212 octets.
+        NtfsStatistics {
+            log_file_full_exceptions: u32,
+            other_exceptions: u32,
+            mft_reads: u32,
+            mft_read_bytes: u32,
+            mft_writes: u32,
+            mft_write_bytes: u32,
+            mft_writes_user_level: UserLevelWrites,
+            mft_writes_flush_for_log_file_full: u16,
+            mft_writes_lazy_writer: u16,
+            mft_writes_user_request: u16,
+            padding1: Padding2,
+            mft2_writes: u32,
+            mft2_write_bytes: u32,
+            mft2_writes_user_level: UserLevelWrites,
+            mft2_writes_flush_for_log_file_full: u16,
+            mft2_writes_lazy_writer: u16,
+            mft2_writes_user_request: u16,
+            padding2: Padding2,
+            root_index_reads: u32,
+            root_index_read_bytes: u32,
+            root_index_writes: u32,
+            root_index_write_bytes: u32,
+            bitmap_reads: u32,
+            bitmap_read_bytes: u32,
+            bitmap_writes: u32,
+            bitmap_write_bytes: u32,
+            bitmap_writes_flush_for_log_file_full: u16,
+            bitmap_writes_lazy_writer: u16,
+            bitmap_writes_user_request: u16,
+            bitmap_writes_user_level: BitmapUserLevelWrites,
+            mft_bitmap_reads: u32,
+            mft_bitmap_read_bytes: u32,
+            mft_bitmap_writes: u32,
+            mft_bitmap_write_bytes: u32,
+            mft_bitmap_writes_flush_for_log_file_full: u16,
+            mft_bitmap_writes_lazy_writer: u16,
+            mft_bitmap_writes_user_request: u16,
+            mft_bitmap_writes_user_level: UserLevelWrites,
+            padding3: Padding2,
+            user_index_reads: u32,
+            user_index_read_bytes: u32,
+            user_index_writes: u32,
+            user_index_write_bytes: u32,
+            log_file_reads: u32,
+            log_file_read_bytes: u32,
+            log_file_writes: u32,
+            log_file_write_bytes: u32,
+            allocate: AllocateStatistics,
+        }
+    }
+
+    counters! {
+        /// `FAT_STATISTICS` (MS-FSCC 2.3.12.3); `EXFAT_STATISTICS` (2.3.12.4) has the same
+        /// layout.
+        FatStatistics {
+            create_hits: u32,
+            successful_creates: u32,
+            failed_creates: u32,
+            non_cached_reads: u32,
+            non_cached_read_bytes: u32,
+            non_cached_writes: u32,
+            non_cached_write_bytes: u32,
+            non_cached_disk_reads: u32,
+            non_cached_disk_writes: u32,
+        }
+    }
+
+    /// The statistics of a volume, one entry for each processor (MS-FSCC 2.3.12). The variant is
+    /// the `FileSystemType`.
+    ///
+    /// Each structure starts on a 64-octet boundary and the output is padded to one.
+    /// `SizeOfCompleteStructure` is written as 2.3.12.1 defines it, the size of the whole output,
+    /// and is not checked when read.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Statistics {
+        /// NTFS.
+        Ntfs(Vec<(FilesystemStatistics, NtfsStatistics)>),
+        /// FAT.
+        Fat(Vec<(FilesystemStatistics, FatStatistics)>),
+        /// exFAT.
+        ExFat(Vec<(FilesystemStatistics, FatStatistics)>),
+        /// `ReFS`, which has no structure of its own.
+        Refs(Vec<FilesystemStatistics>),
+    }
+
+    /// `FILESYSTEM_STATISTICS`: eight octets of header and twelve counters.
+    const STATISTICS_HEADER: usize = 8 + FilesystemStatistics::LEN;
+    const BOUNDARY: usize = 64;
+
+    fn statistics_stride(specific: usize) -> usize {
+        STATISTICS_HEADER.next_multiple_of(BOUNDARY) + specific.next_multiple_of(BOUNDARY)
+    }
+
+    fn write_statistics<'a, T: Wire + 'a>(
+        kind: u16,
+        specific: usize,
+        entries: impl ExactSizeIterator<Item = (&'a FilesystemStatistics, Option<&'a T>)>,
+    ) -> Vec<u8> {
+        let stride = statistics_stride(specific);
+        let total = entries.len() * stride;
+        let mut v = Vec::with_capacity(total);
+        for (common, own) in entries {
+            let start = v.len();
+            p16(&mut v, kind);
+            p16(&mut v, 1);
+            p32(&mut v, u32::try_from(total).unwrap_or(u32::MAX));
+            common.write(&mut v);
+            v.resize(start + STATISTICS_HEADER.next_multiple_of(BOUNDARY), 0);
+            if let Some(own) = own {
+                own.write(&mut v);
+            }
+            v.resize(start + stride, 0);
+        }
+        v
+    }
+
+    fn read_statistics<T>(
+        b: &[u8],
+        kind: u16,
+        specific: usize,
+        own: impl Fn(&mut Reader<'_>) -> Result<T, Error>,
+    ) -> Result<Vec<(FilesystemStatistics, T)>, Error> {
+        let stride = statistics_stride(specific);
+        if b.len() % stride != 0 {
+            return Err(Error::Invalid("statistics length"));
+        }
+        let mut v = Vec::with_capacity(b.len() / stride);
+        for chunk in b.chunks_exact(stride) {
+            let mut r = Reader::new(chunk);
+            if r.u16()? != kind || r.u16()? != 1 {
+                return Err(Error::Invalid("statistics type or version"));
+            }
+            r.skip(4)?;
+            let common = FilesystemStatistics::read(&mut r)?;
+            r.skip(STATISTICS_HEADER.next_multiple_of(BOUNDARY) - STATISTICS_HEADER)?;
+            v.push((common, own(&mut r)?));
+        }
+        Ok(v)
+    }
+
+    impl Statistics {
+        /// The number of processors.
+        #[must_use]
+        pub fn processors(&self) -> usize {
+            match self {
+                Self::Ntfs(v) => v.len(),
+                Self::Fat(v) | Self::ExFat(v) => v.len(),
+                Self::Refs(v) => v.len(),
+            }
+        }
+
+        fn encode(&self) -> Vec<u8> {
+            match self {
+                Self::Ntfs(v) => write_statistics(
+                    code::FILESYSTEM_STATISTICS_TYPE_NTFS,
+                    NtfsStatistics::LEN,
+                    v.iter().map(|(c, o)| (c, Some(o))),
+                ),
+                Self::Fat(v) => write_statistics(
+                    code::FILESYSTEM_STATISTICS_TYPE_FAT,
+                    FatStatistics::LEN,
+                    v.iter().map(|(c, o)| (c, Some(o))),
+                ),
+                Self::ExFat(v) => write_statistics(
+                    code::FILESYSTEM_STATISTICS_TYPE_EXFAT,
+                    FatStatistics::LEN,
+                    v.iter().map(|(c, o)| (c, Some(o))),
+                ),
+                Self::Refs(v) => write_statistics(
+                    code::FILESYSTEM_STATISTICS_TYPE_REFS,
+                    0,
+                    v.iter().map(|c| (c, None::<&FatStatistics>)),
+                ),
+            }
+        }
+
+        fn decode(b: &[u8]) -> Result<Self, Error> {
+            Ok(match Reader::new(b).u16()? {
+                k @ code::FILESYSTEM_STATISTICS_TYPE_NTFS => Self::Ntfs(read_statistics(
+                    b,
+                    k,
+                    NtfsStatistics::LEN,
+                    NtfsStatistics::read,
+                )?),
+                k @ code::FILESYSTEM_STATISTICS_TYPE_FAT => Self::Fat(read_statistics(
+                    b,
+                    k,
+                    FatStatistics::LEN,
+                    FatStatistics::read,
+                )?),
+                k @ code::FILESYSTEM_STATISTICS_TYPE_EXFAT => Self::ExFat(read_statistics(
+                    b,
+                    k,
+                    FatStatistics::LEN,
+                    FatStatistics::read,
+                )?),
+                k @ code::FILESYSTEM_STATISTICS_TYPE_REFS => Self::Refs(
+                    read_statistics(b, k, 0, |_| Ok(()))?
+                        .into_iter()
+                        .map(|(c, ())| c)
+                        .collect(),
+                ),
+                _ => return Err(Error::Invalid("file system type")),
+            })
+        }
+    }
+
+    /// Each name as a `FILE_NAME_INFORMATION` (MS-FSCC 2.1.7) on an 8-octet boundary (2.3.16).
+    fn encode_found(names: &[String]) -> Vec<u8> {
+        let mut v = Vec::new();
+        for name in names.iter().filter(|n| !n.is_empty()) {
+            v.resize(v.len().next_multiple_of(8), 0);
+            let mut n = Vec::new();
+            utf16_bytes(name, &mut n);
+            p32(&mut v, u32::try_from(n.len()).unwrap_or(u32::MAX));
+            v.extend_from_slice(&n);
+        }
+        v
+    }
+
+    /// A zero `FileNameLength` on a boundary is read as padding: a relative path name is never
+    /// empty, and Windows puts 2 to 8 octets after each entry (2.3.16, product note 25), which is
+    /// a whole 8 octets after a name that ends on a boundary.
+    fn decode_found(b: &[u8]) -> Result<Vec<String>, Error> {
+        let mut r = Reader::new(b);
+        let mut names = Vec::new();
+        while r.remaining() >= 4 {
+            let n = r.u32()? as usize;
+            if n != 0 {
+                names.push(text(r.take(n)?, "found file name")?);
+            }
+            // The next boundary, or the end.
+            let at = b.len() - r.remaining();
+            r.skip((at.next_multiple_of(8) - at).min(r.remaining()))?;
+        }
+        Ok(names)
+    }
+
+    /// A security identifier in the packet form of MS-DTYP 2.4.2.2, little-endian (MS-FSCC
+    /// 2.4.41.1), revision 1.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Sid {
+        identifier_authority: [u8; 6],
+        sub_authorities: Vec<u32>,
+    }
+
+    impl Sid {
+        /// The most sub authorities a SID holds.
+        pub const MAX_SUB_AUTHORITIES: usize = 15;
+
+        /// A SID from its parts.
+        ///
+        /// # Errors
+        /// [`Error::TooLong`] for more than 15 sub authorities.
+        pub fn new(
+            identifier_authority: [u8; 6],
+            sub_authorities: Vec<u32>,
+        ) -> Result<Self, Error> {
+            if sub_authorities.len() > Self::MAX_SUB_AUTHORITIES {
+                return Err(Error::TooLong("SID sub authorities"));
+            }
+            Ok(Self {
+                identifier_authority,
+                sub_authorities,
+            })
+        }
+
+        /// `IdentifierAuthority`, as on the wire.
+        #[must_use]
+        pub fn identifier_authority(&self) -> [u8; 6] {
+            self.identifier_authority
+        }
+
+        /// `SubAuthority`.
+        #[must_use]
+        pub fn sub_authorities(&self) -> &[u32] {
+            &self.sub_authorities
+        }
+
+        fn read(r: &mut Reader<'_>) -> Result<Self, Error> {
+            if r.u8()? != 1 {
+                return Err(Error::Invalid("SID revision"));
+            }
+            let count = usize::from(r.u8()?);
+            if count > Self::MAX_SUB_AUTHORITIES {
+                return Err(Error::Invalid("SID sub authority count"));
+            }
+            let mut identifier_authority = [0u8; 6];
+            identifier_authority.copy_from_slice(r.take(6)?);
+            let mut sub_authorities = Vec::with_capacity(count);
+            for _ in 0..count {
+                sub_authorities.push(r.u32()?);
+            }
+            Ok(Self {
+                identifier_authority,
+                sub_authorities,
+            })
+        }
+
+        fn write(&self, v: &mut Vec<u8>) {
+            v.push(1);
+            // At most 15, by construction.
+            v.push(u8::try_from(self.sub_authorities.len()).unwrap_or(u8::MAX));
+            v.extend_from_slice(&self.identifier_authority);
+            for s in &self.sub_authorities {
+                p32(v, *s);
+            }
+        }
+    }
+
+    /// `SI_COPYFILE` (MS-FSCC 2.3.89). The names carry their terminator on the wire and not here.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct SisCopyFile {
+        /// `SourceFileName`.
+        pub source: String,
+        /// `DestinationFileName`.
+        pub destination: String,
+        /// `Flags` (`COPYFILE_SIS_*`); other bits are to be ignored.
+        pub flags: u32,
+    }
+
+    impl SisCopyFile {
+        fn encode(&self) -> Result<Vec<u8>, Error> {
+            let source = super::utf16z(&self.source);
+            let destination = super::utf16z(&self.destination);
+            let mut v = Vec::new();
+            p32(&mut v, super::len32(source.len(), "source name")?);
+            p32(&mut v, super::len32(destination.len(), "destination name")?);
+            p32(&mut v, self.flags);
+            v.extend_from_slice(&source);
+            v.extend_from_slice(&destination);
+            Ok(v)
+        }
+
+        fn decode(b: &[u8]) -> Result<Self, Error> {
+            let mut r = Reader::new(b);
+            let source_length = r.u32()? as usize;
+            let destination_length = r.u32()? as usize;
+            let flags = r.u32()?;
+            let terminated = |units: &[u8]| {
+                let [name @ .., 0, 0] = units else {
+                    return Err(Error::Invalid("file name without a terminator"));
+                };
+                let name = text(name, "file name")?;
+                if name.contains('\0') {
+                    return Err(Error::Invalid("NUL inside a file name"));
+                }
+                Ok(name)
+            };
+            Ok(Self {
+                source: terminated(r.take(source_length)?)?,
+                destination: terminated(r.take(destination_length)?)?,
+                flags,
+            })
+        }
+    }
+
+    /// `TARGET_LINK_TRACKING_INFORMATION_Buffer` (MS-FSCC 2.3.37.3). The form is chosen by its
+    /// length: under 36 octets it is a name alone. Names are ASCII; empty means not known.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum TargetLinkTracking {
+        /// `..._Buffer_1` (2.3.37.3.1).
+        Name(String),
+        /// `..._Buffer_2` (2.3.37.3.2).
+        Ids {
+            /// `Type`: 0 for NTFS, 1 for DFS.
+            file_system_type: u32,
+            /// `VolumeId`.
+            volume_id: [u8; 16],
+            /// `ObjectId`.
+            object_id: [u8; 16],
+            /// `NetBIOSName`.
+            net_bios_name: String,
+        },
+    }
+
+    /// The length from which the buffer takes its second form.
+    const LINK_TRACKING_IDS: usize = 36;
+
+    fn write_net_bios(name: &str, v: &mut Vec<u8>) -> Result<(), Error> {
+        if !name.is_ascii() || name.contains('\0') {
+            return Err(Error::Invalid("NetBIOS name"));
+        }
+        if !name.is_empty() {
+            v.extend_from_slice(name.as_bytes());
+            v.push(0);
+        }
+        Ok(())
+    }
+
+    fn read_net_bios(b: &[u8]) -> Result<String, Error> {
+        match b {
+            [] => Ok(String::new()),
+            [name @ .., 0] if name.iter().all(|&c| c != 0 && c.is_ascii()) => {
+                Ok(name.iter().map(|&c| char::from(c)).collect())
+            }
+            _ => Err(Error::Invalid("NetBIOS name")),
+        }
+    }
+
+    impl TargetLinkTracking {
+        fn encode(&self) -> Result<Vec<u8>, Error> {
+            let mut v = Vec::new();
+            match self {
+                Self::Name(name) => {
+                    write_net_bios(name, &mut v)?;
+                    if v.len() >= LINK_TRACKING_IDS {
+                        return Err(Error::TooLong("NetBIOS name"));
+                    }
+                }
+                Self::Ids {
+                    file_system_type,
+                    volume_id,
+                    object_id,
+                    net_bios_name,
+                } => {
+                    if *file_system_type > 1 {
+                        return Err(Error::Invalid("link tracking file system type"));
+                    }
+                    p32(&mut v, *file_system_type);
+                    v.extend_from_slice(volume_id);
+                    v.extend_from_slice(object_id);
+                    write_net_bios(net_bios_name, &mut v)?;
+                }
+            }
+            Ok(v)
+        }
+
+        fn decode(b: &[u8]) -> Result<Self, Error> {
+            if b.len() < LINK_TRACKING_IDS {
+                return Ok(Self::Name(read_net_bios(b)?));
+            }
+            let mut r = Reader::new(b);
+            let file_system_type = r.u32()?;
+            if file_system_type > 1 {
+                return Err(Error::Invalid("link tracking file system type"));
+            }
+            let (mut volume_id, mut object_id) = ([0u8; 16], [0u8; 16]);
+            volume_id.copy_from_slice(r.take(16)?);
+            object_id.copy_from_slice(r.take(16)?);
+            Ok(Self::Ids {
+                file_system_type,
+                volume_id,
+                object_id,
+                net_bios_name: read_net_bios(r.rest())?,
+            })
+        }
+    }
+
+    /// The input of `FSCTL_LMR_SET_LINK_TRACKING_INFORMATION` (MS-FSCC 2.3.37). There is one
+    /// layout for SMB and one for SMB2, and nothing read says which a redirected device is sent, so
+    /// [`FsctlRequest::decode`] leaves the code opaque and the caller chooses.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct RemoteLinkTracking {
+        /// `TargetFileObject`: an SMB `Fid`; 0 in the SMB2 form.
+        pub target_file_object: u32,
+        /// `TargetLinkTrackingInformationBuffer`.
+        pub target: TargetLinkTracking,
+    }
+
+    impl RemoteLinkTracking {
+        /// The `REMOTE_LINK_TRACKING_INFORMATION32` of 2.3.37.1.
+        ///
+        /// # Errors
+        /// [`Error::Invalid`] or [`Error::TooLong`] for a name or type the buffer cannot hold.
+        pub fn encode_smb(&self) -> Result<Vec<u8>, Error> {
+            let mut v = Vec::new();
+            p32(&mut v, self.target_file_object);
+            self.write_target(&mut v)?;
+            Ok(v)
+        }
+
+        /// The `SMB2_REMOTE_LINK_TRACKING_INFORMATION` of 2.3.37.2.
+        ///
+        /// # Errors
+        /// As [`Self::encode_smb`], and [`Error::Invalid`] for a `target_file_object` that is
+        /// not 0.
+        pub fn encode_smb2(&self) -> Result<Vec<u8>, Error> {
+            if self.target_file_object != 0 {
+                return Err(Error::Invalid("TargetFileObject"));
+            }
+            let mut v = Vec::new();
+            super::p64(&mut v, 0);
+            self.write_target(&mut v)?;
+            Ok(v)
+        }
+
+        fn write_target(&self, v: &mut Vec<u8>) -> Result<(), Error> {
+            let target = self.target.encode()?;
+            p32(v, super::len32(target.len(), "link tracking buffer")?);
+            v.extend_from_slice(&target);
+            Ok(())
+        }
+
+        /// Read the SMB form.
+        ///
+        /// # Errors
+        /// [`Error::Truncated`] or [`Error::Invalid`].
+        pub fn decode_smb(b: &[u8]) -> Result<Self, Error> {
+            let mut r = Reader::new(b);
+            let target_file_object = r.u32()?;
+            Ok(Self {
+                target_file_object,
+                target: Self::read_target(&mut r)?,
+            })
+        }
+
+        /// Read the SMB2 form.
+        ///
+        /// # Errors
+        /// [`Error::Truncated`] or [`Error::Invalid`].
+        pub fn decode_smb2(b: &[u8]) -> Result<Self, Error> {
+            let mut r = Reader::new(b);
+            if r.u64()? != 0 {
+                return Err(Error::Invalid("TargetFileObject"));
+            }
+            Ok(Self {
+                target_file_object: 0,
+                target: Self::read_target(&mut r)?,
+            })
+        }
+
+        fn read_target(r: &mut Reader<'_>) -> Result<TargetLinkTracking, Error> {
+            let n = r.u32()? as usize;
+            TargetLinkTracking::decode(r.take(n)?)
         }
     }
 }
