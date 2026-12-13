@@ -1040,7 +1040,7 @@ fn notify_requests_are_checked_and_completed_with_records() {
 }
 
 #[test]
-#[ignore = "not implemented: the MS-FSCC 2.3 structures of the remaining FSCTLs, and the security, cleanup, flush and shutdown requests"]
+#[ignore = "not implemented: not defined by the specifications read - the security, cleanup, flush and shutdown requests, the link tracking form and two unnumbered FSCTLs"]
 fn remaining_fsctl_structures() {
     unimplemented!("those codes pass through as FsctlRequest::Other with their octets");
 }

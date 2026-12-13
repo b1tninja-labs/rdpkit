@@ -78,7 +78,7 @@ this crate's own peer has exercised, and the live runs of 2026-12-05 covered the
 | [`redirect`](../src/redirect.rs) | Server Redirection, auto-detect, multitransport bootstrap, heartbeat, Deactivate All | MS-RDPBCGR | both | built | 3 / 0 | [`redirect.md`](notes/redirect.md) |
 | [`rfx`](../src/rfx.rs) | RemoteFX framing, RLGR, inverse DWT, colour step, tile encoder and message builders | MS-RDPRFX | both | partly | 5 / 3 | [`rfx.md`](notes/rfx.md) |
 | [`rpce`](../src/rpce.rs) | Connection-oriented RPC PDUs and a bind-and-call client | MS-RPCE; C706 | client | partly | 2 / 1 | [`rpce.md`](notes/rpce.md) |
-| [`rpce_auth`](../src/rpce_auth.rs) | NTLM and Kerberos as security providers of an authenticated RPC bind | MS-RPCE; MS-NLMP; MS-KILE; RFC 4121 | client | partly | 0 / 0 | [`rpce.md`](notes/rpce.md) |
+| [`rpce_auth`](../src/rpce_auth.rs) | NTLM and Kerberos as security providers of an authenticated RPC bind | MS-RPCE; MS-NLMP; MS-KILE; RFC 4121 | client | partly | 2 / 0 | [`rpce.md`](notes/rpce.md) |
 | [`scard`](../src/scard.rs) | Smart card redirection: NDR call and return structures and a client over a PC/SC backend trait | MS-RDPESC | client | partly | 9 / 1 | [`scard.md`](notes/scard.md) |
 | [`screen`](../src/screen.rs) | `Screen`: assembles session events into a canvas, pointer store and dirty rectangle | this crate (reads MS-RDPBCGR, MS-RDPEGFX output) | client | built | 5 / 0 | [`screen.md`](notes/screen.md) |
 | [`security`](../src/security.rs) | Standard RDP Security: certificate, RSA, RC4, MACs, Triple DES and the FIPS packet path | MS-RDPBCGR | both | partly | 3 / 1 | [`security.md`](notes/security.md) |

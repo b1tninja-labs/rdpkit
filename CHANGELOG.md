@@ -7,7 +7,20 @@ in the repository; every live run was against one Windows Server 2025 build (261
 
 ## Unreleased
 
-Metadata and documentation, and the additions below under `src/` (all additive; nothing is on by default).
+Metadata and documentation, and the changes below under `src/`. Three of them can affect an existing caller: new
+`FsctlRequest` and `FsctlReply` variants break an exhaustive match, the drive session answers a newly typed code with
+malformed input itself (`STATUS_INVALID_PARAMETER`) and passes the new queries to a read-only drive's backend, and the
+`sec_trailer` of RPC requests and responses moved.
+
+- `rpce_auth` (new): NTLM and Kerberos as security providers of an authenticated RPC bind, at connect, packet integrity
+  and packet privacy. Run in memory only; no Windows peer has seen it.
+- `rpce`: the `sec_trailer` of a request or response is aligned from the stub data, not from the end of the common header.
+  `Auth::header_signing` is new and has a default. An `alter_context_resp` with no token, or with bind-time features
+  offered, is now accepted.
+- `rdpdr`: typed MS-FSCC structures for reparse points, USN, retrieval pointers, statistics, NTFS volume data, SIS copy,
+  find files by SID, encryption, pipe transceive and link tracking.
+- `progressive` and `rfx`: an encoder that holds a tile's reference and writes difference tiles, and the forward
+  Reduce-Extrapolate DWT. No peer has decoded what it writes.
 
 - The crates.io description, which still said "Offline RDP codec ... X.224, MCS, MS-RDPBCGR PDUs", now says what the crate is.
 - README rewritten for crates.io: what has and has not met a real server, a minimal example, the module map by area, the safety
