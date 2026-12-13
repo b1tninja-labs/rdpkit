@@ -2,7 +2,8 @@
 
 Read through `openspecs_read` on 2026-12-04; no specification text is held here. `src/rpce.rs` is the PDU layer of
 connection-oriented RPC and a sans-I/O client; `src/ndr.rs` is the small NDR reader and writer that `src/tsgu_rpc.rs` uses.
-The security provider of the bind is the caller's (`rpce::Auth`); HTTP and TLS carriage are the caller's too.
+The security provider of the bind is the caller's (`rpce::Auth`), or the crate's NTLM or Kerberos (`src/rpce_auth.rs`); HTTP
+and TLS carriage are the caller's.
 
 ## What the store holds, and what it does not
 
@@ -50,7 +51,11 @@ What MS-RPCE does fix, and the code checks against it:
 | MS-RPCE 2.2.4.12 | read | The NDR syntax version |
 | MS-RPCE 3.3.1.5.3, 3.3.1.5.7, 3.3.2.5.1, 3.3.2.5.2, 3.3.3.5.1, 4.2 | read | Feature negotiation, association groups, fault handling, response matching by `call_id`, the NTLM packet sequence (symbolic, no octets) |
 | MS-RPCE 2.2.5 (NDR64), 2.2.6, 2.2.7 (type serialization), 2.3 and chapter 3.2 (connectionless) | not read here | NDR64 and connectionless RPC are out of scope; type serialization is read for `scard` |
-| MS-RPCE 3.3.1.4, 3.3.1.5.2, 3.3.1.5.4 to 3.3.1.5.10, 3.3.2.x timers, 3.3.3.x server | not read | Context handle scope, security context multiplexing, callbacks, orphaned PDUs, timers: not built |
+| MS-RPCE 2.2.2.12, 2.2.2.13, 3.3.1.5.2.1, 3.3.1.5.2.2 | read 2026-12-13 | Which GSS call makes which PDU's token; the legs; an empty token may end an even-legged exchange; the capability and protection tables per level; header signing |
+| MS-NLMP 3.1.1.2, 3.4.2, 3.4.3, 3.4.6, 3.4.6.1, 3.4.7 to 3.4.9, 4.2.4.4 | read 2026-12-13 | `GSS_WrapEx` over several buffers: only the confidential ones are encrypted, NTLMv2 signs all of them; the sealing vector |
+| MS-KILE 3.2.1, 3.2.5.2, 3.4.5.1, 3.4.5.4, 3.4.5.4.1, 3.4.5.6, 3.4.5.7, 4.3, 4.5 | read 2026-12-13 | DCE style (bare AP messages, a third leg), AES `GSS_WrapEx` (`EC` 16, `RRC` 28, rotation by their sum), `MessageBlockSize` |
+| RFC 4757 7.1; RFC 4121 4.2.4; RFC 4120 3.2.4 | read 2026-12-13 | `GSS_C_DCE_STYLE` 0x1000; the Wrap token; the AP-REP's `ctime`, `cusec` and sequence number |
+| MS-RPCE 3.3.1.4, 3.3.1.5.4 to 3.3.1.5.10, 3.3.2.x timers, 3.3.3.x server | not read | Context handle scope, security context multiplexing, callbacks, orphaned PDUs, timers: not built |
 | C706 chapters 12 and 14, appendix N | **not in the store** | Everything below marked unverified |
 
 ## Chosen readings (unverified)
@@ -70,14 +75,19 @@ What MS-RPCE does fix, and the code checks against it:
   result `result` (`u16`), `reason` (`u16`) and a transfer syntax (20 octets).
 - request: `alloc_hint` (`u32`), `p_cont_id` (`u16`), `opnum` (`u16`), the 16-octet object UUID iff `PFC_OBJECT_UUID`, then
   the stub. response: `alloc_hint`, `p_cont_id`, `cancel_count` (1), a reserved octet, the stub.
-- `sec_trailer` padding: the code pads to 16 octets from the start of the body on every authenticated PDU, bind included.
-  Other implementations may pad bind PDUs to four; **decode does not depend on it**, it reads the pad length from the
-  trailer (at most 15) and finds the trailer from `frag_length - auth_length - 8`.
+- `sec_trailer` padding: 16 octets counted from the start of the PDU body. For request and response that is the stub data
+  (the fixed fields are PDU header, 2.2.2.1; 4.2 and 2.2.2.13 speak of the body as holding the stub), and only so is the
+  sealed segment a whole number of AES blocks, which MS-KILE 3.2.1 (`MessageBlockSize`) requires. Until 2026-12-13 the code
+  counted from the end of the common header, which left the segment eight octets off. For bind, alter_context and rpc_auth_3
+  it is still counted from the end of the common header (C706 not read). Other implementations may pad bind PDUs to four;
+  **decode does not depend on it**, it reads the pad length from the trailer (at most 15) and finds the trailer from
+  `frag_length - auth_length - 8`.
 - Which requests carry a trailer: those at `auth_level` PKT (4) or above, when a provider is present. The text says the level
-  decides "what security protection is applied to what segment of the PDU" (2.2.2.11, 3.3.1.5.2) without a table here; CONNECT
-  (2) authenticates at bind only. A response without a trailer at those levels is an error.
-- The provider signs (and for privacy seals) the header and fixed part, the stub with its padding and the eight trailer
-  octets as separate slices (`protect`, `unprotect`); how the signature covers them is the provider's.
+  decides "what security protection is applied to what segment of the PDU" (2.2.2.11; the table is in 3.3.1.5.2.2, which gives
+  no protection at PKT); CONNECT (2) authenticates at bind only. A response without a trailer at those levels is an error.
+- The client hands the provider the header and fixed part, the stub with its padding and the eight trailer octets as
+  separate slices (`protect`, `unprotect`), and tells it whether the server set `PFC_SUPPORT_HEADER_SIGN`
+  (`header_signing`); what the signature covers is the provider's.
 - Fragmentation: the client splits a request so every fragment, with its trailer, token and up to 15 octets of padding, stays
   within `min(its max_xmit_frag, the server's max_recv_frag)`; `alloc_hint` is the stub still to send including the fragment
   at hand (the text's "remaining fragment PDUs" could exclude the current one).
@@ -109,11 +119,37 @@ Every count is compared with the octets that remain before an allocation; a `NUL
 an error (MS-RPCE 3.1.1.5.3.3.1.2); a client assembles at most `max_stub` (4 MiB) per call and keeps at most 64 calls.
 `Debug` of a stub, token or response prints a length.
 
+## The security providers (`src/rpce_auth.rs`, 2026-12-13)
+
+`NtlmAuth` (`auth_type` 10, three legs) and `KerberosAuth` (`auth_type` 16, DCE style, four messages) at connect, packet
+integrity and packet privacy. Call and packet level are refused: 3.3.1.5.2.2 asks for replay detection but no protection at
+packet level, and what a peer expects in the token there was not read.
+
+- NTLM requires extended session security; `SIGN` (and `SEAL` for privacy) must survive the CHALLENGE, else the bind fails.
+  The signature covers header, body and trailer whatever the header signing flag says (MS-NLMP 3.4.6.1). Key strength is the
+  `NtlmClient`'s policy.
+- Kerberos takes a service ticket and a random source from the caller. Without the server's header signing flag only the body
+  is protected. Only AES context keys protect PDUs: RC4-HMAC `GSS_WrapEx` and `GSS_GetMICEx` are not built (MS-KILE 4.5 is a
+  single-buffer, non-DCE vector).
+- Vectors: MS-NLMP 4.2.4.4 for NTLM sealing. MS-KILE gives no octets for an AES `GSS_WrapEx`; the layout test rebuilds the
+  token from the AES primitives, which checks our reading against itself only. The client and server loop of
+  `tests/rpce_auth.rs` shares the crate's token code on both sides.
+
+Open, to be settled against a Windows peer:
+
+- The `sec_trailer` padding of bind, alter_context and rpc_auth_3 (above).
+- The sequence number of the client's third-leg AP-REP (the authenticator's is sent; 3.4.5.1 says only "as the server
+  would"), and whether the acceptor expects the client's tokens to start at it.
+- That the rotation of the DCE Wrap token is `RRC + EC` as 3.4.5.4.1 and 4.3 say. A live non-DCE Windows acceptor did not
+  follow that reading (`docs/notes/kerberos-live.md`), so it is not to be taken as settled.
+- NTLM and Kerberos against any real endpoint: no authenticated bind has been made.
+
+SPNEGO (`auth_type` 9) is not built, so `RPC_C_AUTHN_GSS_NEGOTIATE` needs a provider of the caller's.
+
 ## Not built
 
 Security context multiplexing, keeping the connection after an orphaned PDU, `co_cancel`, callbacks, the verification trailer
-(2.2.2.13), the timers (3.3.2.2), the server side, connectionless RPC, NDR64, and an `Auth` over the crate's NTLM or Kerberos
-(the trait is the hook).
+(2.2.2.13), the timers (3.3.2.2), the server side, connectionless RPC and NDR64.
 
 ## Against a real peer (2026-12-06)
 

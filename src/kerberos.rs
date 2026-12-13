@@ -4099,6 +4099,9 @@ pub mod gss_flag {
     pub const CONF: u32 = 16;
     /// `GSS_C_INTEG_FLAG`.
     pub const INTEG: u32 = 32;
+    /// `GSS_C_DCE_STYLE` (0x1000): a third leg, and bare AP messages (RFC 4757 7.1; MS-KILE
+    /// 3.4.5.1).
+    pub const DCE_STYLE: u32 = 0x1000;
     /// `GSS_C_IDENTIFY_FLAG` (0x2000): the server may identify the client but not impersonate it
     /// (RFC 4757 7.1).
     pub const IDENTIFY: u32 = 0x2000;
@@ -4826,6 +4829,143 @@ impl GssContext {
                 .verify_checksum(self.usage(false, true), &input, mac)?;
             Ok(data.to_vec())
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// DCE style multi-buffer Wrap (MS-KILE 3.4.5.4.1, 4.3)
+// ---------------------------------------------------------------------------------------------
+
+/// Octets of the signature token [`GssContext::wrap_in_place`] fills: the 16-octet token header,
+/// `RRC` (28) and `EC` (16) octets of rotated trailing data and the 16-octet encrypted confounder.
+pub const WRAP_EX_TOKEN_LEN: usize = 16 + 28 + 16 + 16;
+
+/// Octets of an AES `GSS_GetMIC` token (RFC 4121 4.2.6.1): the header and the checksum.
+pub const MIC_TOKEN_LEN: usize = 16 + crypto::AES_MAC_LEN;
+
+impl GssContext {
+    /// `GSS_WrapEx` for an AES context key as DCE RPC uses it (MS-KILE 3.4.5.4.1 and 4.3):
+    /// `data` is encrypted in place and keeps its length, the rest of the Wrap token goes into
+    /// `token`. The checksum covers `before`, `data` and `after` in that order; the two are
+    /// integrity protected only and left as they are. Pass both empty to protect `data` alone
+    /// (a connection without header signing, MS-RPCE 3.3.1.5.2.2). `EC` is 16, `RRC` is 28 and
+    /// the trailing data is rotated by `RRC + EC`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] for an RC4-HMAC key; [`Error::Invalid`] unless `confounder` is 16
+    /// octets and `token` is [`WRAP_EX_TOKEN_LEN`]; [`Error::TooLong`] over [`MAX_MESSAGE`].
+    pub fn wrap_in_place(
+        &mut self,
+        before: &[u8],
+        data: &mut [u8],
+        after: &[u8],
+        confounder: &[u8],
+        token: &mut [u8],
+    ) -> Result<(), Error> {
+        if self.is_rc4() {
+            return Err(Error::Unsupported("RC4-HMAC GSS_WrapEx"));
+        }
+        if confounder.len() != 16 || token.len() != WRAP_EX_TOKEN_LEN {
+            return Err(Error::Invalid("confounder or token length"));
+        }
+        if before.len() + data.len() + after.len() > MAX_MESSAGE {
+            return Err(Error::TooLong("message"));
+        }
+        let seq = self.send_seq;
+        let next = seq
+            .checked_add(1)
+            .ok_or(Error::Invalid("sequence number"))?;
+        let mut hdr = [0u8; 16];
+        hdr[..4].copy_from_slice(&[0x05, 0x04, self.flags(true), 0xff]);
+        hdr[4..6].copy_from_slice(&SEAL_EC.to_be_bytes());
+        hdr[8..].copy_from_slice(&seq.to_be_bytes());
+        let filler = [0u8; SEAL_EC as usize];
+        let clear = |parts: &[&[u8]]| {
+            let mut v = Scratch(Vec::with_capacity(parts.iter().map(|p| p.len()).sum()));
+            for p in parts {
+                v.0.extend_from_slice(p);
+            }
+            v
+        };
+        let sealed = clear(&[confounder, data, &filler, &hdr]);
+        let signed = clear(&[confounder, before, data, after, &filler, &hdr]);
+        let keys = crypto::usage_keys(&self.key.value, self.usage(true, true))?;
+        let mut cipher = crypto::cts_encrypt(&keys.ke.0, &sealed.0)?;
+        cipher.extend_from_slice(&crypto::hmac_sha1_96(&keys.ki.0, &signed.0));
+        cipher.rotate_right(usize::from(SEAL_RRC) + usize::from(SEAL_EC));
+        hdr[6..8].copy_from_slice(&SEAL_RRC.to_be_bytes());
+        let (in_token, in_data) = cipher.split_at(WRAP_EX_TOKEN_LEN - 16);
+        token[..16].copy_from_slice(&hdr);
+        token[16..].copy_from_slice(in_token);
+        data.copy_from_slice(in_data);
+        self.send_seq = next;
+        Ok(())
+    }
+
+    /// `GSS_UnwrapEx`, the inverse of [`GssContext::wrap_in_place`]. `EC` and `RRC` are taken
+    /// from the token (MS-KILE 3.4.5.4.1: the recipient must follow `EC`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a wrong header, direction, flags, length, integrity check or
+    /// sequence number (`data` is then left as received); [`Error::Unsupported`] for an
+    /// RC4-HMAC key.
+    pub fn unwrap_in_place(
+        &mut self,
+        before: &[u8],
+        data: &mut [u8],
+        after: &[u8],
+        token: &[u8],
+    ) -> Result<(), Error> {
+        if self.is_rc4() {
+            return Err(Error::Unsupported("RC4-HMAC GSS_UnwrapEx"));
+        }
+        if token.len() < 16 + 16 + crypto::AES_MAC_LEN || data.len() > MAX_MESSAGE {
+            return Err(Error::Invalid("Wrap token length"));
+        }
+        let (hdr, in_token) = token.split_at(16);
+        if hdr[..2] != [0x05, 0x04] || hdr[3] != 0xff {
+            return Err(Error::Invalid("Wrap token header"));
+        }
+        self.check_flags(hdr[2], true)?;
+        if hdr[2] & FLAG_SEALED == 0 {
+            return Err(Error::Invalid("Wrap token is not sealed"));
+        }
+        let ec = usize::from(u16::from_be_bytes([hdr[4], hdr[5]]));
+        let rrc = usize::from(u16::from_be_bytes([hdr[6], hdr[7]]));
+        let mut cipher = Vec::with_capacity(in_token.len() + data.len());
+        cipher.extend_from_slice(in_token);
+        cipher.extend_from_slice(data);
+        // Confounder, data, filler, header copy and checksum.
+        if cipher.len() != 16 + data.len() + ec + 16 + crypto::AES_MAC_LEN {
+            return Err(Error::Invalid("Wrap token length"));
+        }
+        let r = (rrc + ec) % cipher.len();
+        cipher.rotate_left(r);
+        let (body, mac) = cipher.split_at(cipher.len() - crypto::AES_MAC_LEN);
+        let keys = crypto::usage_keys(&self.key.value, self.usage(false, true))?;
+        let plain = Scratch(crypto::cts_decrypt(&keys.ke.0, body)?);
+        let (head, inner) = plain.0.split_at(plain.0.len() - 16);
+        let text = &head[16..16 + data.len()];
+        let mut signed = Scratch(Vec::with_capacity(
+            plain.0.len() + before.len() + after.len(),
+        ));
+        signed.0.extend_from_slice(&head[..16]);
+        signed.0.extend_from_slice(before);
+        signed.0.extend_from_slice(text);
+        signed.0.extend_from_slice(after);
+        signed.0.extend_from_slice(&plain.0[16 + data.len()..]);
+        if !ct_eq(&crypto::hmac_sha1_96(&keys.ki.0, &signed.0), mac) {
+            return Err(Error::Invalid("integrity check"));
+        }
+        // The encrypted copy of the header has RRC zero; everything else must match.
+        if inner[..6] != hdr[..6] || inner[6..8] != [0, 0] || inner[8..] != hdr[8..] {
+            return Err(Error::Invalid("Wrap token header copy"));
+        }
+        self.check_recv(seq_of_header(hdr))?;
+        data.copy_from_slice(text);
+        Ok(())
     }
 }
 

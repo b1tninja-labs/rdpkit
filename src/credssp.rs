@@ -2406,6 +2406,77 @@ impl NtlmSession {
         self.mac(SEND, msg)
     }
 
+    /// `GSS_WrapEx` (MS-NLMP 3.4.6) over three buffers of which only `data` is confidential:
+    /// `data` is encrypted in place and the signature is computed over the clear text of
+    /// `before`, `data` and `after` together (3.4.6.1: with NTLM v2 every input buffer is
+    /// signed), in that order. This is what a connection-oriented RPC request at packet
+    /// privacy needs (MS-RPCE 3.3.1.5.2.2: PDU header, PDU body, `sec_trailer`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] without `NTLMSSP_NEGOTIATE_SEAL`.
+    pub fn seal_in_place(
+        &mut self,
+        before: &[u8],
+        data: &mut [u8],
+        after: &[u8],
+    ) -> Result<[u8; 16], Error> {
+        if self.flags & flag::NEGOTIATE_SEAL == 0 {
+            return Err(Error::Unsupported("sealing not negotiated"));
+        }
+        let clear = concat_wiped(&[before, data, after]);
+        let ct = self.handle(SEND).apply(data);
+        data.copy_from_slice(&ct);
+        Ok(self.mac(SEND, &clear))
+    }
+
+    /// `GSS_UnwrapEx` (MS-NLMP 3.4.7), the inverse of [`NtlmSession::seal_in_place`]: `data` is
+    /// decrypted in place and `sig` checked over `before`, the clear text and `after`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] without `NTLMSSP_NEGOTIATE_SEAL`; [`Error::Invalid`] when the
+    /// signature does not match, in which case `data` is zeroed and the session is no longer
+    /// usable (the RC4 state has advanced).
+    pub fn unseal_in_place(
+        &mut self,
+        sig: &[u8],
+        before: &[u8],
+        data: &mut [u8],
+        after: &[u8],
+    ) -> Result<(), Error> {
+        if self.flags & flag::NEGOTIATE_SEAL == 0 {
+            return Err(Error::Unsupported("sealing not negotiated"));
+        }
+        let pt = Wiped::from(self.handle(RECV).apply(data));
+        data.copy_from_slice(&pt);
+        let clear = concat_wiped(&[before, data, after]);
+        let expected = self.mac(RECV, &clear);
+        let checked = check_signature(&expected, sig);
+        if checked.is_err() {
+            wipe(data);
+        }
+        checked
+    }
+
+    /// `GSS_GetMICEx` (MS-NLMP 3.4.8): one signature over the buffers in order.
+    #[must_use]
+    pub fn sign_parts(&mut self, parts: &[&[u8]]) -> [u8; 16] {
+        let all = concat_wiped(parts);
+        self.mac(SEND, &all)
+    }
+
+    /// `GSS_VerifyMICEx` (MS-NLMP 3.4.9).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when the signature does not match.
+    pub fn verify_parts(&mut self, sig: &[u8], parts: &[&[u8]]) -> Result<(), Error> {
+        let all = concat_wiped(parts);
+        let expected = self.mac(RECV, &all);
+        check_signature(&expected, sig)
+    }
+
     /// The `mechListMIC` of SPNEGO: [`NtlmSession::sign`], then the sending RC4 handle is put back
     /// to where it was before, so the next signed message starts from the same key state (MS-SPNG
     /// 3.3.5.1 for a client, 3.2.5.1 for a server: "`OriginalHandle`"). Only the handle is restored;
@@ -2435,6 +2506,24 @@ impl NtlmSession {
         } else {
             Err(Error::Invalid("mechListMIC"))
         }
+    }
+}
+
+fn concat_wiped(parts: &[&[u8]]) -> Wiped {
+    let mut all = Wiped::with_capacity(parts.iter().map(|p| p.len()).sum());
+    for p in parts {
+        all.extend_from_slice(p);
+    }
+    all
+}
+
+/// Compare an `NTLMSSP_MESSAGE_SIGNATURE` without an early exit.
+fn check_signature(expected: &[u8; 16], sig: &[u8]) -> Result<(), Error> {
+    let diff = expected.iter().zip(sig).fold(0u8, |a, (x, y)| a | (x ^ y));
+    if sig.len() == expected.len() && diff == 0 {
+        Ok(())
+    } else {
+        Err(Error::Invalid("NTLM message signature"))
     }
 }
 

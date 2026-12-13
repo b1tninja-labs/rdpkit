@@ -64,7 +64,7 @@
 //!   [`spnego`] (the optional wrapper) and [`kerberos`] (a sans-I/O Kerberos 5 client, usable as
 //!   the `CredSSP` mechanism through [`credssp`]), [`rdstls`] (RDSTLS redirection credentials) and [`rdsaad`] (RDS Azure AD
 //!   authentication). [`licensing_server`] is the MS-RDPELE licensing server state machine, with the licensing key schedule and MAC. [`tsgu`] carries the Remote Desktop Gateway packets of MS-TSGU's HTTP transport, [`tsgu_rpc`] its RPC
-//!   transport (the `TsProxy*` calls over [`rpce`], connection-oriented RPC, with [`ndr`] for the encoding) and [`rdgudp`] its UDP
+//!   transport (the `TsProxy*` calls over [`rpce`], connection-oriented RPC, with [`rpce_auth`] as its NTLM and Kerberos security providers and [`ndr`] for the encoding) and [`rdgudp`] its UDP
 //!   transport's packets and client over a DTLS association the caller runs.
 //! * **Support:** [`provenance`] marks captured screen data as untrusted, and [`screen`] assembles
 //!   `Session` events into a canvas, a pointer store and a dirty rectangle, and [`trace`] records a redacted
@@ -94,7 +94,7 @@
 //! | Channels, servers | [`server_channel_host`], [`dvc_server`], [`egfx_server`], [`rdpdr_server`], [`rail_server`], [`camera_server`], [`rdpeai_server`], [`rdpegt_server`], [`rdpev_server`], [`rdpevor_server`], [`scard_server`], [`rdpepc_server`], [`rdpesp_server`], [`rdpepnp_server`], [`rdpexps_server`] |
 //! | Datagram transport | [`udp`], [`udp2`], [`udp2cc`] |
 //! | Authentication | [`credssp`], [`credssp_server`], [`spnego`], [`kerberos`], [`rdstls`], [`rdsaad`], [`licensing_server`] |
-//! | Gateway | [`tsgu`], [`tsgu_rpc`], [`rpce`], [`ndr`], [`rdgudp`] |
+//! | Gateway | [`tsgu`], [`tsgu_rpc`], [`rpce`], [`rpce_auth`], [`ndr`], [`rdgudp`] |
 //! | Support | [`provenance`], [`screen`], [`trace`] |
 //!
 //! # Errors
@@ -264,6 +264,7 @@ pub mod rdstls;
 pub mod redirect;
 pub mod rfx;
 pub mod rpce;
+pub mod rpce_auth;
 pub mod scard;
 pub mod scard_server;
 pub mod screen;

@@ -567,11 +567,11 @@ fn three_leg_bind_sends_auth3_and_requests_carry_a_trailer() {
     let lay = Pdu::auth_layout(&req).unwrap().unwrap();
     assert_eq!(lay.fixed_end, 24);
     assert_eq!(lay.token_off, req.len() - 8);
-    // body_len 8 + 5 = 13, pad 3.
-    assert_eq!(lay.trailer_off, 16 + 16);
+    // The PDU body is the stub: 5 octets, pad 11.
+    assert_eq!(lay.trailer_off, 24 + 16);
     assert_eq!(
         req[lay.trailer_off..lay.trailer_off + 4],
-        [AUTHN_WINNT, 6, 3, 0]
+        [AUTHN_WINNT, 6, 11, 0]
     );
     assert_eq!(req[lay.trailer_off + 4..lay.token_off], 1u32.to_le_bytes());
     let sealed: Vec<u8> = b"hello".iter().map(|b| b ^ 0x5A).collect();
@@ -966,5 +966,5 @@ fn windows_capture_vectors() {
 }
 
 #[test]
-#[ignore = "not implemented, not settled: no `rpce::Auth` over the crate's own NTLM or Kerberos exists, so the `sec_trailer` padding of an authenticated bind was not seen against a Windows peer (TSGateway's port 3388 answers a plain bind with the text `ncacn_http/1.0`: it speaks RPC over HTTP RTS PDUs, which this crate does not)"]
+#[ignore = "not implemented, not settled (the live half): `rpce_auth` has NTLM and Kerberos providers, tested only in memory; no authenticated bind was made to a Windows peer, so its `sec_trailer` padding was not seen (TSGateway's port 3388 answers a plain bind with the text `ncacn_http/1.0`: it speaks RPC over HTTP RTS PDUs, which this crate does not)"]
 fn windows_authenticated_bind_sec_trailer() {}

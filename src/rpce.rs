@@ -13,7 +13,8 @@
 //! marked in `docs/notes/rpce.md`.
 //!
 //! The module owns no socket and no security provider. Authentication is a caller-supplied
-//! [`Auth`]; the client only frames what it returns.
+//! [`Auth`]; the client only frames what it returns. The crate's NTLM and Kerberos implement
+//! it in [`crate::rpce_auth`].
 
 #![allow(clippy::doc_markdown)] // PDU and field names such as `bind_ack` are protocol identifiers
 
@@ -441,6 +442,19 @@ impl Body {
         }
     }
 
+    /// Where the PDU body begins, the point the `sec_trailer` alignment is counted from
+    /// (MS-RPCE 2.2.2.11). For request and response it is the stub data: the fixed fields are
+    /// PDU header (2.2.2.1), and only so is the sealed segment a multiple of the AES block size,
+    /// which MS-KILE 3.2.1 requires. For the other PDU types it is taken to be the end of the
+    /// common header (unverified, C706 is not in the store).
+    const fn pdu_body_start(&self) -> usize {
+        match self {
+            Self::Request { object, .. } => HEADER_LEN + 8 + if object.is_some() { 16 } else { 0 },
+            Self::Response { .. } => HEADER_LEN + 8,
+            _ => HEADER_LEN,
+        }
+    }
+
     const fn carries_auth(&self) -> bool {
         !matches!(
             self,
@@ -503,7 +517,8 @@ fn len_u8(n: usize, what: &'static str) -> Result<u8, Error> {
 
 impl Pdu {
     /// Encode one fragment: header, body, and, when [`Pdu::auth`] is set, padding to 16 octets
-    /// from the start of the body, the `sec_trailer` and the token (MS-RPCE 2.2.2.11).
+    /// from the start of the PDU body (the stub data of a request or response, else the octet
+    /// after the common header), the `sec_trailer` and the token (MS-RPCE 2.2.2.11).
     ///
     /// # Errors
     /// [`Error::TooLong`] when a count or the fragment exceeds its field;
@@ -614,7 +629,7 @@ impl Pdu {
             if !self.body.carries_auth() {
                 return Err(Error::Invalid("authentication trailer on this PDU type"));
             }
-            let body_len = b.len() - HEADER_LEN;
+            let body_len = b.len() - self.body.pdu_body_start();
             let pad = (16 - body_len % 16) % 16;
             b.resize(b.len() + pad, 0);
             b.push(a.auth_type);
@@ -925,6 +940,10 @@ pub trait Auth {
     /// # Errors
     /// The provider's failure.
     fn step(&mut self, server_token: &[u8]) -> Result<AuthStep, Error>;
+    /// Whether the server agreed to header signing (`PFC_SUPPORT_HEADER_SIGN` on its
+    /// bind_ack, MS-RPCE 3.3.1.5.2.2). Called once, before the first [`Auth::step`]. A provider
+    /// for which the flag changes what is signed overrides this.
+    fn header_signing(&mut self, _supported: bool) {}
     /// The token length [`Auth::protect`] fills in, for levels that protect each PDU.
     fn token_len(&self) -> usize {
         0
@@ -1147,6 +1166,7 @@ pub struct Client {
     calls: BTreeMap<u32, Call>,
     buf: Vec<u8>,
     features_offered: u8,
+    features: u8,
 }
 
 impl fmt::Debug for Client {
@@ -1176,6 +1196,7 @@ impl Client {
         Ok(Self {
             send_frag: usize::from(cfg.max_xmit_frag),
             features_offered: cfg.bind_time_features,
+            features: 0,
             cfg,
             auth,
             state: BindState::Idle,
@@ -1418,7 +1439,7 @@ impl Client {
         let pdu = Pdu::decode(&raw)?;
         match pdu.body {
             Body::BindAck(b) | Body::AlterContextResp(b) => {
-                self.on_bind_ack(pdu.auth.as_ref(), pdu.call_id, &b, out)
+                self.on_bind_ack(pdu.pfc_flags, pdu.auth.as_ref(), pdu.call_id, &b, out)
             }
             Body::BindNak { reason, .. } => {
                 if !matches!(self.state, BindState::BindSent | BindState::AlterSent) {
@@ -1464,6 +1485,7 @@ impl Client {
 
     fn on_bind_ack(
         &mut self,
+        flags: u8,
         auth: Option<&AuthTrailer>,
         call_id: u32,
         b: &BindAckBody,
@@ -1484,7 +1506,13 @@ impl Client {
             .results
             .first()
             .ok_or(Error::Invalid("bind_ack without results"))?;
-        let want = if self.features_offered != 0 { 2 } else { 1 };
+        // An alter_context carries the first context only (MS-RPCE 3.3.1.5.2.1).
+        let first_leg = self.state == BindState::BindSent;
+        let want = if first_leg && self.features_offered != 0 {
+            2
+        } else {
+            1
+        };
         if b.results.len() != want {
             return Err(Error::Invalid("bind_ack result count"));
         }
@@ -1498,19 +1526,25 @@ impl Client {
         if first.transfer_syntax != NDR_SYNTAX {
             return Err(Error::Invalid("transfer syntax the client did not offer"));
         }
-        let mut features = 0;
-        if self.features_offered != 0 {
+        if first_leg && self.features_offered != 0 {
             let r = &b.results[1];
             if r.result == RESULT_NEGOTIATE_ACK {
-                features = (r.reason.to_le_bytes()[0]) & self.features_offered;
+                self.features = (r.reason.to_le_bytes()[0]) & self.features_offered;
             }
         }
         let mut finished = true;
         if let Some(a) = self.auth.as_mut() {
-            let tok = auth
-                .as_ref()
-                .ok_or(Error::Invalid("bind_ack without authentication"))?;
-            match a.step(&tok.token)? {
+            if first_leg {
+                a.header_signing(flags & PFC_SUPPORT_HEADER_SIGN != 0);
+            }
+            // A provider that has nothing left to hear gets an empty token: the server SHOULD
+            // send a zero-length one with the last alter_context_resp (MS-RPCE 3.3.1.5.2.1).
+            let token: &[u8] = match auth {
+                Some(t) => &t.token,
+                None if !first_leg => &[],
+                None => return Err(Error::Invalid("bind_ack without authentication")),
+            };
+            match a.step(token)? {
                 AuthStep::Done => {}
                 AuthStep::Auth3(t) => {
                     let pdu = Pdu {
@@ -1554,7 +1588,7 @@ impl Client {
             self.state = BindState::Bound;
             out.events.push(Event::Bound {
                 assoc_group_id: b.assoc_group_id,
-                features,
+                features: self.features,
             });
         }
         Ok(())
