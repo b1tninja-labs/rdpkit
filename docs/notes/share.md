@@ -13,7 +13,8 @@ Read through `openspecs_read` on 2026-12-02. No specification text is held here;
 | 2.2.1.14.1, 2.2.1.15.1, 2.2.1.18.1, 2.2.1.22.1 | read | Synchronize (`messageType` MUST be 1, `targetUser`), Control (`action` 1..4, `grantId` 2, `controlId` 4), Font List and Font Map (four u16 fields, SHOULD values). |
 | 4.1.12, 4.1.13 (Demand and Confirm Active dumps) | read | Vectors in `tests/share.rs`: the decrypted PDUs, 359 and 492 octets. |
 | 4.1.14, 4.1.15, 4.1.16, 4.1.18 to 4.1.22 | read | Vectors in `tests/share.rs`: client Synchronize, Cooperate, Request Control, Font List; server Synchronize, Cooperate, Granted Control, Font Map. They round-trip byte for byte. |
-| 4.1.17 (Client Persistent Key List), 2.2.1.17.1, 2.2.1.19 to 2.2.1.21, 2.2.1.22 (outer), 2.2.2.x, 2.2.3.1 (Deactivate All), 2.2.13.3.1 (Server Redirection) | not read | The server Synchronize and Control PDUs use the same data layout as the client ones (the dumps show it); their own sections were not read. Deactivate All and Server Redirection are `Error::Unsupported`. |
+| 4.1.17 (Client Persistent Key List), 2.2.1.17.1 | read 2026-12-13 | `PersistentKeyList`; the 4.1.17 PDU is a vector |
+| 2.2.1.19 to 2.2.1.21, 2.2.1.22 (outer), 2.2.2.x, 2.2.3.1 (Deactivate All), 2.2.13.3.1 (Server Redirection) | not read | The server Synchronize and Control PDUs use the same data layout as the client ones (the dumps show it); their own sections were not read. Deactivate All and Server Redirection are `Error::Unsupported`. |
 | 2.2.8.1.1.2.x (security headers), Client Info PDU (2.2.1.11), licensing | not read | Out of scope: the caller strips the security header and passes the share PDU. |
 | T.128 sections 8.3, 8.4, 8.5, 8.6, 8.12 | not read | The spec points to them for `uncompressedLength`, source descriptors and FlowPDU; not available through the tools used. |
 

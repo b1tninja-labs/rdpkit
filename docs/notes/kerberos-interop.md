@@ -233,7 +233,7 @@ data or sets EXTENDED_ERROR is unknowable here.
   (a referral TGT is the stated exception, section 3 and 8), and clients SHOULD reject an AS server-name change unless
   expected. RFC 6806 7 and 8: client referral is `KDC_ERR_WRONG_REALM` (68; "reserved" in RFC 4120 7.5.9) with the true realm in `crealm`;
   server referral is a cross-realm TGT; limit about 5 hops. The crate has the `canonicalize` bit and skips its name checks when
-  it is set, but has **no referral loop and no `KDC_ERR_WRONG_REALM` handling** (`kerberos.md`, Not built). A Windows realm
+  it is set, but has had no referral loop or `KDC_ERR_WRONG_REALM` handling until 2026-12-13 (`kerberos.md`). A Windows realm
   is the DNS domain name in upper case (salt rule, MS-KILE 3.1.1.2, uppercase DNS realm).
 
 ### 2.5 Ticket and authenticator flags, KDC pre-authentication, `KRB-ERROR` data, RC4
@@ -344,7 +344,7 @@ client's MIC (RFC 4178 5 says none is needed); what it does with a TSRequest tha
 | 3.1.5.4, 3.4.5.3 | ticket flags; PAC verification (server MUST verify the server signature) | a client cannot open a ticket; **no PAC logic belongs in this client** | none |
 | 3.1.1.1, 3.4.5 | replay cache MUST exist | acceptor side only | none for the client; the client must never reuse an authenticator (fresh `ctime`/`cusec`/confounder per AP-REQ) |
 | 3.4.5 | clock skew handled by an AP error carrying `KERB-ERROR-DATA`; tickets and authenticator times checked by the server | the client checks the AP-REP `ctime`/`cusec` echo (RFC 4120 3.2.5) but not ticket `starttime`/`endtime` against its clock, and keeps no offset | a stale or not-yet-valid ticket is sent anyway and fails at the server |
-| 3.1.5.1, RFC 6806 7, 8 | referral and `KDC_ERR_WRONG_REALM` | not built | cross-domain RDP needs it |
+| 3.1.5.1, RFC 6806 7, 8 | referral and `KDC_ERR_WRONG_REALM` | built 2026-12-13 (`AsExchange`, `TgsExchange`; `kerberos.md`), not run against a KDC | cross-domain RDP needs it |
 
 ## 3. Facts only a live Windows peer can settle (capture plan)
 
@@ -388,7 +388,7 @@ has been implemented. Every change should add its test first and watch it fail.
 | 12 | 3 | new `GssContext` RC4 mode (`src/kerberos.rs`) | RFC 4757 7.2 and 7.3 tokens with errata 1372, 1646, 1647, 1651, 1674, 1675, and the single-MD5 reading from V2; test with V2 byte for byte; remove the `Unsupported` for etype 23 only after V2 passes and after the mutation check | RFC 4757 7; MS-KILE 3.4.5.4.1 and 4.5 |
 | 13 | 3 | `src/kerberos.rs` `ApReqParams` / `build_ap_req` | optional `authorization_data` input and a helper for the 143 element (V3 bytes); wire it so `channel_bindings` non-zero implies type 143 with 0x4000 | MS-KILE 3.2.5.8 |
 | 14 | 3 | tests | add V1 (`string_to_key` etype 17, count 1000) and V2 (once item 12 exists); add the V3 byte pins as derived (not specification) tests | MS-KILE 4.4, 4.5 |
-| 15 | 3 | referral and cross-realm loop (new helper over `build_tgs_req`) | follow referral TGTs up to 5 hops, caller supplies each KDC exchange; `KDC_ERR_WRONG_REALM` for AS | RFC 6806 7 to 9 |
+| 15 | 3 | (built 2026-12-13) referral and cross-realm loop (new helper over `build_tgs_req`) | follow referral TGTs up to 5 hops, caller supplies each KDC exchange; `KDC_ERR_WRONG_REALM` for AS | RFC 6806 7 to 9 |
 | 16 | 3 | `src/credssp.rs` `KerberosConfig::validate` | also allow `REPLAY` and `EXTENDED_ERROR`; keep `DELEG` and `DCE_STYLE` (0x1000) refused | RFC 4121 4.1.1.1; MS-KILE 3.4.5.1 |
 
 ## 5. What this note does not settle

@@ -7,10 +7,11 @@ in the repository; every live run was against one Windows Server 2025 build (261
 
 ## Unreleased
 
-Metadata and documentation, and the changes below under `src/`. Three of them can affect an existing caller: new
-`FsctlRequest` and `FsctlReply` variants break an exhaustive match, the drive session answers a newly typed code with
-malformed input itself (`STATUS_INVALID_PARAMETER`) and passes the new queries to a read-only drive's backend, and the
-`sec_trailer` of RPC requests and responses moved.
+Metadata and documentation, and the changes below under `src/`. Some can affect an existing caller: new `FsctlRequest`
+and `FsctlReply` variants and the new `ErrorKind::ResponseTooBig` break an exhaustive match, the drive session answers a
+newly typed code with malformed input itself (`STATUS_INVALID_PARAMETER`) and passes the new queries to a read-only
+drive's backend, the `sec_trailer` of RPC requests and responses moved, and the compressors and the RemoteFX encoder put
+different octets on the wire.
 
 - `rpce_auth` (new): NTLM and Kerberos as security providers of an authenticated RPC bind, at connect, packet integrity
   and packet privacy. Run in memory only; no Windows peer has seen it.
@@ -21,6 +22,24 @@ malformed input itself (`STATUS_INVALID_PARAMETER`) and passes the new queries t
   find files by SID, encryption, pipe transceive and link tracking.
 - `progressive` and `rfx`: an encoder that holds a tile's reference and writes difference tiles, and the forward
   Reduce-Extrapolate DWT. No peer has decoded what it writes.
+- `share` and `session`: the client Persistent Key List PDU. `Session::set_persistent_keys` advertises the keys in the
+  Confirm Active and sends the list during finalization to a server with Bitmap Cache Host Support. No server has seen it.
+- `orders` and `session`: the client bitmap cache, offscreen, DrawNineGrid and GDI+ error PDUs, with
+  `Session::send_drawing_error`.
+- `kerberos`: `AsExchange` and `TgsExchange` follow cross-realm client and server referrals (RFC 6806) with a hop limit
+  and loop refusal, move to TCP on `KRB_ERR_RESPONSE_TOO_BIG` and correct the clock once per realm from
+  `KRB_AP_ERR_SKEW`. Not run against a KDC.
+- Fixed: `rpce::Client` refuses a protected response whose `sec_trailer` names another `auth_type`, `auth_level` or
+  `auth_context_id` than the request's. `Debug` of `rpce::Output` prints the length of `send`, not its octets, which can
+  hold the NTLM AUTHENTICATE message.
+- `bulk` (RDP 4.0 and 5.0): data that would expand is now sent uncompressed with `PACKET_FLUSHED`; input of the history
+  size or more is refused; `MppcCompressor::kind` is new.
+- Fixed: `FastPathBuilder` failed with RDP 4.0 compression when the PDU limit allowed pieces larger than the 8 KB history.
+- Server RDP 6.1 output now chains RDP 5.0 level-2 compression when that shrinks the level-1 output.
+- RemoteFX encoder: the forward colour matrix is MS-RDPRFX Figure 5 and the forward DWT (both methods) is Figure 6, so
+  output coefficients differ slightly from before and its own round trip is off by up to one unit more.
+- RemoteFX Progressive encoder: a pass too long for a tile block is refused without changing the reference; SRL streams
+  now cover trailing zeros and end with the zero octet of MS-RDPEGFX 3.1.8.1.5.
 
 - The crates.io description, which still said "Offline RDP codec ... X.224, MCS, MS-RDPBCGR PDUs", now says what the crate is.
 - README rewritten for crates.io: what has and has not met a real server, a minimal example, the module map by area, the safety
