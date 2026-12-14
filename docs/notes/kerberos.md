@@ -156,11 +156,31 @@ GSS authenticator checksum. AES decryption is verified only by the CTS vectors (
 - The exportable ("fortybits") variant of the RFC 4757 section 7 tokens, `SEAL_ALG` 00 00 (DES) and the MS-RPCE length
   convention for Wrap; DES and 3DES types (1, 2, 3, 16); the SHA-2 AES types of RFC 8009; export-grade RC4 (type 24).
 - Delegation (`KRB-CRED`, `GSS_C_DELEG_FLAG` is refused), `KRB-SAFE`, `KRB-PRIV`, `EncTicketPart` (a client cannot open a
-  ticket), referral handling, renew, validate, user-to-user, S4U, PKINIT, FAST armor, KDC proxying
-  (MS-KKDCP), `PA-PAC-REQUEST` and PAC parsing, `PA-FOR-USER`, KDC discovery, retry and `KDC_ERR_RESPONSE_TOO_BIG` handling,
-  clock-skew correction from `KRB_AP_ERR_SKEW` (the acceptor side now sends the recovery data; see `credssp-server.md`).
+  ticket), renew, validate, user-to-user, S4U, PKINIT, FAST armor, KDC proxying
+  (MS-KKDCP), PAC parsing, `PA-FOR-USER`, KDC discovery, and `PA-REQ-ENC-PA-REP` (RFC 6806 11).
+- Wiring `AsExchange` and `TgsExchange` (next section) into a caller; automatic retry of an AP exchange after
+  `KRB_AP_ERR_SKEW` (`ClockOffset::from_error` is there for the caller).
 - Replay caches and ticket lifetime checks on the client side. The acceptor side exists only in the test.
 - An independent check of AES-256 decryption against a published block vector (FIPS 197 was not readable).
+
+## Referrals, TCP fallback and clock skew (2026-12-13)
+
+`AsExchange`, `TgsExchange`, `KdcPolicy`, `KdcTransport`, `tcp_frame`, `tcp_unframe`, `ClockOffset`; tests in
+`tests/kerberos_referral.rs`. Read with `rfc_read`: RFC 4120 1.2, 3.1.5, 3.2.3, 3.3.1, 3.3.3, 3.3.4, 5.2.7.2,
+5.9.1, 6.2, 7.2, 7.3; RFC 6806 6 to 9, 11, 13. Errata (`rfc_errata`): RFC 6806 has none; RFC 4120 has 7022 (verified,
+editorial) and 4399 (held), neither bearing on this. No specification vector exists for these exchanges, and nothing
+was run against a KDC.
+
+This crate's reading or choice, not fixed by the text:
+
+- RFC 6806 7 names both `crealm` (third paragraph) and "the realm field" (fourth) as the client referral target;
+  `crealm` is used, as `ErrorKind::WrongRealm` already did.
+- Client referrals are refused unless the realm is listed. RFC 6806 7 asks for local policy without fixing one.
+- Trust lists compare exactly; loop detection folds case (`names_eq`), so each errs toward refusal.
+- The 86 400 s bound on a skew correction and the one correction per realm.
+- A KDC error's `ctime` and `cusec` are not compared with the request's.
+- The offset comes only from `KRB_AP_ERR_SKEW`; the authenticated `authtime` of an AS-REP (RFC 4120 3.1.5) is not used.
+- After `KRB_ERR_RESPONSE_TOO_BIG` the exchange stays on TCP, later realms included.
 
 ## Interoperability changes of 2026-12-02 (from `kerberos-interop.md` section 4)
 
