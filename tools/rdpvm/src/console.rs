@@ -4,13 +4,16 @@
 //! The shape for a host application: [`Console::connect`] reports each [`Stage`] and returns an active console;
 //! [`Console::poll`] reads once and says what part of [`Console::screen`] changed; [`Console::send_input`] takes
 //! keyboard and mouse events. All calls block for at most the socket's read timeout except `connect`, which is bounded
-//! by [`Options::timeout`]. A `Console` is used from one thread.
+//! by [`Options::timeout`]. A `Console` is used from one thread; [`Console::connect_cancellable`] takes a
+//! [`Canceller`] through which another thread interrupts it.
 //!
 //! No password, token or key is stored, logged or put in an error. The only `TSCredentials` sent is the empty one.
 
 use std::fmt;
 use std::io::{self, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use rdpconnect::Fingerprint;
@@ -29,6 +32,7 @@ use rdpkit::x224::{ConnectionRequest, NegReq};
 use tlskit::resume::{MemorySessionStore, Policy12};
 use tlskit::tls::{ConfigBuilder, ProtocolVersion};
 
+pub use crate::cancel::Canceller;
 use crate::context::{SspiContext, console_spn};
 
 /// The port a Hyper-V host serves VM consoles on.
@@ -40,8 +44,14 @@ const PROTOCOL_HYBRID: u32 = 0x0000_0002;
 /// The `CredSSP` version offered.
 const CREDSSP_VERSION: u32 = 6;
 
-/// How long one read of the socket waits.
+/// How long one read of the socket waits, unless [`Options::read_wait`] says otherwise.
 const READ_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// The longest one write may stall before the connection counts as broken.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often a wait for the TCP connection looks at the canceller.
+const CANCEL_LOOK: Duration = Duration::from_millis(20);
 
 /// What to connect to.
 #[derive(Debug, Clone)]
@@ -65,6 +75,8 @@ pub struct Options {
     pub height: u16,
     /// The longest `connect` may take to reach the active state.
     pub timeout: Duration,
+    /// The longest one [`Console::poll`] waits for the server when it has sent nothing. It must not be zero.
+    pub read_wait: Duration,
 }
 
 impl Options {
@@ -81,6 +93,7 @@ impl Options {
             width: 1024,
             height: 768,
             timeout: Duration::from_secs(30),
+            read_wait: READ_TIMEOUT,
         }
     }
 }
@@ -214,6 +227,10 @@ fn fail(what: impl Into<String>) -> Error {
     Error(what.into())
 }
 
+fn cancelled() -> Error {
+    fail("cancelled")
+}
+
 fn io_fail(what: &str) -> impl FnOnce(io::Error) -> Error + '_ {
     move |e| fail(format!("{what}: {}", e.kind()))
 }
@@ -238,6 +255,13 @@ pub struct Console {
     rng: SharedRng,
     started: Instant,
     ended: bool,
+    cancel: Canceller,
+}
+
+impl Drop for Console {
+    fn drop(&mut self) {
+        self.cancel.detach();
+    }
 }
 
 impl fmt::Debug for Console {
@@ -306,6 +330,7 @@ fn credssp(
     options: &Options,
     server_public_key: Vec<u8>,
     deadline: Instant,
+    cancel: &Canceller,
     report: &mut dyn FnMut(&Stage),
 ) -> Result<(), Error> {
     let spn = console_spn(options.spn_host.as_deref().unwrap_or(&options.host));
@@ -345,6 +370,9 @@ fn credssp(
             if let Some(n) = der_sequence_len(channel.plain()).map_err(fail)? {
                 break channel.consume(n);
             }
+            if cancel.is_cancelled() {
+                return Err(cancelled());
+            }
             if Instant::now() >= deadline {
                 return Err(fail("timed out in CredSSP"));
             }
@@ -369,6 +397,42 @@ fn credssp(
     Ok(())
 }
 
+/// Looks the host up and connects, on a thread of its own so that `cancel` is seen while the system waits.
+fn open_stream(options: &Options, cancel: &Canceller) -> Result<TcpStream, Error> {
+    let (host, port, timeout) = (options.host.clone(), options.port, options.timeout);
+    let deadline = Instant::now() + timeout;
+    let (sender, receiver) = mpsc::channel();
+    thread::Builder::new()
+        .name("rdpvm-connect".into())
+        .spawn(move || {
+            let connected = (host.as_str(), port)
+                .to_socket_addrs()
+                .map_err(io_fail("address"))
+                .and_then(|mut found| {
+                    found
+                        .next()
+                        .ok_or_else(|| fail("the host name has no address"))
+                })
+                .and_then(|address| {
+                    TcpStream::connect_timeout(&address, timeout).map_err(io_fail("TCP connect"))
+                });
+            // Nobody is listening after a cancellation; the stream is then dropped here.
+            let _ = sender.send(connected);
+        })
+        .map_err(io_fail("TCP connect thread"))?;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
+        match receiver.recv_timeout(CANCEL_LOOK) {
+            Ok(connected) => return connected,
+            Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+            Err(RecvTimeoutError::Timeout) => return Err(fail("TCP connect: timed out")),
+            Err(RecvTimeoutError::Disconnected) => return Err(fail("TCP connect failed")),
+        }
+    }
+}
+
 impl Console {
     /// Connects and returns once the session is active.
     ///
@@ -376,20 +440,45 @@ impl Console {
     ///
     /// The stage that failed and why. Every stage reached before it has been given to `report`.
     pub fn connect(options: &Options, report: &mut dyn FnMut(&Stage)) -> Result<Self, Error> {
+        Self::connect_cancellable(options, &Canceller::default(), report)
+    }
+
+    /// [`Console::connect`], which `cancel` can stop from another thread. `cancel` keeps working on the console
+    /// returned: cancelling then breaks the connection, without the Ultimatum [`Console::disconnect`] sends.
+    ///
+    /// # Errors
+    ///
+    /// As [`Console::connect`]; "cancelled" when `cancel` was used.
+    pub fn connect_cancellable(
+        options: &Options,
+        cancel: &Canceller,
+        report: &mut dyn FnMut(&Stage),
+    ) -> Result<Self, Error> {
+        let connected = Self::establish(options, cancel, report);
+        if connected.is_err() || cancel.is_cancelled() {
+            cancel.detach();
+        }
+        match connected {
+            _ if cancel.is_cancelled() => Err(cancelled()),
+            other => other,
+        }
+    }
+
+    fn establish(
+        options: &Options,
+        cancel: &Canceller,
+        report: &mut dyn FnMut(&Stage),
+    ) -> Result<Self, Error> {
         let started = Instant::now();
         let deadline = started + options.timeout;
         let mut session = new_session(options).map_err(|e| fail(format!("session: {e}")))?;
 
-        let address = (options.host.as_str(), options.port)
-            .to_socket_addrs()
-            .map_err(io_fail("address"))?
-            .next()
-            .ok_or_else(|| fail("the host name has no address"))?;
-        let mut stream = TcpStream::connect_timeout(&address, options.timeout)
-            .map_err(io_fail("TCP connect"))?;
+        let mut stream = open_stream(options, cancel)?;
         stream
-            .set_read_timeout(Some(READ_TIMEOUT))
+            .set_read_timeout(Some(options.read_wait))
+            .and_then(|()| stream.set_write_timeout(Some(WRITE_TIMEOUT)))
             .and_then(|()| stream.set_nodelay(true))
+            .and_then(|()| cancel.attach(&stream))
             .map_err(io_fail("TCP options"))?;
         report(&Stage::TcpConnected);
 
@@ -407,7 +496,8 @@ impl Console {
         let (auth, observed) = PinAuthenticator::new(trust);
         let mut channel = TlsChannel::start(stream, tls_config()?, Box::new(SharedRng::os()), auth)
             .map_err(fail)?;
-        let handshake = channel.establish(&mut || Instant::now() >= deadline);
+        let handshake =
+            channel.establish(&mut || cancel.is_cancelled() || Instant::now() >= deadline);
         let observed = observed.borrow().clone();
         if let Some(fp) = observed.leaf() {
             report(&Stage::Certificate(fp));
@@ -436,6 +526,7 @@ impl Console {
             options,
             observed.leaf_public_key,
             deadline,
+            cancel,
             report,
         )?;
         session
@@ -450,9 +541,13 @@ impl Console {
             rng: SharedRng::os(),
             started,
             ended: false,
+            cancel: cancel.clone(),
         };
         console.flush()?;
         while console.session.state() != State::Active {
+            if cancel.is_cancelled() {
+                return Err(cancelled());
+            }
             if Instant::now() >= deadline {
                 return Err(fail(format!(
                     "timed out in the connection sequence, state {:?}",

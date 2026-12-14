@@ -5,3 +5,4 @@
 /tools/rdpconnect/target
 /tools/rdpwin/target
 /tools/rdpvm/target
+/tools/rdpvm-ffi/target

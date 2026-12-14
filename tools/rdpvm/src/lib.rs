@@ -6,10 +6,13 @@
 //!   of its own.
 //! - `context`: `rdpkit`'s `CredSSP` security context over `sspi`.
 //! - `console`: the connection to a VM's console, with screen updates out and keyboard and mouse events in.
+//!   `tools/rdpvm-ffi` is its C ABI.
 //!
 //! All three are Windows only; on other systems the crate compiles and is empty. `unsafe` is confined to
 //! `src/sspi/secur32.rs`.
 
+#[cfg(windows)]
+mod cancel;
 #[cfg(windows)]
 pub mod console;
 #[cfg(windows)]

@@ -1,0 +1,48 @@
+[package]
+name = "rdpvm-ffi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "A C ABI over rdpvm's Hyper-V VM console, built as a Windows DLL"
+license = "Apache-2.0"
+repository = "https://github.com/b1tninja-labs/rdpkit"
+publish = false
+
+# Standalone, like rdpvm.
+[workspace]
+
+# `rdpvm_ffi.dll`; the rlib is for this crate's tests.
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# First party only, by path.
+[dependencies]
+rdpkit = { version = "0.1.0", path = "../.." }
+rdpconnect = { version = "0.1.0", path = "../rdpconnect" }
+rdpvm = { version = "0.1.0", path = "../rdpvm" }
+
+# The loopback server of `tools/rdpvm/tests/support`.
+[dev-dependencies]
+tlskit = { version = "0.2.0", path = "../../../tlskit" }
+
+[lints.rust]
+# `deny`, not `forbid`: `src/ffi.rs` is the one module that allows it.
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+
+# A panic must unwind to the `catch_unwind` of the exported function; `abort` would end the host application.
+[profile.dev]
+panic = "unwind"
+
+[profile.release]
+panic = "unwind"
+
+# The loopback test runs a TLS handshake; unoptimised big-number code makes it take many seconds.
+[profile.dev.package."*"]
+opt-level = 2
