@@ -3,7 +3,7 @@ name = "rdpvm"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "Windows host side of a Hyper-V VM console: SSPI Negotiate with the current user's credentials"
+description = "Windows host side of a Hyper-V VM console: connect as the current user through SSPI Negotiate"
 license = "Apache-2.0"
 repository = "https://github.com/b1tninja-labs/rdpkit"
 publish = false
@@ -11,8 +11,13 @@ publish = false
 # Standalone, like rdpconnect: the library's dependency graph (none) is unchanged.
 [workspace]
 
-# No dependency at all: the secur32 declarations are written by hand in `src/sspi/secur32.rs`.
+# First party only, by path. The secur32 declarations are written by hand in `src/sspi/secur32.rs`.
 [dependencies]
+rdpkit = { version = "0.1.0", path = "../.." }
+# Its TLS channel, certificate pin, generator and licensing client.
+rdpconnect = { version = "0.1.0", path = "../rdpconnect" }
+tlskit = { version = "0.2.0", path = "../../../tlskit" }
+tlskit-io = { version = "0.2.0", path = "../../../tlskit/tlskit-io" }
 
 [lints.rust]
 # `deny`, not `forbid`: `src/sspi/secur32.rs` is the one module that allows it; its siblings forbid it.
@@ -24,3 +29,7 @@ missing_docs = "warn"
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 undocumented_unsafe_blocks = "deny"
+
+# The loopback test runs a TLS handshake; unoptimised big-number code makes it take many seconds.
+[profile.dev.package."*"]
+opt-level = 2

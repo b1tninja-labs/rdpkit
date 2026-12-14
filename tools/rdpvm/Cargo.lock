@@ -3,5 +3,44 @@
 version = 4
 
 [[package]]
+name = "cryptokit"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "205376fa61e9ffa0d7efa4720f45e0613192733aff098e3afe26f741f631819e"
+
+[[package]]
+name = "rdpconnect"
+version = "0.1.0"
+dependencies = [
+ "rdpkit",
+ "tlskit",
+ "tlskit-io",
+]
+
+[[package]]
+name = "rdpkit"
+version = "0.1.0"
+
+[[package]]
 name = "rdpvm"
 version = "0.1.0"
+dependencies = [
+ "rdpconnect",
+ "rdpkit",
+ "tlskit",
+ "tlskit-io",
+]
+
+[[package]]
+name = "tlskit"
+version = "0.2.0"
+dependencies = [
+ "cryptokit",
+]
+
+[[package]]
+name = "tlskit-io"
+version = "0.2.0"
+dependencies = [
+ "tlskit",
+]

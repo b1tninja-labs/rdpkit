@@ -1,11 +1,18 @@
 //! The Windows host side of a Hyper-V VM console. It is not part of `rdpkit`, which stays `no_std` and forbids
 //! `unsafe`; this crate is where the operating system is called.
 //!
-//! - `sspi` (Windows only): both ends of the `Negotiate` security package with the **current user's** default
-//!   credentials. No function accepts a user name or a password. The module uses nothing else of this crate, so it
-//!   can move to a crate of its own.
+//! - `sspi`: both ends of the `Negotiate` security package with the **current user's** default credentials. No
+//!   function accepts a user name or a password. The module uses nothing else of this crate, so it can move to a crate
+//!   of its own.
+//! - `context`: `rdpkit`'s `CredSSP` security context over `sspi`.
+//! - `console`: the connection to a VM's console, with screen updates out and keyboard and mouse events in.
 //!
-//! `unsafe` is confined to `src/sspi/secur32.rs`. On other systems the crate compiles and is empty.
+//! All three are Windows only; on other systems the crate compiles and is empty. `unsafe` is confined to
+//! `src/sspi/secur32.rs`.
 
+#[cfg(windows)]
+pub mod console;
+#[cfg(windows)]
+pub mod context;
 #[cfg(windows)]
 pub mod sspi;
