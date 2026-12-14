@@ -77,6 +77,10 @@ different octets on the wire.
   wrapper of SSPI `Negotiate` with hand-written `secur32` declarations. Observed reaching the active state, basic and
   enhanced, on one Windows Server 2025 VM ([`live-rdpvm.md`](docs/notes/live-rdpvm.md)).
 - `tools/rdpvm-ffi` (new, not published): a C ABI over that console, `rdpvm_ffi.dll` with the header `include/rdpvm.h`.
+- `tools/rdpvm` and `rdpvm_ffi.dll`: opt-in audio playback (`Options::audio`, `RDPVM_OPTION_AUDIO`, `rdpvm_copy_audio`,
+  `rdpvm --audio`), added within ABI version 1. Loopback only: no audio has been received from a Windows host.
+- `tools/rdpvm`: the first `poll` counts drawing that arrived while connecting; `tools/rdpconnect`: a socket failure names
+  the system's error code.
 
 ## 0.1.0 - 2026-12-05
 
