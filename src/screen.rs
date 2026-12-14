@@ -29,14 +29,31 @@
 //! surface to surface, surface to cache, cache to surface, evict, and wire to surface with the
 //! uncompressed, `ClearCodec` and `RemoteFX` codecs.
 //!
+//! # Drawing orders
+//!
+//! [`Screen::apply_orders`] executes the MS-RDPEGDI drawing orders whose pixel results the
+//! specifications read state: `DstBlt`, `PatBlt`, `OpaqueRect`, `ScrBlt`, `MemBlt`, `Mem3Blt`,
+//! their multi-rectangle forms and `SaveBitmap`, every ROP3 code, the bounding rectangle, solid
+//! and monochrome pattern brushes (inline or cached), the Cache Bitmap (revisions 1, 2 and 3
+//! with `NSCodec` or `RemoteFX`), Cache Color Table and Cache Brush orders, and the offscreen
+//! bitmap cache with Switch Surface. The caches are bounded by [`OrderLimits`] and the pixels
+//! one call may touch by [`ORDER_WORK_FACTOR`]. The readings are in `docs/notes/screen.md`.
+//!
+//! Primary orders are executed only once the server's colour depth is known
+//! ([`Event::ServerCapabilities`]), because a colour is a palette index at 8 bpp and below and
+//! an RGB triple otherwise. In a palettized session only the codes `0x00`, `0xCC`, `0xF0` and
+//! `0xFF` are executed (a bitwise operation on indices cannot be done on an RGB canvas).
+//!
 //! # What is not drawn
 //!
-//! Drawing orders are decoded by [`crate::orders`] and **not rendered here**: each primary order,
-//! offscreen and switch-surface order, nine-grid and GDI+ order is counted (see
-//! [`Screen::unrendered_orders`]). So are progressive, AVC, planar and alpha EGFX codecs on the
-//! screen's own graphics pipeline route, a Set Surface Bits payload whose codec is neither of the
-//! two configured ids, and the rest listed in [`Unsupported`]. A [`Capture`] carries those counters
-//! so a consumer knows the picture may be incomplete.
+//! Lines, polylines, polygons and ellipses (which pixels they cover is not stated), glyph
+//! orders, `NineGrid`, GDI+ and stream bitmap orders, hatched brushes (the figures do not give
+//! the 8 by 8 tile) and colour brushes (the pixel order is not stated) are counted (see
+//! [`Screen::unrendered_orders`]), as is every order that names a cache entry or surface that
+//! is not held, or that could not be drawn whole. So are progressive, AVC, planar and alpha
+//! EGFX codecs on the screen's own graphics pipeline route, a Set Surface Bits payload whose
+//! codec is neither of the two configured ids, and the rest listed in [`Unsupported`]. A
+//! [`Capture`] carries those counters so a consumer knows the picture may be incomplete.
 //!
 //! # The driver route
 //!
@@ -57,11 +74,17 @@ use core::fmt;
 use crate::bulk::Rdp8Decompressor;
 use crate::caps::{CODEC_ID_NSCODEC, CODEC_ID_REMOTEFX, CapabilitySet};
 use crate::clearcodec::ClearCodec;
-use crate::display::{BitmapRect, Framebuffer, parse_bitmap_update};
+use crate::display::{
+    BITMAP_COMPRESSION, BitmapRect, Framebuffer, NO_BITMAP_COMPRESSION_HDR, parse_bitmap_update,
+};
 use crate::dvc::DvcPdu;
 use crate::egfx::{self, CodecId, Pdu};
 use crate::egfx_client::{self, EgfxClient, EgfxLimits};
-use crate::orders::Order;
+use crate::orders::{
+    Brush, BrushData, CacheBitmapV2, CacheBitmapV3, CacheBrush, Color, DeltaRect, Order,
+    PrimaryOrder, SCREEN_BITMAP_SURFACE, SV_RESTOREBITS, SV_SAVEBITS, SaveBitmap, brush_format,
+    rop3,
+};
 use crate::provenance::{Pixels, Provenance, Screenshot};
 use crate::rdpedc::CompositionClient;
 use crate::session::Event;
@@ -107,6 +130,53 @@ pub const EGFX_WORK_FACTOR: u64 = 4;
 /// Most rectangles or destination points one graphics pipeline command may carry. Not from a
 /// specification (the wire counts are 16 bits); a real server sends tens.
 pub const MAX_EGFX_RECTS: usize = 8192;
+/// The work budget of one [`Screen::apply_orders`] call, as a multiple of the larger of the
+/// canvas and the biggest offscreen surface, in pixels painted, decoded or allocated (never less
+/// than [`MIN_ORDER_WORK`]). An order past the budget is counted and not executed. Not from a
+/// specification.
+pub const ORDER_WORK_FACTOR: u64 = 32;
+/// The smallest work budget of one [`Screen::apply_orders`] call, in pixels.
+pub const MIN_ORDER_WORK: u64 = 1 << 22;
+/// Octets charged against [`OrderLimits`] for each cache entry on top of its pixels.
+const ENTRY_OVERHEAD: usize = 64;
+/// Bitmap caches a Revision 2 Bitmap Cache capability set can describe.
+const BITMAP_CACHES: u8 = 5;
+/// Entries of the mono brush cache (MS-RDPEGDI 3.1.1.1.4).
+const BRUSH_ENTRIES: u8 = 64;
+/// The Save Bitmap is 480 by 480 pixels (MS-RDPEGDI 2.2.2.2.1.1.2.12).
+const SAVE_BITMAP_PIXELS: usize = 480 * 480;
+/// Most rectangles the Save Bitmap holds here.
+const MAX_SAVED: usize = 4096;
+
+/// Memory the drawing-order caches of a [`Screen`] may hold. Each entry costs its stored pixels
+/// (four octets each, one for an 8 bpp bitmap) and a small fixed overhead. An entry that does
+/// not fit is not stored, the order is counted, and the slot it named is left empty, so that a
+/// later order cannot paint the bitmap it replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrderLimits {
+    /// All bitmap cache entries together.
+    pub bitmap_cache_bytes: usize,
+    /// All offscreen surfaces together.
+    pub offscreen_bytes: usize,
+}
+
+impl Default for OrderLimits {
+    fn default() -> Self {
+        Self {
+            bitmap_cache_bytes: 64 << 20,
+            offscreen_bytes: 32 << 20,
+        }
+    }
+}
+
+/// The `flags` of a bitmap stream that came in a Cache Bitmap order.
+fn stream_flags(compressed: bool, header: bool) -> u16 {
+    match (compressed, header) {
+        (false, _) => 0,
+        (true, true) => BITMAP_COMPRESSION,
+        (true, false) => BITMAP_COMPRESSION | NO_BITMAP_COMPRESSION_HDR,
+    }
+}
 
 /// `w x h x 4`, or `None` when it does not fit `usize` (a 32-bit target).
 fn px_bytes(w: usize, h: usize) -> Option<usize> {
@@ -116,13 +186,14 @@ fn px_bytes(w: usize, h: usize) -> Option<usize> {
 /// Something this screen did not draw or did not apply, counted by kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Unsupported {
-    /// A primary drawing order (decoded, not rendered).
+    /// A primary drawing order that was not painted, or not painted whole.
     PrimaryOrder,
-    /// An offscreen, switch-surface or stream-bitmap order (decoded, not rendered).
+    /// An offscreen, switch-surface or stream-bitmap order that was not carried out.
     OffscreenOrder,
     /// A nine-grid or GDI+ order (decoded, not rendered).
     NineGridOrGdiPlusOrder,
-    /// A cache or unknown secondary order (the bitmaps are not kept because no order is rendered).
+    /// A cache or unknown secondary order whose entry was not stored (glyphs, colour brushes,
+    /// a bitmap that did not decode or did not fit).
     CacheOrder,
     /// Set or Stream Surface Bits whose `codecID` is neither configured id nor zero.
     SurfaceBitsUnknownCodec,
@@ -208,6 +279,289 @@ fn to_u32(v: i64) -> u32 {
     u32::try_from(v.max(0)).unwrap_or(u32::MAX)
 }
 
+/// `TS_CACHED_BRUSH` in a brush style (MS-RDPEGDI 2.2.2.2.1.1.2.3, with the three styles below).
+const TS_CACHED_BRUSH: u8 = 0x80;
+const BS_SOLID: u8 = 0x00;
+const BS_NULL: u8 = 0x01;
+const BS_PATTERN: u8 = 0x03;
+const ROP_SRCCOPY: u8 = 0xCC;
+const ROP_PATCOPY: u8 = 0xF0;
+
+/// Where drawing orders go.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Target {
+    #[default]
+    Screen,
+    Offscreen(u16),
+    /// A Switch Surface named a surface that is not held: nothing may be drawn.
+    Missing,
+}
+
+/// A cached bitmap: top-down, B, G, R, A, or one palette index per pixel.
+struct CachedBitmap {
+    w: usize,
+    h: usize,
+    indexed: bool,
+    data: Vec<u8>,
+}
+
+/// The drawing-order state: caches, the current drawing surface and the Save Bitmap.
+#[derive(Default)]
+struct DrawState {
+    limits: OrderLimits,
+    bitmaps: BTreeMap<(u8, u16), CachedBitmap>,
+    bitmap_bytes: usize,
+    /// Six colour tables of B, G, R entries (MS-RDPEGDI 3.1.1.1.3).
+    color_tables: [Option<Vec<[u8; 3]>>; 6],
+    /// The mono brush cache: rows bottom first.
+    brushes: BTreeMap<u8, [u8; 8]>,
+    offscreen: BTreeMap<u16, Surface>,
+    offscreen_bytes: usize,
+    target: Target,
+    /// Saved rectangles by `SavedBitmapPosition`.
+    saved: BTreeMap<u32, Surface>,
+    /// The copy of the screen a `MultiScrBlt` reads while it writes.
+    snapshot: Option<Surface>,
+    /// Pixels the current call may still touch.
+    work: u64,
+}
+
+impl DrawState {
+    fn charge(&mut self, pixels: usize) -> bool {
+        let cost = to_u64(pixels).max(1);
+        if cost > self.work {
+            return false;
+        }
+        self.work -= cost;
+        true
+    }
+
+    fn forget_bitmap(&mut self, key: (u8, u16)) {
+        if let Some(b) = self.bitmaps.remove(&key) {
+            self.bitmap_bytes -= b.data.len() + ENTRY_OVERHEAD;
+        }
+    }
+
+    fn forget_offscreen(&mut self, id: u16) {
+        if let Some(s) = self.offscreen.remove(&id) {
+            self.offscreen_bytes -= s.bytes() + ENTRY_OVERHEAD;
+        }
+        if self.target == Target::Offscreen(id) {
+            self.target = Target::Missing;
+        }
+    }
+}
+
+/// A rectangle with exclusive right and bottom edges, in the coordinates of a drawing surface.
+#[derive(Debug, Clone, Copy)]
+struct Area {
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+}
+
+impl Area {
+    fn sized(left: i16, top: i16, width: i16, height: i16) -> Self {
+        let (x0, y0) = (i64::from(left), i64::from(top));
+        Self {
+            x0,
+            y0,
+            x1: x0 + i64::from(width),
+            y1: y0 + i64::from(height),
+        }
+    }
+
+    /// Edges that are all included (Rec. ITU-T T.128 (06/2008), clause 5: all rectangles of the
+    /// protocol are inclusive).
+    fn inclusive(left: i16, top: i16, right: i16, bottom: i16) -> Self {
+        Self {
+            x0: i64::from(left),
+            y0: i64::from(top),
+            x1: i64::from(right) + 1,
+            y1: i64::from(bottom) + 1,
+        }
+    }
+
+    fn whole(s: &Surface) -> Self {
+        Self {
+            x0: 0,
+            y0: 0,
+            x1: to_i64(s.w),
+            y1: to_i64(s.h),
+        }
+    }
+
+    fn and(self, o: Self) -> Self {
+        Self {
+            x0: self.x0.max(o.x0),
+            y0: self.y0.max(o.y0),
+            x1: self.x1.min(o.x1),
+            y1: self.y1.min(o.y1),
+        }
+    }
+
+    fn moved(self, dx: i64, dy: i64) -> Self {
+        Self {
+            x0: self.x0 + dx,
+            y0: self.y0 + dy,
+            x1: self.x1 + dx,
+            y1: self.y1 + dy,
+        }
+    }
+
+    fn is_empty(self) -> bool {
+        self.x0 >= self.x1 || self.y0 >= self.y1
+    }
+
+    fn width(self) -> usize {
+        usize::try_from(self.x1 - self.x0).unwrap_or(0)
+    }
+
+    fn height(self) -> usize {
+        usize::try_from(self.y1 - self.y0).unwrap_or(0)
+    }
+
+    fn pixels(self) -> usize {
+        if self.is_empty() {
+            0
+        } else {
+            self.width().saturating_mul(self.height())
+        }
+    }
+}
+
+/// The pattern operand of a raster operation; colours are `0x00RRGGBB`.
+#[derive(Debug, Clone, Copy)]
+enum Pattern {
+    Solid(u32),
+    /// An 8 by 8 mono brush: rows bottom first, column 0 the most significant bit; a one bit
+    /// takes the background colour and a zero bit the foreground colour (Rec. ITU-T T.128
+    /// 8.16.22.1), and the top left pixel sits at the origin (8.16.22.2).
+    Mono {
+        rows: [u8; 8],
+        fore: u32,
+        back: u32,
+        org_x: i64,
+        org_y: i64,
+    },
+}
+
+impl Pattern {
+    fn at(&self, x: i64, y: i64) -> u32 {
+        match *self {
+            Self::Solid(c) => c,
+            Self::Mono {
+                rows,
+                fore,
+                back,
+                org_x,
+                org_y,
+            } => {
+                let col = usize::try_from((x - org_x).rem_euclid(8)).unwrap_or(0);
+                let row = usize::try_from((y - org_y).rem_euclid(8)).unwrap_or(0);
+                if BrushData::mono_pixel(&rows, col, row) {
+                    back
+                } else {
+                    fore
+                }
+            }
+        }
+    }
+}
+
+/// Where the source of a [`Blt`] is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Src {
+    Nothing,
+    /// The primary drawing surface.
+    Screen,
+    /// The copy of it in [`DrawState::snapshot`].
+    Snapshot,
+    /// A bitmap cache entry, or the offscreen surface for cache id `0xFF`.
+    Cache {
+        id: u8,
+        index: u16,
+        table: u8,
+    },
+}
+
+/// What a source block is read from.
+#[derive(Clone, Copy)]
+enum SourceOf<'a> {
+    Surface(&'a Surface),
+    Bitmap(&'a CachedBitmap, Option<&'a [[u8; 3]]>),
+}
+
+impl SourceOf<'_> {
+    fn area(self) -> Area {
+        let (w, h) = match self {
+            Self::Surface(s) => (s.w, s.h),
+            Self::Bitmap(b, _) => (b.w, b.h),
+        };
+        Area {
+            x0: 0,
+            y0: 0,
+            x1: to_i64(w),
+            y1: to_i64(h),
+        }
+    }
+
+    /// The pixels of `area`, which lies inside the source, row by row as `0x00RRGGBB`.
+    fn read(self, area: Area) -> Vec<u32> {
+        let mut out = Vec::with_capacity(area.pixels());
+        for y in area.y0..area.y1 {
+            for x in area.x0..area.x1 {
+                out.push(match self {
+                    Self::Surface(s) => s.rgb(s.at(x, y)),
+                    Self::Bitmap(b, table) => {
+                        let i =
+                            usize::try_from(y).unwrap_or(0) * b.w + usize::try_from(x).unwrap_or(0);
+                        let bgr = if b.indexed {
+                            table
+                                .and_then(|t| b.data.get(i).and_then(|&v| t.get(usize::from(v))))
+                                .copied()
+                        } else {
+                            b.data.get(i * 4..i * 4 + 3).map(|p| [p[0], p[1], p[2]])
+                        };
+                        let [blue, green, red] = bgr.unwrap_or([0; 3]);
+                        u32::from_le_bytes([blue, green, red, 0])
+                    }
+                });
+            }
+        }
+        out
+    }
+}
+
+/// `D = rop(D, P, S)` over `part`, which lies inside the surface; `src` holds the source of
+/// `part` row by row and is empty when the code has no source.
+fn rop_area(dst: &mut Surface, part: Area, rop: u8, pattern: Option<&Pattern>, src: &[u32]) {
+    let mut i = 0;
+    for y in part.y0..part.y1 {
+        for x in part.x0..part.x1 {
+            let at = dst.at(x, y);
+            let d = dst.rgb(at);
+            let p = pattern.map_or(0, |p| p.at(x, y));
+            let s = src.get(i).copied().unwrap_or(0);
+            i += 1;
+            let [b, g, r, _] = rop3::apply(rop, d, p, s).to_le_bytes();
+            dst.data[at..at + 3].copy_from_slice(&[b, g, r]);
+        }
+    }
+}
+
+/// One raster operation over one or more rectangles.
+#[derive(Clone, Copy)]
+struct Blt {
+    rop: u8,
+    pattern: Option<Pattern>,
+    /// The source of destination pixel `(x, y)` is `(x + dx, y + dy)`.
+    dx: i64,
+    dy: i64,
+    bounds: Option<Area>,
+}
+
 /// A 32 bpp B, G, R, A surface.
 #[derive(Clone)]
 struct Surface {
@@ -258,6 +612,11 @@ impl Surface {
 
     fn at(&self, x: i64, y: i64) -> usize {
         (usize::try_from(y).unwrap_or(0) * self.w + usize::try_from(x).unwrap_or(0)) * 4
+    }
+
+    /// The pixel at octet offset `at` as `0x00RRGGBB`.
+    fn rgb(&self, at: usize) -> u32 {
+        u32::from_le_bytes([self.data[at], self.data[at + 1], self.data[at + 2], 0])
     }
 
     /// Copy `w` by `h` four-octet pixels (`src`) to `(left, top)`, clipping. `rgba` says the
@@ -450,6 +809,7 @@ pub struct Screen {
     contexts: BTreeMap<(u16, u32), progressive::Decoder>,
     work: Work,
     composition: CompositionClient,
+    draw: DrawState,
 }
 
 /// What one graphics pipeline message may still cost; see [`EGFX_WORK_FACTOR`].
@@ -521,11 +881,12 @@ impl Screen {
             contexts: BTreeMap::new(),
             work: Work::default(),
             composition: CompositionClient::new(),
+            draw: DrawState::default(),
         }
     }
 
     /// The desktop composition state: the orders of `TS_ALTSEC_COMPDESK_FIRST` that arrived in
-    /// orders updates, applied by [`Self::count_orders`]. Metadata only (MS-RDPEDC); nothing is
+    /// orders updates, applied by [`Self::apply_orders`]. Metadata only (MS-RDPEDC); nothing is
     /// drawn from it.
     #[must_use]
     pub fn composition(&self) -> &CompositionClient {
@@ -556,6 +917,8 @@ impl Screen {
             bottom: u32::from(height),
         });
         self.drawn_palettized = false;
+        self.draw.target = Target::Screen;
+        self.draw.saved.clear();
         Ok(())
     }
 
@@ -579,7 +942,7 @@ impl Screen {
         Some(v)
     }
 
-    /// The preferred depth of the last Demand Active, for information only.
+    /// The preferred depth of the last Demand Active. Drawing orders read their colours by it.
     #[must_use]
     pub fn server_depth(&self) -> Option<u16> {
         self.server_depth
@@ -739,12 +1102,15 @@ impl Screen {
             }
             Event::DeactivateAll => {
                 self.awaiting_reactivation = true;
+                // Rec. ITU-T T.128 (06/2008) has the desktop save cache reset when sharing ends.
+                self.draw.target = Target::Screen;
+                self.draw.saved.clear();
                 Ok(())
             }
             Event::Bitmap(b) => self.apply_bitmap_update(b),
             Event::Palette(p) => self.apply_palette_update(p),
             Event::Orders(o) => {
-                self.count_orders(o);
+                self.apply_orders(o);
                 Ok(())
             }
             Event::Pointer(p) => self.apply_pointer(p),
@@ -777,38 +1143,730 @@ impl Screen {
         Ok(())
     }
 
-    /// Count the drawing orders of one update. Nothing is rendered; see [`Unsupported`].
-    pub fn count_orders(&mut self, orders: &[Order]) {
+    /// Set the memory bounds of the drawing-order caches. Every bitmap and offscreen entry held
+    /// is dropped, so call it before the first order.
+    pub fn set_order_limits(&mut self, limits: OrderLimits) {
+        let d = &mut self.draw;
+        d.limits = limits;
+        d.bitmaps.clear();
+        d.bitmap_bytes = 0;
+        d.offscreen.clear();
+        d.offscreen_bytes = 0;
+        if d.target != Target::Screen {
+            d.target = Target::Missing;
+        }
+    }
+
+    /// Execute the drawing orders of one update, in order, on the canvas or on the offscreen
+    /// surface a Switch Surface selected. What is executed and what is only counted is in the
+    /// module documentation. It never fails: an order that is inconsistent, names something not
+    /// held or is past the work budget ([`ORDER_WORK_FACTOR`]) is counted and the next one is
+    /// processed (MS-RDPEGDI 3.2.5.1.1.1 says an order naming invalid items SHOULD be ignored).
+    pub fn apply_orders(&mut self, orders: &[Order]) {
+        let canvas = self.canvas.as_ref().map_or(0, |c| c.w * c.h);
+        let biggest = self.draw.offscreen.values().map(|s| s.w * s.h).max();
+        self.draw.work = ORDER_WORK_FACTOR
+            .saturating_mul(to_u64(canvas.max(biggest.unwrap_or(0))))
+            .max(MIN_ORDER_WORK);
         for o in orders {
-            let kind = match o {
-                Order::Primary { .. } => Unsupported::PrimaryOrder,
-                Order::SwitchSurface { .. }
-                | Order::CreateOffscreenBitmap(_)
-                | Order::StreamBitmapFirst(_)
-                | Order::StreamBitmapNext(_) => Unsupported::OffscreenOrder,
-                Order::CreateNineGridBitmap(_) | Order::GdiPlusDraw(_) | Order::GdiPlusCache(_) => {
-                    Unsupported::NineGridOrGdiPlusOrder
+            let (done, kind) = match o {
+                Order::Primary { bounds, order } => {
+                    let bounds = bounds.map(|b| Area::inclusive(b.left, b.top, b.right, b.bottom));
+                    (self.primary(bounds, order), Unsupported::PrimaryOrder)
                 }
-                Order::CacheBitmapV1(_)
-                | Order::CacheBitmapV2(_)
-                | Order::CacheBitmapV3(_)
-                | Order::CacheColorTable(_)
-                | Order::CacheGlyphV1(_)
+                Order::SwitchSurface { bitmap_id } => {
+                    (self.switch_surface(*bitmap_id), Unsupported::OffscreenOrder)
+                }
+                Order::CreateOffscreenBitmap(c) => {
+                    for &id in c.delete_list.iter().flatten() {
+                        self.draw.forget_offscreen(id);
+                    }
+                    (
+                        self.create_offscreen(c.offscreen_bitmap_id, c.cx, c.cy),
+                        Unsupported::OffscreenOrder,
+                    )
+                }
+                Order::StreamBitmapFirst(_) | Order::StreamBitmapNext(_) => {
+                    (false, Unsupported::OffscreenOrder)
+                }
+                Order::CreateNineGridBitmap(_) | Order::GdiPlusDraw(_) | Order::GdiPlusCache(_) => {
+                    (false, Unsupported::NineGridOrGdiPlusOrder)
+                }
+                Order::CacheBitmapV1(c) => {
+                    let data = c.compr_hdr.iter().flatten().chain(&c.data).copied();
+                    let stored = self.cache_bitmap(
+                        (c.cache_id, c.cache_index),
+                        (u16::from(c.width), u16::from(c.height)),
+                        u16::from(c.bits_per_pixel),
+                        stream_flags(c.compressed, c.compr_hdr.is_some()),
+                        &data.collect::<Vec<u8>>(),
+                    );
+                    (stored, Unsupported::CacheOrder)
+                }
+                Order::CacheBitmapV2(c) => (self.cache_bitmap_v2(c), Unsupported::CacheOrder),
+                Order::CacheBitmapV3(c) => (self.cache_bitmap_v3(c), Unsupported::CacheOrder),
+                Order::CacheColorTable(c) => {
+                    let table = c.colors.iter().map(|q| [q.blue, q.green, q.red]).collect();
+                    let slot = self.draw.color_tables.get_mut(usize::from(c.cache_index));
+                    (
+                        slot.map(|s| *s = Some(table)).is_some(),
+                        Unsupported::CacheOrder,
+                    )
+                }
+                Order::CacheBrush(c) => (self.cache_brush(c), Unsupported::CacheOrder),
+                Order::CacheGlyphV1(_)
                 | Order::CacheGlyphV2(_)
-                | Order::CacheBrush(_)
-                | Order::SecondaryUnknown { .. } => Unsupported::CacheOrder,
-                // A frame marker draws nothing; a windowing order describes windows, not pixels (a RAIL client applies
-                // it to its window table).
+                | Order::SecondaryUnknown { .. } => (false, Unsupported::CacheOrder),
+                // A frame marker draws nothing; a windowing order describes windows, not pixels
+                // (a RAIL client applies it to its window table).
                 Order::FrameMarker { .. } | Order::Window(_) => continue,
                 // Composition orders change the surface manager's state, not the picture.
                 Order::CompDesk(c) => {
-                    if self.composition.process(c).is_err() {
-                        self.count(Unsupported::CompositionOrderRefused);
-                    }
-                    continue;
+                    let done = self.composition.process(c).is_ok();
+                    (done, Unsupported::CompositionOrderRefused)
                 }
             };
-            self.count(kind);
+            if !done {
+                self.count(kind);
+            }
+        }
+    }
+
+    fn switch_surface(&mut self, id: u16) -> bool {
+        let d = &mut self.draw;
+        d.target = if id == SCREEN_BITMAP_SURFACE {
+            Target::Screen
+        } else if d.offscreen.contains_key(&id) {
+            Target::Offscreen(id)
+        } else {
+            Target::Missing
+        };
+        d.target != Target::Missing
+    }
+
+    fn create_offscreen(&mut self, id: u16, w: u16, h: u16) -> bool {
+        let was_target = self.draw.target == Target::Offscreen(id);
+        let d = &mut self.draw;
+        d.forget_offscreen(id);
+        let (w, h) = (usize::from(w), usize::from(h));
+        let room = d.limits.offscreen_bytes.saturating_sub(d.offscreen_bytes);
+        if id == SCREEN_BITMAP_SURFACE
+            || check_size(w, h, room.saturating_sub(ENTRY_OVERHEAD)).is_err()
+            || !d.charge(w * h)
+        {
+            return false;
+        }
+        let Ok(s) = Surface::new(w, h) else {
+            return false;
+        };
+        d.offscreen_bytes += s.bytes() + ENTRY_OVERHEAD;
+        d.offscreen.insert(id, s);
+        if was_target {
+            d.target = Target::Offscreen(id);
+        }
+        true
+    }
+
+    fn cache_brush(&mut self, c: &CacheBrush) -> bool {
+        if c.bitmap_format != brush_format::BMF_1BPP || c.cache_entry >= BRUSH_ENTRIES {
+            return false;
+        }
+        match c.data() {
+            Ok(BrushData::Mono(rows)) if c.cx == 8 && c.cy == 8 => {
+                self.draw.brushes.insert(c.cache_entry, rows);
+                true
+            }
+            _ => {
+                self.draw.brushes.remove(&c.cache_entry);
+                false
+            }
+        }
+    }
+
+    fn cache_bitmap_v2(&mut self, c: &CacheBitmapV2) -> bool {
+        let bpp = match c.bits_per_pixel_id {
+            3 => 8,
+            4 => 16,
+            5 => 24,
+            6 => 32,
+            _ => 0,
+        };
+        let data = c.compr_hdr.iter().flatten().chain(&c.data).copied();
+        // With `CBR2_DO_NOT_CACHE` the cache index is 32767, the index a later order names.
+        self.cache_bitmap(
+            (c.cache_id, c.cache_index),
+            (c.width, c.height),
+            bpp,
+            stream_flags(c.compressed, c.compr_hdr.is_some()),
+            &data.collect::<Vec<u8>>(),
+        )
+    }
+
+    /// Empty the slot `key` and say whether a bitmap of `w` by `h` pixels of `octets` each may be
+    /// decoded into it.
+    fn bitmap_room(&mut self, key: (u8, u16), w: usize, h: usize, octets: usize) -> bool {
+        let d = &mut self.draw;
+        d.forget_bitmap(key);
+        let room = d.limits.bitmap_cache_bytes.saturating_sub(d.bitmap_bytes);
+        let fits = w > 0
+            && h > 0
+            && key.0 < BITMAP_CACHES
+            && w.checked_mul(h)
+                .and_then(|n| n.checked_mul(octets))
+                .and_then(|n| n.checked_add(ENTRY_OVERHEAD))
+                .is_some_and(|n| n <= room);
+        fits && d.charge(w * h)
+    }
+
+    fn keep_bitmap(&mut self, key: (u8, u16), bitmap: CachedBitmap) {
+        self.draw.bitmap_bytes += bitmap.data.len() + ENTRY_OVERHEAD;
+        self.draw.bitmaps.insert(key, bitmap);
+    }
+
+    /// Decode a Cache Bitmap revision 1 or 2 stream (MS-RDPBCGR 2.2.9.1.1.3.1.2.2) and keep it.
+    fn cache_bitmap(
+        &mut self,
+        key: (u8, u16),
+        (width, height): (u16, u16),
+        bpp: u16,
+        flags: u16,
+        data: &[u8],
+    ) -> bool {
+        let (w, h) = (usize::from(width), usize::from(height));
+        // A 15 bpp session names its data with the id of 16 bpp.
+        let bpp = if bpp == 16 && self.server_depth == Some(15) {
+            15
+        } else {
+            bpp
+        };
+        let indexed = bpp == 8;
+        let octets = if indexed { 1 } else { 4 };
+        if !self.bitmap_room(key, w, h, octets) || !matches!(bpp, 8 | 15 | 16 | 24 | 32) {
+            return false;
+        }
+        let rect = BitmapRect {
+            dest_left: 0,
+            dest_top: 0,
+            dest_right: width - 1,
+            dest_bottom: height - 1,
+            width,
+            height,
+            bits_per_pixel: bpp,
+            flags,
+            data,
+        };
+        let decoded =
+            Framebuffer::new(width, height, bpp).and_then(|mut f| f.apply_rect(&rect).map(|()| f));
+        let Ok(fb) = decoded else {
+            return false;
+        };
+        let mut px = Vec::with_capacity(w * h * octets);
+        for y in 0..height {
+            for x in 0..width {
+                let v = fb.pixel(x, y).unwrap_or(0);
+                if indexed {
+                    px.push(u8::try_from(v & 0xFF).unwrap_or(0));
+                } else {
+                    let [b, g, r] = to_bgr(bpp, v, &[]);
+                    px.extend_from_slice(&[b, g, r, 0xFF]);
+                }
+            }
+        }
+        let bitmap = CachedBitmap {
+            w,
+            h,
+            indexed,
+            data: px,
+        };
+        self.keep_bitmap(key, bitmap);
+        true
+    }
+
+    /// Cache Bitmap revision 3: the `NSCodec` and `RemoteFX` payloads the screen already decodes
+    /// for Surface Bits. The layout of unencoded data (`codecID` 0) is not stated.
+    fn cache_bitmap_v3(&mut self, c: &CacheBitmapV3) -> bool {
+        let key = (c.cache_id, c.cache_index);
+        let Ok(ext) = c.extended_bitmap_data() else {
+            self.draw.forget_bitmap(key);
+            return false;
+        };
+        let (w, h) = (usize::from(ext.width), usize::from(ext.height));
+        let id = ext.codec_id;
+        if !self.bitmap_room(key, w, h, 4) || id == 0 {
+            return false;
+        }
+        let data = if Some(id) == self.nscodec_id {
+            let Ok(mut px) = nscodec::decode(&ext.data, ext.width, ext.height) else {
+                return false;
+            };
+            bgra_to_rgba8888(&mut px);
+            px
+        } else if Some(id) == self.rfx_id {
+            let Ok(mut s) = Surface::new(w, h) else {
+                return false;
+            };
+            if apply_rfx(&mut s, 0, 0, &ext.data).is_err() {
+                return false;
+            }
+            s.data
+        } else {
+            return false;
+        };
+        if Some(data.len()) != px_bytes(w, h) {
+            return false;
+        }
+        let bitmap = CachedBitmap {
+            w,
+            h,
+            indexed: false,
+            data,
+        };
+        self.keep_bitmap(key, bitmap);
+        true
+    }
+
+    fn palettized(&self) -> bool {
+        self.server_depth.is_some_and(|d| d <= 8)
+    }
+
+    fn palette_colour(&self, index: u8) -> u32 {
+        let entry = self.palette.palette().get(usize::from(index)).copied();
+        let [r, g, b] = entry.unwrap_or([0; 3]);
+        u32::from_le_bytes([b, g, r, 0])
+    }
+
+    /// A `TS_COLOR` as `0x00RRGGBB` (MS-RDPEGDI 2.2.2.2.1.1.1.8).
+    fn colour(&self, c: Color) -> u32 {
+        if self.palettized() {
+            self.palette_colour(c.red_or_index)
+        } else {
+            u32::from_le_bytes([c.blue, c.green, c.red_or_index, 0])
+        }
+    }
+
+    /// The pattern a brush describes: `Ok(None)` is the null brush, `Err` a brush not painted.
+    fn pattern(&self, brush: Brush, fore: Color, back: Color) -> Result<Option<Pattern>, ()> {
+        let mono = |rows| {
+            Ok(Some(Pattern::Mono {
+                rows,
+                fore: self.colour(fore),
+                back: self.colour(back),
+                org_x: i64::from(brush.org_x),
+                org_y: i64::from(brush.org_y),
+            }))
+        };
+        if brush.style & TS_CACHED_BRUSH != 0 {
+            if brush.style & 0x0F != brush_format::BMF_1BPP {
+                return Err(());
+            }
+            return mono(*self.draw.brushes.get(&brush.hatch).ok_or(())?);
+        }
+        match brush.style {
+            BS_SOLID => Ok(Some(Pattern::Solid(self.colour(fore)))),
+            BS_NULL => Ok(None),
+            BS_PATTERN => {
+                // `BrushHatch` is the bottom row and `BrushExtra` the rest, going up.
+                let mut rows = [brush.hatch; 8];
+                rows[1..].copy_from_slice(&brush.extra);
+                mono(rows)
+            }
+            _ => Err(()),
+        }
+    }
+
+    fn drawing_surface(&self) -> Option<&Surface> {
+        match self.draw.target {
+            Target::Screen => self.canvas.as_ref(),
+            Target::Offscreen(id) => self.draw.offscreen.get(&id),
+            Target::Missing => None,
+        }
+    }
+
+    fn source_of(&self, from: Src) -> Option<SourceOf<'_>> {
+        match from {
+            Src::Nothing => None,
+            Src::Screen => self.canvas.as_ref().map(SourceOf::Surface),
+            Src::Snapshot => self.draw.snapshot.as_ref().map(SourceOf::Surface),
+            Src::Cache {
+                id: 0xFF, index, ..
+            } => self.draw.offscreen.get(&index).map(SourceOf::Surface),
+            Src::Cache { id, index, table } => {
+                let bitmap = self.draw.bitmaps.get(&(id, index))?;
+                let table = self.draw.color_tables.get(usize::from(table));
+                let table = table.and_then(|t| t.as_deref());
+                (!bitmap.indexed || table.is_some()).then_some(SourceOf::Bitmap(bitmap, table))
+            }
+        }
+    }
+
+    /// Run `blt` over one rectangle of the drawing surface. `true` when every pixel the order
+    /// names on the surface was painted.
+    fn blt(&mut self, blt: &Blt, rect: Area, from: Src) -> bool {
+        let (mut rop, mut pattern) = (blt.rop, blt.pattern);
+        if self.palettized() {
+            match rop {
+                // All-zero and all-one indices are palette entries, not black and white.
+                0x00 | 0xFF => {
+                    pattern = Some(Pattern::Solid(self.palette_colour(rop)));
+                    rop = ROP_PATCOPY;
+                }
+                ROP_SRCCOPY | ROP_PATCOPY => {}
+                _ => return false,
+            }
+        }
+        let Some(dst) = self.drawing_surface() else {
+            return false;
+        };
+        let mut part = rect.and(Area::whole(dst));
+        if let Some(b) = blt.bounds {
+            part = part.and(b);
+        }
+        if part.is_empty() {
+            return true;
+        }
+        let mut whole = true;
+        if from != Src::Nothing {
+            let Some(source) = self.source_of(from) else {
+                return false;
+            };
+            // Pixels outside the source are unknown: the rest is painted and the order counted.
+            let inside = part.and(source.area().moved(-blt.dx, -blt.dy));
+            whole = inside.pixels() == part.pixels();
+            part = inside;
+            if part.is_empty() {
+                return whole;
+            }
+        }
+        if !self.draw.charge(part.pixels()) {
+            return false;
+        }
+        // The whole source is read before the first pixel is written, so the two may overlap.
+        let src = self
+            .source_of(from)
+            .map_or_else(Vec::new, |s| s.read(part.moved(blt.dx, blt.dy)));
+        self.paint(part, rop, pattern.as_ref(), &src);
+        whole
+    }
+
+    /// Write `part` of the drawing surface, which lies inside it.
+    fn paint(&mut self, part: Area, rop: u8, pattern: Option<&Pattern>, src: &[u32]) {
+        let target = self.draw.target;
+        let dst = match target {
+            Target::Screen => self.canvas.as_mut(),
+            Target::Offscreen(id) => self.draw.offscreen.get_mut(&id),
+            Target::Missing => None,
+        };
+        let Some(dst) = dst else {
+            return;
+        };
+        rop_area(dst, part, rop, pattern, src);
+        if target == Target::Screen {
+            self.mark(Some(Surface::rect_of(part.x0, part.y0, part.x1, part.y1)));
+            if self.palettized() {
+                self.drawn_palettized = true;
+            }
+        }
+    }
+
+    /// Run `blt` over every rectangle of a list, each cut to the order's own rectangle.
+    fn blt_list(
+        &mut self,
+        blt: &Blt,
+        outer: Area,
+        rects: Result<Vec<DeltaRect>, Error>,
+        from: Src,
+    ) -> bool {
+        let Ok(rects) = rects else {
+            return false;
+        };
+        let mut done = self.draw.target != Target::Missing;
+        for r in rects {
+            let area = Area::sized(r.left, r.top, r.width, r.height).and(outer);
+            done &= self.blt(blt, area, from);
+        }
+        done
+    }
+
+    /// `MultiScrBlt` is one screen copy cut to a list of rectangles, so every rectangle reads the
+    /// screen as it was before the order: a copy of the source area is taken first.
+    fn multi_scr_blt(
+        &mut self,
+        mut blt: Blt,
+        outer: Area,
+        rects: Result<Vec<DeltaRect>, Error>,
+    ) -> bool {
+        let Some(canvas) = self.canvas.as_ref() else {
+            return false;
+        };
+        let mut source = outer;
+        if let Some(b) = blt.bounds {
+            source = source.and(b);
+        }
+        let source = source.moved(blt.dx, blt.dy).and(Area::whole(canvas));
+        if !self.draw.charge(source.pixels()) {
+            return false;
+        }
+        let (w, h) = if source.is_empty() {
+            (0, 0)
+        } else {
+            (source.width(), source.height())
+        };
+        let mut data = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            let at = canvas.at(source.x0, source.y0 + to_i64(y));
+            data.extend_from_slice(&canvas.data[at..at + w * 4]);
+        }
+        self.draw.snapshot = Some(Surface { w, h, data });
+        blt.dx -= source.x0;
+        blt.dy -= source.y0;
+        let done = self.blt_list(&blt, outer, rects, Src::Snapshot);
+        self.draw.snapshot = None;
+        done
+    }
+
+    /// A blit with a brush: `Err` when the brush is one not painted, `Ok(None)` when the null
+    /// brush leaves nothing to paint.
+    fn brush_blt(
+        &self,
+        rop: u8,
+        brush: Brush,
+        (fore, back): (Color, Color),
+        bounds: Option<Area>,
+    ) -> Result<Option<Blt>, ()> {
+        let pattern = if rop3::depends_on_pattern(rop) {
+            match self.pattern(brush, fore, back)? {
+                Some(p) => Some(p),
+                None => return Ok(None),
+            }
+        } else {
+            None
+        };
+        Ok(Some(Blt {
+            rop,
+            pattern,
+            dx: 0,
+            dy: 0,
+            bounds,
+        }))
+    }
+
+    /// Fill with one colour (`OpaqueRect`): a pattern copy of a solid brush.
+    fn fill_blt(&self, colour: Color, bounds: Option<Area>) -> Blt {
+        Blt {
+            rop: ROP_PATCOPY,
+            pattern: Some(Pattern::Solid(self.colour(colour))),
+            dx: 0,
+            dy: 0,
+            bounds,
+        }
+    }
+
+    /// The source of a `MemBlt` or `Mem3Blt` at `(left, top)`: `cacheId` and `cacheIndex`, and
+    /// the offset. `nYSrc` is inverted: MS-RDPEGDI 2.2.2.2.1.1.2.9 gives
+    /// `ActualYSrc = (SourceBitmapHeight - nHeight) - nYSrc`, a row counted the way the cached
+    /// data is stored, bottom-up, so the top row of the block is `nYSrc` rows below the top of
+    /// the bitmap.
+    fn memory_source(
+        cache_id: u16,
+        index: u16,
+        (left, top): (i16, i16),
+        (x_src, y_src): (i16, i16),
+    ) -> (Src, i64, i64) {
+        let [id, table] = cache_id.to_le_bytes();
+        (
+            Src::Cache { id, index, table },
+            i64::from(x_src) - i64::from(left),
+            i64::from(y_src) - i64::from(top),
+        )
+    }
+
+    fn save_bitmap(&mut self, o: &SaveBitmap, bounds: Option<Area>) -> bool {
+        // The order saves a rectangle of the screen image, not of an offscreen surface.
+        if self.draw.target != Target::Screen {
+            return false;
+        }
+        let rect = Area::inclusive(o.left, o.top, o.right, o.bottom);
+        let pixels = rect.pixels();
+        let Some(canvas) = self.canvas.as_ref() else {
+            return false;
+        };
+        let on_screen = rect.and(Area::whole(canvas));
+        match o.operation {
+            SV_SAVEBITS => {
+                // Saves and restores are a stack (Rec. ITU-T T.128 (06/2008) 8.16.17): what was
+                // saved at this position or beyond is gone.
+                let saved = &mut self.draw.saved;
+                saved.split_off(&o.saved_bitmap_position);
+                let held: usize = saved.values().map(|s| s.w * s.h).sum();
+                if pixels == 0
+                    || on_screen.pixels() != pixels
+                    || saved.len() >= MAX_SAVED
+                    || held.saturating_add(pixels) > SAVE_BITMAP_PIXELS
+                    || !self.draw.charge(pixels)
+                {
+                    return false;
+                }
+                let mut data = Vec::with_capacity(pixels * 4);
+                for y in rect.y0..rect.y1 {
+                    let at = canvas.at(rect.x0, y);
+                    data.extend_from_slice(&canvas.data[at..at + rect.width() * 4]);
+                }
+                let surface = Surface {
+                    w: rect.width(),
+                    h: rect.height(),
+                    data,
+                };
+                self.draw.saved.insert(o.saved_bitmap_position, surface);
+                true
+            }
+            SV_RESTOREBITS => {
+                let part = bounds.map_or(on_screen, |b| on_screen.and(b));
+                let saved = self.draw.saved.get(&o.saved_bitmap_position);
+                let Some(saved) =
+                    saved.filter(|s| s.w == rect.width() && s.h == rect.height() && pixels != 0)
+                else {
+                    return false;
+                };
+                if part.is_empty() {
+                    return true;
+                }
+                let src = SourceOf::Surface(saved).read(part.moved(-rect.x0, -rect.y0));
+                if !self.draw.charge(part.pixels()) {
+                    return false;
+                }
+                self.paint(part, ROP_SRCCOPY, None, &src);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Paint one primary order. `false` when it was not painted, or not whole.
+    #[allow(clippy::too_many_lines)]
+    fn primary(&mut self, bounds: Option<Area>, order: &PrimaryOrder) -> bool {
+        if self.server_depth.is_none() || self.drawing_surface().is_none() {
+            return false;
+        }
+        let plain = |rop| Blt {
+            rop,
+            pattern: None,
+            dx: 0,
+            dy: 0,
+            bounds,
+        };
+        // A code that reads an operand the order does not carry makes the order inconsistent.
+        let only_destination =
+            |rop| !rop3::depends_on_source(rop) && !rop3::depends_on_pattern(rop);
+        let screen_copy = |rop: u8, (x_src, y_src): (i16, i16), (left, top): (i16, i16)| {
+            let blt = Blt {
+                dx: i64::from(x_src) - i64::from(left),
+                dy: i64::from(y_src) - i64::from(top),
+                ..plain(rop)
+            };
+            (!rop3::depends_on_pattern(rop)).then_some(blt)
+        };
+        match order {
+            PrimaryOrder::DstBlt(o) => {
+                let area = Area::sized(o.left, o.top, o.width, o.height);
+                only_destination(o.rop) && self.blt(&plain(o.rop), area, Src::Nothing)
+            }
+            PrimaryOrder::MultiDstBlt(o) => {
+                let area = Area::sized(o.left, o.top, o.width, o.height);
+                only_destination(o.rop)
+                    && self.blt_list(&plain(o.rop), area, o.rects(), Src::Nothing)
+            }
+            PrimaryOrder::OpaqueRect(o) => {
+                let blt = self.fill_blt(o.color, bounds);
+                let area = Area::sized(o.left, o.top, o.width, o.height);
+                self.blt(&blt, area, Src::Nothing)
+            }
+            PrimaryOrder::MultiOpaqueRect(o) => {
+                let blt = self.fill_blt(o.color, bounds);
+                let area = Area::sized(o.left, o.top, o.width, o.height);
+                self.blt_list(&blt, area, o.rects(), Src::Nothing)
+            }
+            PrimaryOrder::PatBlt(o) => {
+                let area = Area::sized(o.left, o.top, o.width, o.height);
+                match self.brush_blt(o.rop, o.brush, (o.fore, o.back), bounds) {
+                    _ if rop3::depends_on_source(o.rop) => false,
+                    Ok(Some(blt)) => self.blt(&blt, area, Src::Nothing),
+                    other => other.is_ok(),
+                }
+            }
+            PrimaryOrder::MultiPatBlt(o) => {
+                let area = Area::sized(o.left, o.top, o.width, o.height);
+                match self.brush_blt(o.rop, o.brush, (o.fore, o.back), bounds) {
+                    _ if rop3::depends_on_source(o.rop) => false,
+                    Ok(Some(blt)) => self.blt_list(&blt, area, o.rects(), Src::Nothing),
+                    other => other.is_ok(),
+                }
+            }
+            PrimaryOrder::ScrBlt(o) => {
+                let area = Area::sized(o.left, o.top, o.width, o.height);
+                let from = if rop3::depends_on_source(o.rop) {
+                    Src::Screen
+                } else {
+                    Src::Nothing
+                };
+                screen_copy(o.rop, (o.x_src, o.y_src), (o.left, o.top))
+                    .is_some_and(|blt| self.blt(&blt, area, from))
+            }
+            PrimaryOrder::MultiScrBlt(o) => {
+                let area = Area::sized(o.left, o.top, o.width, o.height);
+                let Some(blt) = screen_copy(o.rop, (o.x_src, o.y_src), (o.left, o.top)) else {
+                    return false;
+                };
+                if rop3::depends_on_source(o.rop) {
+                    self.multi_scr_blt(blt, area, o.rects())
+                } else {
+                    self.blt_list(&blt, area, o.rects(), Src::Nothing)
+                }
+            }
+            PrimaryOrder::MemBlt(o) => {
+                let area = Area::sized(o.left, o.top, o.width, o.height);
+                if rop3::depends_on_pattern(o.rop) {
+                    return false;
+                }
+                if !rop3::depends_on_source(o.rop) {
+                    return self.blt(&plain(o.rop), area, Src::Nothing);
+                }
+                let (from, dx, dy) = Self::memory_source(
+                    o.cache_id,
+                    o.cache_index,
+                    (o.left, o.top),
+                    (o.x_src, o.y_src),
+                );
+                self.blt(
+                    &Blt {
+                        dx,
+                        dy,
+                        ..plain(o.rop)
+                    },
+                    area,
+                    from,
+                )
+            }
+            PrimaryOrder::Mem3Blt(o) => {
+                let area = Area::sized(o.left, o.top, o.width, o.height);
+                let mut blt = match self.brush_blt(o.rop, o.brush, (o.fore, o.back), bounds) {
+                    Ok(Some(blt)) => blt,
+                    other => return other.is_ok(),
+                };
+                let mut from = Src::Nothing;
+                if rop3::depends_on_source(o.rop) {
+                    (from, blt.dx, blt.dy) = Self::memory_source(
+                        o.cache_id,
+                        o.cache_index,
+                        (o.left, o.top),
+                        (o.x_src, o.y_src),
+                    );
+                }
+                self.blt(&blt, area, from)
+            }
+            PrimaryOrder::SaveBitmap(o) => self.save_bitmap(o, bounds),
+            // Which pixels a line, polygon or ellipse covers is not stated; glyph and NineGrid
+            // orders are not built.
+            _ => false,
         }
     }
 

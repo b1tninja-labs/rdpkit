@@ -2685,6 +2685,40 @@ pub mod rop3 {
         (0..=u8::MAX).find(|i| self::name(*i) == Some(name))
     }
 
+    /// Whether the result of `index` depends on the destination bits (Rec. ITU-T T.128 (06/2008)
+    /// 8.16.20 gives the test on the code's bit pairs).
+    #[must_use]
+    pub fn depends_on_destination(index: u8) -> bool {
+        (index >> 1) & 0x55 != index & 0x55
+    }
+
+    /// Whether the result of `index` depends on the source bits.
+    #[must_use]
+    pub fn depends_on_source(index: u8) -> bool {
+        (index >> 2) & 0x33 != index & 0x33
+    }
+
+    /// Whether the result of `index` depends on the pattern (brush) bits.
+    #[must_use]
+    pub fn depends_on_pattern(index: u8) -> bool {
+        index >> 4 != index & 0x0F
+    }
+
+    /// Applies `index` to whole words, bit by bit: the result bit is bit `4P + 2S + D` of the
+    /// index. Equal to [`eval`] on every octet, without parsing the RPN.
+    #[must_use]
+    pub fn apply(index: u8, d: u32, p: u32, s: u32) -> u32 {
+        let mut out = 0;
+        for k in 0..8u8 {
+            if (index >> k) & 1 != 0 {
+                out |= (if k & 4 != 0 { p } else { !p })
+                    & (if k & 2 != 0 { s } else { !s })
+                    & (if k & 1 != 0 { d } else { !d });
+            }
+        }
+        out
+    }
+
     /// Evaluates the RPN of `index` on the three operand bit patterns, bitwise. The 8-bit truth
     /// table with D = 0xAA, P = 0xF0, S = 0xCC is the index itself.
     #[must_use]

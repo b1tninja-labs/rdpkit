@@ -1825,3 +1825,60 @@ mod client_route {
         }
     }
 }
+
+/// Cache Bitmap Revision 3 decodes the payload Surface Bits decodes, so a cached and blitted
+/// bitmap is the picture the same bytes paint directly.
+#[test]
+fn cache_bitmap_revision_3_takes_the_codecs_of_surface_bits() {
+    use rdpkit::orders::{CacheBitmapV3, MemBlt, Order, PrimaryOrder};
+    for (codec, w, h, data) in [
+        (1u8, 15u16, 10u16, hex(SPEC_STREAM)),
+        (3, 64, 64, unhex(DATA_423)),
+    ] {
+        let mut direct = screen_at_24(100, 100);
+        direct
+            .apply_surface_commands(&[set_bits(0, 0, ex(codec, w, h, data.clone()))])
+            .unwrap();
+        let mut bitmap_data = vec![32, 0, 0, codec];
+        bitmap_data.extend(w.to_le_bytes());
+        bitmap_data.extend(h.to_le_bytes());
+        bitmap_data.extend((data.len() as u32).to_le_bytes());
+        bitmap_data.extend(data);
+        let mut cached = screen_at_24(100, 100);
+        cached.apply_orders(&[
+            Order::CacheBitmapV3(CacheBitmapV3 {
+                cache_id: 2,
+                bits_per_pixel_id: 6,
+                flags: 0,
+                cache_index: 9,
+                key1: 0,
+                key2: 0,
+                bitmap_data,
+            }),
+            Order::Primary {
+                bounds: None,
+                order: PrimaryOrder::MemBlt(MemBlt {
+                    cache_id: 2,
+                    cache_index: 9,
+                    width: i16::try_from(w).unwrap(),
+                    height: i16::try_from(h).unwrap(),
+                    rop: 0xCC,
+                    ..MemBlt::default()
+                }),
+            },
+        ]);
+        assert_eq!(cached.unsupported(), vec![], "codec {codec}");
+        assert_eq!(cached.bgra(), direct.bgra(), "codec {codec}");
+        assert_ne!(
+            cached.bgra(),
+            screen_at_24(100, 100).bgra(),
+            "codec {codec}"
+        );
+    }
+}
+
+fn screen_at_24(w: u16, h: u16) -> Screen {
+    let mut s = Screen::new();
+    s.on_event(&caps_event(w, h, 24)).unwrap();
+    s
+}

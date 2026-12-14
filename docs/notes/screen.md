@@ -171,7 +171,7 @@ Existing `rdp.screenshot` is "first half framebuffer, second half provenance". S
 | [ok] | EGFX surfaces, fills, copies, cache and output mapping compose into the canvas | MS-RDPEGFX 2.2.2.4, 2.2.2.5, 2.2.2.15 | `tests/screen.rs::egfx_surfaces_fill_copy_cache_and_map_to_the_output` |
 | [ok] | Content that is not drawn is counted, and a screenshot carries the count | none (design) | `tests/screen.rs::orders_are_counted_as_unrendered_and_the_screenshot_says_so`, `::surface_bits_with_other_codecs_are_counted_not_dropped` |
 | [ok] | Hostile sizes and updates are refused without panic and without a partial draw | none (design) | `tests/screen.rs::failing_updates_leave_the_canvas_untouched`, `::desktop_size_bounds`, `::egfx_allocation_is_bounded` |
-| [--] | Drawing orders (OpaqueRect, PatBlt, ScrBlt, MemBlt, bitmap cache) are rendered | MS-RDPEGDI 2.2.2.2.1.1 (ROP semantics not read) | none yet |
+| [ok] | Drawing orders are rendered (see "Drawing orders" below) | MS-RDPEGDI 2.2.2.2.1; T.128 8.16 | `tests/screen_orders.rs` |
 | [--] | A real server's screen reproduces through the screen assembly | validation, owner decision D4 | none yet |
 
 Pointer store, snapshot and the dynamic channel routing are covered by `::pointer_shapes_are_stored_converted_and_selected`,
@@ -229,3 +229,50 @@ All confirmed by test. None of the numbers below is from a specification.
   new default. Tests: `desktop_sizes_up_to_the_egfx_maximum_are_accepted_within_the_byte_cap`,
   `pointer_dimensions_are_limited_before_conversion`.
 - Mutation done once for each cap (budget comparison, rectangle cap, pointer limit): the test that names it failed; reverted.
+
+## Drawing orders
+
+`Screen::apply_orders` paints DstBlt, PatBlt, OpaqueRect, ScrBlt, MemBlt, Mem3Blt, MultiDstBlt, MultiPatBlt,
+MultiOpaqueRect, MultiScrBlt and SaveBitmap, and keeps what they need from the Cache Bitmap (1 to 3), Cache Color Table,
+Cache Brush (1 bpp), Create Offscreen Bitmap and Switch Surface orders. Everything else is counted in
+`Screen::unsupported`, and so is an order that names a missing entry or surface. A block that reaches past its source is
+painted as far as the source goes and counted.
+
+Stated by the specifications and followed as written:
+
+- ROP3: the index is applied bit by bit to destination, pattern and source. Bit replication commutes with a bitwise
+  operation, so the expanded 32 bpp canvas gives the same result as the 15 or 16 bpp pixels for pixel operands.
+- All rectangles are inclusive (T.128 clause 5), so bounds include their right and bottom edges.
+- Mono pattern: `BrushHatch` is the bottom row, `BrushExtra` goes upwards, column 0 is the most significant bit (the
+  worked 45-degree example of MS-RDPEGDI 2.2.2.2.1.1.2.3 fixes it). One bits take the background colour and zero bits
+  the foreground colour (T.128 8.16.22.1); the pattern's top left pixel is at the brush origin (8.16.22.2).
+- Save and restore are a last-in first-out stack (T.128 8.16.17): a save at a position drops what was at or beyond it.
+  The saved rectangles hold at most 480 by 480 pixels.
+- ScrBlt reads the primary surface whatever the current drawing surface is.
+
+Readings and choices, none of them checked against a server's picture:
+
+1. `nYSrc` of MemBlt and Mem3Blt. MS-RDPEGDI gives `ActualYSrc = (SourceBitmapHeight - nHeight) - nYSrc` and does not
+   say from which edge `ActualYSrc` counts. It is read as a row counted from the bottom, the order the cached data is
+   stored in, so the top row of the block is `nYSrc` rows below the top of the bitmap. The tool renderer of the live run
+   in `docs/notes/live-pixels.md` used `nYSrc` that way and matched. The other reading differs only when the block is
+   shorter than the bitmap and `2 * nYSrc + nHeight` is not the bitmap's height.
+2. The colour of a `TS_COLOR` at 15 and 16 bpp is taken as 8-bit red, green and blue and is not reduced to the session
+   depth, so a filled colour may differ in the low bits from what the server holds, and a later raster operation on it
+   carries that difference.
+3. The rectangles of a Multi order are cut to the order's own rectangle and the bounds. MultiScrBlt is one screen copy:
+   every rectangle reads the screen as it was before the order.
+4. In a palettized session only `0x00`, `0xCC`, `0xF0` and `0xFF` are executed, `0x00` and `0xFF` as palette entries 0
+   and 255.
+5. A null brush paints nothing where the code reads the pattern.
+6. The caches survive a Deactivate All; the current surface returns to the screen and the Save Bitmap is emptied.
+7. A new offscreen surface is opaque black.
+
+Not painted, and why: the pixels a line, polygon or ellipse covers are not stated; the hatched patterns exist only as
+figures at a scale that does not give the 8 by 8 tile (rendered and looked at); the pixel order of colour brushes is not
+stated; the layout of unencoded Cache Bitmap 3 data is not stated; glyph, NineGrid, GDI+ and stream bitmap orders are
+not built.
+
+Bounds: `OrderLimits` (defaults 64 MiB of bitmap cache and 32 MiB of offscreen surfaces), `ORDER_WORK_FACTOR` and
+`MIN_ORDER_WORK` for the pixels one call may touch. The session advertises no offscreen or brush cache capability, so a
+server sends those orders only to a caller that advertises them.
