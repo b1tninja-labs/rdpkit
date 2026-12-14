@@ -2695,6 +2695,37 @@ mod encoder {
     }
 
     #[test]
+    fn forward_colour_conversion_is_the_figure_5_matrix() {
+        // Figure 5 of MS-RDPRFX, [Y Cb Cr] = [R G B] M, then Y shifted down by 128, in 11.5.
+        const M: [[f64; 3]; 3] = [
+            [0.299, -0.168_935, 0.499_813],
+            [0.587, -0.331_665, -0.418_531],
+            [0.114, 0.500_59, -0.081_282],
+        ];
+        // The levels include both ends; 33 per channel makes some 36,000 pixels.
+        let levels: Vec<u32> = (0..=32).map(|i| (i * 8).min(255)).collect();
+        for &r in &levels {
+            for &g in &levels {
+                for &b in &levels {
+                    let got = xrgb_to_ycbcr(r << 16 | g << 8 | b);
+                    let got = [got.0, got.1, got.2];
+                    for (i, &v) in got.iter().enumerate() {
+                        let mut exact = f64::from(r) * M[0][i]
+                            + f64::from(g) * M[1][i]
+                            + f64::from(b) * M[2][i];
+                        if i == 0 {
+                            exact -= 128.0;
+                        }
+                        let off = (f64::from(v) - exact * 32.0).abs();
+                        // Nearest, with the error of 21-bit constants (below 0.01 of a unit).
+                        assert!(off <= 0.51, "{r} {g} {b} component {i}: {off}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn grey_ramp_maps_to_the_luma_axis() {
         // R = G = B = v has no chroma and Y = v - 128 (11.5), within the rounding of the matrix.
         for v in [0u32, 1, 64, 127, 128, 200, 255] {
@@ -2725,12 +2756,13 @@ mod encoder {
                 worst = worst.max((a - b).abs());
             }
         }
-        // Dividing the odd residue by two loses at most a unit per level and the units add across
-        // the two directions of three levels; the bound is measured, then pinned.
+        // Dividing the odd residue by two and the one that Figure 14 adds and Figure 6 does not each
+        // lose at most a unit per step, and the units add across the two directions of three levels;
+        // the bound is measured, then pinned.
         assert!(worst <= WORST_DWT, "worst plane error {worst}");
     }
 
-    const WORST_DWT: i32 = 12;
+    const WORST_DWT: i32 = 13;
 
     #[test]
     fn forward_dwt_of_a_flat_plane_has_only_ll3() {
@@ -2784,40 +2816,39 @@ mod encoder {
     }
 
     #[test]
-    fn the_column_pass_halves_each_neighbour_separately_derived() {
-        // A plane that is constant along x, with the column -3, 0, 4, 0, ...: the first high
-        // sample is (0 - (trunc(-3 / 2) + trunc(4 / 2))) >> 1 = (0 - (-1 + 2)) >> 1 = -1; halving
-        // the sum instead gives trunc(1 / 2) = 0 and a high sample of 0. The decoder's column pass
-        // is the first rule (`inverse_dwt` fit to the dumps), so the encoder's must be the same.
-        let col = |y: usize| match y {
-            0 => -3,
-            2 => 4,
-            _ => 0,
-        };
-        let plane: Vec<i32> = (0..TILE_COEFFS).map(|i| col(i / 64)).collect();
+    fn forward_lifting_floors_and_adds_nothing_in_the_low_step_derived() {
+        // Figure 6 on a column that starts -3, 0, 0 (rows constant, so the row pass changes nothing).
+        // H[0] = floor((0 - floor((-3 + 0) / 2)) / 2) = 1, where halving towards zero gives 0.
+        // L[0] = -3 + floor((1 + 1) / 2) = -2 and L[1] = 0 + floor((1 + 0) / 2) = 0, where the one of
+        // Figure 14 added here gives 1. Level 2 then has H[0] = floor((0 - floor((-2 + 0) / 2)) / 2)
+        // = 0, where L[1] = 1 gives 1.
+        let plane: Vec<i32> = (0..TILE_COEFFS)
+            .map(|i| if i / 64 == 0 { -3 } else { 0 })
+            .collect();
         let b = forward_dwt(&plane).unwrap();
-        assert_eq!(b[Band::Lh1.offset()], -1);
+        assert_eq!(b[Band::Lh1.offset()], 1);
+        assert_eq!(b[Band::Lh1.offset() + 32], 0);
+        assert_eq!(b[Band::Lh2.offset()], 0);
         assert_eq!(b[Band::Hl1.offset()], 0);
         assert_eq!(b[Band::Hh1.offset()], 0);
     }
 
-    /// An independent statement of the forward lifting, written from the decoder's two steps
-    /// (`X[2k] = L[k] - ((H[k-1] + H[k] + 1) >> 1)`, `X[2k+1] = 2 H[k] + half`), solved for `H` and `L`.
-    fn reference_1d(x: &[i64], vertical: bool) -> (Vec<i64>, Vec<i64>) {
+    /// A second statement of the forward lifting, Figure 6 written with floored division:
+    /// `H = floor((X[2k+1] - floor((X[2k] + X[2k+2]) / 2)) / 2)`,
+    /// `L = X[2k] + floor((H[k-1] + H[k]) / 2)`.
+    fn reference_1d(x: &[i64]) -> (Vec<i64>, Vec<i64>) {
         let n = x.len() / 2;
-        let half = |a: i64, b: i64| {
-            if vertical { a / 2 + b / 2 } else { (a + b) / 2 }
-        };
+        let floor2 = |v: i64| v.div_euclid(2);
         let h: Vec<i64> = (0..n)
             .map(|k| {
                 let next = if k + 1 < n { x[2 * k + 2] } else { x[2 * k] };
-                (x[2 * k + 1] - half(x[2 * k], next)) >> 1
+                floor2(x[2 * k + 1] - floor2(x[2 * k] + next))
             })
             .collect();
         let l = (0..n)
             .map(|k| {
                 let prev = if k == 0 { h[0] } else { h[k - 1] };
-                x[2 * k] + ((prev + h[k] + 1) >> 1)
+                x[2 * k] + floor2(prev + h[k])
             })
             .collect();
         (l, h)
@@ -2830,7 +2861,7 @@ mod encoder {
         let mut hi = vec![vec![0i64; w]; n];
         for c in 0..w {
             let col: Vec<i64> = (0..w).map(|r| x[r * w + c]).collect();
-            let (l, h) = reference_1d(&col, true);
+            let (l, h) = reference_1d(&col);
             for r in 0..n {
                 lo[r][c] = l[r];
                 hi[r][c] = h[r];
@@ -2838,8 +2869,8 @@ mod encoder {
         }
         let mut out = [vec![], vec![], vec![], vec![]];
         for r in 0..n {
-            let (ll, hl) = reference_1d(&lo[r], false);
-            let (lh, hh) = reference_1d(&hi[r], false);
+            let (ll, hl) = reference_1d(&lo[r]);
+            let (lh, hh) = reference_1d(&hi[r]);
             out[0].extend(ll);
             out[1].extend(hl);
             out[2].extend(lh);

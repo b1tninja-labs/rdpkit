@@ -1249,7 +1249,9 @@ pub fn encode_first_pass(
 /// The Simplified Run-Length encoder (3.1.8.1.5), the inverse of `Srl`: alternating zero runs and
 /// signed values. A run is `1 << k` chunks, each a "0" bit, then a "1" bit and `k` remainder bits,
 /// with `k = kp / 8`; a value is a sign bit and a unary magnitude. Zeros after the last value are
-/// not written (the decoder reads a stream that ended as zeros).
+/// written as whole chunks, the last one reaching past the elements (as the "0" that ends the stream
+/// of 4.1.2.1.5 does), and a zero octet follows the last octet (3.1.8.1.5: always emitted; the
+/// streams printed in 4.1.2 leave it out).
 struct SrlWriter {
     w: rfx::BitWriter,
     kp: u32,
@@ -1263,6 +1265,19 @@ impl SrlWriter {
             kp: 8,
             zeros: 0,
         }
+    }
+
+    /// The stream: the trailing zero run, the padding of the last octet and the extra zero octet.
+    fn finish(mut self) -> Vec<u8> {
+        while self.zeros > 0 {
+            let k = self.kp / 8;
+            self.w.bit(0);
+            self.zeros = self.zeros.saturating_sub(1u64 << k);
+            self.kp = (self.kp + 4).min(80);
+        }
+        let mut out = self.w.out;
+        out.push(0);
+        out
     }
 
     /// One element of an upgrade band of `n_bits` bits; `v` is its signed value.
@@ -1344,7 +1359,7 @@ pub fn encode_upgrade_pass(
         }
         at += seg.len;
     }
-    Ok((srl.w.out, raw.out))
+    Ok((srl.finish(), raw.out))
 }
 
 // --- the reference state of the encoder ---
@@ -1358,7 +1373,8 @@ pub fn encode_upgrade_pass(
 /// from that formula, not by running the decoder. The upgrade passes send the remaining bits of `SB`, and
 /// a sign is "known" from `SB`, not from the reference (3.2.8.1.5.2, `DAS`).
 ///
-/// The state assumes that every stream it returns reaches the decoder and is applied.
+/// The state assumes that every stream it returns reaches the decoder and is applied. A pass whose
+/// streams do not fit a tile block (a 16-bit length each) is refused and leaves the state alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SentCoeffs {
     base: Vec<i32>,
@@ -1430,6 +1446,7 @@ impl SentCoeffs {
             .map(|(&t, &r)| t.saturating_sub(r))
             .collect();
         let data = encode_first_pass(layout, bit_pos, &sent)?;
+        len16(data.len())?;
         self.base = base;
         self.sent = sent;
         self.bit_pos = bit_pos.to_vec();
@@ -1451,6 +1468,8 @@ impl SentCoeffs {
             return Err(Error::Invalid("progressive upgrade without a first pass"));
         }
         let out = encode_upgrade_pass(layout, &self.bit_pos, bit_pos, &self.sent)?;
+        len16(out.0.len())?;
+        len16(out.1.len())?;
         self.bit_pos = bit_pos.to_vec();
         Ok(out)
     }
@@ -1487,6 +1506,9 @@ struct SentTile {
 /// than the original would; a tie, a first frame, a changed DWT method or changed regular quantisation
 /// tables give an original tile. The tie and first-frame rules are 3.2.8.1.4; the last two are this
 /// crate's: the reference is a number in the domain of one region table and one band layout.
+///
+/// A stream that holds difference tiles uses sub-band diffing: its context block should carry
+/// [`RFX_SUBBAND_DIFFING`] (2.2.4.2.1.3).
 ///
 /// Call [`TileEncoder::reset`] when the peer forgets the tile (its surface or encoding context is gone).
 #[derive(Debug, Clone, Default)]
@@ -1525,7 +1547,8 @@ impl TileEncoder {
     ///
     /// # Errors
     ///
-    /// As [`encode_first_pass`]; the state is unchanged on error.
+    /// As [`encode_first_pass`], and [`Error::Invalid`] for a component longer than a tile block holds;
+    /// the state is unchanged on error.
     pub fn first_pass(
         &mut self,
         target: &[Vec<i32>; 3],

@@ -12,17 +12,19 @@
 //! * sub-band reconstruction (3.1.8.2.2) and dequantisation (3.1.8.2.3), giving the ten sub-bands
 //!   of a tile component in 11.5 fixed point.
 //!
-//! The level-3 inverse DWT (`inverse_dwt_ll2`) is verified against the LL2 dump. Not built: levels 2 and 1, the YCbCr to RGB conversion and the tileset-to-pixels function,
-//! because the specification gives their equations only as figures this crate could not read and
-//! its worked example could not be reproduced to the last bit. `docs/notes/rfx.md` says what was
-//! tried. The capability messages (2.2.1) are not parsed ([`Error::Unsupported`]).
+//! * the three-level inverse DWT ([`inverse_dwt`], Figure 14 with the odd step fitted to the dumps),
+//!   exact against every value of the 4.2.4.3 dumps;
+//! * the colour conversion ([`ycbcr_to_xrgb`], Figure 15) and tiles to pixels ([`decode_tileset`]),
+//!   within one unit of the 4.2.4.4 pixels but not exact (`docs/notes/rfx.md`).
+//!
+//! The capability messages (2.2.1) are not parsed ([`Error::Unsupported`]).
 //!
 //! The second half of the module is the encoder, the inverse of the decoder: [`rlgr_encode`],
 //! [`xrgb_to_ycbcr`], [`forward_dwt`], [`quantize_subbands`], [`encode_tile`] and the message
-//! builders ([`build_header_messages`], [`build_frame`] and the pieces under them). Encoding then
-//! decoding the sub-bands gives exactly the quantised coefficients; the pixels come back within
-//! the rounding of the colour conversion and the odd lifting steps. The roundings are the
-//! decoder's own reading and unverified against a peer.
+//! builders ([`build_header_messages`], [`build_frame`] and the pieces under them). The forward
+//! colour matrix is Figure 5 and the forward lifting is Figure 6. Encoding then decoding the
+//! sub-bands gives exactly the quantised coefficients; the pixels come back within the rounding of
+//! the colour conversion, the lifting steps and the quantiser. No peer has decoded the output.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -1133,25 +1135,22 @@ pub fn inverse_dwt_reduce_extrapolate(bands: &[i32]) -> Vec<i32> {
 }
 
 /// One forward 5/3 lifting pass of the Reduce-Extrapolate method over an odd number `2 * nl - 1` of
-/// samples, giving `nl` low and `high.len()` (at most `nl - 1`) high samples: the inverse of
-/// [`idwt_1d_re`], with the same mirroring. A high sample that is not stored is taken as zero, which
-/// at level 1 is the 32nd one: the 65th input makes it zero (3.2.8.1.2.2) and it is not sent.
-fn fdwt_1d_re(x: &[i32], low: &mut [i32], high: &mut [i32], pass: Pass) {
+/// samples, giving `nl` low and `high.len()` (at most `nl - 1`) high samples: the equations of Figure 6
+/// with the mirroring of [`idwt_1d_re`]. A high sample that is not stored is zero: at level 1 it is the
+/// 32nd one, which the extrapolated 65th input makes exactly zero with these floors (MS-RDPEGFX
+/// 3.2.8.1.2.2).
+fn fdwt_1d_re(x: &[i32], low: &mut [i32], high: &mut [i32]) {
     let n = low.len();
     for (k, out) in high.iter_mut().enumerate() {
         let a = i64::from(x[2 * k]);
         let b = i64::from(x[2 * k + 2]);
-        let half = match pass {
-            Pass::Horizontal => half_toward_zero(a + b),
-            Pass::Vertical => half_toward_zero(a) + half_toward_zero(b),
-        };
-        *out = sat32((i64::from(x[2 * k + 1]) - half) >> 1);
+        *out = sat32((i64::from(x[2 * k + 1]) - ((a + b) >> 1)) >> 1);
     }
     let h = |i: usize| i64::from(high.get(i).copied().unwrap_or(0));
     for k in 0..n {
         let prev = if k == 0 { h(0) } else { h(k - 1) };
         let next = if k + 1 < n { h(k) } else { h(n - 2) };
-        low[k] = sat32(i64::from(x[2 * k]) + ((prev + next + 1) >> 1));
+        low[k] = sat32(i64::from(x[2 * k]) + ((prev + next) >> 1));
     }
 }
 
@@ -1177,7 +1176,7 @@ fn fdwt_level_re(x: &[i32], w: usize, n: usize, hn: usize) -> [Vec<i32>; 4] {
             line[r] = x[r * w + c];
         }
         extrapolate(&mut line, w);
-        fdwt_1d_re(&line, &mut lc, &mut hc, Pass::Vertical);
+        fdwt_1d_re(&line, &mut lc, &mut hc);
         for r in 0..n {
             l[r * w + c] = lc[r];
         }
@@ -1196,7 +1195,6 @@ fn fdwt_level_re(x: &[i32], w: usize, n: usize, hn: usize) -> [Vec<i32>; 4] {
             &line,
             &mut ll[r * n..(r + 1) * n],
             &mut hl[r * hn..(r + 1) * hn],
-            Pass::Horizontal,
         );
     }
     for r in 0..hn {
@@ -1206,7 +1204,6 @@ fn fdwt_level_re(x: &[i32], w: usize, n: usize, hn: usize) -> [Vec<i32>; 4] {
             &line,
             &mut lh[r * n..(r + 1) * n],
             &mut hh[r * hn..(r + 1) * hn],
-            Pass::Horizontal,
         );
     }
     [ll, hl, lh, hh]
@@ -1216,10 +1213,11 @@ fn fdwt_level_re(x: &[i32], w: usize, n: usize, hn: usize) -> [Vec<i32>; 4] {
 /// fixed point, row-major, level-shifted) to the 4096 sub-band values in the coefficient order of
 /// [`RE_BAND_LENS`]; the counterpart of [`inverse_dwt_reduce_extrapolate`].
 ///
-/// What the text fixes: the 65th input `2 * x[63] - x[62]`, its mirroring, the sample counts (33 + 31,
-/// 17 + 16, 9 + 8), the dropped zero and the band sizes. What it does not: the rounding is the one of
-/// [`forward_dwt`], and no specification vector exists, so this is only checked against the inverse of
-/// this crate and against planes whose bands can be derived by hand.
+/// What the specification fixes: the lifting equations (MS-RDPRFX Figure 6, which 3.2.8.1.2 refers to),
+/// the 65th input `2 * x[63] - x[62]`, its mirroring, the sample counts (33 + 31, 17 + 16, 9 + 8), the
+/// dropped zero and the band sizes. No specification vector exists, so this is checked against a second
+/// statement of the equations in the tests, against the inverse of this crate and against planes whose
+/// bands can be derived by hand.
 ///
 /// # Errors
 ///
@@ -1354,10 +1352,9 @@ pub fn decode_tileset_iter<'t>(
 // ---------------------------------------------------------------------------------------------
 // Encoder (the inverse of everything above)
 //
-// Built so that the decoder above reads back what is written here. Where the decoder fixes a
-// reading the specification leaves open (the lifting roundings, the colour constants) the encoder
-// takes the same reading and says so; interoperability with a live peer is unverified
-// (`docs/notes/rfx.md`).
+// Built so that the decoder above reads back what is written here. The colour matrix and the
+// lifting equations are those of Figures 5 and 6, which state no rounding for the matrix or the
+// quantiser; interoperability with a live peer is unverified (`docs/notes/rfx.md`).
 
 /// The most coefficients [`rlgr_encode`] accepts in one stream: a tile component is 4096, and the
 /// bound keeps a caller from asking for an unbounded output.
@@ -1507,23 +1504,21 @@ pub fn rlgr_encode(mode: Rlgr, coeffs: &[i16]) -> Result<Vec<u8>, Error> {
     Ok(w.out)
 }
 
-// Forward colour conversion. The matrix is the numeric inverse of the decoder's constants
-// (`ycbcr_to_xrgb`), which reproduces the usual ICT (0.299, 0.587, 0.114; -0.1689, -0.3317,
-// 0.5006; 0.4998, -0.4185, -0.0813); the specification's own figure (5) was not readable, so
-// the choice of "inverse of the decoder" is ours. Each constant is the coefficient times 2^21
-// (a 2^16 fixed-point constant times the 11.5 scale of 32).
-const Y_R: i64 = 627_045;
-const Y_G: i64 = 1_231_031;
-const Y_B: i64 = 239_076;
-const CB_R: i64 = -354_289;
-const CB_G: i64 = -695_528;
-const CB_B: i64 = 1_049_818;
-const CR_R: i64 = 1_048_186;
-const CR_G: i64 = -877_725;
-const CR_B: i64 = -170_461;
+// Forward colour conversion: the matrix of Figure 5 (3.1.8.1.3), as printed. Each constant is the
+// coefficient times 2^21 (2^16 of fixed point times the 11.5 scale of 32), rounded to nearest. It is
+// not the exact inverse of the decoder's Figure 15 matrix.
+const Y_R: i64 = 627_048; // 0.299
+const Y_G: i64 = 1_231_028; // 0.587
+const Y_B: i64 = 239_075; // 0.114
+const CB_R: i64 = -354_282; // -0.168935
+const CB_G: i64 = -695_552; // -0.331665
+const CB_B: i64 = 1_049_813; // 0.50059
+const CR_R: i64 = 1_048_184; // 0.499813
+const CR_G: i64 = -877_723; // -0.418531
+const CR_B: i64 = -170_461; // -0.081282
 
 /// Convert one `0x00RRGGBB` pixel to the Y (level-shifted down by 128), Cb and Cr samples in 11.5
-/// fixed point, rounded to nearest; the forward of [`ycbcr_to_xrgb`].
+/// fixed point, rounded to nearest (the figure states no rounding); the matrix is Figure 5.
 #[must_use]
 pub fn xrgb_to_ycbcr(px: u32) -> (i32, i32, i32) {
     let (r, g, b) = (
@@ -1564,12 +1559,14 @@ pub fn tile_to_planes(pixels: &[u32]) -> Result<[Vec<i32>; 3], Error> {
     Ok(p)
 }
 
-/// One forward 5/3 lifting pass: `2 * n` samples to `n` low and `n` high, the inverse of
-/// [`idwt_1d`] in the order of its steps. The odd step takes the same halving (`pass`) of the same
-/// even neighbours, so the even samples are reconstructed exactly; dividing the odd residue by two
-/// (an arithmetic shift, floor) is the one lossy step, as in the specification's forward transform,
-/// and costs at most one unit of 11.5 fixed point per odd sample.
-fn fdwt_1d(x: &[i32], low: &mut [i32], high: &mut [i32], pass: Pass) {
+/// One forward 5/3 lifting pass, `2 * n` samples to `n` low and `n` high, as Figure 6 (3.1.8.1.4)
+/// prints it: `H[k] = floor((X[2k+1] - floor((X[2k] + X[2k+2]) / 2)) / 2)` and
+/// `L[k] = X[2k] + floor((H[k-1] + H[k]) / 2)`, the ends mirrored.
+///
+/// It is not the exact inverse of [`idwt_1d`]. Figure 14 adds one inside the even step and Figure 6
+/// does not, so an even sample comes back one unit of 11.5 low when `H[k-1] + H[k]` is odd; the odd
+/// samples also lose the low bit of the residue.
+fn fdwt_1d(x: &[i32], low: &mut [i32], high: &mut [i32]) {
     let n = low.len();
     for k in 0..n {
         let a = i64::from(x[2 * k]);
@@ -1578,15 +1575,11 @@ fn fdwt_1d(x: &[i32], low: &mut [i32], high: &mut [i32], pass: Pass) {
         } else {
             a
         };
-        let half = match pass {
-            Pass::Horizontal => half_toward_zero(a + b),
-            Pass::Vertical => half_toward_zero(a) + half_toward_zero(b),
-        };
-        high[k] = sat32((i64::from(x[2 * k + 1]) - half) >> 1);
+        high[k] = sat32((i64::from(x[2 * k + 1]) - ((a + b) >> 1)) >> 1);
     }
     for k in 0..n {
         let prev = i64::from(if k == 0 { high[0] } else { high[k - 1] });
-        low[k] = sat32(i64::from(x[2 * k]) + ((prev + i64::from(high[k]) + 1) >> 1));
+        low[k] = sat32(i64::from(x[2 * k]) + ((prev + i64::from(high[k])) >> 1));
     }
 }
 
@@ -1604,7 +1597,7 @@ fn fdwt_level(x: &[i32], w: usize) -> [Vec<i32>; 4] {
         for r in 0..w {
             col[r] = x[r * w + c];
         }
-        fdwt_1d(&col, &mut lc, &mut hc, Pass::Vertical);
+        fdwt_1d(&col, &mut lc, &mut hc);
         for r in 0..n {
             l[r * w + c] = lc[r];
             h[r * w + c] = hc[r];
@@ -1620,14 +1613,8 @@ fn fdwt_level(x: &[i32], w: usize) -> [Vec<i32>; 4] {
             &l[r * w..(r + 1) * w],
             &mut ll[row.clone()],
             &mut hl[row.clone()],
-            Pass::Horizontal,
         );
-        fdwt_1d(
-            &h[r * w..(r + 1) * w],
-            &mut lh[row.clone()],
-            &mut hh[row],
-            Pass::Horizontal,
-        );
+        fdwt_1d(&h[r * w..(r + 1) * w], &mut lh[row.clone()], &mut hh[row]);
     }
     [ll, hl, lh, hh]
 }

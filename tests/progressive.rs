@@ -1189,9 +1189,8 @@ mod encoder {
         let at50 = [-34, -13, 15, -3, 0, 0, -6, 4, -2, 8, 12, 16, -12, 12];
         let (srl, raw) = encode_upgrade_pass(&EX_LAYOUT, &[4, 3, 2], &[0, 1, 2], &at50).unwrap();
         assert_eq!(raw, F1_50_RAW);
-        assert_eq!(srl, F1_50_SRL[..srl.len()]);
-        // The printed stream ends with a padding zero octet at most.
-        assert!(F1_50_SRL[srl.len()..].iter().all(|&b| b == 0));
+        // The printed stream leaves out the zero octet 3.1.8.1.5 says is always emitted.
+        assert_eq!(srl, [&F1_50_SRL[..], &[0]].concat());
     }
 
     #[test]
@@ -1600,7 +1599,9 @@ mod encoder {
         const FRAME1: [i32; 14] = [-34, -13, 15, -3, 0, 0, -7, 5, -3, 9, 15, 17, -9, 12];
         const FRAME2: [i32; 14] = [-2, -2, 3, -3, 1, 3, -7, 5, -2, 1, 24, 13, 18, 5];
         let (at25, at50, full) = ([4u8, 3, 2], [0u8, 1, 2], [0u8, 0, 0]);
+        // Our stream is the printed one plus the zero octet of 3.1.8.1.5.
         let trim = |printed: &[u8], ours: &[u8]| {
+            let ours = ours.strip_suffix(&[0]).expect("the extra zero octet");
             assert_eq!(ours, &printed[..ours.len()]);
             assert!(
                 printed[ours.len()..].iter().all(|&b| b == 0),
@@ -1647,8 +1648,8 @@ mod encoder {
 
         let (srl, raw) = enc.upgrade_pass(&EX_LAYOUT, &at50).unwrap();
         assert_eq!(raw, [0x00]);
-        assert_eq!(srl, bits(F2_50_SRL_REPAIRED_BITS)[..srl.len()]);
-        assert_ne!(srl, F2_50_SRL_PRINTED[..srl.len().min(5)]);
+        trim(&bits(F2_50_SRL_REPAIRED_BITS), &srl);
+        assert_ne!(srl[..5], F2_50_SRL_PRINTED);
         dec.upgrade_pass(&EX_LAYOUT, &at25, &at50, &srl, &raw)
             .unwrap();
         check(
@@ -1782,9 +1783,7 @@ mod encoder {
             }
         }
         // Unrelated content.
-        let third_pixels: Vec<u32> = (0..TILE_COEFFS)
-            .map(|_| r.next() as u32 & 0x00FF_FFFF)
-            .collect();
+        let third_pixels: Vec<u32> = vec![0x0030_80C0; TILE_COEFFS];
         for re in [false, true] {
             let quant = flat_quant(3);
             let coefficients = |px: &[u32]| {
@@ -1831,10 +1830,12 @@ mod encoder {
             assert!(peer.first(&two, 0));
             finish(&peer, &two, &second_pixels);
 
-            // Unrelated content: the original has more zeros and replaces the reference.
+            // Unrelated content (noise here would leave the choice to chance: both forms have almost
+            // no zeros). A flat tile has no high bands, so the original has more zeros and replaces
+            // the reference.
             let three = coefficients(&third_pixels);
             let difference = peer.first(&three, 2);
-            assert!(!difference, "noise is sent as an original tile");
+            assert!(!difference, "unrelated content is sent as an original tile");
             peer.upgrade(0);
             finish(&peer, &three, &third_pixels);
         }
@@ -1978,25 +1979,130 @@ mod encoder {
         assert!(forward_dwt_reduce_extrapolate(&ramp[1..]).is_err());
     }
 
+    /// Figure 6 of MS-RDPRFX on a line of odd length with whole-sample mirroring, floored division.
+    fn figure_6_line(x: &[i64], high_kept: usize) -> (Vec<i64>, Vec<i64>) {
+        let len = x.len() as i64;
+        let at = |i: i64| {
+            let i = i.abs();
+            x[usize::try_from(if i < len { i } else { 2 * (len - 1) - i }).unwrap()]
+        };
+        let floor2 = |v: i64| v.div_euclid(2);
+        let h = |n: i64| floor2(at(2 * n + 1) - floor2(at(2 * n) + at(2 * n + 2)));
+        let low = (0..(len + 1) / 2)
+            .map(|n| at(2 * n) + floor2(h(n - 1) + h(n)))
+            .collect();
+        (low, (0..high_kept as i64).map(h).collect())
+    }
+
+    /// The three Reduce-Extrapolate levels stated a second time: 65th input at level 1, columns then
+    /// rows, the coefficient order HL, LH, HH per level and LL3 last.
+    #[test]
+    fn the_forward_reduce_extrapolate_dwt_equals_an_independent_reference() {
+        let line = |v: &[i64], n: usize| {
+            let mut v = v.to_vec();
+            if v.len() == 64 {
+                v.push(2 * v[63] - v[62]);
+            }
+            assert_eq!(v.len(), 2 * n - 1);
+            v
+        };
+        let mut r = Rng(0x0F16_0006);
+        for _ in 0..10 {
+            let plane: Vec<i32> = (0..TILE_COEFFS)
+                .map(|_| r.below(8161) as i32 - 4096)
+                .collect();
+            let mut ll: Vec<i64> = plane.iter().map(|&v| i64::from(v)).collect();
+            let mut want = Vec::new();
+            for (w, n, hn) in [(64, 33, 31), (33, 17, 16), (17, 9, 8)] {
+                let mut columns = Vec::new();
+                for c in 0..w {
+                    let col: Vec<i64> = (0..w).map(|y| ll[y * w + c]).collect();
+                    let (l, h) = figure_6_line(&line(&col, n), hn);
+                    columns.push([l, h].concat());
+                }
+                let mut bands = [vec![], vec![], vec![], vec![]];
+                for y in 0..n + hn {
+                    let row: Vec<i64> = columns.iter().map(|c| c[y]).collect();
+                    let (l, h) = figure_6_line(&line(&row, n), hn);
+                    let first = if y < n { 0 } else { 2 };
+                    bands[first].extend(l);
+                    bands[first + 1].extend(h);
+                }
+                let [next, hl, lh, hh] = bands;
+                want.extend([hl, lh, hh].concat());
+                ll = next;
+            }
+            want.extend(ll);
+            let got = forward_dwt_reduce_extrapolate(&plane).unwrap();
+            let got: Vec<i64> = got.iter().map(|&v| i64::from(v)).collect();
+            assert_eq!(got, want);
+        }
+    }
+
+    /// A pass whose stream does not fit a tile block is refused: the decoder would never see it.
+    #[test]
+    fn a_pass_too_long_for_a_tile_block_leaves_the_reference_alone() {
+        // 4096 coefficients of magnitude 255 behind bit position 8 are all sent by SRL, as a sign and
+        // a unary run of 254 bits each: about 130,000 octets, and a tile block holds 65,535.
+        let target = [0, 1, 2].map(|_| vec![255; TILE_COEFFS]);
+        let mut e = TileEncoder::new();
+        e.first_pass(&target, &[flat_quant(6); 3], false, &[[8; 10]; 3])
+            .unwrap();
+        let before = e.reference(0).unwrap();
+        assert!(matches!(
+            e.upgrade_pass(&[[0; 10]; 3]),
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(e.reference(0).unwrap(), before);
+        // Smaller steps still fit and deliver everything.
+        for bp in [4, 0] {
+            e.upgrade_pass(&[[bp; 10]; 3]).unwrap();
+        }
+        assert_eq!(e.reference(0).unwrap(), target[0]);
+    }
+
+    /// Zeros after the last value are written as chunks, so a decoder that does not read a finished
+    /// stream as zeros still has a bit for them; a zero octet follows (3.1.8.1.5).
+    #[test]
+    fn the_srl_stream_covers_its_trailing_zeros_and_ends_with_a_zero_octet_derived() {
+        // One element 1, then 4095 zeros, one bit of magnitude.
+        let layout = tile_layout(false);
+        let mut target = vec![0i32; TILE_COEFFS];
+        target[0] = 1;
+        let (srl, _) = encode_upgrade_pass(&layout, &[1; 10], &[0; 10], &target).unwrap();
+        // The LL band is raw, so the SRL elements are the other 4032: the value and 4031 zeros.
+        // The value: an empty run "10" (kp 8, so one remainder bit; kp falls to 2), the sign "0",
+        // and no magnitude bit because 1 is the largest of one bit. Then "0" chunks of
+        // 1 << (kp / 8) zeros, kp rising by 4 up to 80, until the zeros are covered.
+        let (mut kp, mut left, mut chunks) = (2u32, 4032usize - 1, 0usize);
+        while left > 0 {
+            left = left.saturating_sub(1 << (kp / 8));
+            kp = (kp + 4).min(80);
+            chunks += 1;
+        }
+        let bits = 2 + 1 + chunks;
+        assert_eq!(srl.len(), bits.div_ceil(8) + 1);
+        assert_eq!(srl[0], 0b1000_0000);
+        assert!(srl[1..].iter().all(|&b| b == 0));
+    }
+
     /// Forward then inverse of any plane: self-consistency, within the loss of the halved odd samples.
     #[test]
     fn the_forward_reduce_extrapolate_dwt_is_undone_by_the_inverse() {
         let mut r = Rng(31);
+        let mut worst = 0;
         for _ in 0..40 {
             let plane: Vec<i32> = (0..TILE_COEFFS)
                 .map(|_| r.below(8161) as i32 - 4096)
                 .collect();
             let bands = forward_dwt_reduce_extrapolate(&plane).unwrap();
             let back = inverse_dwt_reduce_extrapolate(&bands);
-            let worst = plane
-                .iter()
-                .zip(&back)
-                .map(|(a, b)| (a - b).abs())
-                .max()
-                .unwrap();
-            // Seven units at most for these planes; one pixel level is 32 units of 11.5 fixed point.
-            assert!(worst <= 8, "round trip error {worst}");
+            for (a, b) in plane.iter().zip(&back) {
+                worst = worst.max((a - b).abs());
+            }
         }
+        // Measured, then pinned; one pixel level is 32 units of 11.5 fixed point.
+        assert!(worst <= 12, "round trip error {worst}");
         // Hostile magnitudes saturate instead of overflowing.
         let wild: Vec<i32> = (0..TILE_COEFFS)
             .map(|i| if i % 3 == 0 { i32::MIN } else { i32::MAX })
