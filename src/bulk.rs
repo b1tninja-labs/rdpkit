@@ -1012,10 +1012,11 @@ impl MppcDecompressor {
 /// code tables, not the match search, so any stream of valid tuples is conforming and this one is
 /// verified only against [`MppcDecompressor`] and against the tuple stream of 3.1.8.2.3.
 ///
-/// Every packet is emitted `PACKET_COMPRESSED`, even when it expands (a literal of 0x80 or above takes
-/// nine bits): an uncompressed packet would not enter the receiver's history (see
-/// [`MppcDecompressor::decompress`]) and a sender that disagrees with a peer on that rule would
-/// desynchronise. The caller sizes its output for at most nine bits per input octet.
+/// Compressed data is never larger than the input (3.1.8.2.1). A packet that would expand (a literal
+/// of 0x80 or above takes nine bits) is put out as it is, under [`PACKET_FLUSHED`] without
+/// `PACKET_COMPRESSED`, and both histories start again (Figure 6 of 3.1.8.2.2). Output equal in size
+/// to the input stays compressed. The caller sends the returned flags octet with every packet,
+/// compressed or not, or calls [`Self::flush`] if it sends something else in its place.
 #[derive(Debug, Clone)]
 pub struct MppcCompressor {
     kind: MppcKind,
@@ -1039,6 +1040,12 @@ impl MppcCompressor {
             table: alloc::vec![0; 1 << MPPC_HASH_BITS],
             flush: false,
         }
+    }
+
+    /// The form this compressor writes.
+    #[must_use]
+    pub fn kind(&self) -> MppcKind {
+        self.kind
     }
 
     /// Ask for the next packet to carry `PACKET_FLUSHED` and restart with an empty history.
@@ -1067,19 +1074,20 @@ impl MppcCompressor {
         }
     }
 
-    /// Compress `data` into `out` and return the compression flags octet to send with it (the type,
-    /// `PACKET_COMPRESSED`, and [`PACKET_AT_FRONT`] / [`PACKET_FLUSHED`] when needed).
+    /// Compress `data`, append the result to `out` and return the compression flags octet to send with
+    /// it: the type, `PACKET_COMPRESSED`, and [`PACKET_AT_FRONT`] / [`PACKET_FLUSHED`] when needed; or,
+    /// when the data would expand, the type and [`PACKET_FLUSHED`] alone, with `data` appended as it is.
     ///
     /// A packet that would run past the end of the history restarts at the front with
     /// [`PACKET_AT_FRONT`] (3.1.8.3).
     ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] when `data` is longer than the history, which no packet may be.
+    /// [`Error::Invalid`] when `data` is not smaller than the history (3.1.8.1); nothing changes.
     pub fn compress(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<u8, Error> {
         let size = self.kind.history_size();
-        if data.len() > size {
-            return Err(Error::Invalid("packet longer than the history"));
+        if data.len() >= size {
+            return Err(Error::Invalid("packet not smaller than the history"));
         }
         let mut flags = self.kind.type_code() | PACKET_COMPRESSED;
         if self.flush {
@@ -1128,6 +1136,14 @@ impl MppcCompressor {
                 }
                 pos += best;
             }
+        }
+        if w.bytes.len() > data.len() {
+            // PACKET_AT_FRONT goes only with PACKET_COMPRESSED (3.1.8.2.1), so it is dropped here.
+            self.history.fill(0);
+            self.table.fill(0);
+            self.offset = 0;
+            out.extend_from_slice(data);
+            return Ok(self.kind.type_code() | PACKET_FLUSHED);
         }
         self.offset = end;
         out.extend_from_slice(&w.bytes);

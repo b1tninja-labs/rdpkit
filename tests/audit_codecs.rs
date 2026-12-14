@@ -696,7 +696,9 @@ mod bulk {
                 assert_eq!(back, data, "{kind:?} packet {i}");
             }
         }
-        assert_eq!(dg, 0xd9d99ca33e4387e9, "digest {dg:#018x}");
+        // Re-pinned 2026-12-13: a packet that would expand now goes out uncompressed under PACKET_FLUSHED
+        // (MS-RDPBCGR 3.1.8.2.1); with that rule switched off the earlier digest still comes out.
+        assert_eq!(dg, 0xffc5b11569bbe463, "digest {dg:#018x}");
     }
 }
 

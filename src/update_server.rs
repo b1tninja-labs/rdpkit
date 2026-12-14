@@ -821,12 +821,13 @@ impl OutputCompression {
     /// bits per octet, RDP 6.0 at most thirteen (its longest literal code), plus a few octets
     /// of slack.
     fn raw_for(&self, budget: usize) -> usize {
-        let bits = match self {
+        // An MPPC packet has to be smaller than its history (MS-RDPBCGR 3.1.8.1).
+        let (bits, cap) = match self {
             Self::None => return budget,
-            Self::Mppc(_) => 9,
-            Self::Rdp6(_) => 13,
+            Self::Mppc(c) => (9, c.kind().history_size() - 1),
+            Self::Rdp6(_) => (13, usize::MAX),
         };
-        budget.saturating_sub(8) * 8 / bits
+        (budget.saturating_sub(8) * 8 / bits).min(cap)
     }
 }
 

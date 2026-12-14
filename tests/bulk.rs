@@ -1376,11 +1376,13 @@ fn mppc_compressor_replicating_copy_and_literal_classes() {
     c.compress(b"XcdcdcdYZ", &mut out).unwrap();
     let want = m_lits(b"Xcd") + &m_copy(2, 4, false) + &m_lits(b"YZ");
     assert_eq!(out, pack_msb(&want));
-    // 3.1.8.4.1.1: 0x56 is 01010110, 0xE7 is 101100111.
+    // 3.1.8.4.1.1: 0x56 is 01010110, 0xE7 is 101100111. The run after them keeps the output
+    // shorter than the input, which 3.1.8.2.1 requires of compressed data.
     let mut c = MppcCompressor::new(MppcKind::Rdp5);
     let mut out = Vec::new();
-    c.compress(&[0x56, 0xE7], &mut out).unwrap();
-    assert_eq!(out, pack_msb("01010110101100111"));
+    c.compress(b"\x56\xE7zzzzzz", &mut out).unwrap();
+    let want = String::from("01010110101100111") + &m_lit(b'z') + &m_copy(1, 5, true);
+    assert_eq!(out, pack_msb(&want));
 }
 
 #[test]
@@ -1466,8 +1468,61 @@ fn mppc_compressor_emits_the_table_code_of_each_offset_class() {
 fn mppc_compressor_refuses_a_packet_longer_than_the_history() {
     let mut c = MppcCompressor::new(MppcKind::Rdp4);
     let mut out = Vec::new();
+    // 3.1.8.1: the data "MUST be smaller in size than the history buffer".
     assert!(c.compress(&vec![0u8; 8193], &mut out).is_err());
-    assert!(c.compress(&vec![0u8; 8192], &mut out).is_ok());
+    assert!(c.compress(&vec![0u8; 8192], &mut out).is_err());
+    assert_eq!(out, [] as [u8; 0]);
+    assert!(c.compress(&vec![0u8; 8191], &mut out).is_ok());
+    let mut c = MppcCompressor::new(MppcKind::Rdp5);
+    assert!(c.compress(&vec![0u8; 65_536], &mut out).is_err());
+    assert!(c.compress(&vec![0u8; 65_535], &mut out).is_ok());
+}
+
+#[test]
+fn mppc_compressor_sends_expanding_data_flushed_and_uncompressed() {
+    // 3.1.8.2.1: data tagged as compressed "MUST NOT be larger in size than the original data";
+    // Figure 6: when the output grows past the input, PACKET_FLUSHED is added and the source
+    // bytes are sent. Distinct octets of 0x80 and above have no match and take nine bits each.
+    for (kind, type_code) in [(MppcKind::Rdp4, 0u8), (MppcKind::Rdp5, 1u8)] {
+        let mut c = MppcCompressor::new(kind);
+        let mut d = MppcDecompressor::new(kind);
+        let earlier = b"abcabcabcabcabcabc".to_vec();
+        let high: Vec<u8> = (0x80..=0xFF).collect();
+        for (i, (data, want)) in [
+            (&earlier, type_code | PACKET_COMPRESSED),
+            (&high, type_code | PACKET_FLUSHED),
+            (&earlier, type_code | PACKET_COMPRESSED),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut out = Vec::new();
+            let flags = c.compress(data, &mut out).unwrap();
+            assert_eq!(flags, want, "{kind:?} packet {i}");
+            if flags & PACKET_COMPRESSED == 0 {
+                assert_eq!(&out, data);
+                assert_eq!(c.history_offset(), 0);
+            }
+            assert!(out.len() <= data.len());
+            let mut back = Vec::new();
+            d.decompress(flags, &out, &mut back).unwrap();
+            assert_eq!(&back, data, "{kind:?} packet {i}");
+            assert_eq!(d.history_offset(), c.history_offset());
+        }
+    }
+}
+
+#[test]
+fn mppc_compressor_keeps_output_of_equal_size_compressed() {
+    // 3.1.8.2.1: compressed data may be "the same size as the original data". Literals below
+    // 0x80 take eight bits, so data without a match comes out at its own length.
+    let data: Vec<u8> = (0..0x80).collect();
+    let mut c = MppcCompressor::new(MppcKind::Rdp5);
+    let mut out = Vec::new();
+    let flags = c.compress(&data, &mut out).unwrap();
+    assert_eq!(flags, 0x01 | PACKET_COMPRESSED);
+    assert_eq!(out, data);
+    assert_eq!(c.history_offset(), 128);
 }
 
 // ---- RDP 6.0 compressor (Rdp6Compressor) ----

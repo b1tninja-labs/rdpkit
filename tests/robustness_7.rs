@@ -1184,7 +1184,7 @@ fn sweep_mppc_round_trip_across_history_wraps() {
                 while total < size * 3 {
                     let n = match rng.below(5) {
                         0 => rng.below(8),
-                        1 => size - rng.below(3),
+                        1 => size - 1 - rng.below(3),
                         2 => rng.below(size / 2),
                         _ => rng.below(3000),
                     };

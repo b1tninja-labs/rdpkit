@@ -945,6 +945,27 @@ fn mppc_compressed_updates_decompress_to_the_original() {
 }
 
 #[test]
+fn rdp4_pieces_stay_under_the_history_when_the_pdu_is_larger() {
+    // A PDU may be far larger than the 8,192 octet RDP 4.0 history; each piece still has to be
+    // smaller than the history (MS-RDPBCGR 3.1.8.1).
+    let mut b = FastPathBuilder::new(16_383)
+        .unwrap()
+        .with_fragmentation(1 << 20)
+        .with_compression(OutputCompression::Mppc(MppcCompressor::new(MppcKind::Rdp4)));
+    let mut dec = MppcDecompressor::new(MppcKind::Rdp4);
+    let big = compressible(30_000);
+    let pdus = b.build(&[(UpdateCode::Bitmap, &big)]).unwrap();
+    let mut plain = Vec::new();
+    for pdu in &pdus {
+        for u in parse(pdu).parse_updates().unwrap() {
+            dec.decompress(u.compression_flags.unwrap(), u.data, &mut plain)
+                .unwrap();
+        }
+    }
+    assert_eq!(plain, big);
+}
+
+#[test]
 fn rdp6_compressed_updates_decompress_to_the_original() {
     let order = Rdp6BitOrder::MsbFirst;
     let mut b = FastPathBuilder::new(3000)
