@@ -179,7 +179,14 @@ This crate's reading or choice, not fixed by the text:
 - Trust lists compare exactly; loop detection folds case (`names_eq`), so each errs toward refusal.
 - The 86 400 s bound on a skew correction and the one correction per realm.
 - A KDC error's `ctime` and `cusec` are not compared with the request's.
-- The offset comes only from `KRB_AP_ERR_SKEW`; the authenticated `authtime` of an AS-REP (RFC 4120 3.1.5) is not used.
+- A correction starts only from `KRB_AP_ERR_SKEW`. A grant that follows one replaces it with the offset the AS-REP's
+  authenticated `authtime` gives (RFC 4120 3.1.5), so a forged error does not carry into later exchanges.
+- `AsPolicy::min_s2k_iterations` (4096, the RFC 3962 4 default) bounds a hint from below: RFC 3962 8 (read) says
+  bounds may be enforced and should be configurable, without fixing one. `AsExchange` checks the hints of an error
+  before taking them, so a refused one leaves the exchange able to read the genuine answer.
+- With `canonicalize` an AS-REP may not change the server name (RFC 6806 6, read: the request's `sname` is not
+  protected). Reading of "explicitly expected": under `allow_canonical_change`, `krbtgt/X` may become the
+  ticket-granting service of the reply's realm.
 - After `KRB_ERR_RESPONSE_TOO_BIG` the exchange stays on TCP, later realms included.
 
 ## Interoperability changes of 2026-12-02 (from `kerberos-interop.md` section 4)

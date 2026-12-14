@@ -9,7 +9,7 @@
 
 use rdpkit::Error;
 use rdpkit::kerberos::{
-    ApReq, AsClient, AsExchange, AsParams, Authenticator, ClientSecret, ClockOffset,
+    ApReq, AsClient, AsExchange, AsParams, AsPolicy, Authenticator, ClientSecret, ClockOffset,
     ETYPE_AES128_CTS_HMAC_SHA1_96, ETYPE_AES256_CTS_HMAC_SHA1_96, ETYPE_RC4_HMAC, EncKdcRepPart,
     EncryptedData, EncryptionKey, ErrorKind, EtypeInfoEntry, Exchange, KDC_ERR_PREAUTH_FAILED,
     KDC_ERR_PREAUTH_REQUIRED, KDC_ERR_WRONG_REALM, KRB_AP_ERR_SKEW, KRB_ERR_RESPONSE_TOO_BIG,
@@ -81,11 +81,15 @@ fn skew(realm: &str, stime: KerberosTime) -> Vec<u8> {
 }
 
 fn preauth_required(realm: &str, etype: i32) -> Vec<u8> {
+    preauth_required_with(realm, etype, 4096)
+}
+
+fn preauth_required_with(realm: &str, etype: i32, iterations: u32) -> Vec<u8> {
     let info = EtypeInfoEntry::encode_list(
         &[EtypeInfoEntry {
             etype,
             salt: Some(format!("{realm}alice").into_bytes()),
-            s2kparams: Some(vec![0, 0, 0, 2]),
+            s2kparams: Some(iterations.to_be_bytes().to_vec()),
         }],
         true,
     )
@@ -182,7 +186,7 @@ fn client_key(realm: &str) -> EncryptionKey {
         ETYPE_AES128_CTS_HMAC_SHA1_96,
         PASSWORD.as_bytes(),
         format!("{realm}alice").as_bytes(),
-        Some(&[0, 0, 0, 2]),
+        Some(&[0, 0, 0x10, 0]),
     )
     .unwrap()
 }
@@ -842,4 +846,84 @@ fn kerberos_exchange_debug_holds_no_secret() {
     assert!(!out.contains(PASSWORD));
     let session = format!("{:?}", home_tgt().session_key.expose_value());
     assert!(!out.contains(&session[1..session.len() - 1]));
+}
+
+// ---------------------------------------------------------------------------------------------
+// What a forged reply must not achieve
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn kerberos_as_exchange_refuses_a_forged_iteration_count_and_stays_usable() {
+    let aes = ETYPE_AES128_CTS_HMAC_SHA1_96;
+    let mut x = AsExchange::new(as_client("A"), KdcPolicy::default());
+    let _ = request(&mut x, t(NOW), 1);
+    // RFC 3962 8: a low count makes the captured PA-ENC-TIMESTAMP cheap to search; a huge one
+    // costs the client. Zero means 2^32.
+    for count in [1, 4095, 0, 1_000_001, u32::MAX] {
+        let forged = preauth_required_with("A", aes, count);
+        assert!(x.process(&forged).is_err(), "{count}");
+        assert_eq!(x.confounder_len(), 0, "{count}");
+    }
+    // The genuine answer to the same request is still taken.
+    assert_eq!(x.process(&preauth_required("A", aes)), Ok(KdcStep::Send));
+    let _ = request(&mut x, t(NOW), 2);
+
+    // A site whose KDC uses fewer iterations says so.
+    let client = as_client("A").with_policy(AsPolicy {
+        min_s2k_iterations: 1,
+        ..AsPolicy::default()
+    });
+    let mut x = AsExchange::new(client, KdcPolicy::default());
+    let _ = request(&mut x, t(NOW), 1);
+    assert_eq!(
+        x.process(&preauth_required_with("A", aes, 2)),
+        Ok(KdcStep::Send)
+    );
+    let _ = request(&mut x, t(NOW), 2);
+}
+
+/// An AS-REP for alice in ADMIN.EXAMPLE that opens with her password.
+fn as_rep(nonce: u32, srealm: &str, sname: PrincipalName) -> Vec<u8> {
+    Rep::new(
+        Exchange::As,
+        nonce,
+        srealm,
+        sname,
+        key(ETYPE_AES128_CTS_HMAC_SHA1_96, 4),
+    )
+    .encode(&client_key("ADMIN.EXAMPLE"), usage::AS_REP_ENC_PART)
+}
+
+#[test]
+fn kerberos_as_reply_must_not_change_the_server_name() {
+    let realm = "ADMIN.EXAMPLE";
+    let mut x = AsExchange::new(as_client(realm), KdcPolicy::default());
+    let _ = request(&mut x, t(NOW), 1);
+    // RFC 6806 6: the sname of an AS-REQ is unauthenticated, so a KDC may have been asked for
+    // another service than the client meant.
+    for other in [service(), PrincipalName::krbtgt("EVIL.EXAMPLE")] {
+        assert_eq!(
+            x.process(&as_rep(1, realm, other)),
+            Err(Error::Invalid("reply server name differs from the request"))
+        );
+    }
+    assert!(matches!(
+        x.process(&as_rep(1, realm, PrincipalName::krbtgt("admin.example"))),
+        Ok(KdcStep::Granted(_))
+    ));
+}
+
+#[test]
+fn kerberos_as_reply_authtime_replaces_an_unauthenticated_clock_correction() {
+    let realm = "ADMIN.EXAMPLE";
+    let mut x = AsExchange::new(as_client(realm), KdcPolicy::default());
+    let _ = request(&mut x, t(NOW), 1);
+    // A forged skew error: the local clock is right.
+    assert_eq!(x.process(&skew(realm, later(3600))), Ok(KdcStep::Send));
+    assert_eq!(x.clock_offset().micros(), 3_600_000_000);
+    let _ = request(&mut x, t(NOW), 2);
+    // RFC 4120 3.1.5: the authtime of the reply is the KDC's clock, under the user's key.
+    let step = x.process(&as_rep(2, realm, PrincipalName::krbtgt(realm)));
+    assert!(matches!(step, Ok(KdcStep::Granted(_))), "{step:?}");
+    assert_eq!(x.clock_offset(), ClockOffset::ZERO);
 }

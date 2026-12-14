@@ -1414,7 +1414,12 @@ fn kerberos_preauth_uses_the_salt_and_iteration_count_the_kdc_gave() {
         AsParams::for_tgt("alice", REALM, t(NOW), 3),
         ClientSecret::password(PASSWORD),
     )
-    .unwrap();
+    .unwrap()
+    // The hint below asks for 7 iterations, under the default floor.
+    .with_policy(AsPolicy {
+        min_s2k_iterations: 1,
+        ..AsPolicy::default()
+    });
     let info = EtypeInfoEntry::encode_list(
         &[EtypeInfoEntry {
             etype: ETYPE_AES128_CTS_HMAC_SHA1_96,

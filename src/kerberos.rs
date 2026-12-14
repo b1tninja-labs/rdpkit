@@ -3521,6 +3521,10 @@ impl AsParams {
 ///   crate); the `s2kparams` of a hint above the cap are refused with [`Error::TooLong`] before
 ///   any hashing. RFC 3962 4 says a limit SHOULD be at least 50 000; lower this if the KDC is not
 ///   trusted to bound its own cost.
+/// * `min_s2k_iterations` is 4096, the default count of RFC 3962 4. A forged `KRB-ERROR` with a
+///   low count would otherwise have the client send a `PA-ENC-TIMESTAMP` under a key that is cheap
+///   to search from the password (RFC 3962 8 says bounds may be enforced and should be
+///   configurable). It applies to a password only; lower it for a KDC that uses fewer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AsPolicy {
     /// Accept a reply whose realm differs from the requested one when `canonicalize` was
@@ -3530,6 +3534,8 @@ pub struct AsPolicy {
     pub allow_rc4: bool,
     /// Largest PBKDF2 iteration count taken from a hint. Default [`MAX_S2K_ITERATIONS`].
     pub max_s2k_iterations: u32,
+    /// Smallest PBKDF2 iteration count used with a password. Default 4096.
+    pub min_s2k_iterations: u32,
 }
 
 impl Default for AsPolicy {
@@ -3538,6 +3544,7 @@ impl Default for AsPolicy {
             allow_canonical_change: false,
             allow_rc4: false,
             max_s2k_iterations: MAX_S2K_ITERATIONS,
+            min_s2k_iterations: 4096,
         }
     }
 }
@@ -3597,16 +3604,48 @@ impl AsClient {
         self
     }
 
-    /// The key for `etype`, after the policy's cap on the iteration count taken from a hint.
-    fn key_for(&self, etype: i32, salt: &[u8], s2k: Option<&[u8]>) -> Result<EncryptionKey, Error> {
-        if etype != ETYPE_RC4_HMAC {
-            if let Some(b) = s2k.and_then(|p| <[u8; 4]>::try_from(p).ok()) {
-                if u32::from_be_bytes(b) > self.policy.max_s2k_iterations {
-                    return Err(Error::TooLong("string-to-key iteration count"));
-                }
-            }
+    /// The policy's bounds on the iteration count taken from a hint.
+    fn check_s2k(&self, etype: i32, s2k: Option<&[u8]>) -> Result<(), Error> {
+        if etype == ETYPE_RC4_HMAC {
+            return Ok(());
         }
+        let password = matches!(self.secret.0, SecretInner::Password(_));
+        let count = match s2k.map(<[u8; 4]>::try_from) {
+            None => 4096,
+            Some(Ok(b)) => u32::from_be_bytes(b),
+            Some(Err(_)) if password => return Err(Error::Invalid("s2kparams")),
+            Some(Err(_)) => return Ok(()),
+        };
+        // Zero means 2^32 (RFC 3962 4).
+        let max = self.policy.max_s2k_iterations.min(MAX_S2K_ITERATIONS);
+        if count > max || (password && count == 0) {
+            return Err(Error::TooLong("string-to-key iteration count"));
+        }
+        if password && count < self.policy.min_s2k_iterations {
+            return Err(Error::Invalid(
+                "string-to-key iteration count below the policy minimum",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The key for `etype`, after the policy's bounds on the iteration count taken from a hint.
+    fn key_for(&self, etype: i32, salt: &[u8], s2k: Option<&[u8]>) -> Result<EncryptionKey, Error> {
+        self.check_s2k(etype, s2k)?;
         self.secret.key_for(etype, salt, s2k)
+    }
+
+    /// Take the hints of a `KDC_ERR_PREAUTH_REQUIRED` only if the pre-authentication they lead
+    /// to can be built: otherwise a forged error would leave an exchange unable to go on.
+    fn accept_hints(&mut self, hints: Vec<EtypeInfoEntry>) -> Result<(), Error> {
+        let previous = core::mem::replace(&mut self.hints, hints);
+        let etype = self.preauth_etype();
+        let (_, s2k) = self.salt_for(etype, &[]);
+        let checked = self.check_s2k(etype, s2k.as_deref());
+        if checked.is_err() {
+            self.hints = previous;
+        }
+        checked
     }
 
     /// Put `PA-PAC-REQUEST` ([`PaData::pac_request`]) with this `include-pac` value into both
@@ -3748,8 +3787,10 @@ impl AsClient {
     ///
     /// Without `canonicalize` the client and server names must be the requested ones. With it
     /// (the default of [`AsParams::for_tgt`]) the realms must still be the requested realm unless
-    /// [`AsPolicy::allow_canonical_change`] is set; the names inside the realm may change (RFC 6806
-    /// 4). The client name of the reply is not authenticated by the encrypted part: see
+    /// [`AsPolicy::allow_canonical_change`] is set, and the client name inside the realm may change
+    /// (RFC 6806 4). The server name may not (RFC 6806 6: the request's `sname` is not protected),
+    /// except that with `allow_canonical_change` a ticket-granting service may become that of the
+    /// reply's realm. The client name of the reply is not authenticated by the encrypted part: see
     /// [`AsPolicy`] and use [`AsClient::process_as_rep_with`] to pin it.
     ///
     /// A `KRB-ERROR` comes back as [`Reply::Error`].
@@ -3824,11 +3865,28 @@ impl AsClient {
                 "reply server realm differs from the request",
             ));
         }
+        if canonical && !same_components(&grant.sname, &self.params.sname) {
+            let renamed_tgs = self.policy.allow_canonical_change
+                && tgs_realm(&self.params.sname).is_some()
+                && tgs_realm(&grant.sname).is_some_and(|r| names_eq(r, &grant.srealm));
+            if !renamed_tgs {
+                return Err(Error::Invalid("reply server name differs from the request"));
+            }
+        }
         if !accept(&grant) {
             return Err(Error::Invalid("reply refused by the caller's policy"));
         }
         Ok(Reply::Granted(grant))
     }
+}
+
+/// [`principals_eq`] without the name type, which is a hint (RFC 4120 6.2).
+fn same_components(a: &PrincipalName, b: &PrincipalName) -> bool {
+    a.name_string.len() == b.name_string.len()
+        && a.name_string
+            .iter()
+            .zip(&b.name_string)
+            .all(|(x, y)| names_eq(x, y))
 }
 
 fn check_etypes(etypes: &[i32]) -> Result<(), Error> {
@@ -4407,7 +4465,8 @@ impl AsExchange {
         self.link.transport
     }
 
-    /// The clock correction in use: zero until a KDC reported a skew. Carry it to
+    /// The clock correction in use: zero until a KDC reported a skew. After a grant that follows a
+    /// correction it is the one the reply's `authtime` gives. Carry it to
     /// [`TgsExchange::with_clock_offset`].
     #[must_use]
     pub fn clock_offset(&self) -> ClockOffset {
@@ -4495,6 +4554,11 @@ impl AsExchange {
             .ok_or(Error::Invalid("no request awaits a reply"))?;
         let step = match self.client.process_as_rep_with(reply, accept)? {
             Reply::Granted(grant) => {
+                // RFC 4120 3.1.5: `authtime` is the KDC's clock, under the user's key. It
+                // replaces a correction taken from an unauthenticated `KRB-ERROR`.
+                if self.link.offset != ClockOffset::ZERO {
+                    self.link.offset = ClockOffset::between(grant.authtime, 0, sent.0, sent.1)?;
+                }
                 self.link.done = true;
                 KdcStep::Granted(grant)
             }
@@ -4507,7 +4571,7 @@ impl AsExchange {
     fn on_error(&mut self, error: KrbError, sent: (KerberosTime, u32)) -> Result<KdcStep, Error> {
         match error.error_code {
             KDC_ERR_PREAUTH_REQUIRED if !self.preauth => {
-                self.client.hints = error.etype_info()?;
+                self.client.accept_hints(error.etype_info()?)?;
                 self.preauth = true;
                 Ok(KdcStep::Send)
             }
@@ -4714,16 +4778,7 @@ impl TgsExchange {
         if !names_eq(&grant.srealm, &self.realm) {
             return Err(Error::Invalid("reply was issued by another realm"));
         }
-        // RFC 4120 6.2: the name type is a hint and does not take part in equivalence.
-        let asked = &self.sname.name_string;
-        if grant.sname.name_string.len() == asked.len()
-            && grant
-                .sname
-                .name_string
-                .iter()
-                .zip(asked)
-                .all(|(a, b)| names_eq(a, b))
-        {
+        if same_components(&grant.sname, &self.sname) {
             self.link.done = true;
             return Ok(KdcStep::Granted(grant));
         }
