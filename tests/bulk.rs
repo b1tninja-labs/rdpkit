@@ -1537,9 +1537,13 @@ use rdpkit::bulk::Rdp6Compressor;
 fn ncrush_compressor_emits_the_table_codes_and_the_offset_cache() {
     // "abc1234567abcX23Y": a copy at distance 10 (length 3), then a two-octet copy at the cached
     // distance 10, which is a hit on slot 0 (code 289) and not a new copy-offset.
-    let data = b"abc1234567abcX23Y";
+    // The run of zeros in front keeps the packet smaller than its source (3.1.8.2.1).
+    let mut data = vec![0u8; 64];
+    data.extend_from_slice(b"abc1234567abcX23Y");
     for (order, lsb) in ORDERS {
         let mut e = Enc::default();
+        e.lit(0);
+        e.copy(1, 63, lsb);
         e.lits(b"abc1234567");
         e.copy(10, 3, lsb);
         e.lit(b'X');
@@ -1549,12 +1553,69 @@ fn ncrush_compressor_emits_the_table_codes_and_the_offset_cache() {
         assert_eq!(e.model, data);
         let mut c = Rdp6Compressor::new(order);
         let mut out = Vec::new();
-        let flags = c.compress(data, &mut out).unwrap();
+        let flags = c.compress(&data, &mut out).unwrap();
         assert_eq!(flags, RDP6_FLAGS);
         assert_eq!(out, e.pack(order), "{order:?}");
-        assert_eq!(c.offset_cache(), [10, 0, 0, 0]);
+        assert_eq!(c.offset_cache(), [10, 1, 0, 0]);
         assert_eq!(c.history_offset(), data.len());
     }
+}
+
+#[test]
+fn ncrush_compressor_sends_expanding_data_flushed_and_uncompressed() {
+    // MS-RDPEGDI 3.1.8.1.2 takes the principles of MS-RDPBCGR 3.1.8.2 (expansion results in a
+    // flush and the data goes uncompressed); 3.1.8.2.1: compressed data MUST NOT be larger than
+    // the original. Distinct octets of 0x80 and above have no match and codes of 8 to 13 bits.
+    for (order, _) in ORDERS {
+        let mut c = Rdp6Compressor::new(order);
+        let mut d = Rdp6Decompressor::new(order);
+        let earlier = b"abcabcabcabcabcabcabcabcabcabcabcabc".to_vec();
+        let high: Vec<u8> = (0x80..=0xFF).collect();
+        for (i, (data, want)) in [
+            (&earlier, RDP6_FLAGS),
+            (&high, PACKET_COMPR_TYPE_RDP6 | PACKET_FLUSHED),
+            (&earlier, RDP6_FLAGS),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut out = Vec::new();
+            let flags = c.compress(data, &mut out).unwrap();
+            assert_eq!(flags, want, "{order:?} packet {i}");
+            if flags & PACKET_COMPRESSED == 0 {
+                assert_eq!(&out, data);
+                assert_eq!(c.history_offset(), 0);
+                assert_eq!(c.offset_cache(), [0; 4]);
+            }
+            assert!(out.len() <= data.len());
+            let mut back = Vec::new();
+            d.decompress(flags, &out, &mut back).unwrap();
+            assert_eq!(&back, data, "{order:?} packet {i}");
+            assert_eq!(d.history_offset(), c.history_offset());
+            assert_eq!(d.offset_cache(), c.offset_cache());
+        }
+    }
+}
+
+#[test]
+fn ncrush_compressor_keeps_output_of_equal_size_compressed() {
+    // 3.1.8.2.1: compressed data may be "the same size as the original data". Table 1: octets 0 to
+    // 2 take 6 bits, 3 to 10 take 7, 11 to 17 take 8 and the end code 13, so these eighteen
+    // distinct octets are 143 bits, which is eighteen octets. Without the first eleven the rest
+    // is 69 bits, nine octets for seven, and goes out as it is.
+    let same: Vec<u8> = (0..18).collect();
+    let mut c = Rdp6Compressor::new(Rdp6BitOrder::LsbFirst);
+    let mut out = Vec::new();
+    assert_eq!(c.compress(&same, &mut out).unwrap(), RDP6_FLAGS);
+    assert_eq!(out.len(), same.len());
+    let larger: Vec<u8> = (11..18).collect();
+    let mut c = Rdp6Compressor::new(Rdp6BitOrder::LsbFirst);
+    let mut out = Vec::new();
+    assert_eq!(
+        c.compress(&larger, &mut out).unwrap(),
+        PACKET_COMPR_TYPE_RDP6 | PACKET_FLUSHED
+    );
+    assert_eq!(out, larger);
 }
 
 #[test]
@@ -1594,12 +1655,18 @@ fn ncrush_compressor_round_trips_far_distances_and_long_runs() {
     }
 }
 
+/// Octets below sixteen: their codes are shorter than eight bits, so a packet of them compresses
+/// whether or not the history holds a match.
+fn nibbles(n: usize) -> Vec<u8> {
+    text(n).iter().map(|b| b & 0x0F).collect()
+}
+
 #[test]
 fn ncrush_compressor_round_trips_over_many_packets_slides_and_flushes() {
     for (order, _) in ORDERS {
         let mut c = Rdp6Compressor::new(order);
         let mut d = Rdp6Decompressor::new(order);
-        let base = text(6000);
+        let base = nibbles(6000);
         let (mut fronts, mut flushes) = (0, 0);
         for i in 0..80usize {
             let from = (i * 37) % 900;
@@ -1632,23 +1699,24 @@ fn ncrush_compressor_flushes_for_a_packet_no_slide_can_hold_and_refuses_longer()
         let mut c = Rdp6Compressor::new(order);
         let mut d = Rdp6Decompressor::new(order);
         // Fill most of the history, then send a packet above half of it: no slide leaves room.
-        for data in [text(50_000), text(40_000), text(RDP6_HISTORY_SIZE)] {
+        for data in [
+            nibbles(50_000),
+            nibbles(40_000),
+            nibbles(RDP6_HISTORY_SIZE - 1),
+        ] {
             let mut out = Vec::new();
             let flags = c.compress(&data, &mut out).unwrap();
+            assert_ne!(flags & PACKET_COMPRESSED, 0, "{} octets", data.len());
             let mut back = Vec::new();
             d.decompress(flags, &out, &mut back).unwrap();
             assert_eq!(back, data);
-            if data.len() == 40_000 || data.len() == RDP6_HISTORY_SIZE {
+            if data.len() >= 40_000 && data.len() != 50_000 {
                 assert_ne!(flags & PACKET_FLUSHED, 0, "{} octets", data.len());
             }
         }
-        assert_eq!(c.history_offset(), RDP6_HISTORY_SIZE);
         let mut out = Vec::new();
-        assert!(
-            c.compress(&vec![0u8; RDP6_HISTORY_SIZE + 1], &mut out)
-                .is_err()
-        );
-        // An empty packet is the end code alone and decodes to nothing.
+        assert!(c.compress(&vec![0u8; RDP6_HISTORY_SIZE], &mut out).is_err());
+        // An empty packet decodes to nothing; the end code alone would be larger than it.
         let mut out = Vec::new();
         let flags = c.compress(&[], &mut out).unwrap();
         let mut back = Vec::new();
@@ -1704,7 +1772,7 @@ fn ncrush_decoder_never_panics_on_corrupted_streams() {
 fn ncrush_the_two_packings_are_not_interchangeable() {
     // The packing is a caller choice because the text does not settle it; the choice must matter,
     // or naming it would be theatre.
-    let data = text(200);
+    let data = nibbles(200);
     let mut c = Rdp6Compressor::new(Rdp6BitOrder::LsbFirst);
     let mut lsb = Vec::new();
     c.compress(&data, &mut lsb).unwrap();

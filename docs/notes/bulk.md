@@ -310,9 +310,8 @@ Changed:
 - **Input size (3.1.8.1).** Data MUST be smaller than the history: exactly 8,192 or 65,536 octets is now `Invalid`.
 - **Fast-path pieces.** `FastPathBuilder` with RDP 4.0 and a PDU limit above about 9 KB cut pieces larger than the
   history and `build` failed. Pieces are now capped under the history.
-- **RDP 6.1 level 2, send side (3.1.8.2.1).** The server's level-1 sender chains a 64K `MppcCompressor`;
-  `L1_INNER_COMPRESSION` is set only when that shrinks the level-1 output, otherwise the level-2 history is flushed and
-  the next level-2 block says `PACKET_FLUSHED`. Not checked against a real client.
+- **RDP 6.1 level 2, send side (3.1.8.2.1).** The server's level-1 sender chains a 64K `MppcCompressor` (see the second
+  2026-12-13 update for the flags). Not checked against a real client.
 
 Text that disagrees with itself, and what is not done:
 
@@ -322,5 +321,43 @@ Text that disagrees with itself, and what is not done:
   `PACKET_COMPRESSED` to its first packet, and Figure 6 sets the flag only when the data does not fit. The compressor
   still does not set it on the first packet.
 - The sections state no end-of-stream rule or padding value; the decoder's "fewer than eight bits left" stays derived.
-- `Rdp6Compressor` still emits every packet `PACKET_COMPRESSED`, even if larger; its callers compare sizes, except
-  `FastPathBuilder`. Its expansion rule was not read in this pass.
+- `Rdp6Compressor` was left as it was in this pass (closed by the next one).
+
+## Update 2026-12-13 (second): RDP 6.0 expansion and input size; Figures 8 to 12 seen
+
+Read: MS-RDPEGDI 3.1.8.1.1 to .1.3, 3.1.8.1.4.3, 3.1.8.2.2.2, 3.1.8.2.3, MS-RDPBCGR 3.1.8.2 and 3.1.8.2.1
+(`openspecs_read`); `[MS-RDPEGDI].pdf` (the text says v20240423) from `D:/reference/msos/zips/windows.zip`, its text and
+the images of Figures 8, 9, 10, 11 and 12 (PDF pages 134, 137, 141, 142, 143), extracted with pypdf and viewed.
+
+Changed:
+
+- **RDP 6.0 expansion.** MS-RDPEGDI states no rule of its own; 3.1.8.1.2 takes over the principles of MS-RDPBCGR
+  3.1.8.2, so `Rdp6Compressor` now does what `MppcCompressor` does: output larger than the source is replaced by the
+  source under `PACKET_FLUSHED` alone (no `PACKET_AT_FRONT`), with history, hash table and offset cache emptied. Equal
+  size stays compressed. An empty packet is therefore sent as nothing under `PACKET_FLUSHED`. `FastPathBuilder` needs no
+  check of its own. No peer has been seen to send or take a flushed RDP 6.0 packet.
+- **RDP 6.0 input size (3.1.8.1.1).** Data MUST be smaller than the history: 65,536 octets is now `Invalid`.
+- **RDP 6.1 `L1_INNER_COMPRESSION`.** 3.1.8.2.2.2 says it MUST be set if a level-2 compressor is called, and 3.1.8.2.1
+  says that on expansion `PACKET_COMPRESSED` is not set, the data goes unencoded and the next compressed packet carries
+  `PACKET_FLUSHED`. The sender now sets the inner flag and writes `PACKET_FLUSHED` and the type at level 2 for such a
+  block, instead of omitting the flag and writing zero.
+
+Figures against the code:
+
+- **Figure 8 (encode)** agrees with `Rdp6Compressor`: miss shifts and inserts at the head, hit swaps with the head and is
+  coded 289 plus the index, both followed by the length-of-match code.
+- **Figure 9 (decode)** agrees except that it draws no swap on a hit and only says to store a decoded offset. The decoder
+  keeps the swap (Figure 8, and the live capture).
+- **Figure 10 (chained compression)** agrees on the 16,382 bound and on level 2 running over either the level-1 output or
+  the original. It also skips level 1 for data under 50 octets; the sender does not (a 40-octet block can still carry a
+  match). Either form is legal to a receiver by the flags of 3.1.8.2.2.2. Its test for falling back (match details plus
+  literals plus 2 larger than the original) cannot fire here: a match is at least 16 octets and costs 8.
+- **Figure 11** agrees with `Rdp61Level1Decompressor::decompress_packet`.
+- **Figure 12 (level 1)** agrees on the restart at offset 0 with `L1_PACKET_AT_FRONT` and on the order of matches and
+  literals. Its search box says "excluding SearchOffset to HistoryOffset", which does not say whether a match source may
+  run into the block being encoded. The sender lets it overlap (a replicating copy, MS-RDPBCGR 3.1.8.2; 3.1.8.2.1 allows
+  data "realized earlier within the same block"). Unverified against a real client.
+
+Still unstated after the figures and the examples: the stream bit order (the examples print `OutputBits` values as
+numbers), whether the copy-offset value is the distance (the examples close the value coding only), whether a decoder
+mirrors the swap, and what an uncompressed or flushed RDP 6.0 packet does at a real peer.

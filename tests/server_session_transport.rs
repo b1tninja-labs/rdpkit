@@ -927,7 +927,7 @@ fn the_rdp_6_1_history_wraps_with_l1_packet_at_front_and_restarts_after_an_unsen
 }
 
 #[test]
-fn rdp_6_1_level_2_is_left_out_when_it_does_not_shrink_and_flushes_next_time() {
+fn rdp_6_1_level_2_sends_the_level_1_output_as_it_is_when_it_expands_and_flushes() {
     let mut p = compression_pair(Some(3));
     let mut dec = Rdp61Level1Decompressor::new();
     let send = |p: &mut Pair, body: &[u8]| {
@@ -943,11 +943,16 @@ fn rdp_6_1_level_2_is_left_out_when_it_does_not_shrink_and_flushes_next_time() {
     assert_eq!(first[18] & 0x10, 0x10, "level 2 on text");
     assert_eq!(decode(&first), text(400));
     // 128 distinct octets of 0x80 and above, twice: level 1 makes one match of it, and level 2
-    // would take nine bits for each of the 128 literals, so level 1 goes out alone.
+    // would take nine bits for each of the 128 literals, so level 2 passes level 1 on as it is,
+    // without PACKET_COMPRESSED (MS-RDPEGDI 3.1.8.2.1). L1_INNER_COMPRESSION stays set, since
+    // level 2 was called (3.1.8.2.2.2).
     let high: Vec<u8> = (0x80..=0xFF).chain(0x80..=0xFF).collect();
     let alone = send(&mut p, &high);
     assert_eq!(alone[15], 0x23);
-    assert_eq!(&alone[18..20], &[0x01, 0x00]);
+    assert_eq!(&alone[18..20], &[0x11, 0x81]);
+    // MatchCount 1, the eight octets of RDP61_MATCH_DETAILS and the 128 literals, unencoded.
+    assert_eq!(&alone[20..22], &[0x01, 0x00]);
+    assert_eq!(alone.len() - 20, 2 + 8 + 128);
     assert_eq!(decode(&alone), high);
     let after = send(&mut p, &text(400));
     assert_eq!(after[18] & 0x14, 0x10, "level 2, no level-1 restart");

@@ -1646,19 +1646,21 @@ const RDP6_HASH_BITS: u32 = 13;
 ///
 /// Greedy and bounded: one candidate per three-octet hash plus the four `OffsetCache` distances
 /// (a cached distance may match from two octets), matches up to 769 octets, and a 64 KiB history
-/// that is never exceeded. Every packet is `PACKET_COMPRESSED` and ends with the end-of-stream
-/// code; the caller sizes its output for at most 13 bits per octet plus the end code.
+/// that is never exceeded. A `PACKET_COMPRESSED` packet ends with the end-of-stream code and is no
+/// longer than its source; one that would be longer goes out as the source under `PACKET_FLUSHED`
+/// (see [`Self::compress`]).
 ///
 /// A packet that would pass the end of the history slides the history back by half and carries
 /// `PACKET_AT_FRONT`; a packet of more than 32,768 octets cannot follow a slide, so it is sent after
 /// an automatic `PACKET_FLUSHED` instead. Flush sends `PACKET_FLUSHED` only (the decoder starts at
 /// offset 0 after it).
 ///
-/// The same three choices as the decoder apply and the specification text does not settle them:
-/// the bit packing ([`Rdp6BitOrder`], named by the caller), the copy-offset being the distance back
+/// The same three choices as the decoder apply, which the specification text does not settle: the
+/// bit packing ([`Rdp6BitOrder`], named by the caller), the copy-offset being the distance back
 /// (`CopyOffset + 1` is looked up in the base table, as 3.1.8.1.4.3.1 states), and the `OffsetCache`
-/// update (miss: insert at the head and push the rest back; hit: swap with the head). A live RDP 6.0
-/// peer must confirm them; `docs/notes/bulk.md` has the question.
+/// update (miss: insert at the head and push the rest back; hit: swap with the head). A Windows
+/// Server 2025 was seen to send least significant bit first, with the last two as built here
+/// (`docs/notes/live-pixels.md`); no peer has decoded this compressor's output.
 #[derive(Debug, Clone)]
 pub struct Rdp6Compressor {
     order: Rdp6BitOrder,
@@ -1720,6 +1722,14 @@ impl Rdp6Compressor {
         }
     }
 
+    /// The state of a new compressor, which is what `PACKET_FLUSHED` gives the receiver.
+    fn restart(&mut self) {
+        self.history.fill(0);
+        self.table.fill(0);
+        self.offset = 0;
+        self.cache = [0; 4];
+    }
+
     /// Length of the common run of `history[c..]` and `history[pos..]`, up to `limit`.
     fn run(&self, c: usize, pos: usize, limit: usize) -> usize {
         let mut n = 0;
@@ -1731,13 +1741,19 @@ impl Rdp6Compressor {
 
     /// Compress `data` into `out` and return the compression flags octet to send with it.
     ///
+    /// Data that would grow is not sent compressed (MS-RDPBCGR 3.1.8.2 and 3.1.8.2.1, whose
+    /// principles MS-RDPEGDI 3.1.8.1.2 takes over): `out` then receives `data` itself under
+    /// `PACKET_FLUSHED` alone, and the history and the offset cache restart empty. Output of the
+    /// same size stays compressed.
+    ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] when `data` is longer than the 64 KiB history, which no packet may be.
+    /// [`Error::Invalid`] when `data` is not smaller than the 64 KiB history (3.1.8.1.1); nothing
+    /// changes.
     pub fn compress(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<u8, Error> {
         let half = RDP6_HISTORY_SIZE / 2;
-        if data.len() > RDP6_HISTORY_SIZE {
-            return Err(Error::Invalid("packet longer than the history"));
+        if data.len() >= RDP6_HISTORY_SIZE {
+            return Err(Error::Invalid("packet not smaller than the history"));
         }
         let mut flags = PACKET_COMPR_TYPE_RDP6 | PACKET_COMPRESSED;
         let mut flushed = self.flush;
@@ -1747,10 +1763,7 @@ impl Rdp6Compressor {
         }
         if flushed {
             self.flush = false;
-            self.history.fill(0);
-            self.table.fill(0);
-            self.offset = 0;
-            self.cache = [0; 4];
+            self.restart();
             flags |= PACKET_FLUSHED;
         } else if self.offset + data.len() > RDP6_HISTORY_SIZE {
             // The octets that end at the offset become the lower half (see `slide_back`); here the
@@ -1833,6 +1846,12 @@ impl Rdp6Compressor {
             pos += len;
         }
         w.code(self.lec[LEC_EOS]);
+        if w.bytes.len() > data.len() {
+            // PACKET_AT_FRONT goes only with PACKET_COMPRESSED, so it is dropped here too.
+            self.restart();
+            out.extend_from_slice(data);
+            return Ok(PACKET_COMPR_TYPE_RDP6 | PACKET_FLUSHED);
+        }
         self.offset = end;
         out.extend_from_slice(&w.bytes);
         Ok(flags)

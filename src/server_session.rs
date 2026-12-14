@@ -3346,9 +3346,10 @@ const RDP61_MIN_MATCH: usize = 16;
 /// and the `RDP61_COMPRESSED_DATA` writer, with the level-2 stage (RDP 5.0 bulk compression,
 /// [`MppcCompressor`]) chained over it. The level-1 history is allocated at the first packet.
 ///
-/// MS-RDPEGDI 3.1.8.2.1: `L1_INNER_COMPRESSION` is set only when level 2 made the level-1 output
-/// smaller; otherwise that output goes as it is, and the level-2 history is reset so that the
-/// next level-2 compressed block carries `PACKET_FLUSHED`.
+/// Level 2 is always called, so `L1_INNER_COMPRESSION` is always set (MS-RDPEGDI 3.1.8.2.2.2).
+/// When it would expand the level-1 output, that output goes as it is and the level-2 flags carry
+/// no `PACKET_COMPRESSED`; the level-2 history is reset and the next level-2 compressed block
+/// carries `PACKET_FLUSHED` (3.1.8.2.1).
 ///
 /// MS-RDPEGDI 3.1.8.2.1 asks for the history to restart at offset 0 when a block does not fit
 /// and for the receiver to be told (`L1_PACKET_AT_FRONT`); a block that is not sent compressed
@@ -3472,14 +3473,14 @@ impl Rdp61Compressor {
     /// Run level 2 over everything after the two flag octets of `packet`.
     fn chain_level2(&mut self, packet: &mut Vec<u8>) -> Result<(), Error> {
         let mut inner = Vec::new();
+        // Output without PACKET_COMPRESSED is the input itself (MPPC sends what would expand
+        // uncompressed).
         let flags = self.level2.compress(&packet[2..], &mut inner)?;
-        if flags & PACKET_COMPRESSED != 0 && inner.len() < packet.len() - 2 {
-            packet[0] |= L1_INNER_COMPRESSION;
-            packet[1] = flags;
-            packet.truncate(2);
-            packet.append(&mut inner);
-        } else {
-            // The receiver does not see this block at level 2, so its history must restart.
+        packet[0] |= L1_INNER_COMPRESSION;
+        packet[1] = flags;
+        packet.truncate(2);
+        packet.append(&mut inner);
+        if flags & PACKET_COMPRESSED == 0 {
             self.level2.flush();
         }
         Ok(())

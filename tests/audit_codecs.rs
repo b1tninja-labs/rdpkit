@@ -508,16 +508,20 @@ mod bulk {
 
     #[test]
     fn rdp6_accepts_a_copy_that_ends_on_the_last_octet_of_the_history() {
-        // 65,536 zeros: a literal, then matches that end exactly at the end of the history.
-        let data = vec![0u8; RDP6_HISTORY_SIZE];
+        // 65,536 zeros in two packets, each smaller than the history (3.1.8.1.1): the matches of
+        // the second end exactly at the end of the history.
         for order in ORDERS {
             let mut c = Rdp6Compressor::new(order);
-            let mut out = Vec::new();
-            let flags = c.compress(&data, &mut out).unwrap();
             let mut d = Rdp6Decompressor::new(order);
-            let mut back = Vec::new();
-            d.decompress(flags, &out, &mut back).unwrap();
-            assert_eq!(back, data, "{order:?}");
+            for len in [65_000, RDP6_HISTORY_SIZE - 65_000] {
+                let data = vec![0u8; len];
+                let mut out = Vec::new();
+                let flags = c.compress(&data, &mut out).unwrap();
+                let mut back = Vec::new();
+                d.decompress(flags, &out, &mut back).unwrap();
+                assert_eq!(back, data, "{order:?} {len}");
+            }
+            assert_eq!(d.history_offset(), RDP6_HISTORY_SIZE);
         }
     }
 
@@ -632,7 +636,8 @@ mod bulk {
     /// REGRESSION PIN as above, for the RDP 6.0 compressor in both bit orders.
     #[test]
     fn the_rdp6_compressor_parse_is_pinned() {
-        let base = text(4000);
+        // Octets below sixteen, so no packet expands and goes out as it is.
+        let base: Vec<u8> = text(4000).iter().map(|b| b & 0x0F).collect();
         let mut dg = FNV_START;
         for order in ORDERS {
             let mut c = Rdp6Compressor::new(order);
@@ -671,7 +676,9 @@ mod bulk {
         }
         // Re-pinned 2026-12-05: the slide-back after PACKET_AT_FRONT keeps the octets that end at the write offset
         // (docs/notes/live-pixels.md, fault 5), which changed the compressor's output for packets that slide.
-        assert_eq!(dg, 0x64d5d9b3fb958a39, "digest {dg:#018x}");
+        // Re-pinned 2026-12-13 for the input of octets below sixteen; the compressor gives this digest with and
+        // without the expansion check.
+        assert_eq!(dg, 0x9ebcacbfe01b6927, "digest {dg:#018x}");
         let _ = PACKET_COMPR_TYPE_RDP6;
     }
 

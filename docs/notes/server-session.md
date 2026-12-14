@@ -291,7 +291,8 @@ the RDP 6.1 slow-path blocks, are decoded by hand with the bulk decompressors.
   encryption, as 3.3.5.9.3 says; no test covers a compressed update under Standard RDP Security.
 - **RDP 6.1.** The sender mirrors the receiver's 2,000,000 octet history, finds matches of 16 octets or more through a hash
   of four octets (this crate's choice; the specification asks for matches that do not expand and says nothing of the
-  minimum), writes `Level2ComprFlags` zero and never sets `L1_INNER_COMPRESSION`. The outer octet is type 3 with
+  minimum) and chains the level-2 compressor over its output (since 2026-12-13; `L1_INNER_COMPRESSION` is always set,
+  see `bulk.md`). The outer octet is type 3 with
   `PACKET_COMPRESSED`. A block of 16,383 octets or more is sent uncompressed. A block that does not shrink is not in
   the receiver's history (it is sent without `PACKET_COMPRESSED`), so the sender forgets its history and the next block
   restarts both with `L1_PACKET_AT_FRONT`; the restart at the end of the 2,000,000 octets is the same flag. Whether a

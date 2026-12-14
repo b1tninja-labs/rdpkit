@@ -997,6 +997,28 @@ fn rdp6_compressed_updates_decompress_to_the_original() {
 }
 
 #[test]
+fn an_rdp6_update_that_would_expand_goes_out_flushed_and_uncompressed() {
+    // MS-RDPBCGR 3.1.8.2.1: data tagged PACKET_COMPRESSED (0x20) MUST NOT be larger than the
+    // original. Distinct octets of 0x80 and above have no match and long codes.
+    let order = Rdp6BitOrder::LsbFirst;
+    let mut b = FastPathBuilder::new(1000)
+        .unwrap()
+        .with_compression(OutputCompression::Rdp6(Rdp6Compressor::new(order)));
+    let high: Vec<u8> = (0x80..=0xFF).collect();
+    let pdus = b.build(&[(UpdateCode::Bitmap, &high)]).unwrap();
+    let parsed = parse(&pdus[0]);
+    let u = parsed.parse_updates().unwrap()[0];
+    let flags = u.compression_flags.unwrap();
+    assert_eq!(flags, 0x82, "PACKET_FLUSHED and the RDP 6.0 type");
+    assert_eq!(u.data, high);
+    let mut plain = Vec::new();
+    Rdp6Decompressor::new(order)
+        .decompress(flags, u.data, &mut plain)
+        .unwrap();
+    assert_eq!(plain, high);
+}
+
+#[test]
 fn only_updates_over_fifty_octets_are_compressed() {
     let mut b = FastPathBuilder::new(1000)
         .unwrap()
