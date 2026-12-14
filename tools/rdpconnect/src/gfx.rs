@@ -60,7 +60,7 @@ pub struct GfxOptions {
     /// Multifragment Update and Large Pointer sets, the 384 pixel size (`--large-pointer`); a Multifragment Update set
     /// lets the server send an update larger than one fast-path fragment.
     pub large_pointer: bool,
-    /// Draw `MemBlt` from cached bitmaps onto the screen (`--render-orders`, implies `--orders`; see `orderdraw.rs`).
+    /// `--render-orders`, kept as another spelling of `--orders`: `rdpkit::screen` now paints the orders itself.
     pub render_orders: bool,
     /// The `connectionType` hint, 1 to 7 (`--connection-type`); sets `RNS_UD_CS_VALID_CONNECTION_TYPE`.
     pub connection_type: Option<u8>,
@@ -193,7 +193,6 @@ pub struct UpdateStats {
     kinds: BTreeMap<String, Tally>,
     client_sets: Vec<String>,
     bulk: Option<BulkStats>,
-    draw: Option<crate::orderdraw::DrawReport>,
 }
 
 impl UpdateStats {
@@ -212,11 +211,6 @@ impl UpdateStats {
                 s.truncate(i);
             }
         }
-    }
-
-    /// Record what the order renderer did.
-    pub fn set_draw(&mut self, d: crate::orderdraw::DrawReport) {
-        self.draw = Some(d);
     }
 
     /// Record the bulk decompressor's counters at the end of the run.
@@ -385,13 +379,6 @@ impl UpdateStats {
                 s,
                 "{k}: count={} pixels={} octets={}",
                 t.count, t.pixels, t.octets
-            );
-        }
-        if let Some(d) = &self.draw {
-            let _ = writeln!(
-                s,
-                "order_draw: cached={} cache_failures={} memblt_drawn={} memblt_skipped={}",
-                d.cached, d.cache_failures, d.drawn, d.skipped
             );
         }
         if let Some(b) = &self.bulk {

@@ -36,7 +36,6 @@ pub mod licclient;
 pub mod liveprobe;
 pub mod multitransport;
 pub mod nla;
-pub mod orderdraw;
 pub mod output;
 pub mod png;
 pub mod rawdump;

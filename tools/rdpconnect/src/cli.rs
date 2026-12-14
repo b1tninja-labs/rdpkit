@@ -107,7 +107,7 @@ classic output path measurement (each is off unless given; see src/gfx.rs):
   --codecs LIST             Bitmap Codecs set: none, rfx, rfx-image, nsc or both (implies surface commands)
   --surface-commands        advertise Surface Commands without a codec
   --orders                  advertise every drawing order (the screen does not render them; they are decoded and counted)
-  --render-orders           draw cache bitmaps and MemBlt SRCCOPY onto the screen (implies --orders; measurement only)
+  --render-orders           another spelling of --orders (the library paints the orders)
   --bpp N                   colour depth 16, 24 or 32 (default: 24, with 16 and 15 supported)
   --connection-type N       connectionType hint 1 (modem) to 7 (auto-detect); 6 is LAN
   --compression N           bulk compression type of the Client Info, 0 (RDP 4.0) to 3 (RDP 6.1)

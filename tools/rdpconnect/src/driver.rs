@@ -424,8 +424,6 @@ pub struct Outcome {
     pub events: Vec<String>,
     /// What arrived, by kind, when `GfxOptions::stats` was set.
     pub update_stats: Option<UpdateStats>,
-    /// The order renderer, when `GfxOptions::render_orders` was set.
-    pub order_draw: Option<crate::orderdraw::OrderDraw>,
     /// The auto-reconnect cookie of the last Save Session Info that carried one (a secret: never written out).
     pub cookie: Option<rdpkit::update::ArcScPrivatePacket>,
     /// The session id of the last Logon Info Version 2 (MS-RDPBCGR 2.2.10.1.1.2).
@@ -705,9 +703,6 @@ fn drain_events(
         if let Some(st) = out.update_stats.as_mut() {
             st.on_event(&ev);
         }
-        if let (Some(d), Event::Orders(list)) = (out.order_draw.as_mut(), &ev) {
-            d.apply(list, &mut out.screen);
-        }
         if let Err(e) = out.screen.on_event(&ev) {
             out.screen_errors += 1;
             out.trace.record_error(&e);
@@ -807,7 +802,6 @@ fn connect_and_hold(
         session_id: None,
         events: Vec::new(),
         update_stats: opts.gfx.stats.then(UpdateStats::default),
-        order_draw: opts.gfx.render_orders.then(Default::default),
         multitransport: Vec::new(),
         multitransport_summary: Vec::new(),
         mt_requests: Vec::new(),
@@ -1152,9 +1146,6 @@ fn connect_and_hold(
     out.final_state = session.state();
     if let Some(st) = out.update_stats.as_mut() {
         st.set_bulk(session.bulk_stats());
-        if let Some(d) = &out.order_draw {
-            st.set_draw(d.report.clone());
-        }
         let sets = config(opts).capabilities;
         st.set_client_sets(&if sets.is_empty() {
             rdpkit::session::default_capabilities(1024, 768)
