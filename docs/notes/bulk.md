@@ -9,7 +9,7 @@ whoever updates `docs/sources.md` and `ROADMAP.md`; neither was edited.
 | MS-RDPEGDI 3.1.8.2.1, 3.1.8.2.2.2, 3.1.8.2.3, 3.1.8.2.3.1, 4.7 | read | 2,000,000-octet zero-filled level-1 history, blocks under 16,383, `L1_PACKET_AT_FRONT` resets to offset 0, decode procedure, two-packet example (verbatim vectors in `tests/bulk.rs`) |
 | MS-RDPEGDI 3.1.8.1.1, 3.1.8.1.2, 3.1.8.1.3, 3.1.8.1.4, 3.1.8.1.4.1 to .4.4.2.1 | read | RDP 6.0: 64 KB history with slide-back, OffsetCache of four, Huffman length and code tables (293 literal/EOS/copy-offset codes, 32 length codes), copy-offset and length-of-match LUTs, decode formulas and examples |
 | MS-RDPBCGR 3.1.8, 3.1.8.1, 3.1.8.2, 3.1.8.3 | read | History, `PACKET_FLUSHED/AT_FRONT/COMPRESSED`, copy-tuple meaning (copy-offset counts back from the byte being compressed), replicating copy |
-| MS-RDPBCGR 3.1.8.4, .4.1, .4.2 (MPPC 8K and 64K) | searched, not readable as text | Figures only; nothing built |
+| MS-RDPBCGR 3.1.8.4, .4.1, .4.2 (MPPC 8K and 64K) | first pass: not found; read later | See the 2026-12-02 and 2026-12-13 updates below |
 | MS-RDPEGFX 2.2.2.1, 2.2.1.4, 2.2.4.1 (and the V-Bar, subcodec, RLEX triplet pages) | read | Pixel format is 32 bpp XRGB or ARGB with no stated octet order; every ClearCodec colour is a B, G, R triplet; sequence-number rule; example 4.1.1.1 |
 
 ## Built
@@ -70,7 +70,7 @@ whoever updates `docs/sources.md` and `ROADMAP.md`; neither was edited.
 
 ## Not built (and why)
 
-- **RDP 4.0 / 5.0 (MPPC 8K / 64K).** MS-RDPBCGR 3.1.8.4.x holds figures only; no code table or pseudo-code readable. Not built.
+- **RDP 4.0 / 5.0 (MPPC 8K / 64K).** Listed here by the first pass as figures only; built since (see the updates below).
 - **RDP 6.0 (NCRUSH).** The Huffman length and code tables and the LUTs are readable (3.1.8.1.4.1, .4.2), but three
   points needed for a decoder are not stated in the pages read, so no decoder was written rather than guess: (1) the
   bit order of the stream (the tables are LSB-first style, the text says "most significant bit ... first"); (2) whether
@@ -291,3 +291,36 @@ below 32,768 (which a sender has no reason to send) puts zeros in front of what 
 the text says "slides back by half" and a test that fills the history to its last octet cannot tell the readings apart,
 which is what the earlier tests did. The three rules of the earlier list that stood the live test unchanged: copy distance
 (`base + bits - 1`), the cache (miss inserts at the head, hit swaps with it), LSB-first bits.
+
+## Update 2026-12-13: MS-RDPBCGR 3.1.8 re-read from the pinned PDF; expansion, input size, level 2 on the send side
+
+Read: `[MS-RDPBCGR].pdf` (v20260309) from `D:/reference/msos/zips/windows.zip`, PDF pages 260 to 269 with
+`pdftotext -layout`, and the one image of those pages, Figure 6 (page 263), extracted with pypdf and viewed. The tables of
+3.1.8.4 are selectable text (pages 267 to 269), not figures; they agree with `MppcDecompressor` and `MppcCompressor`
+(literals, the three and four copy-offset classes, lengths up to 8,191 and 65,535). Also read: MS-RDPEGDI 2.2.2.4.1,
+3.1.8.2.1 and 3.1.8.2.2 (`openspecs_read`; its Figures 10 to 12 were not seen).
+
+Changed:
+
+- **Expansion (3.1.8.2.1, Figure 6).** Compressed data MUST NOT be larger than the original. `MppcCompressor` used to send
+  every packet `PACKET_COMPRESSED`. It now sends the source bytes under `PACKET_FLUSHED` (no `PACKET_AT_FRONT`, which goes
+  only with `PACKET_COMPRESSED`) and restarts its history. This also answers the earlier worry about whether an
+  uncompressed packet enters the history: a conforming sender flushes, so it does not matter. The audit digest of the
+  compressor parse was re-pinned; with the new branch switched off the earlier digest still comes out.
+- **Input size (3.1.8.1).** Data MUST be smaller than the history: exactly 8,192 or 65,536 octets is now `Invalid`.
+- **Fast-path pieces.** `FastPathBuilder` with RDP 4.0 and a PDU limit above about 9 KB cut pieces larger than the
+  history and `build` failed. Pieces are now capped under the history.
+- **RDP 6.1 level 2, send side (3.1.8.2.1).** The server's level-1 sender chains a 64K `MppcCompressor`;
+  `L1_INNER_COMPRESSION` is set only when that shrinks the level-1 output, otherwise the level-2 history is flushed and
+  the next level-2 block says `PACKET_FLUSHED`. Not checked against a real client.
+
+Text that disagrees with itself, and what is not done:
+
+- 3.1.8.2 says output that is "not smaller" is flushed; 3.1.8.2.1 says output of equal size may still be compressed, and
+  Figure 6 tests "larger". The latter two are followed.
+- 3.1.8.2.1 names the first packet as a case for `PACKET_AT_FRONT`; step 13 of the 3.1.8.2.3 example adds only
+  `PACKET_COMPRESSED` to its first packet, and Figure 6 sets the flag only when the data does not fit. The compressor
+  still does not set it on the first packet.
+- The sections state no end-of-stream rule or padding value; the decoder's "fewer than eight bits left" stays derived.
+- `Rdp6Compressor` still emits every packet `PACKET_COMPRESSED`, even if larger; its callers compare sizes, except
+  `FastPathBuilder`. Its expansion rule was not read in this pass.

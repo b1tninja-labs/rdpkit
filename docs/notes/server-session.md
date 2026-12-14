@@ -179,7 +179,7 @@ No specification text is held here. Everything below was read through `openspecs
 - (Built in the third pass, below: the hold on the licensing exchange for connect-time auto-detect, fast-path and
   RDP 6.1 output compression, the heartbeat and the multitransport initiation helpers; the lossy-tunnel auto-detect
   messages are `tunnel::TunnelServer`'s, `docs/notes/tunnel.md`.)
-- Compression of Share Data PDUs other than updates, a level-2 stage chained under RDP 6.1, and
+- Compression of Share Data PDUs other than updates, and
   `CHANNEL_OPTION_COMPRESS` per channel on the server's output.
 - X.509 server certificates generated here (the caller supplies certificate bytes).
 - Nothing here was tried against a Windows client; every end-to-end test has this crate's client as the peer.
@@ -318,7 +318,7 @@ and static channel tests).
 - A compressed fast-path update through the client `Session`: it refuses compressed fast-path updates (`Unsupported`), so
   the checks decode by hand. A compressed update under Standard RDP Security (encryption after compression) is not
   tested.
-- A level-2 (RDP 5.0) stage under RDP 6.1, compression of Share Data PDUs other than updates, `CHANNEL_OPTION_COMPRESS` on
-  the server's output.
+- Compression of Share Data PDUs other than updates, `CHANNEL_OPTION_COMPRESS` on
+  the server's output (the level-2 stage under RDP 6.1 was built on 2026-12-13, `bulk.md`).
 - A heartbeat timer, request expiry and the choice of cookie and id: the caller's.
 - Against a Windows peer: nothing. Every end-to-end test has this crate's client as the peer.
