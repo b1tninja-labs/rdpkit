@@ -24,9 +24,15 @@
 //! error type is the crate's [`Error`], whose payloads are `&'static str`, so no error path can
 //! carry a password or a key.
 //!
-//! Not here: sockets, KDC discovery, MS-KKDCP, PKINIT, referral loops, delegation (KRB-CRED), the
-//! server side, and any retry: a `KRB-ERROR` is decoded and classified ([`KrbError::classify`]) and
-//! the caller decides. See `docs/notes/kerberos.md` and `docs/notes/kerberos-interop.md`.
+//! [`AsExchange`] and [`TgsExchange`] drive those messages across realms: client referrals
+//! (`KDC_ERR_WRONG_REALM`) and server referrals (RFC 6806), the move to TCP on
+//! `KRB_ERR_RESPONSE_TOO_BIG` ([`KdcTransport`], [`tcp_frame`]) and a bounded clock correction
+//! ([`ClockOffset`]). They say what to send where; the caller sends it.
+//!
+//! Not here: sockets, KDC discovery, MS-KKDCP, PKINIT, FAST, delegation (KRB-CRED), the server
+//! side of the KDC exchanges, and any retry of an AP exchange: there a `KRB-ERROR` is decoded and
+//! classified ([`KrbError::classify`]) and the caller decides. See `docs/notes/kerberos.md` and
+//! `docs/notes/kerberos-interop.md`.
 //!
 //! # Clock skew recovery
 //!
@@ -2733,6 +2739,7 @@ impl KrbError {
                     Ok(Some(d)) if d.data_type == KERB_AP_ERR_TYPE_SKEW_RECOVERY
                 ),
             },
+            KRB_ERR_RESPONSE_TOO_BIG => ErrorKind::ResponseTooBig,
             KDC_ERR_WRONG_REALM => ErrorKind::WrongRealm {
                 crealm: self.crealm.clone(),
                 realm: self.realm.clone(),
@@ -2960,13 +2967,16 @@ pub enum ErrorKind {
     /// error message", which for an error from that realm's own KDC names the realm that answered
     /// and cannot be the referral; `crealm` is the reading used here, and both are given.) The
     /// client MUST NOT use the `cname` of the error; limit the referrals followed (RFC 6806 7
-    /// suggests 5) and accept only realms local policy trusts. Not followed automatically.
+    /// suggests 5) and accept only realms local policy trusts. [`AsExchange`] does so.
     WrongRealm {
         /// `crealm` of the error: the referral target.
         crealm: Option<String>,
         /// `realm` of the error: the realm that answered.
         realm: String,
     },
+    /// `KRB_ERR_RESPONSE_TOO_BIG` (RFC 4120 7.2.1): the reply does not fit a UDP datagram, so the
+    /// request must be sent over TCP.
+    ResponseTooBig,
     /// Any other error code.
     Other(i32),
 }
@@ -3675,6 +3685,19 @@ impl AsClient {
         (salt, entry.and_then(|h| h.s2kparams.clone()))
     }
 
+    /// The type of the `PA-ENC-TIMESTAMP` of [`AsClient::build_as_req_preauth`].
+    fn preauth_etype(&self) -> i32 {
+        self.hints
+            .iter()
+            .map(|h| h.etype)
+            .find(|e| {
+                self.params.etypes.contains(e)
+                    && EncType::from_code(*e).is_some()
+                    && self.policy.hint_allows(*e)
+            })
+            .unwrap_or(self.params.etypes[0])
+    }
+
     /// The AS-REQ with `PA-ENC-TIMESTAMP` (key usage 1). The encryption type is the first hint
     /// the KDC gave that this client also asked for, else the first requested type.
     ///
@@ -3693,16 +3716,7 @@ impl AsClient {
         if usec > 999_999 {
             return Err(Error::Invalid("Microseconds range"));
         }
-        let etype = self
-            .hints
-            .iter()
-            .map(|h| h.etype)
-            .find(|e| {
-                self.params.etypes.contains(e)
-                    && EncType::from_code(*e).is_some()
-                    && self.policy.hint_allows(*e)
-            })
-            .unwrap_or(self.params.etypes[0]);
+        let etype = self.preauth_etype();
         let (salt, s2k) = self.salt_for(etype, &[]);
         let key = self.key_for(etype, &salt, s2k.as_deref())?;
         let plain = PaEncTsEnc {
@@ -4082,6 +4096,651 @@ pub fn process_tgs_rep_probing_usage9(
                 Err(_) => Err(first_err),
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Transport fallback, clock offset and cross-realm referrals
+// ---------------------------------------------------------------------------------------------
+
+/// Which transport to send a `KDC-REQ` over (RFC 4120 7.2). The octets are the caller's to move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KdcTransport {
+    /// One datagram holding only the message (RFC 4120 7.2.1).
+    #[default]
+    Udp,
+    /// A stream on which every message is preceded by its length (RFC 4120 7.2.2): see
+    /// [`tcp_frame`] and [`tcp_unframe`].
+    Tcp,
+}
+
+/// A KDC message as it goes on a TCP stream: four octets of length in network byte order, then the
+/// message (RFC 4120 7.2.2).
+///
+/// # Errors
+///
+/// [`Error::Invalid`] for an empty message, [`Error::TooLong`] above [`MAX_MESSAGE`].
+pub fn tcp_frame(message: &[u8]) -> Result<Vec<u8>, Error> {
+    if message.is_empty() {
+        return Err(Error::Invalid("empty KDC message"));
+    }
+    if message.len() > MAX_MESSAGE {
+        return Err(Error::TooLong("KDC message"));
+    }
+    let len = u32::try_from(message.len()).map_err(|_| Error::TooLong("KDC message"))?;
+    let mut out = len.to_be_bytes().to_vec();
+    out.extend_from_slice(message);
+    Ok(out)
+}
+
+/// The first message of the octets read so far from a KDC's TCP stream, and how many octets of
+/// `stream` it used. `None` means more octets are needed. The length is judged as soon as its four
+/// octets are there, so a caller never buffers for a length this module would refuse.
+///
+/// # Errors
+///
+/// [`Error::Invalid`] when the high bit of the length is set (reserved, RFC 4120 7.2.2) or the
+/// length is zero; [`Error::TooLong`] above [`MAX_MESSAGE`]. The stream is unusable after either.
+pub fn tcp_unframe(stream: &[u8]) -> Result<Option<(&[u8], usize)>, Error> {
+    let Some((head, rest)) = stream.split_first_chunk::<4>() else {
+        return Ok(None);
+    };
+    let len = u32::from_be_bytes(*head);
+    if len & 0x8000_0000 != 0 {
+        return Err(Error::Invalid("TCP length high bit"));
+    }
+    let len = usize::try_from(len).map_err(|_| Error::TooLong("KDC message"))?;
+    if len == 0 {
+        return Err(Error::Invalid("empty KDC message"));
+    }
+    if len > MAX_MESSAGE {
+        return Err(Error::TooLong("KDC message"));
+    }
+    Ok(rest.get(..len).map(|m| (m, 4 + len)))
+}
+
+const MICROS: i64 = 1_000_000;
+
+/// The difference between a peer's clock and the caller's, to be added to the caller's clock when
+/// building messages for that peer. Nothing here sets a clock: RFC 4120 3.1.5 requires an offset
+/// rather than a change of the system clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ClockOffset {
+    micros: i64,
+}
+
+impl ClockOffset {
+    /// No correction.
+    pub const ZERO: Self = Self { micros: 0 };
+
+    fn stamp(t: KerberosTime, usec: u32) -> Result<i64, Error> {
+        if usec > 999_999 {
+            return Err(Error::Invalid("Microseconds range"));
+        }
+        // At most 253_402_300_799_999_999, well inside i64.
+        Ok(t.unix() * MICROS + i64::from(usec))
+    }
+
+    /// `peer - local`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for microseconds above 999 999.
+    pub fn between(
+        peer: KerberosTime,
+        peer_usec: u32,
+        local: KerberosTime,
+        local_usec: u32,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            micros: Self::stamp(peer, peer_usec)? - Self::stamp(local, local_usec)?,
+        })
+    }
+
+    /// The correction a `KRB_AP_ERR_SKEW` offers: the error's `stime` and `susec` (the peer's
+    /// clock, RFC 4120 5.9.1) less the caller's. `None` for any other error code, or when the
+    /// difference is more than `max_offset_secs`. The error is not integrity protected, so the
+    /// bound is the only limit on what an attacker on the path can make the client sign.
+    #[must_use]
+    pub fn from_error(
+        error: &KrbError,
+        local: KerberosTime,
+        local_usec: u32,
+        max_offset_secs: u32,
+    ) -> Option<Self> {
+        if error.error_code != KRB_AP_ERR_SKEW {
+            return None;
+        }
+        let offset = Self::between(error.stime, error.susec, local, local_usec).ok()?;
+        (offset.micros.unsigned_abs() <= u64::from(max_offset_secs) * MICROS.unsigned_abs())
+            .then_some(offset)
+    }
+
+    /// The offset in microseconds.
+    #[must_use]
+    pub const fn micros(self) -> i64 {
+        self.micros
+    }
+
+    /// The caller's clock reading moved by the offset.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for microseconds above 999 999 or a result outside [`KerberosTime`].
+    pub fn apply(self, local: KerberosTime, usec: u32) -> Result<(KerberosTime, u32), Error> {
+        let at = Self::stamp(local, usec)?.saturating_add(self.micros);
+        let usec = u32::try_from(at.rem_euclid(MICROS))
+            .map_err(|_| Error::Invalid("Microseconds range"))?;
+        Ok((KerberosTime::from_unix(at.div_euclid(MICROS))?, usec))
+    }
+
+    /// A requested end time moved by the offset, held inside the range of [`KerberosTime`].
+    fn shift(self, t: KerberosTime) -> KerberosTime {
+        KerberosTime((t.unix() + self.micros.div_euclid(MICROS)).clamp(0, MAX_TIME))
+    }
+}
+
+/// What an [`AsExchange`] or a [`TgsExchange`] may do on the strength of what a KDC says.
+///
+/// Realm names in the two lists are compared **exactly** (RFC 4120 7.2.3.1: realm names are case
+/// sensitive), which can only refuse more than a case fold would.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KdcPolicy {
+    /// The transport of the first request. Default UDP. `KRB_ERR_RESPONSE_TOO_BIG` moves the
+    /// exchange to TCP for good.
+    pub transport: KdcTransport,
+    /// Most referrals followed. Default 5 (RFC 6806 7 and 8 suggest it).
+    pub max_referrals: u8,
+    /// Realms a **client** referral (`KDC_ERR_WRONG_REALM`) may send the user to. Default empty:
+    /// none is followed. The referral is a `KRB-ERROR`, which nothing protects (RFC 6806 13), and
+    /// following it sends a timestamp under the user's key to that realm, so RFC 6806 7 asks for a
+    /// local trust policy. A refused referral comes back as [`KdcStep::Failed`], whose `crealm` a
+    /// caller may show the user before trying again with it listed.
+    pub client_referral_realms: Vec<String>,
+    /// Realms a **server** referral (a cross-realm TGT in a TGS-REP) may lead to. Default `None`:
+    /// any realm the KDC names, which it does inside the encrypted part of its reply. RFC 4120
+    /// 3.3.1 lets a client check the path by local policy: list the realms to do so.
+    pub server_referral_realms: Option<Vec<String>>,
+    /// Largest clock correction taken from a `KRB_AP_ERR_SKEW`, which is unauthenticated.
+    /// Default 86 400 seconds, this crate's choice (no specification read gives one). 0 turns the
+    /// correction off.
+    pub max_skew_secs: u32,
+}
+
+impl Default for KdcPolicy {
+    fn default() -> Self {
+        Self {
+            transport: KdcTransport::Udp,
+            max_referrals: 5,
+            client_referral_realms: Vec::new(),
+            server_referral_realms: None,
+            max_skew_secs: 86_400,
+        }
+    }
+}
+
+/// What to do after giving a KDC's reply to an [`AsExchange`] or a [`TgsExchange`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KdcStep {
+    /// Build the next request (with fresh time, nonce and confounder) and send it to the KDC of
+    /// `realm()` over `transport()`.
+    Send,
+    /// The ticket. The exchange is over.
+    Granted(TicketGrant),
+    /// A `KRB-ERROR` this exchange does not recover from. The exchange is over: nothing is
+    /// resent. See [`KdcPolicy::client_referral_realms`] for a refused client referral.
+    Failed(KrbError),
+}
+
+/// The state both exchanges keep about delivery and time.
+#[derive(Debug, Clone)]
+struct KdcLink {
+    policy: KdcPolicy,
+    transport: KdcTransport,
+    offset: ClockOffset,
+    skew: RetryGuard,
+    visited: Vec<String>,
+    referrals: u8,
+    done: bool,
+}
+
+impl KdcLink {
+    fn new(policy: KdcPolicy, visited: Vec<String>) -> Self {
+        Self {
+            transport: policy.transport,
+            policy,
+            offset: ClockOffset::ZERO,
+            skew: RetryGuard::new(),
+            visited,
+            referrals: 0,
+            done: false,
+        }
+    }
+
+    fn open(&self) -> Result<(), Error> {
+        if self.done {
+            Err(Error::Invalid("KDC exchange is over"))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The errors both exchanges treat alike: a reply too big for UDP (RFC 4120 7.2.1) and a
+    /// clock skew (one correction for each realm).
+    fn recover(&mut self, error: KrbError, sent: (KerberosTime, u32)) -> KdcStep {
+        if error.error_code == KRB_ERR_RESPONSE_TOO_BIG && self.transport == KdcTransport::Udp {
+            self.transport = KdcTransport::Tcp;
+            return KdcStep::Send;
+        }
+        if let Some(offset) =
+            ClockOffset::from_error(&error, sent.0, sent.1, self.policy.max_skew_secs)
+        {
+            if self.skew.try_acquire() {
+                self.offset = offset;
+                return KdcStep::Send;
+            }
+        }
+        self.done = true;
+        KdcStep::Failed(error)
+    }
+
+    /// Count a referral to `realm`, refusing a realm already on the path (compared by
+    /// [`names_eq`], which finds more loops than an exact comparison) and a chain over the limit.
+    fn follow(&mut self, realm: &str) -> Result<(), Error> {
+        if self.visited.iter().any(|r| names_eq(r, realm)) {
+            return Err(Error::Invalid("referral loop"));
+        }
+        if self.referrals >= self.policy.max_referrals {
+            return Err(Error::TooLong("referral chain"));
+        }
+        self.referrals += 1;
+        self.visited.push(String::from(realm));
+        self.skew = RetryGuard::new();
+        Ok(())
+    }
+}
+
+/// The AS exchange as a sans-I/O state machine over [`AsClient`]: pre-authentication, client
+/// referrals (RFC 6806 7), the move to TCP and one clock correction.
+///
+/// ```text
+/// loop { send request(..) to the KDC of realm() over transport(); process(reply) }
+/// ```
+///
+/// An error from [`AsExchange::process`] leaves the exchange as it was, so a reply that fails a
+/// check does not end it. The number of requests a KDC can cause is bounded: each realm gets at
+/// most one pre-authentication request and one clock correction, the exchange moves to TCP at
+/// most once, and referrals are limited. `KDC_ERR_PREAUTH_FAILED` is always final.
+///
+/// After a referral the user may be authenticating in another realm than the one typed: see RFC
+/// 6806 13 before mapping the result to a local account.
+#[derive(Debug)]
+pub struct AsExchange {
+    client: AsClient,
+    link: KdcLink,
+    preauth: bool,
+    sent: Option<(KerberosTime, u32)>,
+}
+
+impl AsExchange {
+    /// Start, at the realm of the client's parameters.
+    #[must_use]
+    pub fn new(client: AsClient, policy: KdcPolicy) -> Self {
+        let link = KdcLink::new(policy, vec![client.params.realm.clone()]);
+        Self {
+            client,
+            link,
+            preauth: false,
+            sent: None,
+        }
+    }
+
+    /// The realm whose KDC gets the next request.
+    #[must_use]
+    pub fn realm(&self) -> &str {
+        &self.client.params.realm
+    }
+
+    /// The transport for the next request.
+    #[must_use]
+    pub fn transport(&self) -> KdcTransport {
+        self.link.transport
+    }
+
+    /// The clock correction in use: zero until a KDC reported a skew. Carry it to
+    /// [`TgsExchange::with_clock_offset`].
+    #[must_use]
+    pub fn clock_offset(&self) -> ClockOffset {
+        self.link.offset
+    }
+
+    /// The realms asked so far, the current one last.
+    #[must_use]
+    pub fn realm_path(&self) -> &[String] {
+        &self.link.visited
+    }
+
+    /// How many confounder octets the next [`AsExchange::request`] needs: none before the KDC has
+    /// asked for pre-authentication.
+    #[must_use]
+    pub fn confounder_len(&self) -> usize {
+        if !self.preauth {
+            return 0;
+        }
+        EncType::from_code(self.client.preauth_etype()).map_or(0, EncType::confounder_len)
+    }
+
+    /// The next AS-REQ. `now` and `usec` are the caller's clock, uncorrected; `nonce` is fresh and
+    /// random; `confounder` is [`AsExchange::confounder_len`] random octets. Calling it again
+    /// before a reply (a retransmission) replaces the request whose reply is awaited.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] after the exchange is over; otherwise as
+    /// [`AsClient::build_as_req_preauth`].
+    pub fn request(
+        &mut self,
+        now: KerberosTime,
+        usec: u32,
+        nonce: u32,
+        confounder: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        self.link.open()?;
+        let (at, at_usec) = self.link.offset.apply(now, usec)?;
+        let till = self.client.params.till;
+        let previous = self.client.params.nonce;
+        self.client.params.nonce = nonce;
+        self.client.params.till = self.link.offset.shift(till);
+        let built = if self.preauth {
+            self.client.build_as_req_preauth(at, at_usec, confounder)
+        } else {
+            self.client.build_as_req()
+        };
+        self.client.params.till = till;
+        match built {
+            Ok(message) => {
+                self.sent = Some((now, usec));
+                Ok(message)
+            }
+            Err(e) => {
+                self.client.params.nonce = previous;
+                Err(e)
+            }
+        }
+    }
+
+    /// Judge the reply to the last request.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when no request awaits a reply, the reply fails a check of
+    /// [`AsClient::process_as_rep`] or a trusted referral loops; [`Error::TooLong`] for a referral
+    /// over the limit; [`Error`] for malformed DER.
+    pub fn process(&mut self, reply: &[u8]) -> Result<KdcStep, Error> {
+        self.process_with(reply, |_| true)
+    }
+
+    /// [`AsExchange::process`] with the check of [`AsClient::process_as_rep_with`] on the grant.
+    ///
+    /// # Errors
+    ///
+    /// As [`AsExchange::process`], and [`Error::Invalid`] when `accept` returns `false`.
+    pub fn process_with<F>(&mut self, reply: &[u8], accept: F) -> Result<KdcStep, Error>
+    where
+        F: FnOnce(&TicketGrant) -> bool,
+    {
+        self.link.open()?;
+        let sent = self
+            .sent
+            .ok_or(Error::Invalid("no request awaits a reply"))?;
+        let step = match self.client.process_as_rep_with(reply, accept)? {
+            Reply::Granted(grant) => {
+                self.link.done = true;
+                KdcStep::Granted(grant)
+            }
+            Reply::Error(error) => self.on_error(error, sent)?,
+        };
+        self.sent = None;
+        Ok(step)
+    }
+
+    fn on_error(&mut self, error: KrbError, sent: (KerberosTime, u32)) -> Result<KdcStep, Error> {
+        match error.error_code {
+            KDC_ERR_PREAUTH_REQUIRED if !self.preauth => {
+                self.client.hints = error.etype_info()?;
+                self.preauth = true;
+                Ok(KdcStep::Send)
+            }
+            KDC_ERR_WRONG_REALM => self.refer(error),
+            _ => Ok(self.link.recover(error, sent)),
+        }
+    }
+
+    /// RFC 6806 7: the same client name, asked of the realm in `crealm`. Nothing else of the
+    /// error is used, and never its `cname`.
+    fn refer(&mut self, error: KrbError) -> Result<KdcStep, Error> {
+        let trusted = self.client.params.kdc_options & flag::CANONICALIZE != 0
+            && error
+                .crealm
+                .as_ref()
+                .is_some_and(|r| self.link.policy.client_referral_realms.contains(r));
+        let Some(target) = error.crealm.clone().filter(|_| trusted) else {
+            self.link.done = true;
+            return Ok(KdcStep::Failed(error));
+        };
+        self.link.follow(&target)?;
+        let params = &mut self.client.params;
+        // A request for the ticket-granting service of the old realm becomes one for the new.
+        if tgs_realm(&params.sname).is_some_and(|r| names_eq(r, &params.realm)) {
+            params.sname = PrincipalName::krbtgt(&target);
+        }
+        params.realm = target;
+        // Salts and iteration counts belong to the realm that gave them.
+        self.client.hints.clear();
+        self.preauth = false;
+        Ok(KdcStep::Send)
+    }
+}
+
+/// The realm a ticket-granting ticket is good at: the second component of `krbtgt/REALM` (RFC
+/// 4120 7.3).
+fn tgs_realm(sname: &PrincipalName) -> Option<&str> {
+    match sname.name_string.as_slice() {
+        [service, realm] if service == "krbtgt" && !realm.is_empty() => Some(realm),
+        _ => None,
+    }
+}
+
+/// The TGS exchange as a sans-I/O state machine that follows server referrals (RFC 6806 8 and 9)
+/// from one realm to the next until the service ticket is issued, with the move to TCP and one
+/// clock correction for each realm.
+///
+/// A referral is taken only from the **encrypted part** of a reply that decrypted under this
+/// exchange's key and carried its nonce: the next realm is the second component of an `sname` of
+/// `krbtgt/NEXT` issued by the realm that was asked. The cleartext ticket names must agree with
+/// it, and the client name must be the TGT's. A realm already on the path, or more than
+/// [`KdcPolicy::max_referrals`] referrals, ends the chase with an error.
+///
+/// An error from [`TgsExchange::process`] leaves the exchange as it was.
+#[derive(Debug)]
+pub struct TgsExchange {
+    tgt: TicketGrant,
+    realm: String,
+    sname: PrincipalName,
+    kdc_options: u32,
+    till: KerberosTime,
+    etypes: Vec<i32>,
+    link: KdcLink,
+    sent: Option<(TgsParams, (KerberosTime, u32))>,
+}
+
+impl TgsExchange {
+    /// Ask for `sname`, starting at the realm `tgt` is good at. `canonicalize` is added to
+    /// `kdc_options`, since a KDC refers only when it is set (RFC 6806 8).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] if `tgt` is not for `krbtgt/REALM` or no encryption type is given;
+    /// [`Error::Unsupported`] for an encryption type not implemented.
+    pub fn new(
+        tgt: TicketGrant,
+        sname: PrincipalName,
+        kdc_options: u32,
+        till: KerberosTime,
+        etypes: Vec<i32>,
+        policy: KdcPolicy,
+    ) -> Result<Self, Error> {
+        check_etypes(&etypes)?;
+        let realm = String::from(
+            tgs_realm(&tgt.sname).ok_or(Error::Invalid("not a ticket-granting ticket"))?,
+        );
+        let mut visited = vec![realm.clone()];
+        if !names_eq(&tgt.srealm, &realm) {
+            visited.insert(0, tgt.srealm.clone());
+        }
+        Ok(Self {
+            link: KdcLink::new(policy, visited),
+            tgt,
+            realm,
+            sname,
+            kdc_options: kdc_options | flag::CANONICALIZE,
+            till,
+            etypes,
+            sent: None,
+        })
+    }
+
+    /// Start with a clock correction already known, for example [`AsExchange::clock_offset`].
+    #[must_use]
+    pub fn with_clock_offset(mut self, offset: ClockOffset) -> Self {
+        self.link.offset = offset;
+        self
+    }
+
+    /// The realm whose KDC gets the next request.
+    #[must_use]
+    pub fn realm(&self) -> &str {
+        &self.realm
+    }
+
+    /// The transport for the next request.
+    #[must_use]
+    pub fn transport(&self) -> KdcTransport {
+        self.link.transport
+    }
+
+    /// The clock correction in use.
+    #[must_use]
+    pub fn clock_offset(&self) -> ClockOffset {
+        self.link.offset
+    }
+
+    /// The realms on the path so far, the current one last (RFC 4120 3.3.1 asks a client to judge
+    /// them before it keeps a ticket for later use).
+    #[must_use]
+    pub fn realm_path(&self) -> &[String] {
+        &self.link.visited
+    }
+
+    /// How many confounder octets the next [`TgsExchange::request`] needs: it follows the type of
+    /// the session key of the current TGT, which a referral changes.
+    #[must_use]
+    pub fn confounder_len(&self) -> usize {
+        self.tgt
+            .session_key
+            .enc_type()
+            .map_or(0, EncType::confounder_len)
+    }
+
+    /// The next TGS-REQ. `now` and `usec` are the caller's clock, uncorrected; `nonce` is fresh
+    /// and random; `subkey`, if wanted, is a fresh random key; `confounder` is
+    /// [`TgsExchange::confounder_len`] random octets.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] after the exchange is over; otherwise as [`build_tgs_req`].
+    pub fn request(
+        &mut self,
+        now: KerberosTime,
+        usec: u32,
+        nonce: u32,
+        subkey: Option<EncryptionKey>,
+        confounder: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        self.link.open()?;
+        let (at, at_usec) = self.link.offset.apply(now, usec)?;
+        let params = TgsParams {
+            sname: self.sname.clone(),
+            // RFC 6806 9: the request that follows a referral names the referred-to realm.
+            realm: self.realm.clone(),
+            kdc_options: self.kdc_options,
+            till: self.link.offset.shift(self.till),
+            nonce,
+            etypes: self.etypes.clone(),
+            now: at,
+            usec: at_usec,
+            subkey,
+        };
+        let message = build_tgs_req(&self.tgt, &params, confounder)?;
+        self.sent = Some((params, (now, usec)));
+        Ok(message)
+    }
+
+    /// Judge the reply to the last request.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when no request awaits a reply, the reply fails a check of
+    /// [`process_tgs_rep`], was issued by another realm than the one asked, names a service that
+    /// was not asked for, or refers to a realm on the path already or outside the policy;
+    /// [`Error::TooLong`] for a referral over the limit; [`Error`] for malformed DER.
+    pub fn process(&mut self, reply: &[u8]) -> Result<KdcStep, Error> {
+        self.link.open()?;
+        let (params, sent) = self
+            .sent
+            .as_ref()
+            .ok_or(Error::Invalid("no request awaits a reply"))?;
+        let sent = *sent;
+        let step = match process_tgs_rep(reply, &self.tgt, params.subkey.as_ref(), params.nonce)? {
+            Reply::Error(error) => self.link.recover(error, sent),
+            Reply::Granted(grant) => self.on_grant(grant)?,
+        };
+        self.sent = None;
+        Ok(step)
+    }
+
+    fn on_grant(&mut self, grant: TicketGrant) -> Result<KdcStep, Error> {
+        // `srealm` and `sname` are from the encrypted part.
+        if !names_eq(&grant.srealm, &self.realm) {
+            return Err(Error::Invalid("reply was issued by another realm"));
+        }
+        // RFC 4120 6.2: the name type is a hint and does not take part in equivalence.
+        let asked = &self.sname.name_string;
+        if grant.sname.name_string.len() == asked.len()
+            && grant
+                .sname
+                .name_string
+                .iter()
+                .zip(asked)
+                .all(|(a, b)| names_eq(a, b))
+        {
+            self.link.done = true;
+            return Ok(KdcStep::Granted(grant));
+        }
+        // RFC 6806 6: the only other name a TGS reply may carry is a referral TGT.
+        let next = String::from(
+            tgs_realm(&grant.sname)
+                .ok_or(Error::Invalid("reply server name differs from the request"))?,
+        );
+        if let Some(allowed) = &self.link.policy.server_referral_realms {
+            if !allowed.contains(&next) {
+                return Err(Error::Invalid("referral realm not allowed by policy"));
+            }
+        }
+        self.link.follow(&next)?;
+        self.realm = next;
+        self.tgt = grant;
+        Ok(KdcStep::Send)
     }
 }
 
