@@ -3,8 +3,8 @@
 //! that binds one presentation context and matches responses to requests by call id.
 //!
 //! **What was read.** MS-RPCE 2.2.1.1.2, 2.2.1.1.3, 2.2.1.1.5, 2.2.1.1.7, 2.2.1.1.8, 2.2.2.1 to
-//! 2.2.2.11, 2.2.2.14, 2.2.2.15, 2.2.4.12, 3.3.1.5.3, 3.3.1.5.7, 3.3.2.5.1, 3.3.2.5.2, 3.3.3.5.1 and
-//! the examples 4.1 and 4.2 were read through `openspecs_read`. **What the store does not hold:**
+//! 2.2.2.11 to 2.2.2.15, 2.2.4.12, 3.3.1.5.2.1, 3.3.1.5.2.2, 3.3.1.5.3, 3.3.1.5.7, 3.3.2.5.1,
+//! 3.3.2.5.2, 3.3.3.5.1 and the examples 4.1 and 4.2 were read through `openspecs_read`. **What the store does not hold:**
 //! DCE 1.1 RPC (C706) chapter 12, where the common header and the bodies of bind, bind_ack, request
 //! and response are defined, and chapter 14 (NDR). MS-RPCE defers to it for those layouts, and no
 //! corpus the tools reach carries it. Those layouts are written here from the author's knowledge of
@@ -1019,6 +1019,13 @@ pub struct ClientConfig {
     pub max_stub: usize,
     /// The most calls outstanding at once.
     pub max_calls: usize,
+    /// Fail the bind unless the server sets `PFC_SUPPORT_HEADER_SIGN` on its bind_ack
+    /// (MS-RPCE 3.3.1.5.2.2). Without header signing a provider such as
+    /// [`crate::rpce_auth::KerberosAuth`] protects only the stub data, and the flag that agrees it
+    /// travels in the clear, so whoever can change the bind_ack can remove the protection of the
+    /// header and the `sec_trailer`. `false` by default, as the specification defines the
+    /// fallback; only for [`AUTHN_LEVEL_PKT_INTEGRITY`] and [`AUTHN_LEVEL_PKT_PRIVACY`].
+    pub require_header_signing: bool,
 }
 
 impl ClientConfig {
@@ -1034,6 +1041,7 @@ impl ClientConfig {
             bind_time_features: 0,
             max_stub: 4 << 20,
             max_calls: 64,
+            require_header_signing: false,
         }
     }
 }
@@ -1192,8 +1200,9 @@ impl Client {
     /// A client. `auth` is `None` for [`AUTHN_LEVEL_NONE`].
     ///
     /// # Errors
-    /// [`Error::Invalid`] for fragment sizes under 128 octets, no call slots or a provider that
-    /// asks for level 0 or 1.
+    /// [`Error::Invalid`] for fragment sizes under 128 octets, no call slots, a provider that
+    /// asks for level 0 or 1, or [`ClientConfig::require_header_signing`] without a provider at
+    /// packet integrity or privacy.
     pub fn new(cfg: ClientConfig, auth: Option<Box<dyn Auth>>) -> Result<Self, Error> {
         if cfg.max_xmit_frag < 128 || cfg.max_recv_frag < 128 || cfg.max_calls == 0 {
             return Err(Error::Invalid("RPC client limits"));
@@ -1202,6 +1211,12 @@ impl Client {
             if a.level() <= AUTHN_LEVEL_NONE {
                 return Err(Error::Invalid("authentication level"));
             }
+        }
+        let protecting = auth
+            .as_ref()
+            .is_some_and(|a| a.level() >= AUTHN_LEVEL_PKT_INTEGRITY);
+        if cfg.require_header_signing && !protecting {
+            return Err(Error::Invalid("header signing without PDU protection"));
         }
         Ok(Self {
             send_frag: usize::from(cfg.max_xmit_frag),
@@ -1409,33 +1424,40 @@ impl Client {
             return Err(Error::Invalid("RPC client failed"));
         }
         self.buf.extend_from_slice(data);
+        let mut buf = core::mem::take(&mut self.buf);
         let mut out = Output::default();
-        loop {
-            let frag = match Pdu::frame_len(&self.buf) {
-                Ok(Some(n)) => n,
-                Ok(None) => break,
-                Err(e) => {
-                    self.state = BindState::Failed;
-                    return Err(e);
-                }
-            };
-            if self.buf.len() < frag {
-                break;
+        match self.process_whole(&mut buf, &mut out) {
+            Ok(used) => {
+                // What is left is moved once per call, not once per fragment.
+                buf.drain(..used);
+                buf.shrink_to(MAX_FRAGMENT);
+                self.buf = buf;
+                Ok(out)
             }
-            let rest = self.buf.split_off(frag);
-            let one = core::mem::replace(&mut self.buf, rest);
-            if let Err(e) = self.process(one, &mut out) {
+            Err(e) => {
                 self.state = BindState::Failed;
-                return Err(e);
+                Err(e)
             }
         }
-        Ok(out)
     }
 
-    fn process(&mut self, mut raw: Vec<u8>, out: &mut Output) -> Result<(), Error> {
+    /// Process the whole fragments at the start of `buf`; returns the octets they took.
+    fn process_whole(&mut self, buf: &mut [u8], out: &mut Output) -> Result<usize, Error> {
+        let mut used = 0;
+        while let Some(frag) = Pdu::frame_len(&buf[used..])? {
+            let Some(one) = buf.get_mut(used..used + frag) else {
+                break;
+            };
+            self.process(one, out)?;
+            used += frag;
+        }
+        Ok(used)
+    }
+
+    fn process(&mut self, raw: &mut [u8], out: &mut Output) -> Result<(), Error> {
         let ptype = raw[2];
         if matches!(ptype, PTYPE_RESPONSE) && self.protects() {
-            match Pdu::auth_layout(&raw)? {
+            match Pdu::auth_layout(raw)? {
                 Some(lay) => {
                     let a = self.auth.as_mut().ok_or(Error::Invalid("authentication"))?;
                     let (head, tail) = raw.split_at_mut(lay.fixed_end);
@@ -1454,7 +1476,7 @@ impl Client {
                 None => return Err(Error::Invalid("unauthenticated response")),
             }
         }
-        let pdu = Pdu::decode(&raw)?;
+        let pdu = Pdu::decode(raw)?;
         match pdu.body {
             Body::BindAck(b) | Body::AlterContextResp(b) => {
                 self.on_bind_ack(pdu.pfc_flags, pdu.auth.as_ref(), pdu.call_id, &b, out)
@@ -1499,6 +1521,31 @@ impl Client {
             }
             _ => Err(Error::Invalid("unexpected RPC PDU type")),
         }
+    }
+
+    /// What a bind_ack or alter_context_resp must hold before the provider takes its token.
+    fn check_security_answer(
+        &mut self,
+        flags: u8,
+        auth: Option<&AuthTrailer>,
+        first_leg: bool,
+    ) -> Result<(), Error> {
+        let Some(a) = self.auth.as_mut() else {
+            return Ok(());
+        };
+        // MS-RPCE 3.3.1.5.2.1: a leg belongs to the context the client named.
+        if auth.is_some_and(|t| t.auth_type != a.auth_type() || t.context_id != a.context_id()) {
+            return Err(Error::Invalid("bind_ack security context"));
+        }
+        // 3.3.1.5.2.2: header signing is agreed by the first answer.
+        if first_leg {
+            let header_signing = flags & PFC_SUPPORT_HEADER_SIGN != 0;
+            if self.cfg.require_header_signing && !header_signing {
+                return Err(Error::Invalid("server did not agree to header signing"));
+            }
+            a.header_signing(header_signing);
+        }
+        Ok(())
     }
 
     fn on_bind_ack(
@@ -1551,10 +1598,8 @@ impl Client {
             }
         }
         let mut finished = true;
+        self.check_security_answer(flags, auth, first_leg)?;
         if let Some(a) = self.auth.as_mut() {
-            if first_leg {
-                a.header_signing(flags & PFC_SUPPORT_HEADER_SIGN != 0);
-            }
             // A provider that has nothing left to hear gets an empty token: the server SHOULD
             // send a zero-length one with the last alter_context_resp (MS-RPCE 3.3.1.5.2.1).
             let token: &[u8] = match auth {

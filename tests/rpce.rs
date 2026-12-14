@@ -968,3 +968,33 @@ fn windows_capture_vectors() {
 #[test]
 #[ignore = "not implemented, not settled (the live half): `rpce_auth` has NTLM and Kerberos providers, tested only in memory; no authenticated bind was made to a Windows peer, so its `sec_trailer` padding was not seen (TSGateway's port 3388 answers a plain bind with the text `ncacn_http/1.0`: it speaks RPC over HTTP RTS PDUs, which this crate does not)"]
 fn windows_authenticated_bind_sec_trailer() {}
+
+/// One large read of tiny fragments costs time in proportion to its length. Copying the rest of
+/// the buffer for each fragment would move over 100 GB here; the bound leaves a debug build on a
+/// loaded machine a wide margin.
+#[test]
+fn a_large_read_of_tiny_fragments_is_processed_in_linear_time() {
+    const COUNT: usize = 1 << 17;
+    let one = Pdu {
+        pfc_flags: PFC_FIRST_FRAG | PFC_LAST_FRAG,
+        call_id: 1,
+        body: Body::Shutdown,
+        auth: None,
+    }
+    .encode()
+    .unwrap();
+    let mut wire = one.repeat(COUNT);
+    // A fragment cut off at the end is held until its rest arrives.
+    wire.extend_from_slice(&one[..5]);
+    let mut c = Client::new(cfg(), None).unwrap();
+    let started = std::time::Instant::now();
+    let out = c.feed(&wire).unwrap();
+    let took = started.elapsed();
+    assert_eq!(out.events.len(), COUNT);
+    assert!(took.as_secs() < 5, "{took:?}");
+    assert_eq!(c.feed(&one[5..]).unwrap().events, vec![Event::Shutdown]);
+}
+
+#[test]
+#[ignore = "not implemented: no verification trailer (MS-RPCE 2.2.2.13) is appended to the last request fragment"]
+fn verification_trailer_protects_a_call_without_header_signing() {}

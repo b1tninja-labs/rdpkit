@@ -804,3 +804,106 @@ fn a_response_under_another_security_context_is_refused() {
     wire[lay.trailer_off + 3] ^= 1;
     assert!(client.feed(&wire).is_ok());
 }
+
+fn requiring(level: u8) -> ClientConfig {
+    let mut cfg = ClientConfig::new(TS_PROXY_INTERFACE);
+    cfg.require_header_signing = level >= AUTHN_LEVEL_PKT_INTEGRITY;
+    cfg
+}
+
+/// MS-RPCE 2.2.2.3, 3.3.1.5.2.2: the flag that agrees header signing is sent in the clear, so
+/// whoever can change a bind_ack can clear it and leave the header and `sec_trailer` unprotected.
+/// A caller that requires header signing gets a failed bind and sends no further leg.
+#[test]
+fn a_required_header_signing_that_the_server_did_not_agree_fails_the_bind() {
+    for level in [AUTHN_LEVEL_PKT_INTEGRITY, AUTHN_LEVEL_PKT_PRIVACY] {
+        let etype = ETYPE_AES256_CTS_HMAC_SHA1_96;
+        for (flags, agreed) in [(0, false), (PFC_SUPPORT_HEADER_SIGN, true)] {
+            let mut client = Client::new(
+                requiring(level),
+                Some(Box::new(kerberos_auth(level, etype))),
+            )
+            .unwrap();
+            let bind = Pdu::decode(&client.start().unwrap()).unwrap();
+            assert_eq!(bind.pfc_flags & PFC_SUPPORT_HEADER_SIGN, 4);
+            let (ap_rep, _) = kerberos_accept(&bind.auth.unwrap().token, level, etype);
+            let ack = bind_ack(
+                false,
+                1,
+                flags,
+                Some(trailer(AUTHN_GSS_KERBEROS, level, ap_rep)),
+            );
+            let out = client.feed(&ack);
+            if agreed {
+                assert_eq!(out.unwrap().send[2], PTYPE_ALTER_CONTEXT);
+                assert_eq!(client.state(), BindState::AlterSent);
+            } else {
+                assert!(matches!(out, Err(Error::Invalid(_))), "{out:?}");
+                assert_eq!(client.state(), BindState::Failed);
+            }
+        }
+        // The requirement holds for any provider, NTLM included.
+        let mut client = Client::new(requiring(level), Some(Box::new(ntlm_auth(level)))).unwrap();
+        client.start().unwrap();
+        let ack = bind_ack(
+            false,
+            1,
+            0,
+            Some(trailer(AUTHN_WINNT, level, challenge(SERVER_FLAGS))),
+        );
+        assert!(client.feed(&ack).is_err());
+        assert_eq!(client.state(), BindState::Failed);
+    }
+}
+
+/// Requiring header signing where no PDU is protected would promise what is not there.
+#[test]
+fn requiring_header_signing_needs_a_protecting_level() {
+    let mut cfg = ClientConfig::new(TS_PROXY_INTERFACE);
+    assert!(!cfg.require_header_signing, "off unless the caller asks");
+    cfg.require_header_signing = true;
+    assert!(Client::new(cfg.clone(), None).is_err());
+    let connect = ntlm_auth(AUTHN_LEVEL_CONNECT);
+    assert!(Client::new(cfg.clone(), Some(Box::new(connect))).is_err());
+    let integrity = ntlm_auth(AUTHN_LEVEL_PKT_INTEGRITY);
+    assert!(Client::new(cfg, Some(Box::new(integrity))).is_ok());
+}
+
+/// MS-RPCE 2.2.2.11, 3.3.1.5.2.1: the bind_ack and alter_context_resp carry the token of the
+/// context the client named. Another `auth_type` or `auth_context_id` is not that context's leg.
+#[test]
+fn a_bind_answer_under_another_security_context_is_refused() {
+    let level = AUTHN_LEVEL_PKT_INTEGRITY;
+    let etype = ETYPE_AES256_CTS_HMAC_SHA1_96;
+    let wrong = [(AUTHN_WINNT, CONTEXT_ID), (AUTHN_GSS_KERBEROS, 1)];
+    for (auth_type, context_id) in wrong {
+        for alter in [false, true] {
+            let mut client = Client::new(
+                ClientConfig::new(TS_PROXY_INTERFACE),
+                Some(Box::new(kerberos_auth(level, etype))),
+            )
+            .unwrap();
+            let bind = Pdu::decode(&client.start().unwrap()).unwrap();
+            let (ap_rep, _) = kerberos_accept(&bind.auth.unwrap().token, level, etype);
+            let other = AuthTrailer {
+                auth_type,
+                auth_level: level,
+                context_id,
+                token: ap_rep.clone(),
+            };
+            let answer = if alter {
+                let good = trailer(AUTHN_GSS_KERBEROS, level, ap_rep);
+                let out = client.feed(&bind_ack(false, 1, 0, Some(good))).unwrap();
+                let id = Pdu::decode(&out.send).unwrap().call_id;
+                bind_ack(true, id, 0, Some(other))
+            } else {
+                bind_ack(false, 1, 0, Some(other))
+            };
+            assert!(
+                client.feed(&answer).is_err(),
+                "auth_type {auth_type}, context {context_id}, alter {alter}"
+            );
+            assert_eq!(client.state(), BindState::Failed);
+        }
+    }
+}

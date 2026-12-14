@@ -15,6 +15,11 @@
 //! and `AUTHN_LEVEL_PKT_PRIVACY`. Call and packet level are refused. SPNEGO (`auth_type` 9),
 //! Schannel and Netlogon are not here.
 //!
+//! **Header signing.** The server agrees it with a flag nothing protects. Without it Kerberos
+//! signs the stub data only, and this crate does not send the verification trailer of MS-RPCE
+//! 2.2.2.13 in its place. [`crate::rpce::ClientConfig::require_header_signing`] makes the bind
+//! fail instead.
+//!
 //! **Secrets** come from the caller and stay in the types of [`crate::credssp`] and
 //! [`crate::kerberos`], which redact them in `Debug`; every error is a fixed string.
 

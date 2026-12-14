@@ -86,6 +86,20 @@ What MS-RPCE does fix, and the code checks against it:
   context ends the client (2.2.2.11: every fragment keeps them). `auth_reserved` is ignored. Without header signing those
   octets and `auth_pad_length` are not signed (3.3.1.5.2.2), so the padding length stays open to change by up to 15 octets,
   as do the header's flags and `call_id`; the header signing flag itself is negotiated in the clear.
+- `ClientConfig::require_header_signing` fails the bind, before the next leg is made, when the bind_ack has no
+  `PFC_SUPPORT_HEADER_SIGN`. It is off by default: 3.3.1.5.2.2 defines the protection of a connection without header signing
+  as a MUST, and no text read lets a client refuse it. It is the safer setting all the same: the compensating control of
+  2.2.2.13 and 5.1.1, the verification trailer, is not built. A caller should set it unless its server is known to lack
+  header signing; turning it on by default is an owner decision, best taken once a Windows peer has been seen to set the
+  flag. It needs a provider at integrity or privacy.
+- A bind_ack or alter_context_resp whose `sec_trailer` names another `auth_type` or `auth_context_id` than the provider's
+  ends the client. Its `auth_level` is not compared: no text read says a server cannot answer with another.
+- A fault with a `sec_trailer` ends the client ("authentication trailer on this PDU type"). MS-RPCE 2.2.2.8, 2.2.2.12 and
+  3.3.1.5.2.2 give a fault no token and no protection, and 2.2.2.11 speaks of `auth_length` for PDUs in general without
+  naming the fault; C706 12.6.4.7, which would settle it, is not in the store. A fault answering an alter_context
+  (3.3.1.5.2.1) is also an error ("fault for an unknown call"), so its status is not surfaced.
+- `feed` processes the whole fragments of its buffer in place and removes them once, so the cost of a read grows with its
+  length however small the fragments are.
 - Which requests carry a trailer: those at `auth_level` PKT (4) or above, when a provider is present. The text says the level
   decides "what security protection is applied to what segment of the PDU" (2.2.2.11; the table is in 3.3.1.5.2.2, which gives
   no protection at PKT); CONNECT (2) authenticates at bind only. A response without a trailer at those levels is an error.
