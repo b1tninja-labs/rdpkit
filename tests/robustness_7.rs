@@ -3474,7 +3474,9 @@ mod gfx {
     #[test]
     fn sweep_progressive_context_state_stays_bounded_over_many_surfaces() {
         let mut s = Sweep::new("progressive/prior", 256 << 20).with_slow(Duration::from_secs(20));
-        for surfaces in [4u16, 24, 80] {
+        // 48 is enough: tile state kept per surface would be about 46 MiB against the 38 MiB allowed below. 80 took over
+        // 20 s in a debug build on a CI runner.
+        for surfaces in [4u16, 24, 48] {
             let label = format!("surfaces{surfaces}");
             s.case(&label, &[], || {
             let limits = EgfxLimits {
