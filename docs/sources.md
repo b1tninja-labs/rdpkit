@@ -263,3 +263,11 @@ Kerberos referrals, TCP fallback and clock skew, 2026-12-13 (`src/kerberos.rs`, 
 Bulk compression, 2026-12-13 (`src/bulk.rs`, `src/server_session.rs`, `src/update_server.rs`, `docs/notes/bulk.md`): MS-RDPBCGR 3.1.8 to 3.1.8.4.2.2.2 from the pinned PDF in `D:\reference\msos\zips\windows.zip` (v20260309, pages 260-269, `pdftotext -layout`; Figure 6 viewed as an image); the 3.1.8.4 code tables are text. MS-RDPEGDI 2.2.2.4.1, 3.1.8.2.1, 3.1.8.2.2 through `openspecs_read` (Figures 10-12 not seen).
 
 RemoteFX figures, 2026-12-13 (`src/rfx.rs`, `src/progressive.rs`, `docs/notes/rfx.md`): MS-RDPRFX v20240423 pinned PDF, same archive, pages read as images: 3.1.8.1.3 (Figure 5), 3.1.8.1.4 (Figure 6), 3.1.8.1.5 (Figures 7, 8), 3.1.8.2.4 (Figure 14), 3.1.8.2.5 (Figure 15). MS-RDPEGFX v2026-05-11, read as images: 3.1.8.1.2 to 3.1.8.1.5.1, 3.2.8.1.1 to 3.2.8.1.5.3, 3.3.8.2.1 to 3.3.8.2.3.
+
+Drawing order execution, 2026-12-13 (`src/screen.rs`, `docs/notes/screen.md`): MS-RDPEGDI 2.2.2.2.1.1.1.8, 2.2.2.2.1.1.2 (the painted orders), 2.2.2.2.1.2.2 to .4, .7, .8, 2.2.2.2.1.3, 3.1.1.1, 3.2.5.1 (in part; the hatch figures of 2.2.2.2.1.1.2.3 were viewed from the PDF and not used); MS-RDPBCGR 2.2.9.1.1.3.1.2.2, 2.2.9.2.1.1; Rec. ITU-T T.128 (06/2008) clause 5 and 8.16 (`pdftotext`, pinned PDF).
+
+Review of the Kerberos KDC exchanges, 2026-12-13 (`src/kerberos.rs`): RFC 3962 8 (now read: a spoofed low iteration count weakens the client's reply, and an implementation may enforce a lower bound; used for `AsPolicy::min_s2k_iterations`), RFC 6806 6 (server name in an AS reply), RFC 4120 3.1.5 (`authtime` offset).
+
+RPC header signing and fault PDUs, 2026-12-13 (`src/rpce.rs`): MS-RPCE 2.2.2.3, 2.2.2.8, 2.2.2.11 to 2.2.2.13 (with 2.2.2.13.2), 3.3.1.1.2, 3.3.1.5.2.1, 3.3.1.5.2.2, 3.3.2.5.1, 3.3.3.4.1, 3.3.3.5.1, 4.1, 5.1.1 and the product notes, through `openspecs_read`. C706 12.6.4.7 is not in the store, so whether a fault may carry an authentication verifier is unverified.
+
+RDP 6.0 expansion rule and flowcharts, 2026-12-13 (`src/bulk.rs`, `src/server_session.rs`): MS-RDPEGDI 3.1.8.1.1 to 3.1.8.1.3, 3.1.8.1.4.3, 3.1.8.2.2.2, 3.1.8.2.3 and MS-RDPBCGR 3.1.8.2, 3.1.8.2.1 (`openspecs_read`); Figures 8 to 12 of `[MS-RDPEGDI].pdf` v20240423 (PDF pages 134, 137, 141 to 143), viewed as images.

@@ -47,7 +47,7 @@ this crate's own peer has exercised, and the live runs of 2026-12-05 covered the
 | [`gcc`](../src/gcc.rs) | GCC Conference Create and the client and server data blocks (real PER) | ITU-T T.124; X.691; MS-RDPBCGR | both | built | 5 / 0 | [`gcc.md`](notes/gcc.md) |
 | [`info`](../src/info.rs) | Security headers, Security Exchange, Client Info, licensing envelope and typed licence messages | MS-RDPBCGR; MS-RDPELE | both | built | 4 / 0 | [`info.md`](notes/info.md) |
 | [`input`](../src/input.rs) | Slow-path and fast-path input events | MS-RDPBCGR | both | built | 2 / 0 | [`input.md`](notes/input.md) |
-| [`kerberos`](../src/kerberos.rs) | Sans-I/O Kerberos 5 client: messages, keys, GSS tokens, `EncTicketPart` | RFC 4120; RFC 4121; RFC 3962; MS-KILE | client | built | 6 / 0 | [`kerberos.md`](notes/kerberos.md) |
+| [`kerberos`](../src/kerberos.rs) | Sans-I/O Kerberos 5 client: messages, keys, GSS tokens, `EncTicketPart` | RFC 4120; RFC 4121; RFC 3962; MS-KILE | client | built | 7 / 0 | [`kerberos.md`](notes/kerberos.md) |
 | [`licensing_server`](../src/licensing_server.rs) | Licensing server state machine and the licensing key schedule and MAC | MS-RDPELE | server | partly | 4 / 1 | [`licensing-server.md`](notes/licensing-server.md) |
 | [`mcs`](../src/mcs.rs) | MCS Connect-Initial and Connect-Response and the domain PDUs | ITU-T T.125; X.690; MS-RDPBCGR | both | built | 1 / 0 | [`mcs.md`](notes/mcs.md) |
 | [`ndr`](../src/ndr.rs) | NDR 2.0 primitives shared by `tsgu_rpc` | MS-RPCE; C706 | both | built | 1 / 0 | [`rpce.md`](notes/rpce.md) |
@@ -77,10 +77,10 @@ this crate's own peer has exercised, and the live runs of 2026-12-05 covered the
 | [`rdstls`](../src/rdstls.rs) | RDSTLS redirection credential PDUs and client | MS-RDPBCGR | client | partly | 5 / 1 | [`rdstls.md`](notes/rdstls.md) |
 | [`redirect`](../src/redirect.rs) | Server Redirection, auto-detect, multitransport bootstrap, heartbeat, Deactivate All | MS-RDPBCGR | both | built | 3 / 0 | [`redirect.md`](notes/redirect.md) |
 | [`rfx`](../src/rfx.rs) | RemoteFX framing, RLGR, inverse DWT, colour step, tile encoder and message builders | MS-RDPRFX | both | partly | 6 / 3 | [`rfx.md`](notes/rfx.md) |
-| [`rpce`](../src/rpce.rs) | Connection-oriented RPC PDUs and a bind-and-call client | MS-RPCE; C706 | client | partly | 5 / 1 | [`rpce.md`](notes/rpce.md) |
-| [`rpce_auth`](../src/rpce_auth.rs) | NTLM and Kerberos as security providers of an authenticated RPC bind | MS-RPCE; MS-NLMP; MS-KILE; RFC 4121 | client | partly | 4 / 1 | [`rpce.md`](notes/rpce.md) |
+| [`rpce`](../src/rpce.rs) | Connection-oriented RPC PDUs and a bind-and-call client | MS-RPCE; C706 | client | partly | 8 / 2 | [`rpce.md`](notes/rpce.md) |
+| [`rpce_auth`](../src/rpce_auth.rs) | NTLM and Kerberos as security providers of an authenticated RPC bind | MS-RPCE; MS-NLMP; MS-KILE; RFC 4121 | client | partly | 6 / 1 | [`rpce.md`](notes/rpce.md) |
 | [`scard`](../src/scard.rs) | Smart card redirection: NDR call and return structures and a client over a PC/SC backend trait | MS-RDPESC | client | partly | 12 / 1 | [`scard.md`](notes/scard.md) |
-| [`screen`](../src/screen.rs) | `Screen`: assembles session events into a canvas, pointer store and dirty rectangle | this crate (reads MS-RDPBCGR, MS-RDPEGFX output) | client | built | 5 / 0 | [`screen.md`](notes/screen.md) |
+| [`screen`](../src/screen.rs) | `Screen`: assembles session events into a canvas, pointer store and dirty rectangle | this crate (reads MS-RDPBCGR, MS-RDPEGFX output) | client | built | 6 / 0 | [`screen.md`](notes/screen.md) |
 | [`security`](../src/security.rs) | Standard RDP Security: certificate, RSA, RC4, MACs, Triple DES and the FIPS packet path | MS-RDPBCGR | both | partly | 3 / 1 | [`security.md`](notes/security.md) |
 | [`server_session`](../src/server_session.rs) | Server connection driver: X.224 to the Active state, input, channels and output | MS-RDPBCGR | server | built | 26 / 0 | [`server-session.md`](notes/server-session.md) |
 | [`session`](../src/session.rs) | Client connection driver: X.224 to the Active state, static channels, events | MS-RDPBCGR | client | built | 30 / 0 | [`session.md`](notes/session.md) |
@@ -95,7 +95,7 @@ this crate's own peer has exercised, and the live runs of 2026-12-05 covered the
 | [`udp2`](../src/udp2.rs) | RDP-UDP2 version 3 data transfer | MS-RDPEUDP2 | both | partly | 7 / 3 | [`udp.md`](notes/udp.md) |
 | [`udp2cc`](../src/udp2cc.rs) | Delay-based congestion window for the RDP-UDP2 sender (a chosen reading, opt-in) | MS-RDPEUDP2; MS-RDPEUDP | both | partly | 1 / 1 | [`udp.md`](notes/udp.md) |
 | [`update`](../src/update.rs) | Update PDU bodies: pointer, error info, keyboard, monitor layout, surface commands | MS-RDPBCGR; MS-RDPEGDI | both | built | 2 / 0 | [`update.md`](notes/update.md) |
-| [`update_server`](../src/update_server.rs) | Server update encoders: bitmap, pointer, surface commands, slow-path and fast-path builders | MS-RDPBCGR | server | partly | 14 / 2 | [`update-server.md`](notes/update-server.md) |
+| [`update_server`](../src/update_server.rs) | Server update encoders: bitmap, pointer, surface commands, slow-path and fast-path builders | MS-RDPBCGR | server | partly | 15 / 2 | [`update-server.md`](notes/update-server.md) |
 | [`usb`](../src/usb.rs) | USB redirection channel messages | MS-RDPEUSB | client | partly | 2 / 1 | [`usb.md`](notes/usb.md) |
 | [`webauthn`](../src/webauthn.rs) | WebAuthn redirection request and response messages | MS-RDPEWA | client | built | 1 / 0 | [`webauthn.md`](notes/webauthn.md) |
 | [`x224`](../src/x224.rs) | TPKT and X.224 Connection Request and Confirm, Data TPDU header | ITU-T T.123; X.224; MS-RDPBCGR | both | built | 4 / 0 | [`x224.md`](notes/x224.md) |
@@ -116,7 +116,7 @@ this crate's own peer has exercised, and the live runs of 2026-12-05 covered the
 
 Matrix rows that name no module by that rule (2 `[ok]` and 7 `[open]` at 2026-12-05: the crate-wide robustness sweep, the
 no-credential rule, the Hyper-V transport, the real-server capture and similar) are not in the Rows column. Totals over the
-whole matrix at 2026-12-13, `05e6cb2` plus the rows added with this count: 401 `[ok]` and 68 `[open]` rows, 469 in all (`grep -c '^| \[ok\]' ROADMAP.md` and
+whole matrix at 2026-12-13, `c2211fb` plus the rows added with this count: 406 `[ok]` and 70 `[open]` rows, 476 in all (`grep -c '^| \[ok\]' ROADMAP.md` and
 `grep -c '^| \[open\]' ROADMAP.md`). The per-module counts add up to more than the total because a row that names several modules counts for each.
 
 ## Not modules

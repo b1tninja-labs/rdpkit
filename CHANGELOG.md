@@ -40,6 +40,19 @@ different octets on the wire.
   output coefficients differ slightly from before and its own round trip is off by up to one unit more.
 - RemoteFX Progressive encoder: a pass too long for a tile block is refused without changing the reference; SRL streams
   now cover trailing zeros and end with the zero octet of MS-RDPEGFX 3.1.8.1.5.
+- `screen`: drawing orders are now executed (DstBlt, PatBlt, OpaqueRect, ScrBlt, MemBlt, Mem3Blt, their multi forms,
+  SaveBitmap, and the bitmap, colour table, brush and offscreen caches), bounded by the new `OrderLimits`.
+  `Screen::count_orders` is renamed to `apply_orders`, and `unrendered_orders` counts only what was not painted.
+  No server's picture has been compared with it.
+- `kerberos`: `AsPolicy::min_s2k_iterations` (new field, default 4096) refuses a password hint with a lower PBKDF2 count,
+  and `AsExchange` checks hints before taking them. With `canonicalize`, an AS-REP that changes the server name is
+  refused. A grant after a clock correction takes its offset from the reply's `authtime`. An `AsPolicy` struct literal
+  without `..Default::default()` no longer compiles.
+- `rpce`: `ClientConfig::require_header_signing` (new field, off by default) fails a bind that does not agree header
+  signing; a bind answer under another `auth_type` or `auth_context_id` is refused; `Client::feed` is linear.
+- Fixed: the RDP 6.0 compressor no longer marks expanded output as compressed (it sends the data under
+  `PACKET_FLUSHED`) and refuses a packet of 65,536 octets. The RDP 6.1 sender sets `L1_INNER_COMPRESSION` even when
+  level 2 passes the data on uncompressed.
 
 - The crates.io description, which still said "Offline RDP codec ... X.224, MCS, MS-RDPBCGR PDUs", now says what the crate is.
 - README rewritten for crates.io: what has and has not met a real server, a minimal example, the module map by area, the safety
