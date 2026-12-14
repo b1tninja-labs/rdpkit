@@ -16,6 +16,9 @@
 //! hand and wrapped in an MCS Send Data Request; the RDP 6.1 level-1 receiver is written again here
 //! from MS-RDPEGDI 2.2.2.4.1 and 3.1.8.2.1 (a history, an offset, `MatchOutputOffset` relative to the
 //! output) so the sender is read by a decoder that is not the crate's.
+//!
+//! Since 2026-12-13 the sender chains level 2 when it shrinks the level-1 output. That stage is undone
+//! with the crate's 64K MPPC decompressor; the level-1 octets under it are still the hand-typed ones.
 
 #![allow(
     clippy::too_many_lines,
@@ -1081,6 +1084,7 @@ fn noise(n: usize) -> Vec<u8> {
 struct L1 {
     hist: Vec<u8>,
     off: usize,
+    level2: MppcDecompressor,
 }
 
 impl L1 {
@@ -1088,7 +1092,19 @@ impl L1 {
         Self {
             hist: vec![0; 2_000_000],
             off: 0,
+            level2: MppcDecompressor::new(MppcKind::Rdp5),
         }
+    }
+
+    /// The packet with its level-2 stage undone. Each packet goes through here once, in order.
+    fn unchain(&mut self, p: &[u8]) -> Vec<u8> {
+        if p[0] & 0x10 == 0 {
+            assert_eq!(p[1], 0, "Level2ComprFlags");
+            return p.to_vec();
+        }
+        let mut plain = vec![p[0] & !0x10, 0];
+        self.level2.decompress(p[1], &p[2..], &mut plain).unwrap();
+        plain
     }
 
     fn put(&mut self, out: &mut Vec<u8>, b: u8) {
@@ -1098,13 +1114,8 @@ impl L1 {
     }
 
     fn packet(&mut self, p: &[u8]) -> Vec<u8> {
+        let p = &self.unchain(p)[..];
         let l1 = p[0];
-        assert_eq!(
-            l1 & 0x10,
-            0,
-            "L1_INNER_COMPRESSION is not used by this sender"
-        );
-        assert_eq!(p[1], 0, "Level2ComprFlags");
         if l1 & 0x04 != 0 {
             self.hist.fill(0);
             self.off = 0;
@@ -1175,11 +1186,12 @@ fn an_rdp_6_1_block_has_the_octets_of_2_2_2_4_1_and_the_share_data_header_of_2_2
     level1.extend_from_slice(b"12345");
     level1.extend_from_slice(b"xyz");
     assert_eq!(level1.len(), 38);
-    // Share Control Header: totalLength 18 + 38 = 56, pduType 0x0017 (data PDU, version 1),
+    // Share Control Header: totalLength the whole PDU, pduType 0x0017 (data PDU, version 1),
     // pduSource 1002; Share Data Header: shareID, pad1, streamID, uncompressedLength (not asserted,
     // see the open row about its value), pduType2 PDUTYPE2_UPDATE 0x02, compressedType
     // PACKET_COMPRESSED | type 3 = 0x23, compressedLength.
-    assert_eq!(&wire[..6], &[0x38, 0x00, 0x17, 0x00, 0xEA, 0x03]);
+    let total = u8::try_from(wire.len()).unwrap();
+    assert_eq!(&wire[..6], &[total, 0x00, 0x17, 0x00, 0xEA, 0x03]);
     assert_eq!(&wire[6..10], &[0x0F, 0x0E, 0x0D, 0x0C]);
     assert!(
         matches!(wire[11], 0x01 | 0x02 | 0x04),
@@ -1190,9 +1202,10 @@ fn an_rdp_6_1_block_has_the_octets_of_2_2_2_4_1_and_the_share_data_header_of_2_2
     // compressedLength: the specification says "the compressed length of the packet in bytes" and
     // does not say what is counted; the crate counts what follows the Share Data Header plus four
     // (as it counts uncompressedLength). Pinned as the crate's reading, unverified.
-    assert_eq!(&wire[16..18], &[42, 0]);
-    assert_eq!(&wire[18..], level1.as_slice());
-    assert_eq!(wire.len(), 56);
+    assert_eq!(&wire[16..18], &[total - 18 + 4, 0]);
+    let mut look = L1::new();
+    assert_eq!(look.unchain(&wire[18..]), level1);
+    assert!(wire.len() <= 18 + level1.len());
     assert_eq!(L1::new().packet(&wire[18..]), body);
 
     // The second block continues the history: P18 again then ten new octets. The match source is
@@ -1204,14 +1217,15 @@ fn an_rdp_6_1_block_has_the_octets_of_2_2_2_4_1_and_the_share_data_header_of_2_2
     p.server.send_slow_path_update(&second).unwrap();
     let wire = next_slow(&mut p);
     assert_eq!(wire[15], 0x23);
-    assert_eq!(wire[18] & 0x07, 0x01, "no restart, compressed");
-    assert_eq!(&wire[20..22], &[1, 0], "one match");
+    let under = look.unchain(&wire[18..]);
+    assert_eq!(under[0] & 0x07, 0x01, "no restart, compressed");
+    assert_eq!(&under[2..4], &[1, 0], "one match");
     assert_eq!(
-        &wire[22..26],
+        &under[4..8],
         &[0x12, 0x00, 0x00, 0x00],
         "length 18 at output offset 0"
     );
-    assert_eq!(wire.len() - 18, 4 + 8 + 10);
+    assert_eq!(under.len(), 4 + 8 + 10);
     assert_eq!(dec.packet(&wire[18..]), second);
 }
 
@@ -1387,18 +1401,19 @@ fn a_fast_path_update_over_fifty_octets_has_the_compression_field_of_2_2_9_1_2_1
         .send_fast_path_update(UpdateCode::Bitmap, &body)
         .unwrap();
     let pk = p.server.poll_transmit().unwrap();
-    // fpOutputHeader 0 (fast path, no security), length1 0x30 (48 octets, under 128 so one octet),
-    // updateHeader: updateCode 1 | fragmentation 0 << 4 | compression 2 << 6 = 0x81,
-    // compressionFlags 0x23, size 42, then the level-1 data: L1_COMPRESSED, Level2 0, one match of
-    // 30 at output offset 30 from history offset 0, the 30 literals.
-    let mut want = vec![
-        0x00, 0x30, 0x81, 0x23, 0x2A, 0x00, 0x01, 0x00, 0x01, 0x00, 0x1E, 0x00, 0x1E, 0x00, 0x00,
-        0x00, 0x00, 0x00,
+    // One update: updateCode 1 | fragmentation 0 << 4 | compression 2 << 6 = 0x81,
+    // compressionFlags 0x23, then under level 2 the level-1 data: L1_COMPRESSED, Level2 0, one
+    // match of 30 at output offset 30 from history offset 0, the 30 literals.
+    let ups = fast_updates(&pk);
+    assert_eq!(ups.len(), 1);
+    assert_eq!((ups[0].0, ups[0].1), (0x81, Some(0x23)));
+    let mut level1 = vec![
+        0x01, 0x00, 0x01, 0x00, 0x1E, 0x00, 0x1E, 0x00, 0x00, 0x00, 0x00, 0x00,
     ];
-    want.extend_from_slice(Q30);
-    assert_eq!(pk, want);
+    level1.extend_from_slice(Q30);
+    assert_eq!(L1::new().unchain(&ups[0].2), level1);
     // The client reads the same octets (as a Palette update, whose body it hands out whole).
-    let mut typed = want.clone();
+    let mut typed = pk.clone();
     typed[2] = 0x82;
     let mut q = compression_pair(3);
     q.client.feed(&typed).unwrap();
@@ -1430,12 +1445,14 @@ fn a_fast_path_update_of_fifty_octets_or_less_has_no_compression_field() {
     q.server
         .send_fast_path_update(UpdateCode::Bitmap, &body)
         .unwrap();
-    let mut want = vec![
-        0x00, 0x30, 0x81, 0x23, 0x2A, 0x00, 0x01, 0x00, 0x01, 0x00, 0x15, 0x00, 0x1E, 0x00, 0x00,
-        0x00, 0x00, 0x00,
+    let ups = fast_updates(&q.server.poll_transmit().unwrap());
+    assert_eq!(ups.len(), 1);
+    assert_eq!((ups[0].0, ups[0].1), (0x81, Some(0x23)));
+    let mut level1 = vec![
+        0x01, 0x00, 0x01, 0x00, 0x15, 0x00, 0x1E, 0x00, 0x00, 0x00, 0x00, 0x00,
     ];
-    want.extend_from_slice(Q30);
-    assert_eq!(q.server.poll_transmit().unwrap(), want);
+    level1.extend_from_slice(Q30);
+    assert_eq!(L1::new().unchain(&ups[0].2), level1);
 }
 
 /// The updates of a fast-path PDU read by hand: (updateHeader, compressionFlags, data).

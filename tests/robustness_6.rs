@@ -1876,9 +1876,11 @@ fn sweep_heartbeat_to_client() {
 // ---------------------------------------------------------------------------------------------
 
 /// A level-1 receiver (MS-RDPEGDI 2.2.2.4.1, 3.1.8.2.1) that reports an error instead of panicking.
+/// A chained level-2 stage is undone first, with the crate's 64K MPPC decompressor.
 struct L1 {
     hist: Vec<u8>,
     off: usize,
+    level2: rdpkit::bulk::MppcDecompressor,
 }
 
 impl L1 {
@@ -1886,6 +1888,7 @@ impl L1 {
         Self {
             hist: vec![0; 2_000_000],
             off: 0,
+            level2: rdpkit::bulk::MppcDecompressor::new(rdpkit::bulk::MppcKind::Rdp5),
         }
     }
 
@@ -1904,9 +1907,19 @@ impl L1 {
             return Err("short level-1 packet".into());
         }
         let l1 = p[0];
-        if l1 & 0x10 != 0 || p[1] != 0 {
-            return Err("level 2 chained".into());
-        }
+        let mut plain;
+        let p = if l1 & 0x10 == 0 {
+            if p[1] != 0 {
+                return Err("level-2 flags without L1_INNER_COMPRESSION".into());
+            }
+            p
+        } else {
+            plain = vec![l1, 0];
+            self.level2
+                .decompress(p[1], &p[2..], &mut plain)
+                .map_err(|e| format!("level 2: {e}"))?;
+            &plain[..]
+        };
         if l1 & 0x04 != 0 {
             self.hist.fill(0);
             self.off = 0;

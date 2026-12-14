@@ -846,17 +846,22 @@ fn rdp_6_1_blocks_are_the_octets_of_2_2_2_4_1() {
     let (_, wire) = indication(&p.server.poll_transmit().unwrap());
     // The Share Data Header says type 3 with PACKET_COMPRESSED (0x23).
     assert_eq!(wire[15], 0x23);
-    // Level1ComprFlags L1_COMPRESSED, Level2ComprFlags 0, MatchCount 1, then one
-    // RDP61_MATCH_DETAILS (length 20 at output offset 20, from history offset 0), then the 20
-    // literals.
-    let mut want = vec![
-        0x01, 0x00, 0x01, 0x00, 0x14, 0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00,
-    ];
+    // Level1ComprFlags L1_COMPRESSED and L1_INNER_COMPRESSION, Level2ComprFlags
+    // PACKET_COMPRESSED with PACKET_COMPR_TYPE_64K, then the level-2 data.
+    assert_eq!(&wire[18..20], &[0x11, 0x21]);
+    // Under level 2: MatchCount 1, one RDP61_MATCH_DETAILS (length 20 at output offset 20,
+    // from history offset 0), then the 20 literals.
+    let mut want = vec![0x01, 0x00, 0x14, 0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00];
     want.extend_from_slice(pattern);
-    assert_eq!(&wire[18..], want.as_slice());
+    let mut level1 = Vec::new();
+    MppcDecompressor::new(MppcKind::Rdp5)
+        .decompress(wire[19], &wire[20..], &mut level1)
+        .unwrap();
+    assert_eq!(level1, want);
+    assert!(wire.len() - 20 < want.len());
     assert_eq!(
         usize::from(u16::from_le_bytes([wire[16], wire[17]])),
-        want.len() + 4
+        wire.len() - 18 + 4
     );
     let mut out = Vec::new();
     Rdp61Level1Decompressor::new()
@@ -900,6 +905,9 @@ fn the_rdp_6_1_history_wraps_with_l1_packet_at_front_and_restarts_after_an_unsen
             fronts += 1;
         }
         if want_front {
+            // The level-2 history was reset too, and says so (MS-RDPEGDI 3.1.8.2.1).
+            assert_ne!(l1 & 0x10, 0, "L1_INNER_COMPRESSION");
+            assert_ne!(wire[19] & 0x80, 0, "PACKET_FLUSHED at level 2");
             after_noise = Some(l1);
             want_front = false;
         }
@@ -916,6 +924,35 @@ fn the_rdp_6_1_history_wraps_with_l1_packet_at_front_and_restarts_after_an_unsen
     );
     // The restart after the unsent block, and the wrap past 2,000,000 octets.
     assert!(fronts >= 2, "{fronts}");
+}
+
+#[test]
+fn rdp_6_1_level_2_is_left_out_when_it_does_not_shrink_and_flushes_next_time() {
+    let mut p = compression_pair(Some(3));
+    let mut dec = Rdp61Level1Decompressor::new();
+    let send = |p: &mut Pair, body: &[u8]| {
+        p.server.send_slow_path_update(body).unwrap();
+        indication(&p.server.poll_transmit().unwrap()).1
+    };
+    let mut decode = |wire: &[u8]| {
+        let mut out = Vec::new();
+        dec.decompress_packet(&wire[18..], &mut out).unwrap();
+        out
+    };
+    let first = send(&mut p, &text(400));
+    assert_eq!(first[18] & 0x10, 0x10, "level 2 on text");
+    assert_eq!(decode(&first), text(400));
+    // 128 distinct octets of 0x80 and above, twice: level 1 makes one match of it, and level 2
+    // would take nine bits for each of the 128 literals, so level 1 goes out alone.
+    let high: Vec<u8> = (0x80..=0xFF).chain(0x80..=0xFF).collect();
+    let alone = send(&mut p, &high);
+    assert_eq!(alone[15], 0x23);
+    assert_eq!(&alone[18..20], &[0x01, 0x00]);
+    assert_eq!(decode(&alone), high);
+    let after = send(&mut p, &text(400));
+    assert_eq!(after[18] & 0x14, 0x10, "level 2, no level-1 restart");
+    assert_eq!(after[19] & 0x80, 0x80, "PACKET_FLUSHED at level 2");
+    assert_eq!(decode(&after), text(400));
 }
 
 #[test]

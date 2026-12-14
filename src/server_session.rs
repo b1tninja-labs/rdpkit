@@ -37,8 +37,9 @@ use alloc::vec::Vec;
 
 use crate::Error;
 use crate::bulk::{
-    L1_COMPRESSED, L1_HISTORY_SIZE, L1_MAX_BLOCK, L1_NO_COMPRESSION, L1_PACKET_AT_FRONT,
-    MppcCompressor, MppcDecompressor, MppcKind, PACKET_COMPRESSED, Rdp6BitOrder, Rdp6Compressor,
+    L1_COMPRESSED, L1_HISTORY_SIZE, L1_INNER_COMPRESSION, L1_MAX_BLOCK, L1_NO_COMPRESSION,
+    L1_PACKET_AT_FRONT, MppcCompressor, MppcDecompressor, MppcKind, PACKET_COMPRESSED,
+    Rdp6BitOrder, Rdp6Compressor,
 };
 use crate::caps::CapabilitySet;
 use crate::channel::{
@@ -3016,7 +3017,7 @@ impl ServerSession {
     /// level, slow-path updates ([`Self::send_slow_path_update`]) and fast-path updates
     /// ([`Self::send_fast_path_update`]) when the Client Info does. The type is the highest of
     /// RDP 4.0 (0), 5.0 (1), 6.0 (2, once [`Self::set_rdp6_bit_order`] chose its packing) and
-    /// 6.1 (3, level-1 matches without the level-2 stage) that the client advertised (3.1.8). One
+    /// 6.1 (3, level-1 matches with RDP 5.0 chained over them) that the client advertised (3.1.8). One
     /// history serves every compressed output of the session (this crate's reading of 3.1.8.1,
     /// unverified). Off by default.
     pub fn set_compression(&mut self, on: bool) {
@@ -3342,8 +3343,12 @@ const RDP61_MIN_MATCH: usize = 16;
 
 /// The level-1 sender of RDP 6.1 bulk compression: a 2,000,000 octet history that mirrors the
 /// receiver's ([`crate::bulk::Rdp61Level1Decompressor`]), a match finder over four-octet hashes
-/// and the `RDP61_COMPRESSED_DATA` writer. No level-2 stage is chained (`L1_INNER_COMPRESSION`
-/// is never set). The history is allocated at the first packet.
+/// and the `RDP61_COMPRESSED_DATA` writer, with the level-2 stage (RDP 5.0 bulk compression,
+/// [`MppcCompressor`]) chained over it. The level-1 history is allocated at the first packet.
+///
+/// MS-RDPEGDI 3.1.8.2.1: `L1_INNER_COMPRESSION` is set only when level 2 made the level-1 output
+/// smaller; otherwise that output goes as it is, and the level-2 history is reset so that the
+/// next level-2 compressed block carries `PACKET_FLUSHED`.
 ///
 /// MS-RDPEGDI 3.1.8.2.1 asks for the history to restart at offset 0 when a block does not fit
 /// and for the receiver to be told (`L1_PACKET_AT_FRONT`); a block that is not sent compressed
@@ -3357,6 +3362,7 @@ struct Rdp61Compressor {
     table: Vec<u32>,
     /// The next block carries `L1_PACKET_AT_FRONT`.
     front: bool,
+    level2: MppcCompressor,
 }
 
 impl Rdp61Compressor {
@@ -3367,11 +3373,13 @@ impl Rdp61Compressor {
             high: 0,
             table: Vec::new(),
             front: false,
+            level2: MppcCompressor::new(MppcKind::Rdp5),
         }
     }
 
     fn flush(&mut self) {
         self.front = true;
+        self.level2.flush();
     }
 
     fn hash(four: &[u8]) -> usize {
@@ -3381,8 +3389,8 @@ impl Rdp61Compressor {
 
     /// Compress one block into `out` as an `RDP61_COMPRESSED_DATA` and return the outer
     /// compression octet (type 3 and `PACKET_COMPRESSED`). A block without a worthwhile match is
-    /// written as `L1_NO_COMPRESSION`, which is larger than the block: the caller sends the block
-    /// uncompressed and flushes.
+    /// written as `L1_NO_COMPRESSION`; if level 2 does not shrink it either, the result is larger
+    /// than the block and the caller sends the block uncompressed and flushes.
     fn compress(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<u8, Error> {
         if data.len() >= L1_MAX_BLOCK {
             return Err(Error::Invalid("level-1 block of 16383 octets or more"));
@@ -3457,7 +3465,24 @@ impl Rdp61Compressor {
             out.extend_from_slice(&literals);
         }
         self.offset = base + data.len();
+        self.chain_level2(out)?;
         Ok(COMPRESSION_RDP61 | PACKET_COMPRESSED)
+    }
+
+    /// Run level 2 over everything after the two flag octets of `packet`.
+    fn chain_level2(&mut self, packet: &mut Vec<u8>) -> Result<(), Error> {
+        let mut inner = Vec::new();
+        let flags = self.level2.compress(&packet[2..], &mut inner)?;
+        if flags & PACKET_COMPRESSED != 0 && inner.len() < packet.len() - 2 {
+            packet[0] |= L1_INNER_COMPRESSION;
+            packet[1] = flags;
+            packet.truncate(2);
+            packet.append(&mut inner);
+        } else {
+            // The receiver does not see this block at level 2, so its history must restart.
+            self.level2.flush();
+        }
+        Ok(())
     }
 }
 
