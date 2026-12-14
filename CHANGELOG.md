@@ -80,6 +80,7 @@ different octets on the wire.
 - `tools/rdpvm` and `rdpvm_ffi.dll`: opt-in audio playback (`Options::audio`, `RDPVM_OPTION_AUDIO`, `rdpvm_copy_audio`,
   `rdpvm --audio`), added within ABI version 1. On a Windows Server 2025 VM, PCM arrived in the enhanced session after a
   user signed in to the guest.
+- `tools/rdpvm`: Set Error Info with `ERRINFO_NONE` no longer ends the session.
 - `tools/rdpvm`: the first `poll` counts drawing that arrived while connecting; `tools/rdpconnect`: a socket failure names
   the system's error code.
 

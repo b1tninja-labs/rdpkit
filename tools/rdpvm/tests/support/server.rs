@@ -20,6 +20,7 @@ use rdpkit::input::FastPathEvent;
 use rdpkit::preconnect::PreconnectionPdu;
 use rdpkit::rdpsnd::{AudioFormat, Formats, SndPdu, Wave2, format_tag};
 use rdpkit::server_session::{ServerConfig, ServerEvent, ServerSession};
+use rdpkit::update::ErrorInfo;
 use rdpkit::x509::Certificate;
 use rdpvm::sspi::{ServerContext, ServerCredentials, accept_requirements};
 use tlskit::auth::SignatureScheme;
@@ -206,6 +207,8 @@ pub enum Mode {
     Paint,
     /// Say nothing after `CredSSP`.
     Stall,
+    /// Send Set Error Info with this code once the session is active, then draw [`PAINT`].
+    ErrorInfo(u32),
     /// Play `blocks` blocks of [`sound`] once the session is active, on `AUDIO_PLAYBACK_DVC` or on the static
     /// channel, then draw [`PAINT`].
     Sound {
@@ -493,6 +496,12 @@ fn serve(listener: &TcpListener, cert: &[u8], key: p256::SecretKey, mode: Mode) 
                                 .unwrap();
                         }
                         Mode::Sound { .. } => play(&mut session, false, &audio_formats()),
+                        Mode::ErrorInfo(code) => {
+                            session.send_error_info(ErrorInfo(code)).unwrap();
+                            session
+                                .send_fast_path_update(UpdateCode::Bitmap, &paint())
+                                .unwrap();
+                        }
                         _ => {}
                     }
                     if mode == Mode::Paint {

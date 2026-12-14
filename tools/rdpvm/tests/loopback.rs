@@ -192,3 +192,38 @@ fn without_the_option_no_channel_is_asked_for() {
     console.disconnect().unwrap();
     assert_eq!(server.handle.join().unwrap().channels, [] as [String; 0]);
 }
+
+/// Polls until something is drawn or the console reports a failure.
+fn first_drawing(console: &mut Console) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let update = console.poll().map_err(|e| e.to_string())?;
+        if update.drawing > 0 {
+            return Ok(());
+        }
+        assert!(!update.ended && std::time::Instant::now() < deadline);
+    }
+}
+
+#[test]
+fn error_info_none_does_not_end_the_session() {
+    // MS-RDPBCGR 2.2.5.1.1: ERRINFO_NONE means no error and SHOULD be ignored.
+    let server = spawn(Mode::ErrorInfo(0));
+    let (console, _) = connect(&options(&server, Some(server.fingerprint)));
+    let mut console = console.unwrap();
+    first_drawing(&mut console).unwrap();
+    console.disconnect().unwrap();
+    server.handle.join().unwrap();
+}
+
+#[test]
+fn any_other_error_info_ends_the_session() {
+    let server = spawn(Mode::ErrorInfo(3));
+    let (console, _) = connect(&options(&server, Some(server.fingerprint)));
+    // The report may arrive with the last of the connection sequence, or in a later poll.
+    let error = match console {
+        Ok(mut console) => first_drawing(&mut console).unwrap_err(),
+        Err(e) => e,
+    };
+    assert!(error.contains("error info"), "{error}");
+}

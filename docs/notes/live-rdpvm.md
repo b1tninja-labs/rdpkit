@@ -88,6 +88,9 @@ Reported by the hyperward work that loads `rdpvm_ffi.dll` (built from commit `33
 
 So on this server the format list follows a sign-in.
 
+The same work also saw this server send Set Error Info with `ERRINFO_NONE` (0) around the sign-in. The console took it
+for a failure and dropped the connection; it now ignores that code (MS-RDPBCGR 2.2.5.1.1).
+
 ## Not verified
 
 - Input against this server, resizing, redirection, licensing beyond the valid-client answer, any virtual channel other

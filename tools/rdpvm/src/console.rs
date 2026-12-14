@@ -652,7 +652,8 @@ impl Console {
                 Event::DemandActive { .. } => report(&Stage::DemandActive),
                 Event::Active => report(&Stage::Active),
                 Event::Bitmap(_) | Event::Orders(_) | Event::SurfaceCommands(_) => drawing += 1,
-                Event::ErrorInfo(info) => {
+                // MS-RDPBCGR 2.2.5.1.1: ERRINFO_NONE is no error and SHOULD be ignored.
+                Event::ErrorInfo(info) if !info.is_none() => {
                     return Err(fail(format!("the server sent error info {info:?}")));
                 }
                 Event::Redirect(_) => {
