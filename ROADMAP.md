@@ -532,8 +532,8 @@ A section number appears in an Anchor only after it was read; a document name wi
   pre-connection PDU is what `vmms.exe` wanted, and `tools/rdpvm` signed in as the current user with no password (`docs/notes/live-rdpvm.md`). The owner approved a Windows host crate with
   `unsafe` (`tools/rdpvm`) and a native DLL over it (`tools/rdpvm-ffi`); `rdpkit` keeps `unsafe` forbidden, and CI builds
   neither.
-  Audio playback from the console is built and tested against the loopback server only: the one host tried opened
-  `AUDIO_PLAYBACK_DVC` in enhanced mode and sent no format list (`docs/notes/live-rdpvm.md`), so no audio has been received.
+  Audio playback from the console works in enhanced mode on the one host tried, once a user is signed in to the guest
+  (PCM; before that the server offers no formats). Basic mode offered no audio channel (`docs/notes/live-rdpvm.md`).
 - **D5, patents.** Each Microsoft Open Specifications document carries a patent notice; whether a given one is covered
   by a promise has not been checked for any document in the spine. This also covers the one place where Microsoft-published
   text is embedded as data: the MS-RDPBCGR 5.3.3.1.1 Terminal Services signing key (`docs/notes/security.md`). The repository is public as

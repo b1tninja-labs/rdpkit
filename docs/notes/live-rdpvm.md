@@ -73,15 +73,27 @@ temporary probe in `console.rs`; run 5 was `rdpvm --enhanced --audio`.
   `RDPDR` either. That run's screen had 23291 distinct colours, where the basic run above had one.
 - Without `RDPDR` the audio channels were not created: one run, so a dependence is indicated, not proved. MS-RDPEFS
   2.1 note 1 states the opposite direction only (no `RDPDR` traffic without `RDPSND`).
-- **Why no format list came was not observed.** A guest whose Windows Audio service is not running (Windows Server does
-  not start it by default, as far as is known and unchecked here) or that has no signed-in user would be candidates.
-  The guest was not examined.
+- **The five runs did not show why no format list came.** The guest was not examined during them.
+
+### After a sign-in (2026-12-14)
+
+Reported by the hyperward work that loads `rdpvm_ffi.dll` (built from commit `33dd150`), not observed by the runs above.
+
+- The guest was examined first, changing nothing: Windows Audio and its endpoint builder were running, Remote Desktop
+  Services was running, and nobody was signed in. So a stopped audio service was not the cause.
+- Enhanced session with `RDPVM_OPTION_AUDIO`: the audio channel opened at connect and no formats were offered for more
+  than 6 minutes at the logon screen.
+- After the user signed in, formats were agreed (PCM, 44100 Hz, 2 channels, 16 bit) and non-silent samples arrived:
+  327,680 octets counted, largest sample magnitude 15519.
+
+So on this server the format list follows a sign-in.
 
 ## Not verified
 
 - Input against this server, resizing, redirection, licensing beyond the valid-client answer, any virtual channel other
   than the audio negotiation above.
-- Audio data from this server: formats, block sizes, pacing against Wave Confirms.
+- Audio from this server beyond the one report above: block sizes, pacing against Wave Confirms, other formats, audio in
+  basic mode (no audio channel was offered there).
 - A remote Hyper-V host, Kerberos, a domain account, an account outside Hyper-V Administrators, another host or guest
   build.
 - Whether `vmms.exe` checks the SPN, or reads `authInfo` at all. A wrong SPN and other credentials were not tried.
