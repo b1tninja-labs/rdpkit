@@ -1124,12 +1124,22 @@ impl fmt::Debug for Event {
 }
 
 /// What [`Client::feed`] returned.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct Output {
     /// Octets to write to the transport, in order.
     pub send: Vec<u8>,
     /// Events in the order they happened.
     pub events: Vec<Event>,
+}
+
+/// `send` can hold authentication tokens (an NTLM AUTHENTICATE message): only its length prints.
+impl fmt::Debug for Output {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Output")
+            .field("send", &format_args!("<{} octets>", self.send.len()))
+            .field("events", &self.events)
+            .finish()
+    }
 }
 
 /// The client's progress.
@@ -1431,6 +1441,14 @@ impl Client {
                     let (head, tail) = raw.split_at_mut(lay.fixed_end);
                     let (body, tail) = tail.split_at_mut(lay.trailer_off - lay.fixed_end);
                     let (trailer, token) = tail.split_at(8);
+                    // MS-RPCE 2.2.2.11: the response is under the context of the request. A
+                    // provider without header signing does not sign these fields.
+                    if trailer[0] != a.auth_type()
+                        || trailer[1] != a.level()
+                        || trailer[4..8] != a.context_id().to_le_bytes()
+                    {
+                        return Err(Error::Invalid("response security context"));
+                    }
                     a.unprotect(head, body, trailer, token)?;
                 }
                 None => return Err(Error::Invalid("unauthenticated response")),

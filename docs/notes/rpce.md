@@ -82,6 +82,10 @@ What MS-RPCE does fix, and the code checks against it:
   it is still counted from the end of the common header (C706 not read). Other implementations may pad bind PDUs to four;
   **decode does not depend on it**, it reads the pad length from the trailer (at most 15) and finds the trailer from
   `frag_length - auth_length - 8`.
+- A protected response whose `sec_trailer` names another `auth_type`, `auth_level` or `auth_context_id` than the request's
+  context ends the client (2.2.2.11: every fragment keeps them). `auth_reserved` is ignored. Without header signing those
+  octets and `auth_pad_length` are not signed (3.3.1.5.2.2), so the padding length stays open to change by up to 15 octets,
+  as do the header's flags and `call_id`; the header signing flag itself is negotiated in the clear.
 - Which requests carry a trailer: those at `auth_level` PKT (4) or above, when a provider is present. The text says the level
   decides "what security protection is applied to what segment of the PDU" (2.2.2.11; the table is in 3.3.1.5.2.2, which gives
   no protection at PKT); CONNECT (2) authenticates at bind only. A response without a trailer at those levels is an error.

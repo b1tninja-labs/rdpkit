@@ -752,3 +752,55 @@ fn kerberos_wrap_in_place_layout() {
             .is_err()
     );
 }
+
+/// The octets to send carry the authentication tokens (the NTLMv2 response can be attacked
+/// offline), so `Debug` of what `feed` returns must not print them.
+#[test]
+fn debug_of_the_client_output_does_not_print_the_tokens_to_send() {
+    let level = AUTHN_LEVEL_PKT_PRIVACY;
+    let mut client = Client::new(
+        ClientConfig::new(TS_PROXY_INTERFACE),
+        Some(Box::new(ntlm_auth(level))),
+    )
+    .unwrap();
+    client.start().unwrap();
+    let ack = bind_ack(
+        false,
+        1,
+        PFC_SUPPORT_HEADER_SIGN,
+        Some(trailer(AUTHN_WINNT, level, challenge(SERVER_FLAGS))),
+    );
+    let out = client.feed(&ack).unwrap();
+    assert_eq!(out.send[2], PTYPE_AUTH3);
+    let shown = format!("{out:?}");
+    // "NTLMSSP" as a list of octets.
+    assert!(!shown.contains("78, 84, 76, 77, 83, 83, 80"), "{shown}");
+    assert!(shown.contains("Bound"));
+}
+
+/// MS-RPCE 2.2.2.11: a response belongs to the security context of its request. Without header
+/// signing the `sec_trailer` is not signed (3.3.1.5.2.2), so only this check sees a changed
+/// `auth_type`, `auth_level` or `auth_context_id`.
+#[test]
+fn a_response_under_another_security_context_is_refused() {
+    let level = AUTHN_LEVEL_PKT_INTEGRITY;
+    // auth_type, auth_level, and the four octets of auth_context_id.
+    for at in [0, 1, 4, 5, 6, 7] {
+        let (mut client, mut server) =
+            kerberos_bound(level, ETYPE_AES256_CTS_HMAC_SHA1_96, false, 5840);
+        let (id, _) = client.call(1, b"question", CallKind::Normal).unwrap();
+        let mut wire = server.response(id, 3, b"an answer");
+        let lay = Pdu::auth_layout(&wire).unwrap().unwrap();
+        wire[lay.trailer_off + at] ^= 1;
+        assert!(client.feed(&wire).is_err(), "sec_trailer octet {at}");
+        assert_eq!(client.state(), BindState::Failed);
+    }
+    // auth_reserved is ignored on read.
+    let (mut client, mut server) =
+        kerberos_bound(level, ETYPE_AES256_CTS_HMAC_SHA1_96, false, 5840);
+    let (id, _) = client.call(1, b"question", CallKind::Normal).unwrap();
+    let mut wire = server.response(id, 3, b"an answer");
+    let lay = Pdu::auth_layout(&wire).unwrap().unwrap();
+    wire[lay.trailer_off + 3] ^= 1;
+    assert!(client.feed(&wire).is_ok());
+}
