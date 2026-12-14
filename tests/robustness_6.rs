@@ -2163,7 +2163,9 @@ fn sweep_rdp61_sender_small_packet_storm() {
     // 5,000 small slow-path updates, alternating text and noise so that every other one is not
     // compressed and the next restarts the history; time per update is printed.
     install();
-    let rounds = 5000 * env_num("RDPKIT_R6_SCALE", 1);
+    // 1000 rounds: a type 3 update costs about 5 ms in a debug build (the test receiver included), and the
+    // watchdog allows one case 30 s. Raise with RDPKIT_R6_SCALE.
+    let rounds = 1000 * env_num("RDPKIT_R6_SCALE", 1);
     let mut s = Sweep::new("rdp61-sender/small-storm", 64 << 20).with_slow(Duration::from_secs(60));
     for t in [3u8, 0, 1, 2] {
         s.case(&format!("type {t}"), &[t], || {
