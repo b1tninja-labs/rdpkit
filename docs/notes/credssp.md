@@ -215,6 +215,43 @@ of step); restored.
   CredSSP over an RC4 key runs, and the test `kerberos_credssp_rc4_session_key_is_accepted_and_a_bogus_mic_is_refused`
   shows a forged MIC is what fails. (This note said the tokens were refused until 2026-12-02; the code had moved on.)
 
+## A security context supplied by the caller (`ContextCredSsp`, `tests/credssp_context.rs`)
+
+For signing in as the current Windows user. The host implements `SecurityContext` (SSPI Negotiate, in a crate that may
+use FFI); the core keeps the `TSRequest` sequence and the public-key binding. Tokens pass through unframed, so SPNEGO and
+its `mechListMIC` are the mechanism's business and the trait has no signature call. Tested only with a context made of
+this crate's NTLM against `CredSspServer`. Nothing has met SSPI or Windows.
+
+| Source | Status | Facts taken |
+| --- | --- | --- |
+| MS-CSSP 3.1.5 | read again | after verifying the server's `pubKeyAuth` the client encrypts the credentials into `authInfo`; no step omits it; one of `TSPasswordCreds`, `TSSmartCardCreds`, `TSRemoteGuardCreds` at most; after Remote Guard credentials the TLS channel carries MS-RDPEAR requests |
+| MS-CSSP 2.2.1.2, 2.2.1.2.1 | read again | `credType` is 1, 2 or 6; the three password fields are OCTET STRINGs and no minimum length is stated |
+| MS-CSSP 2.2.1.2.3, 2.2.1.2.3.1, 6 (notes 2, 22) | read | Remote Guard logon credential is a `KERB_TICKET_LOGON` holding a TGT; Windows' own CredSSP client can use the user's default (logon) credentials |
+| MS-RDPBCGR 2.2.1.1.1, 2.2.1.2.1 | read | empty `TSPasswordCreds` is acceptable when Restricted Admin mode is asked for (request flag 0x01) and supported (response flag 0x08); Remote Guard is request flag 0x02, response 0x10 |
+| Learn: `InitializeSecurityContext (Negotiate)` (updated 2025-05-05) | read | the token loop, `SEC_E_OK` / `SEC_I_CONTINUE_NEEDED` / `SEC_I_COMPLETE_*`; security attributes are checked on the final return only; a call after success asks for reauthentication |
+| Learn: `EncryptMessage (Negotiate)` (updated 2021-01-07), `DecryptMessage (Negotiate)` (2025-05-05) | read | `MessageSeqNo` is zero for an application with no sequence numbers of its own; `SECQOP_WRAP_NO_ENCRYPT` reports an unencrypted message; `SEC_E_OUT_OF_SEQUENCE` |
+| Learn: "Remote Credential Guard" (updated 2026-11-17) | read | Restricted Admin needs Administrators membership on the remote host and `DisableRestrictedAdmin` = 0 there; Remote Credential Guard is Kerberos only, domain-joined targets |
+| Learn: KB 954357, "Can't use Vmconnect to connect to virtual machine" | read | VMConnect uses CredSSP with the SPN `Microsoft Virtual Console Service/*`, listed under the delegation policies for default, fresh and saved credentials |
+
+What follows for password-less sign-in:
+
+- `authInfo` is always sent. The protocol has no "no credentials" message and no such `credType`.
+- A desktop session by Restricted Admin with empty `TSPasswordCreds` is what MS-RDPBCGR provides for. It needs the
+  negotiation flag and the server-side conditions above.
+- Remote Credential Guard needs a TGT and an MS-RDPEAR channel. The seam carries the opaque `TSCredentials` but the
+  crate builds neither, and the SSPI calls above do not yield the TGT.
+- Delegating the logon password itself is what Windows' CredSSP package can do; a caller of the Negotiate package gets a
+  context, not the password.
+- **Hyper-V console: not settled.** No page read says what `vmms.exe` requires in `authInfo`. The VMConnect policy above
+  shows Microsoft's client is set up to delegate default credentials to it, so it may or may not need them. A third-party
+  crate (`ironrdp-vmconnect`, documentation only, unverified) says it signs in there with the current user's SSPI context;
+  what it puts in `authInfo` its documentation does not say. The lab test is: SSPI context for
+  `Microsoft Virtual Console Service/<host>`, `TsCredentials::empty_password()`.
+
+Choices of this crate, unverified against a peer: `ContextStep::Ready` (seal before `SEC_E_OK`; whether SSPI allows it was
+not read), requiring the closing token in that case, ignoring a server token once the context is complete, refusing a
+context that is established before the server has answered, and `MessageSeqNo` 0.
+
 ## Not built
 
 - SPNEGO is built behind `CredSsp::with_spnego`; Negotiate Late Fallback, SPNEGOEX and the server side are not (`docs/notes/spnego.md`).

@@ -18,6 +18,11 @@
 //!
 //! SPNEGO wrapping is optional ([`CredSsp::with_spnego`], tokens in [`crate::spnego`]).
 //!
+//! A caller that has its own security context, such as one from Windows SSPI for the signed-in
+//! user, uses [`ContextCredSsp`] with a [`SecurityContext`] instead: the context makes the tokens
+//! and seals, this crate does the `TSRequest` sequence and the public-key binding, and the caller
+//! says what `TSCredentials` to delegate. No password is needed by the crate on that path.
+//!
 //! The Kerberos mechanism ([`CredSsp::with_kerberos`], [`KerberosConfig`]) is the client side only:
 //! the caller does the KDC exchanges and builds the AP-REQ. The client side completed a `CredSSP`
 //! exchange with a Windows Server 2025 domain controller (KDC and RDP server in one machine) on
@@ -943,6 +948,22 @@ impl fmt::Debug for TsCredentials {
 }
 
 impl TsCredentials {
+    /// A `credType` 1 structure whose domain, user and password are all empty. MS-RDPBCGR
+    /// 2.2.1.1.1 and 2.2.1.2.1 call this acceptable for Restricted Admin mode (the negotiation flag
+    /// `RESTRICTED_ADMIN_MODE_REQUIRED` or `_SUPPORTED`). No specification read here says what a
+    /// server that did not agree to that mode does with it.
+    ///
+    /// # Errors
+    ///
+    /// As [`TsPasswordCreds::encode`].
+    pub fn empty_password() -> Result<Self, Error> {
+        Self::from_password(&TsPasswordCreds {
+            domain_name: Vec::new(),
+            user_name: Vec::new(),
+            password: Vec::new(),
+        })
+    }
+
     /// Wrap a password structure as `credType` 1.
     ///
     /// # Errors
@@ -3515,6 +3536,338 @@ impl CredSsp {
         next.auth_info = Some(sealed?);
         self.state = CsState::Done;
         next.encode()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// CredSSP over a security context supplied by the caller (MS-CSSP 3.1.5)
+// ---------------------------------------------------------------------------------------------
+
+/// What one [`SecurityContext::step`] produced. It maps onto the result of
+/// `InitializeSecurityContext`; `Debug` shows lengths only.
+///
+/// A token goes on the wire exactly as given, one `negoToken` of a `TSRequest`: a host using the
+/// SSPI Negotiate package hands over its SPNEGO tokens, `mechListMIC` and all, and this crate adds
+/// no framing of its own. An empty token in [`ContextStep::Ready`] or [`ContextStep::Complete`]
+/// means there is none.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ContextStep {
+    /// Send this token and feed the server's answer to the next step. The context cannot seal yet
+    /// (`SEC_I_CONTINUE_NEEDED`).
+    Continue(Vec<u8>),
+    /// The context can seal now and this is its last token, if any, but it still expects one token
+    /// from the server, which the server's `pubKeyAuth` message must carry. This is for a mechanism
+    /// that reports `SEC_I_CONTINUE_NEEDED` while it awaits the acceptor's `mechListMIC` and can
+    /// already encrypt. A host that cannot establish the latter returns [`ContextStep::Continue`].
+    Ready(Option<Vec<u8>>),
+    /// The context is established (`SEC_E_OK`): it is not stepped again. A token, if any, is sent
+    /// with `pubKeyAuth`.
+    Complete(Option<Vec<u8>>),
+}
+
+impl fmt::Debug for ContextStep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (name, len) = match self {
+            Self::Continue(t) => ("Continue", Some(t.len())),
+            Self::Ready(t) => ("Ready", t.as_ref().map(Vec::len)),
+            Self::Complete(t) => ("Complete", t.as_ref().map(Vec::len)),
+        };
+        f.debug_tuple(name).field(&len.map(Len)).finish()
+    }
+}
+
+/// A client security context that the caller owns, used by [`ContextCredSsp`]. The crate calls it
+/// and does no I/O and no key handling of its own for it.
+///
+/// Errors are the crate [`Error`], whose payloads are `&'static str`; an implementation that has a
+/// status code to report keeps it and the caller reads it through [`ContextCredSsp::context`].
+///
+/// # What the implementation is responsible for
+///
+/// The crate cannot check any of this from outside:
+///
+/// * naming the server (the service principal name) when it creates the tokens;
+/// * asking for confidentiality, integrity, replay and sequence detection and mutual
+///   authentication, and failing a step if the established context lacks them;
+/// * calling `CompleteAuthToken` itself where `InitializeSecurityContext` asks for it;
+/// * its own message sequence numbers. `CredSSP` has none of its own on the wire, so an SSPI host
+///   passes `MessageSeqNo` 0, which the `EncryptMessage` documentation asks of an application that
+///   keeps no sequence numbers.
+///
+/// Per message, [`ContextCredSsp`] calls [`SecurityContext::seal`] for `pubKeyAuth`, then
+/// [`SecurityContext::unseal`] for the server's, then [`SecurityContext::seal`] for `authInfo`.
+/// `CredSSP` uses no separate signature call: the only MIC in the exchange is SPNEGO's
+/// `mechListMIC`, which is inside the mechanism's tokens.
+pub trait SecurityContext {
+    /// One turn of the token loop: `None` first, then each token the server sent.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the mechanism refuses; the exchange ends.
+    fn step(&mut self, input: Option<&[u8]>) -> Result<ContextStep, Error>;
+
+    /// `GSS_Wrap` with confidentiality: the octets of `pubKeyAuth` or `authInfo`, which is the
+    /// signature (token) followed by the encrypted data (MS-CSSP 2.2.1). With `EncryptMessage`
+    /// that is the `SECBUFFER_TOKEN` contents, then the `SECBUFFER_DATA` contents, then any
+    /// `SECBUFFER_PADDING`, each cut to the length the call returned.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the mechanism refuses; the exchange ends.
+    fn seal(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, Error>;
+
+    /// The inverse of [`SecurityContext::seal`] for the server's `pubKeyAuth`. It must fail for a
+    /// message that was not encrypted (`SECQOP_WRAP_NO_ENCRYPT`), altered or out of sequence.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the mechanism refuses; the exchange ends.
+    fn unseal(&mut self, sealed: &[u8]) -> Result<Vec<u8>, Error>;
+}
+
+/// What a [`ContextCredSsp`] needs from its caller besides the context.
+#[derive(Debug)]
+pub struct ContextCredSspConfig {
+    /// Highest `CredSSP` version to offer, 2 to 6.
+    pub version: u32,
+    /// What `authInfo` delegates, sent after the server's `pubKeyAuth` has been verified. MS-CSSP
+    /// has no form of the exchange without it. [`TsCredentials::empty_password`] is the form for a
+    /// caller with no password; [`TsCredentials::from_password`] delegates one; any other
+    /// structure is carried as given.
+    pub credentials: TsCredentials,
+    /// `SubjectPublicKey` of the server certificate seen in the TLS handshake (see
+    /// [`subject_public_key`]).
+    pub server_public_key: Vec<u8>,
+    /// `clientNonce`, 32 random octets (used when the negotiated version is 5 or 6).
+    pub client_nonce: [u8; 32],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContextState {
+    Start,
+    /// A token was sent and the context cannot seal yet.
+    AwaitToken,
+    /// `pubKeyAuth` was sent; `closing` says the context still expects the server's token.
+    AwaitPubKeyAuth {
+        closing: bool,
+    },
+    Done,
+    Failed,
+}
+
+/// `CredSSP` client over a caller-supplied [`SecurityContext`], sans I/O. Driven as [`CredSsp`] is:
+/// [`ContextCredSsp::start`] yields the first `TSRequest`, each server `TSRequest` goes into
+/// [`ContextCredSsp::receive`], which yields the next client `TSRequest`, until
+/// [`ContextCredSsp::is_complete`].
+pub struct ContextCredSsp<C> {
+    context: C,
+    state: ContextState,
+    version: u32,
+    negotiated: u32,
+    /// Whether a server `TSRequest` has fixed `negotiated`.
+    answered: bool,
+    credentials: TsCredentials,
+    public_key: Vec<u8>,
+    nonce: [u8; 32],
+    server_error: Option<u32>,
+}
+
+impl<C> fmt::Debug for ContextCredSsp<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ContextCredSsp")
+            .field("state", &self.state)
+            .field("version", &self.version)
+            .field("negotiated", &self.negotiated)
+            .field("credentials", &self.credentials)
+            .field("server_error", &self.server_error)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<C: SecurityContext> ContextCredSsp<C> {
+    /// A client in its initial state.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a version outside 2 to 6, an empty public key or one whose first
+    /// octet is `0xFF`.
+    pub fn new(config: ContextCredSspConfig, context: C) -> Result<Self, Error> {
+        if !(2..=6).contains(&config.version) {
+            return Err(Error::Invalid("CredSSP version"));
+        }
+        if config.server_public_key.first().is_none_or(|&b| b == 0xff) {
+            return Err(Error::Invalid("server public key"));
+        }
+        Ok(Self {
+            context,
+            state: ContextState::Start,
+            version: config.version,
+            negotiated: config.version,
+            answered: false,
+            credentials: config.credentials,
+            public_key: config.server_public_key,
+            nonce: config.client_nonce,
+            server_error: None,
+        })
+    }
+
+    /// The caller's context, for what the trait does not report (a status code, the package
+    /// negotiated).
+    #[must_use]
+    pub fn context(&self) -> &C {
+        &self.context
+    }
+
+    /// Whether the `authInfo` message has been produced.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.state == ContextState::Done
+    }
+
+    /// The `errorCode` of a server `TSRequest` that made [`ContextCredSsp::receive`] fail, if any.
+    #[must_use]
+    pub fn server_error(&self) -> Option<u32> {
+        self.server_error
+    }
+
+    /// The version in force: the offered one until the server's first reply, then the lower of the
+    /// two.
+    #[must_use]
+    pub fn negotiated_version(&self) -> u32 {
+        self.negotiated
+    }
+
+    /// The first `TSRequest`: the context's first token in `negoTokens`.
+    ///
+    /// # Errors
+    ///
+    /// The context's error; [`Error::Invalid`] when called twice, when the first token is empty or
+    /// when the context does not ask for the server's answer. A context that can seal before the
+    /// server has spoken has not authenticated the server, and the version of the binding is not
+    /// yet known.
+    pub fn start(&mut self) -> Result<Vec<u8>, Error> {
+        if self.state != ContextState::Start {
+            return Err(Error::Invalid("CredSSP state"));
+        }
+        self.state = ContextState::Failed;
+        let ContextStep::Continue(token) = self.context.step(None)? else {
+            return Err(Error::Invalid("context established without a server token"));
+        };
+        let out = self.token_request(token)?;
+        self.state = ContextState::AwaitToken;
+        Ok(out)
+    }
+
+    /// Feed one server `TSRequest` (DER) and get the client's reply (DER). Any error ends the
+    /// exchange.
+    ///
+    /// # Errors
+    ///
+    /// The context's errors; [`Error::Invalid`] for a malformed or unexpected message, a server
+    /// `errorCode` (read it with [`ContextCredSsp::server_error`]) or a public-key binding that does
+    /// not match.
+    pub fn receive(&mut self, bytes: &[u8]) -> Result<Vec<u8>, Error> {
+        // Failed until the step succeeds, so that no error path can leave the exchange open.
+        let state = core::mem::replace(&mut self.state, ContextState::Failed);
+        if !matches!(
+            state,
+            ContextState::AwaitToken | ContextState::AwaitPubKeyAuth { .. }
+        ) {
+            return Err(Error::Invalid("CredSSP state"));
+        }
+        let req = TsRequest::decode(bytes)?;
+        if let Some(code) = req.error_code {
+            self.server_error = Some(code);
+            return Err(Error::Invalid("server errorCode"));
+        }
+        if !self.answered {
+            self.negotiated = self.version.min(req.version);
+            self.answered = true;
+        }
+        match state {
+            ContextState::AwaitPubKeyAuth { closing } => self.on_server_binding(&req, closing),
+            _ => self.on_server_token(&req),
+        }
+    }
+
+    fn token_request(&self, token: Vec<u8>) -> Result<Vec<u8>, Error> {
+        if token.is_empty() {
+            return Err(Error::Invalid("context produced no token"));
+        }
+        let mut req = TsRequest::new(self.negotiated);
+        req.nego_tokens = Some(alloc::vec![token]);
+        req.encode()
+    }
+
+    fn server_token(req: &TsRequest) -> Result<&[u8], Error> {
+        match req.nego_tokens.as_deref() {
+            Some([token]) => Ok(token),
+            Some(_) => Err(Error::Invalid("negoTokens count")),
+            None => Err(Error::Invalid("negoTokens missing")),
+        }
+    }
+
+    fn on_server_token(&mut self, req: &TsRequest) -> Result<Vec<u8>, Error> {
+        if req.pub_key_auth.is_some() {
+            return Err(Error::Invalid("pubKeyAuth before the client's"));
+        }
+        let (token, closing) = match self.context.step(Some(Self::server_token(req)?))? {
+            ContextStep::Continue(token) => {
+                let out = self.token_request(token)?;
+                self.state = ContextState::AwaitToken;
+                return Ok(out);
+            }
+            ContextStep::Ready(token) => (token, true),
+            ContextStep::Complete(token) => (token, false),
+        };
+        let mut plain = Wiped::from(if self.negotiated >= 5 {
+            client_binding_hash(&self.nonce, &self.public_key).to_vec()
+        } else {
+            self.public_key.clone()
+        });
+        let mut next = TsRequest::new(self.negotiated);
+        next.nego_tokens = token.filter(|t| !t.is_empty()).map(|t| alloc::vec![t]);
+        next.pub_key_auth = Some(self.context.seal(&plain)?);
+        wipe(&mut plain);
+        if self.negotiated >= 5 {
+            next.client_nonce = Some(self.nonce);
+        }
+        let out = next.encode()?;
+        self.state = ContextState::AwaitPubKeyAuth { closing };
+        Ok(out)
+    }
+
+    fn on_server_binding(&mut self, req: &TsRequest, closing: bool) -> Result<Vec<u8>, Error> {
+        // A context that is complete is not stepped again (for SSPI that would ask for
+        // reauthentication), so a token the server adds then is left unread.
+        if closing {
+            if req.nego_tokens.is_none() {
+                return Err(Error::Invalid("context closing token missing"));
+            }
+            match self.context.step(Some(Self::server_token(req)?))? {
+                ContextStep::Complete(t) if t.as_ref().is_none_or(Vec::is_empty) => {}
+                _ => return Err(Error::Invalid("context not complete at the closing token")),
+            }
+        }
+        let sealed = req
+            .pub_key_auth
+            .as_deref()
+            .ok_or(Error::Invalid("pubKeyAuth missing"))?;
+        let got = Wiped::from(self.context.unseal(sealed)?);
+        let expected = if self.negotiated >= 5 {
+            server_binding_hash(&self.nonce, &self.public_key).to_vec()
+        } else {
+            try_public_key_plus_one(&self.public_key)?
+        };
+        if !ct_eq(&got, &expected) {
+            return Err(Error::Invalid("server public key binding"));
+        }
+        let plain = Wiped::from(self.credentials.encode()?);
+        let mut next = TsRequest::new(self.negotiated);
+        next.auth_info = Some(self.context.seal(&plain)?);
+        let out = next.encode()?;
+        self.state = ContextState::Done;
+        Ok(out)
     }
 }
 
