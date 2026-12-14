@@ -1680,7 +1680,9 @@ pub mod fsctl {
         },
         /// `FSCTL_GET_REPARSE_POINT`: no input (2.3.27).
         GetReparsePoint,
-        /// `FSCTL_SET_REPARSE_POINT` with a reparse data buffer (2.3.81).
+        /// `FSCTL_SET_REPARSE_POINT` with a reparse data buffer (2.3.81). The target of a link or
+        /// mount point is the peer's choice and can lie outside the drive; a backend that creates
+        /// one must confine it.
         SetReparsePoint(ReparseData),
         /// `FSCTL_DELETE_REPARSE_POINT` with a reparse data buffer that holds no data (2.3.5,
         /// 2.3.6).
@@ -3162,6 +3164,9 @@ pub mod fsctl {
     }
 
     /// `SI_COPYFILE` (MS-FSCC 2.3.89). The names carry their terminator on the wire and not here.
+    ///
+    /// Both names are the peer's and, unlike the path of a create or rename, have not passed
+    /// [`DrivePath`](super::DrivePath): a backend must confine them to the drive.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct SisCopyFile {
         /// `SourceFileName`.
