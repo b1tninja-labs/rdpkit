@@ -18,7 +18,7 @@ rdpconnect = { version = "0.1.0", path = "../rdpconnect" }
 
 [dev-dependencies]
 # Only to name the dirty rectangle in a test.
-rdpkit = { version = "0.1.0", path = "../.." }
+rdpkit = { version = "0.2.0", path = "../.." }
 
 [lints.rust]
 # `deny`, not `forbid`: `src/ffi.rs` is the one module that allows it; `src/main.rs` forbids it in every other one.

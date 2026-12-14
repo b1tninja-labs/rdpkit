@@ -3,8 +3,8 @@
 **State, 2026-12-05:** `rdpkit` 0.1.0 is published on crates.io (crates.io's own record: version 0.1.0 created 2026-12-05T20:43Z, crate size
 1,059,927 octets; `publish = false` was removed in commit `17aa6cd`). A published version cannot be replaced or deleted, only yanked. The sections
 below were written before that; steps 1 to 4 of the one-time setup are done, steps 5 to 7 (Trusted Publishing, the `release`
-environment, revoking the first token) are the owner's and were not checked from this repository. The next release is 0.1.1
-(`CHANGELOG.md` holds its notes under "Unreleased"; the version string in `Cargo.toml` is still 0.1.0 until the owner bumps it).
+environment, revoking the first token) are the owner's and were not checked from this repository. The version string is now
+0.2.0 (breaking changes since 0.1.0; `CHANGELOG.md`); crates.io still has only 0.1.0.
 Before a release, run `cargo package --list` and `cargo package` with a scratch `CARGO_TARGET_DIR` and compare with the list below.
 
 Source for the Trusted Publishing facts below: the crates.io page <https://crates.io/docs/trusted-publishing>, read

@@ -7,6 +7,8 @@ in the repository; every live run was against one Windows Server 2025 build (261
 
 ## Unreleased
 
+## 0.2.0 - 2026-12-14
+
 Metadata and documentation, and the changes below under `src/`. Some can affect an existing caller: new `FsctlRequest`
 and `FsctlReply` variants and the new `ErrorKind::ResponseTooBig` break an exhaustive match, the drive session answers a
 newly typed code with malformed input itself (`STATUS_INVALID_PARAMETER`) and passes the new queries to a read-only

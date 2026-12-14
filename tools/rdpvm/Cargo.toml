@@ -13,7 +13,7 @@ publish = false
 
 # First party only, by path. The secur32 declarations are written by hand in `src/sspi/secur32.rs`.
 [dependencies]
-rdpkit = { version = "0.1.0", path = "../.." }
+rdpkit = { version = "0.2.0", path = "../.." }
 # Its TLS channel, certificate pin, generator and licensing client.
 rdpconnect = { version = "0.1.0", path = "../rdpconnect" }
 tlskit = { version = "0.2.0", path = "../../../tlskit" }

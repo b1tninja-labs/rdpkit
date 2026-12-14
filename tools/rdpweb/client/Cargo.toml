@@ -12,7 +12,7 @@ crate-type = ["cdylib", "rlib"]
 
 # First-party only, by path. `tlskit` and `wasihost` are checkouts beside the repository.
 [dependencies]
-rdpkit = { version = "0.1.0", path = "../../.." }
+rdpkit = { version = "0.2.0", path = "../../.." }
 tlskit = { version = "0.2.0", path = "../../../../tlskit" }
 wasihost-client = { version = "0.1.0", path = "../../../../wasihost/crates/wasihost-client" }
 

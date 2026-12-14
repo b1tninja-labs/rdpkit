@@ -17,7 +17,7 @@ crate-type = ["cdylib", "rlib"]
 
 # First party only, by path.
 [dependencies]
-rdpkit = { version = "0.1.0", path = "../.." }
+rdpkit = { version = "0.2.0", path = "../.." }
 rdpconnect = { version = "0.1.0", path = "../rdpconnect" }
 rdpvm = { version = "0.1.0", path = "../rdpvm" }
 

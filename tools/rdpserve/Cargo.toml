@@ -18,7 +18,7 @@ publish = false
 
 [dependencies]
 # The library under test, by path.
-rdpkit = { version = "0.1.0", path = "../.." }
+rdpkit = { version = "0.2.0", path = "../.." }
 # The portfolio's native TLS library and its first-party members, by path only (owner direction 2026-12-04: no
 # third-party dependency, ever). `tlskit-io` is the operating-system entropy source and the blocking TCP driver (the
 # only `unsafe` is inside it, not in this crate); `tlskit-pki` is PEM and private-key loading, the certificate key and

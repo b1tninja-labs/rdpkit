@@ -17,7 +17,7 @@ tlskit-io = { version = "0.2.0", path = "../../../../tlskit/tlskit-io" }
 [dev-dependencies]
 rdpweb-client = { path = "../client" }
 rdpserve = { path = "../../rdpserve" }
-rdpkit = { version = "0.1.0", path = "../../.." }
+rdpkit = { version = "0.2.0", path = "../../.." }
 
 [lints.rust]
 unsafe_code = "forbid"

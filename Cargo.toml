@@ -1,6 +1,6 @@
 [package]
 name = "rdpkit"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Sans-I/O, no_std RDP (Remote Desktop Protocol) codec and client and server session drivers, built from the Microsoft Open Specifications; the client paths were tested against Windows Server 2025."
