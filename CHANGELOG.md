@@ -68,6 +68,15 @@ different octets on the wire.
 - `rdsaad`: `authentication_result` is now strict: `"--5"`, `"+5"` and `"0x+5"` were accepted as 5 and are refused.
 - Tests only: the chosen constants of RDP-UDP are pinned, and RDSTLS and RDS AAD Auth have hostile-input tests (every prefix,
   length lies, corruption).
+- `credssp`: `ContextCredSsp` and the `SecurityContext` trait let a host sign in with its own security context (SSPI, for
+  example) without giving the crate a password; `TsCredentials::empty_password()` builds the empty form.
+- `session` and `server_session`: the Direct Approach (MS-RDPBCGR 5.4.2.2), opt-in: `Session::set_direct_approach` sends
+  the pre-connection PDU in clear, leaves TLS and CredSSP to the caller, then runs X.224 and the rest inside them;
+  `ServerSession::expect_direct_approach` and `take_direct_surplus` are the server side.
+- `tools/rdpvm` (new, Windows, not published): a Hyper-V VM console on TCP 2179 as the current Windows user, over a safe
+  wrapper of SSPI `Negotiate` with hand-written `secur32` declarations. Observed reaching the active state, basic and
+  enhanced, on one Windows Server 2025 VM ([`live-rdpvm.md`](docs/notes/live-rdpvm.md)).
+- `tools/rdpvm-ffi` (new, not published): a C ABI over that console, `rdpvm_ffi.dll` with the header `include/rdpvm.h`.
 
 ## 0.1.0 - 2026-12-05
 

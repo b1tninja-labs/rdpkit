@@ -33,7 +33,7 @@ this crate's own peer has exercised, and the live runs of 2026-12-05 covered the
 | [`clearcodec`](../src/clearcodec.rs) | ClearCodec bitmap decoder and encoder | MS-RDPEGFX | both | partly | 2 / 1 | [`clearcodec.md`](notes/clearcodec.md) |
 | [`clip`](../src/clip.rs) | Clipboard channel PDUs, including lock and file contents | MS-RDPECLIP | both | built | 3 / 0 | [`clip.md`](notes/clip.md) |
 | [`clip_session`](../src/clip_session.rs) | Clipboard channel state machine, both roles | MS-RDPECLIP | both | built | 7 / 0 | [`clip-session.md`](notes/clip-session.md) |
-| [`credssp`](../src/credssp.rs) | CredSSP `TSRequest` and the NTLM client, optional SPNEGO and Kerberos mechanisms | MS-CSSP; MS-NLMP | client | partly | 7 / 1 | [`credssp.md`](notes/credssp.md) |
+| [`credssp`](../src/credssp.rs) | CredSSP `TSRequest` and the NTLM client, optional SPNEGO and Kerberos mechanisms | MS-CSSP; MS-NLMP | client | partly | 8 / 2 | [`credssp.md`](notes/credssp.md) |
 | [`credssp_server`](../src/credssp_server.rs) | CredSSP server side: NTLM, SPNEGO with fallback, Kerberos AP-REQ acceptance | MS-CSSP; MS-NLMP; MS-SPNG; MS-KILE | server | built | 2 / 0 | [`credssp-server.md`](notes/credssp-server.md) |
 | [`disp`](../src/disp.rs) | Display control channel PDUs: capabilities and monitor layout | MS-RDPEDISP | both | built | 1 / 0 | [`disp.md`](notes/disp.md) |
 | [`display`](../src/display.rs) | Bitmap Update, `Framebuffer`, RLE and planar painting | MS-RDPBCGR; MS-RDPEGDI | both | partly | 6 / 1 | [`display.md`](notes/display.md) |
@@ -82,8 +82,8 @@ this crate's own peer has exercised, and the live runs of 2026-12-05 covered the
 | [`scard`](../src/scard.rs) | Smart card redirection: NDR call and return structures and a client over a PC/SC backend trait | MS-RDPESC | client | partly | 12 / 1 | [`scard.md`](notes/scard.md) |
 | [`screen`](../src/screen.rs) | `Screen`: assembles session events into a canvas, pointer store and dirty rectangle | this crate (reads MS-RDPBCGR, MS-RDPEGFX output) | client | built | 6 / 0 | [`screen.md`](notes/screen.md) |
 | [`security`](../src/security.rs) | Standard RDP Security: certificate, RSA, RC4, MACs, Triple DES and the FIPS packet path | MS-RDPBCGR | both | partly | 3 / 1 | [`security.md`](notes/security.md) |
-| [`server_session`](../src/server_session.rs) | Server connection driver: X.224 to the Active state, input, channels and output | MS-RDPBCGR | server | built | 26 / 0 | [`server-session.md`](notes/server-session.md) |
-| [`session`](../src/session.rs) | Client connection driver: X.224 to the Active state, static channels, events | MS-RDPBCGR | client | built | 30 / 0 | [`session.md`](notes/session.md) |
+| [`server_session`](../src/server_session.rs) | Server connection driver: X.224 to the Active state, input, channels and output | MS-RDPBCGR | server | built | 28 / 0 | [`server-session.md`](notes/server-session.md) |
+| [`session`](../src/session.rs) | Client connection driver: X.224 to the Active state, static channels, events | MS-RDPBCGR | client | built | 31 / 0 | [`session.md`](notes/session.md) |
 | [`share`](../src/share.rs) | Share control and data headers, Demand and Confirm Active, finalization, Persistent Key List | MS-RDPBCGR | both | built | 3 / 0 | [`share.md`](notes/share.md) |
 | [`spnego`](../src/spnego.rs) | SPNEGO tokens, strict DER, around NTLM and Kerberos | RFC 4178; MS-SPNG | both | built | 1 / 0 | [`spnego.md`](notes/spnego.md) |
 | [`touch`](../src/touch.rs) | Touch and pen input channel PDUs and contact tracker | MS-RDPEI | both | built | 2 / 0 | [`touch.md`](notes/touch.md) |
@@ -132,7 +132,8 @@ whole matrix at 2026-12-13, `c2211fb` plus the rows added with this count: 406 `
 | Offline examples (`cargo run --example <name>`), run by `tests/examples_smoke.rs` | `examples/` ([`../README.md`](../README.md)) |
 | Release history | [`../CHANGELOG.md`](../CHANGELOG.md) |
 | The live findings by commit, 2026-12-05 | [`history.md`](history.md) |
-| Per-run live notes | [`notes/live-nla.md`](notes/live-nla.md), [`notes/live-dvc.md`](notes/live-dvc.md), [`notes/live-dvc2.md`](notes/live-dvc2.md), [`notes/live-input.md`](notes/live-input.md), [`notes/live-channels.md`](notes/live-channels.md), [`notes/live-std-security.md`](notes/live-std-security.md), [`notes/live-pixels.md`](notes/live-pixels.md), [`notes/live-rail.md`](notes/live-rail.md) |
+| Per-run live notes | [`notes/live-nla.md`](notes/live-nla.md), [`notes/live-dvc.md`](notes/live-dvc.md), [`notes/live-dvc2.md`](notes/live-dvc2.md), [`notes/live-input.md`](notes/live-input.md), [`notes/live-channels.md`](notes/live-channels.md), [`notes/live-std-security.md`](notes/live-std-security.md), [`notes/live-pixels.md`](notes/live-pixels.md), [`notes/live-rail.md`](notes/live-rail.md), [`notes/live-rdpvm.md`](notes/live-rdpvm.md) |
+| Hyper-V VM console host side (Windows) and its C ABI DLL | `tools/rdpvm`, [`notes/rdpvm-sspi.md`](notes/rdpvm-sspi.md), `tools/rdpvm-ffi/include/rdpvm.h` |
 | Scripts that reproduce embedded tables and vectors | `tools/provenance/` (see its `README.md`) |
 | Test-only counting allocator | `testsupport/alloc_counter` ([`layout.md`](layout.md)) |
 | Specification spine and where each document was read | [`sources.md`](sources.md) |

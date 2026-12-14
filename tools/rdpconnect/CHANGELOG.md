@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `--vmconnect VM-GUID` (with `--enhanced`): the Hyper-V VM console form (pre-connection PDU, then TLS and CredSSP before
+  X.224), default port 2179. Checked against the loopback test server only.
+
 - `--view [PORT]` (with `--view-only`, `--view-clipboard`): an interactive viewer. The desktop in a browser on the same
   machine, mouse, keyboard, Ctrl+Alt+Del and Disconnect, the remote pointer shape and clipboard text; a std-only web
   server on `127.0.0.1` with a per-run token and `Host` and `Origin` checks; one self-contained page, no library. Checked
