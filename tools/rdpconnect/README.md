@@ -53,6 +53,13 @@ network):
 
     rdpconnect --host HOST --out DIR --security rdp --encryption 128 --churn 700 --refresh 3500 --screen png --insecure-trust-any
 
+A Hyper-V VM console through the host's management service (TCP 2179; **not tried against a host**, see below).
+`--vmconnect` sends the MS-RDPEPS pre-connection PDU naming the VM, starts TLS and CredSSP at once and runs the connection
+sequence inside them (MS-RDPBCGR 5.4.2.2); the account is one the host accepts, and `--enhanced` asks for the enhanced
+session:
+
+    rdpconnect --host HOST --out DIR --vmconnect VM-GUID --enhanced --trust-fingerprint FP
+
 Graphics pipeline, drawn into the screenshot:
 
     rdpconnect --host HOST --out DIR --trust-fingerprint FP --egfx --dvc-trace --screen png --hold-s 25
@@ -116,6 +123,7 @@ cursor limit show as the default arrow.
 | `--insecure-trust-any` | accept any certificate; the handshake signature is still verified; lab hosts only |
 | `--credentials env\|prompt`, `--password-env NAME` | where the account comes from (never an argument) |
 | `--protocols LIST`, `--security rdp\|tls\|nla` | `ssl`, `hybrid`, `hybrid-ex` offered; `rdp` is Standard RDP Security |
+| `--vmconnect VM-GUID`, `--enhanced` | Hyper-V VM console (default port 2179): pre-connection PDU, then TLS and CredSSP before X.224; NLA only |
 | `--encryption LIST`, `--allow-weak-keys` | Standard RDP Security methods offered; accept 40 or 56-bit keys |
 | `--server-name NAME`, `--credssp-version N`, `--no-spnego`, `--lenient-ntlm`, `--allow-no-ems` | narrow or loosen one layer for diagnosis |
 | `--kerberos --kdc HOST[:PORT] --realm R --spn SERVICE/HOST` | Kerberos instead of NTLM (the `--krb-*` flags tune it) |
@@ -164,7 +172,8 @@ mouse and resize; printer, smart card, serial and parallel devices; automatic re
 transport and tunnel at version 2.
 
 Not verified: any other server product or Windows version, domain accounts, Kerberos against a real KDC, `HYBRID_EX`, the
-lossy UDP transport and DTLS, RDP-UDP version 3, the Hyper-V socket transport, writes to a redirected drive. The test peers
+lossy UDP transport and DTLS, RDP-UDP version 3, the Hyper-V socket transport, `--vmconnect` against any Hyper-V host
+(only the loopback test server, which was written from the same reading), writes to a redirected drive. The test peers
 in the repository were written from the same specifications as this client, so a shared misreading passes the loopback tests
 (see [unverified.md](https://github.com/b1tninja-labs/rdpkit/blob/main/tools/rdpconnect/docs/unverified.md)). A pass shows
 that one server accepted what the library sent; it is not a conformance claim.

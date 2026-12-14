@@ -24,7 +24,8 @@
 //! Redirection PDUs, measure the network with the auto-detect messages ([`ServerAutoDetect`],
 //! driven by [`ServerSession::set_time_ms`]), read back `VCChunkSize` for its static channel
 //! chunks, compress its output ([`ServerSession::set_compression`]) and read a pre-connection PDU
-//! ([`ServerSession::expect_preconnection`]).
+//! ([`ServerSession::expect_preconnection`]). The Direct Approach (5.4.2.2), where TLS and `CredSSP`
+//! come before the X.224 Connection Request, is opt-in ([`ServerSession::expect_direct_approach`]).
 //!
 //! Credentials never reach a log: the Client Info is handed out as an event whose password is a
 //! [`crate::info::Password`], redacted in `Debug`, and the session keeps no copy.
@@ -108,6 +109,8 @@ pub const EXTENDED_CLIENT_DATA_SUPPORTED: u8 = 0x01;
 pub const SSL_REQUIRED_BY_SERVER: u32 = 0x0000_0001;
 /// `SSL_NOT_ALLOWED_BY_SERVER` (2.2.1.2.2).
 pub const SSL_NOT_ALLOWED_BY_SERVER: u32 = 0x0000_0002;
+/// `INCONSISTENT_FLAGS` (2.2.1.2.2): a Direct Approach request without `PROTOCOL_HYBRID`.
+pub const INCONSISTENT_FLAGS: u32 = 0x0000_0004;
 /// `HYBRID_REQUIRED_BY_SERVER` (2.2.1.2.2).
 pub const HYBRID_REQUIRED_BY_SERVER: u32 = 0x0000_0005;
 /// `ENTRA_AUTH_REQUIRED_BY_SERVER` (2.2.1.2.2).
@@ -333,7 +336,9 @@ pub enum ServerState {
     /// Waiting for the X.224 Connection Request.
     AwaitConnectionRequest,
     /// The Connection Confirm selected an External Security Protocol: the caller runs it, then
-    /// calls [`ServerSession::security_upgrade_done`]. No octets are accepted meanwhile.
+    /// calls [`ServerSession::security_upgrade_done`]. No octets are accepted meanwhile. Also the
+    /// state before the Connection Request in the Direct Approach
+    /// ([`ServerSession::expect_direct_approach`]).
     AwaitSecurityUpgrade,
     /// Waiting for the MCS Connect Initial.
     AwaitConnectInitial,
@@ -420,7 +425,8 @@ pub enum ServerEvent {
     },
     /// The Connection Confirm went out selecting `selected_protocol`. When it is not
     /// [`PROTOCOL_RDP`] the caller runs that protocol and calls
-    /// [`ServerSession::security_upgrade_done`].
+    /// [`ServerSession::security_upgrade_done`] (not in the Direct Approach, where that already
+    /// happened).
     ProtocolSelected {
         /// `selectedProtocol` (0 also when the client sent no negotiation request).
         selected_protocol: u32,
@@ -946,6 +952,12 @@ pub struct ServerSession {
     credssp: Option<CredSspServer>,
     /// [`ServerSession::expect_preconnection`]: the PDU has not arrived yet.
     preconnection_pending: bool,
+    /// [`ServerSession::expect_direct_approach`].
+    direct_approach: bool,
+    /// The Direct Approach's TLS and `CredSSP` have not been reported done.
+    direct_upgrade_pending: bool,
+    /// [`ServerSession::take_direct_surplus`].
+    direct_surplus: Vec<u8>,
     /// A Deactivate All went out and the Confirm Active of the second exchange is awaited.
     reactivating: bool,
     /// The capability sets of the next Demand Active, when the caller replaced them.
@@ -1061,6 +1073,9 @@ impl ServerSession {
             chan_rx: Vec::new(),
             credssp: None,
             preconnection_pending: false,
+            direct_approach: false,
+            direct_upgrade_pending: false,
+            direct_surplus: Vec::new(),
             reactivating: false,
             caps_override: None,
             client_errinfo: false,
@@ -1091,13 +1106,56 @@ impl ServerSession {
     /// # Errors
     /// [`Error::Invalid`] once the Connection Request was read or octets were fed.
     pub fn expect_preconnection(&mut self) -> Result<(), Error> {
-        if self.state != ServerState::AwaitConnectionRequest || !self.rx.is_empty() {
+        let early = self.state == ServerState::AwaitConnectionRequest
+            || (self.state == ServerState::AwaitSecurityUpgrade && self.direct_upgrade_pending);
+        if !early || !self.rx.is_empty() {
             return Err(Error::Invalid(
                 "pre-connection PDU must precede the Connection Request",
             ));
         }
         self.preconnection_pending = true;
+        // The Direct Approach's upgrade waits for the PDU, which is in the clear.
+        self.state = ServerState::AwaitConnectionRequest;
         Ok(())
+    }
+
+    /// Serve the Direct Approach (MS-RDPBCGR 5.4.2.2): the client runs TLS and `CredSSP` before any
+    /// X.224 PDU. Call it before feeding octets. The session is then in
+    /// [`ServerState::AwaitSecurityUpgrade`] (with [`Self::expect_preconnection`], once that PDU
+    /// has arrived): the caller runs TLS and `CredSSP`, by itself or with [`Self::attach_credssp`],
+    /// and reports it with [`Self::security_upgrade_done`], after which the Connection Request is
+    /// read from the TLS stream. A request without `PROTOCOL_HYBRID` is refused with
+    /// [`INCONSISTENT_FLAGS`]; `PROTOCOL_HYBRID` is selected and no Early User Authorization
+    /// Result is sent.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] if already set, once the Connection Request was read or octets were fed,
+    /// or when [`ServerConfig::enhanced_protocols`] lacks `PROTOCOL_HYBRID`.
+    pub fn expect_direct_approach(&mut self) -> Result<(), Error> {
+        if self.direct_approach
+            || self.state != ServerState::AwaitConnectionRequest
+            || !self.rx.is_empty()
+        {
+            return Err(Error::Invalid(
+                "Direct Approach must be set once, before any octet",
+            ));
+        }
+        if self.config.enhanced_protocols & PROTOCOL_HYBRID == 0 {
+            return Err(Error::Invalid("Direct Approach needs PROTOCOL_HYBRID"));
+        }
+        self.direct_approach = true;
+        self.direct_upgrade_pending = true;
+        self.selected_protocol = PROTOCOL_HYBRID;
+        if !self.preconnection_pending {
+            self.state = ServerState::AwaitSecurityUpgrade;
+        }
+        Ok(())
+    }
+
+    /// The octets that arrived behind the pre-connection PDU in the Direct Approach, once: they are
+    /// the start of the client's TLS stream, so give them to the TLS layer first. Empty otherwise.
+    pub fn take_direct_surplus(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.direct_surplus)
     }
 
     /// Replace the licensing policy (the default is [`ValidClientLicensing`]). Allowed until the
@@ -1126,7 +1184,8 @@ impl ServerSession {
         self.state
     }
 
-    /// The protocol selected in the Connection Confirm, once there is one.
+    /// The protocol selected in the Connection Confirm, once there is one. In the Direct Approach
+    /// it is `PROTOCOL_HYBRID` while the security upgrade is pending, before any confirm.
     #[must_use]
     pub fn selected_protocol(&self) -> Option<u32> {
         (self.state != ServerState::AwaitConnectionRequest).then_some(self.selected_protocol)
@@ -1267,6 +1326,11 @@ impl ServerSession {
         if self.state != ServerState::AwaitSecurityUpgrade {
             return Err(Error::Invalid("no security upgrade pending"));
         }
+        if self.direct_upgrade_pending {
+            self.direct_upgrade_pending = false;
+            self.state = ServerState::AwaitConnectionRequest;
+            return Ok(());
+        }
         if self.selected_protocol == PROTOCOL_HYBRID_EX {
             self.tx.push_back(result.encode().to_vec());
             if result != EarlyUserAuthorization::Success {
@@ -1328,6 +1392,10 @@ impl ServerSession {
                         self.rx.drain(..used);
                         self.preconnection_pending = false;
                         self.events.push_back(ServerEvent::Preconnection(pdu));
+                        if self.direct_upgrade_pending {
+                            self.direct_surplus = core::mem::take(&mut self.rx);
+                            self.state = ServerState::AwaitSecurityUpgrade;
+                        }
                         continue;
                     }
                     Err(e) => return self.fail(e),
@@ -1396,6 +1464,14 @@ impl ServerSession {
     /// Choose the protocol. 3.3.5.3.2 does not rank the protocols; the order here (`HYBRID_EX`,
     /// HYBRID, RDSAAD, RDSTLS, SSL, then Standard RDP Security) is this crate's choice.
     fn select(&self, requested: Option<u32>) -> Selection {
+        if self.direct_approach {
+            // 5.4.2.2: CredSSP and nothing else.
+            return if requested.is_some_and(|r| r & PROTOCOL_HYBRID != 0) {
+                Selection::Protocol(PROTOCOL_HYBRID)
+            } else {
+                Selection::Refuse(Some(INCONSISTENT_FLAGS))
+            };
+        }
         let Some(requested) = requested else {
             // No rdpNegData: the client supports Standard RDP Security only, and negotiation
             // data MUST NOT be sent back (3.3.5.3.1).
@@ -1468,7 +1544,8 @@ impl ServerSession {
                 self.events.push_back(ServerEvent::ProtocolSelected {
                     selected_protocol: p,
                 });
-                self.state = if p == PROTOCOL_RDP {
+                // In the Direct Approach the security is already in place.
+                self.state = if p == PROTOCOL_RDP || self.direct_approach {
                     ServerState::AwaitConnectInitial
                 } else {
                     ServerState::AwaitSecurityUpgrade

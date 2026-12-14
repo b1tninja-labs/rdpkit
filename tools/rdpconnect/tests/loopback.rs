@@ -42,6 +42,7 @@ use rdpkit::credssp_server::{
 use rdpkit::gcc::{ConferenceCreateResponse, ServerBlock, ServerSecurityData};
 use rdpkit::info::{SEC_LICENSE_PKT, SecurityHeader};
 use rdpkit::mcs::ConnectResponse;
+use rdpkit::preconnect::{PreconnectionPdu, decode_size};
 use rdpkit::session::{EarlyUserAuthorization, McsPdu, State};
 use rdpkit::share::{DataBody, DataPdu, SERVER_CHANNEL_ID};
 use rdpkit::update::PDUTYPE2_UPDATE;
@@ -457,6 +458,9 @@ struct Plan {
     /// After the first `CredSSP` request, make the server's own record layer fail (a record it cannot decrypt is fed
     /// to it) so that it sends a fatal alert in the middle of `CredSSP`, as Windows Server 2025 does.
     alert_in_credssp: bool,
+    /// The Direct Approach behind a pre-connection PDU (MS-RDPBCGR 5.4.2.2, MS-RDPEPS): read the PDU in the clear,
+    /// run TLS and `CredSSP` at once, and only then read the Connection Request, inside TLS.
+    direct: bool,
 }
 
 impl Plan {
@@ -468,6 +472,7 @@ impl Plan {
             sign_with_other_key: false,
             alert_to_hello: None,
             alert_in_credssp: false,
+            direct: false,
         }
     }
 }
@@ -484,6 +489,10 @@ struct Report {
     credssp_error: Option<String>,
     /// The `TSPasswordCreds` the client delegated: (domain, user, password) as UTF-16LE.
     delegated: Option<(Vec<u8>, Vec<u8>, Vec<u8>)>,
+    /// `Plan::direct`: the PDU read in the clear.
+    preconnection: Option<PreconnectionPdu>,
+    /// `Plan::direct`: the `requestedProtocols` of the Connection Request read inside TLS.
+    requested_inside_tls: Option<u32>,
 }
 
 struct Server {
@@ -555,11 +564,16 @@ fn serve(
     let started = Instant::now();
     let overdue = || started.elapsed() > Duration::from_secs(40);
 
-    // The Connection Request: one TPKT.
+    // The Connection Request (one TPKT), or in the Direct Approach the pre-connection PDU (`cbSize` octets).
+    let size = |b: &[u8]| {
+        if plan.direct {
+            decode_size(b).ok()
+        } else {
+            (b.len() >= 4).then(|| usize::from(u16::from_be_bytes([b[2], b[3]])))
+        }
+    };
     let mut request = Vec::new();
-    while request.len() < 4
-        || request.len() < usize::from(u16::from_be_bytes([request[2], request[3]]))
-    {
+    while size(&request).is_none_or(|n| request.len() < n) {
         match read_some(&mut conn, &mut report) {
             Some(d) => request.extend(d),
             None => return report,
@@ -568,10 +582,18 @@ fn serve(
             return report;
         }
     }
-    let requested = ConnectionRequest::decode(&request)
-        .ok()
-        .and_then(|r| r.neg_req)
-        .map_or(0, |n| n.requested_protocols);
+    // What the client sent behind the pre-connection PDU is the start of its TLS stream.
+    let mut tls_early = Vec::new();
+    let mut requested = 0;
+    if plan.direct {
+        tls_early = request.split_off(size(&request).unwrap());
+        report.preconnection = PreconnectionPdu::decode(&request).ok();
+    } else {
+        requested = ConnectionRequest::decode(&request)
+            .ok()
+            .and_then(|r| r.neg_req)
+            .map_or(0, |n| n.requested_protocols);
+    }
     let confirm = ConnectionConfirm::with_neg_data(
         0,
         0x1234,
@@ -582,7 +604,9 @@ fn serve(
     )
     .encode()
     .unwrap();
-    conn.write_all(&confirm).unwrap();
+    if !plan.direct {
+        conn.write_all(&confirm).unwrap();
+    }
     if plan.selected == 0 {
         // Standard RDP Security: the client must refuse before sending anything more.
         while read_some(&mut conn, &mut report).is_some() && !overdue() {}
@@ -603,8 +627,13 @@ fn serve(
     let mut plain = Vec::new();
     let mut closed = false;
     while !report.tls_established {
-        let Some(d) = read_some(&mut conn, &mut report) else {
-            return report;
+        let d = if tls_early.is_empty() {
+            let Some(d) = read_some(&mut conn, &mut report) else {
+                return report;
+            };
+            d
+        } else {
+            std::mem::take(&mut tls_early)
         };
         if let Some(code) = plan.alert_to_hello {
             // content type 21 (alert), legacy version 3.3, length 2, level fatal, the description.
@@ -701,6 +730,27 @@ fn serve(
         let _: &TsCredentials = delegated;
     }
 
+    if plan.direct {
+        // X.224 inside the security: the Connection Request first, then the confirm.
+        while plain.len() < 4 || plain.len() < usize::from(u16::from_be_bytes([plain[2], plain[3]]))
+        {
+            let Some(d) = read_some(&mut conn, &mut report) else {
+                return report;
+            };
+            if tls.feed(&d).is_err() || overdue() {
+                return report;
+            }
+            tls.events(&mut plain, &mut report.tls_established, &mut closed);
+        }
+        let n = usize::from(u16::from_be_bytes([plain[2], plain[3]]));
+        let inside: Vec<u8> = plain.drain(..n).collect();
+        requested = ConnectionRequest::decode(&inside)
+            .ok()
+            .and_then(|r| r.neg_req)
+            .map_or(0, |n| n.requested_protocols);
+        report.requested_inside_tls = Some(requested);
+        tls.send(&confirm);
+    }
     if let Some(result) = plan.early_auth {
         tls.send(&result.encode());
     }
@@ -1241,4 +1291,35 @@ fn the_tls13_client_hello_offers_psk_dhe_ke_because_windows_server_2025_requires
     assert_eq!(off_modes[0].1, vec![1, 1], "one mode, psk_dhe_ke");
     let t12 = client_hello_extensions(|o| o.tls12_only = true);
     assert!(t12.iter().all(|(t, _)| *t != 45), "{t12:?}");
+}
+
+#[test]
+fn vmconnect_sends_the_preconnection_pdu_then_tls_and_credssp_then_x224() {
+    const GUID: &str = "8e6b5b27-4f2a-4a52-b6c1-0123456789ab";
+    for version in [TlsVersion::V13, TlsVersion::V12] {
+        let mut plan = Plan::new(version, 2);
+        plan.direct = true;
+        let server = spawn_server(plan);
+        let mut opts = options(TrustPolicy::Pin(vec![server.cert_fingerprint]), 2);
+        let pdu = PreconnectionPdu::hyperv(GUID, true).unwrap();
+        opts.vmconnect = Some(pdu.clone());
+        let out = go(&server, &opts);
+        let report = server.handle.join().unwrap();
+        assert_eq!(out.error, None, "{}", out.trace.render());
+        assert!(out.reached_active, "{}", out.trace.render());
+        assert_eq!(out.selected_protocol, Some(2));
+        assert_eq!(out.credssp_version, Some(6));
+        assert!(report.credssp_done && report.delegated.is_some());
+        assert_eq!(report.preconnection, Some(pdu.clone()));
+        assert_eq!(report.requested_inside_tls, Some(2));
+        // The PDU is the only thing in the clear, and the TLS record follows it.
+        let clear = pdu.encode().unwrap();
+        assert!(report.raw_in.starts_with(&clear));
+        assert_eq!(report.raw_in.get(clear.len()), Some(&0x16));
+        assert!(!contains(&report.raw_in, &utf16le(PASSWORD)));
+        // The VM GUID is in no output of the tool.
+        let trace = out.trace.render();
+        assert!(trace.contains("preconnection"), "{trace}");
+        assert!(!trace.contains("8e6b5b27") && !format!("{opts:?}").contains("8e6b5b27"));
+    }
 }

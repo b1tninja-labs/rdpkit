@@ -4,6 +4,8 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use rdpkit::preconnect::PreconnectionPdu;
+
 use crate::channels::ChannelOptions;
 use crate::driver::{METHODS_ALL, PROTOCOL_HYBRID, PROTOCOL_HYBRID_EX, PROTOCOL_SSL};
 use crate::gfx::{Codecs, GfxOptions};
@@ -24,6 +26,11 @@ interactive viewer (the desktop in a browser on this machine; the run lasts unti
 trust (one is needed to get past the certificate; with neither, the run prints the fingerprint and stops):
   --trust-fingerprint HEX   accept a leaf certificate with this SHA-256 fingerprint (repeatable)
   --insecure-trust-any      accept any certificate (lab hosts only; the signature is still verified)
+
+Hyper-V VM console (the management service of the host, default port 2179; untested against Hyper-V):
+  --vmconnect VM-GUID       send the MS-RDPEPS pre-connection PDU for that VM, then TLS and CredSSP at once and the
+                            connection sequence inside them (MS-RDPBCGR 5.4.2.2, the Direct Approach); NLA only
+  --enhanced                after --vmconnect: ask for the enhanced session (EnhancedMode=1)
 
 credentials (never on the command line):
   --credentials env         RDP_USER, RDP_DOMAIN (optional) and the password variable (default)
@@ -224,6 +231,22 @@ pub struct Cli {
     pub reconnect: Option<crate::reconnect::ReconnectPlan>,
     /// `--multitransport` and its switches.
     pub multitransport: Option<MtSwitches>,
+    /// `--vmconnect` (and `--enhanced`): the pre-connection PDU of the Hyper-V VM console. Its `Debug` does not show
+    /// the GUID.
+    pub vmconnect: Option<PreconnectionPdu>,
+}
+
+impl Cli {
+    /// `host:port` to connect to: port 3389 unless `--host` names one, 2179 with `--vmconnect`.
+    #[must_use]
+    pub fn target(&self) -> String {
+        if self.host.contains(':') {
+            self.host.clone()
+        } else {
+            let port = if self.vmconnect.is_some() { 2179 } else { 3389 };
+            format!("{}:{port}", self.host)
+        }
+    }
 }
 
 /// The `--multitransport` switches; the correlation identifier is drawn when the run starts.
@@ -286,6 +309,8 @@ fn parse_protocols(list: &str) -> Result<u32, String> {
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
     let mut args = args.into_iter().peekable();
     let (mut view_only, mut view_clipboard) = (false, false);
+    let (mut vm_guid, mut enhanced, mut protocols_set): (Option<String>, bool, bool) =
+        (None, false, false);
     let mut host = None;
     let mut out = None;
     let mut pins: Vec<Fingerprint> = Vec::new();
@@ -335,6 +360,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
         gfx: GfxOptions::default(),
         reconnect: None,
         multitransport: None,
+        vmconnect: None,
     };
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -377,16 +403,24 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
                 };
             }
             "--password-env" => cli.password_env = value("--password-env")?,
-            "--protocols" => cli.protocols = parse_protocols(&value("--protocols")?)?,
-            "--security" => match value("--security")?.as_str() {
-                "rdp" => {
-                    cli.standard_security = true;
-                    cli.protocols = 0;
+            "--protocols" => {
+                cli.protocols = parse_protocols(&value("--protocols")?)?;
+                protocols_set = true;
+            }
+            "--security" => {
+                protocols_set = true;
+                match value("--security")?.as_str() {
+                    "rdp" => {
+                        cli.standard_security = true;
+                        cli.protocols = 0;
+                    }
+                    "tls" => cli.protocols = PROTOCOL_SSL,
+                    "nla" => cli.protocols = PROTOCOL_HYBRID,
+                    _ => return Err("--security takes rdp, tls or nla".into()),
                 }
-                "tls" => cli.protocols = PROTOCOL_SSL,
-                "nla" => cli.protocols = PROTOCOL_HYBRID,
-                _ => return Err("--security takes rdp, tls or nla".into()),
-            },
+            }
+            "--vmconnect" => vm_guid = Some(value("--vmconnect")?),
+            "--enhanced" => enhanced = true,
             "--churn" => cli.churn = value("--churn")?.parse().map_err(|_| "bad --churn")?,
             "--refresh" => {
                 cli.refreshes = value("--refresh")?.parse().map_err(|_| "bad --refresh")?;
@@ -710,6 +744,24 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
         }
     }
     cli.host = host.ok_or_else(|| format!("--host is required\n{USAGE}"))?;
+    if let Some(guid) = vm_guid {
+        // 5.4.2.2: CredSSP is hard-coded, so it must be asked for and there is no Early User Authorization Result.
+        if !protocols_set {
+            cli.protocols = PROTOCOL_HYBRID;
+        }
+        if cli.protocols & PROTOCOL_HYBRID == 0 || cli.protocols & PROTOCOL_HYBRID_EX != 0 {
+            return Err("--vmconnect uses CredSSP: ask for hybrid and not hybrid-ex".into());
+        }
+        if cli.multitransport.is_some() {
+            return Err("--vmconnect excludes --multitransport".into());
+        }
+        cli.vmconnect = Some(
+            PreconnectionPdu::hyperv(&guid, enhanced)
+                .map_err(|_| "--vmconnect takes the VM's GUID")?,
+        );
+    } else if enhanced {
+        return Err("--enhanced needs --vmconnect".into());
+    }
     if let Some(v) = &mut cli.view {
         v.view_only = view_only;
         cli.channels.view_clipboard = view_clipboard;
@@ -831,6 +883,61 @@ mod tests {
         assert!(with(&["--mt-udp-only"]).is_err());
         assert!(with(&["--multitransport", "x"]).is_err());
         assert!(with(&["--multitransport", "r", "--mt-version", "4"]).is_err());
+    }
+
+    #[test]
+    fn vmconnect_means_nla_behind_the_preconnection_pdu() {
+        use rdpkit::preconnect::PreconnectionPdu;
+        const GUID: &str = "8e6b5b27-4f2a-4a52-b6c1-0123456789ab";
+        let with = |extra: &[&str]| {
+            let mut a = vec!["--host", "h", "--out", "o"];
+            a.extend_from_slice(extra);
+            p(&a)
+        };
+        let c = with(&["--vmconnect", GUID]).unwrap();
+        assert_eq!(
+            c.vmconnect,
+            Some(PreconnectionPdu::hyperv(GUID, false).unwrap())
+        );
+        assert_eq!(c.protocols, PROTOCOL_HYBRID);
+        assert!(!format!("{c:?}").contains("8e6b5b27"));
+        // The switches are read in any order.
+        let c = with(&[
+            "--enhanced",
+            "--vmconnect",
+            GUID,
+            "--protocols",
+            "ssl,hybrid",
+        ])
+        .unwrap();
+        assert_eq!(
+            c.vmconnect,
+            Some(PreconnectionPdu::hyperv(GUID, true).unwrap())
+        );
+        assert_eq!(c.protocols, PROTOCOL_SSL | PROTOCOL_HYBRID);
+        assert!(with(&["--enhanced"]).is_err());
+        assert!(with(&["--vmconnect", "not-a-guid"]).is_err());
+        for bad in [
+            &["--protocols", "ssl"][..],
+            &["--protocols", "hybrid,hybrid-ex"],
+            &["--security", "tls"],
+            &["--security", "rdp"],
+            &["--multitransport", "r"],
+        ] {
+            let mut a = vec!["--vmconnect", GUID];
+            a.extend_from_slice(bad);
+            assert!(with(&a).is_err(), "{bad:?}");
+        }
+        assert_eq!(with(&[]).unwrap().vmconnect, None);
+        // The default port is the Hyper-V management service's.
+        assert_eq!(with(&["--vmconnect", GUID]).unwrap().target(), "h:2179");
+        assert_eq!(with(&[]).unwrap().target(), "h:3389");
+        assert_eq!(
+            p(&["--host", "h:1", "--out", "o", "--vmconnect", GUID])
+                .unwrap()
+                .target(),
+            "h:1"
+        );
     }
 
     #[test]

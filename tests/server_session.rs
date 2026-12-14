@@ -4006,3 +4006,258 @@ fn drawing_errors_reach_the_server_and_disabling_ones_go_once() {
         Err(Error::Invalid(_))
     ));
 }
+
+// ---------------------------------------------------------------------------------------------
+// The Direct Approach (MS-RDPBCGR 5.4.2.2): CredSSP first, then X.224 inside it
+// ---------------------------------------------------------------------------------------------
+
+const DIRECT_GUID: &str = "8e6b5b27-4f2a-4a52-b6c1-0123456789ab";
+
+/// A client with the pre-connection PDU queued and the Direct Approach set, both drained and
+/// upgraded, so that the Connection Request is the next transmit item.
+fn direct_client_upgraded(requested: Option<u32>) -> Session {
+    let mut s = Session::new(client_config(requested, None)).unwrap();
+    s.set_direct_approach().unwrap();
+    s.security_upgrade_done().unwrap();
+    s
+}
+
+fn confirm_bytes(neg: Option<NegData>) -> Vec<u8> {
+    match neg {
+        Some(n) => ConnectionConfirm::with_neg_data(0, 0x1234, n),
+        None => ConnectionConfirm {
+            dst_ref: 0,
+            src_ref: 0x1234,
+            variable: Vec::new(),
+        },
+    }
+    .encode()
+    .unwrap()
+}
+
+fn selected(protocol: u32) -> NegData {
+    NegData::Response {
+        flags: 0,
+        selected_protocol: protocol,
+    }
+}
+
+#[test]
+fn the_direct_approach_sends_the_connection_request_only_after_the_upgrade() {
+    use rdpkit::preconnect::PreconnectionPdu;
+    let pdu = PreconnectionPdu::hyperv(DIRECT_GUID, true).unwrap();
+    // Either order of the two settings.
+    for pdu_first in [true, false] {
+        let mut s =
+            Session::new(client_config(Some(PROTOCOL_SSL | PROTOCOL_HYBRID), None)).unwrap();
+        if pdu_first {
+            s.set_preconnection(&pdu).unwrap();
+            s.set_direct_approach().unwrap();
+        } else {
+            s.set_direct_approach().unwrap();
+            s.set_preconnection(&pdu).unwrap();
+        }
+        // The settings that precede the Connection Confirm are still open.
+        s.set_security_policy(rdpkit::session::SecurityPolicy::default())
+            .unwrap();
+        s.set_x509_trust(rdpkit::session::X509Trust::default())
+            .unwrap();
+        assert_eq!(s.state(), State::AwaitSecurityUpgrade);
+        assert_eq!(s.poll_transmit(), Some(pdu.encode().unwrap()));
+        assert_eq!(s.poll_transmit(), None, "nothing else goes in the clear");
+        s.security_upgrade_done().unwrap();
+        assert_eq!(s.state(), State::AwaitConnectionConfirm);
+        let request = ConnectionRequest::decode(&s.poll_transmit().unwrap()).unwrap();
+        assert_eq!(
+            request.neg_req.unwrap().requested_protocols,
+            PROTOCOL_SSL | PROTOCOL_HYBRID
+        );
+        assert_eq!(s.poll_transmit(), None);
+        s.feed(&confirm_bytes(Some(selected(PROTOCOL_HYBRID))))
+            .unwrap();
+        assert_eq!(
+            s.poll_event(),
+            Some(Event::ConnectionConfirmed {
+                selected_protocol: PROTOCOL_HYBRID
+            })
+        );
+        // No second upgrade and no Early User Authorization Result: the Connect Initial follows.
+        assert_eq!(s.state(), State::AwaitConnectResponse);
+        let initial = ConnectInitial::decode(&s.poll_transmit().unwrap()).unwrap();
+        let gcc = ConferenceCreateRequest::decode(&initial.user_data).unwrap();
+        assert!(gcc.blocks.iter().any(|b| matches!(
+            b,
+            ClientBlock::Core(c) if c.optional.server_selected_protocol == Some(PROTOCOL_HYBRID)
+        )));
+    }
+}
+
+#[test]
+fn the_direct_approach_request_always_carries_protocol_hybrid() {
+    for requested in [None, Some(PROTOCOL_RDP), Some(PROTOCOL_SSL)] {
+        let mut s = direct_client_upgraded(requested);
+        let request = ConnectionRequest::decode(&s.poll_transmit().unwrap()).unwrap();
+        assert_eq!(
+            request.neg_req.unwrap().requested_protocols,
+            requested.unwrap_or(0) | PROTOCOL_HYBRID
+        );
+    }
+}
+
+#[test]
+fn the_direct_approach_client_wants_credssp_confirmed() {
+    for neg in [
+        None,
+        Some(selected(PROTOCOL_RDP)),
+        Some(selected(PROTOCOL_SSL)),
+        Some(selected(PROTOCOL_HYBRID_EX)),
+        // INCONSISTENT_FLAGS.
+        Some(NegData::Failure { failure_code: 4 }),
+    ] {
+        let mut s = direct_client_upgraded(Some(PROTOCOL_HYBRID));
+        // Not a matter of policy: 5.4.2.2 says the server MUST select CredSSP.
+        s.poll_transmit().unwrap();
+        assert!(s.feed(&confirm_bytes(neg)).is_err(), "{neg:?}");
+        assert_eq!(s.state(), State::Failed);
+        assert_eq!(s.poll_transmit(), None);
+    }
+}
+
+#[test]
+fn the_direct_approach_is_refused_where_it_cannot_be_right() {
+    use rdpkit::preconnect::PreconnectionPdu;
+    let pdu = PreconnectionPdu::hyperv(DIRECT_GUID, false).unwrap();
+    // The pre-connection PDU must be out before TLS starts.
+    let mut s = Session::new(client_config(Some(PROTOCOL_HYBRID), None)).unwrap();
+    s.set_preconnection(&pdu).unwrap();
+    s.set_direct_approach().unwrap();
+    assert!(s.security_upgrade_done().is_err());
+    assert_eq!(s.state(), State::AwaitSecurityUpgrade);
+    s.poll_transmit().unwrap();
+    s.security_upgrade_done().unwrap();
+    // Nothing from the server is expected in the clear.
+    let mut s = Session::new(client_config(Some(PROTOCOL_HYBRID), None)).unwrap();
+    s.set_direct_approach().unwrap();
+    assert!(s.feed(&[3]).is_err());
+    assert_eq!(s.state(), State::Failed);
+    assert!(s.security_upgrade_done().is_err());
+    // Twice, and after the Connection Request left.
+    let mut s = Session::new(client_config(Some(PROTOCOL_HYBRID), None)).unwrap();
+    s.set_direct_approach().unwrap();
+    assert!(s.set_direct_approach().is_err());
+    let mut s = Session::new(client_config(Some(PROTOCOL_HYBRID), None)).unwrap();
+    s.poll_transmit().unwrap();
+    assert!(s.set_direct_approach().is_err());
+    // Part of an answer already read.
+    let mut s = Session::new(client_config(Some(PROTOCOL_HYBRID), None)).unwrap();
+    s.feed(&[3]).unwrap();
+    assert!(s.set_direct_approach().is_err());
+    // CredSSP is the protocol: no Early User Authorization, RDSTLS or RDS AAD Auth.
+    for bit in [PROTOCOL_HYBRID_EX, 0x4, 0x10] {
+        let mut s = Session::new(client_config(Some(PROTOCOL_HYBRID | bit), None)).unwrap();
+        assert!(s.set_direct_approach().is_err(), "{bit:#x}");
+        assert_eq!(s.state(), State::AwaitConnectionConfirm);
+    }
+    let mut s = Session::new(client_config(Some(PROTOCOL_HYBRID), None)).unwrap();
+    s.set_direct_approach().unwrap();
+    assert!(s.enable_rds_aad().is_err());
+}
+
+#[test]
+fn a_direct_approach_connection_after_a_preconnection_pdu_reaches_active() {
+    use rdpkit::preconnect::PreconnectionPdu;
+    let pdu = PreconnectionPdu::hyperv(DIRECT_GUID, true).unwrap();
+    for server_first in [true, false] {
+        let mut p = Pair::new(Some(PROTOCOL_HYBRID), enhanced_config());
+        p.client.set_preconnection(&pdu).unwrap();
+        p.client.set_direct_approach().unwrap();
+        if server_first {
+            p.server.expect_direct_approach().unwrap();
+            p.server.expect_preconnection().unwrap();
+        } else {
+            p.server.expect_preconnection().unwrap();
+            p.server.expect_direct_approach().unwrap();
+        }
+        p.run();
+        assert_eq!(p.server_events, [ServerEvent::Preconnection(pdu.clone())]);
+        assert_eq!(p.server.state(), ServerState::AwaitSecurityUpgrade);
+        assert!(p.server.take_direct_surplus().is_empty());
+        p.through_security_upgrade();
+        p.assert_active();
+        assert_eq!(p.server.selected_protocol(), Some(PROTOCOL_HYBRID));
+        assert!(p.server_got(|e| matches!(
+            e,
+            ServerEvent::ProtocolSelected {
+                selected_protocol: PROTOCOL_HYBRID
+            }
+        )));
+        assert!(p.client_got(|e| matches!(e, Event::Active)));
+    }
+}
+
+#[test]
+fn the_direct_approach_server_hands_back_what_followed_the_preconnection_pdu() {
+    use rdpkit::preconnect::PreconnectionPdu;
+    let pdu = PreconnectionPdu::V1 { id: 7 };
+    let mut s = ServerSession::new(enhanced_config()).unwrap();
+    s.expect_preconnection().unwrap();
+    s.expect_direct_approach().unwrap();
+    // The client does not wait: its first TLS record can arrive in the same read.
+    let mut both = pdu.encode().unwrap();
+    both.extend([0x16, 0x03, 0x01]);
+    s.feed(&both).unwrap();
+    assert_eq!(s.state(), ServerState::AwaitSecurityUpgrade);
+    assert_eq!(s.take_direct_surplus(), [0x16, 0x03, 0x01]);
+    assert!(s.take_direct_surplus().is_empty());
+    // Without a pre-connection PDU the first octets are TLS and are not the session's.
+    let mut s = ServerSession::new(enhanced_config()).unwrap();
+    s.expect_direct_approach().unwrap();
+    assert_eq!(s.state(), ServerState::AwaitSecurityUpgrade);
+    assert!(s.feed(&[0x16]).is_err());
+}
+
+#[test]
+fn the_direct_approach_server_refuses_a_request_without_protocol_hybrid() {
+    for requested in [None, Some(PROTOCOL_SSL), Some(PROTOCOL_HYBRID_EX)] {
+        let mut s = ServerSession::new(enhanced_config()).unwrap();
+        s.expect_direct_approach().unwrap();
+        s.security_upgrade_done().unwrap();
+        s.feed(&cr_bytes(requested)).unwrap();
+        assert_eq!(s.state(), ServerState::Disconnected);
+        let confirm = ConnectionConfirm::decode(&s.poll_transmit().unwrap()).unwrap();
+        assert_eq!(
+            confirm.neg_data().unwrap(),
+            Some(NegData::Failure {
+                failure_code: server_session::INCONSISTENT_FLAGS
+            })
+        );
+    }
+    // It selects CredSSP even where the negotiation would have preferred HYBRID_EX.
+    let mut s = ServerSession::new(enhanced_config()).unwrap();
+    s.expect_direct_approach().unwrap();
+    s.security_upgrade_done().unwrap();
+    s.feed(&cr_bytes(Some(PROTOCOL_HYBRID | PROTOCOL_HYBRID_EX)))
+        .unwrap();
+    let confirm = ConnectionConfirm::decode(&s.poll_transmit().unwrap()).unwrap();
+    assert!(matches!(
+        confirm.neg_data().unwrap(),
+        Some(NegData::Response {
+            selected_protocol: PROTOCOL_HYBRID,
+            ..
+        })
+    ));
+    assert_eq!(
+        s.poll_transmit(),
+        None,
+        "no Early User Authorization Result"
+    );
+    // A server without CredSSP cannot take the Direct Approach.
+    let mut config = enhanced_config();
+    config.enhanced_protocols = PROTOCOL_SSL;
+    assert!(
+        ServerSession::new(config)
+            .unwrap()
+            .expect_direct_approach()
+            .is_err()
+    );
+}

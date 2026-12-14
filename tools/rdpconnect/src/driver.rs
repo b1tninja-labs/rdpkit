@@ -114,6 +114,10 @@ pub struct Options {
     /// The interactive viewer (`--view`, `view/`): the screen goes to it, its input to the server, and the run lasts
     /// until a side leaves instead of for `hold`.
     pub view: Option<std::sync::Arc<crate::view::Hub>>,
+    /// The Hyper-V VM console (`--vmconnect`): this pre-connection PDU goes first in the clear, then TLS and `CredSSP`
+    /// at once, and the connection sequence runs inside them (MS-RDPBCGR 5.4.2.2). `protocols` must then hold
+    /// [`PROTOCOL_HYBRID`] and not [`PROTOCOL_HYBRID_EX`].
+    pub vmconnect: Option<rdpkit::preconnect::PreconnectionPdu>,
 }
 
 impl Options {
@@ -151,6 +155,7 @@ impl Options {
             reconnect: crate::reconnect::ReconnectOptions::default(),
             multitransport: None,
             view: None,
+            vmconnect: None,
         }
     }
 }
@@ -630,6 +635,10 @@ fn new_session(opts: &Options) -> Result<Session, rdpkit::Error> {
     if let Some(order) = opts.gfx.rdp6_order {
         session.set_rdp6_bit_order(order);
     }
+    if let Some(pdu) = &opts.vmconnect {
+        session.set_preconnection(pdu)?;
+        session.set_direct_approach()?;
+    }
     Ok(session)
 }
 
@@ -639,9 +648,17 @@ fn flush(
     out: &mut Outcome,
     now_ms: &mut dyn FnMut() -> u64,
 ) -> Result<(), String> {
+    // A security upgrade pending before any Connection Confirm is the Direct Approach: what goes out is the
+    // pre-connection PDU, which names the VM, so the trace gets its length only.
+    let preconnection =
+        out.selected_protocol.is_none() && session.state() == State::AwaitSecurityUpgrade;
     while let Some(p) = session.poll_transmit() {
         out.trace.set_tick(now_ms());
-        out.trace.record_tx(&p);
+        if preconnection {
+            out.trace.record_preconnection(p.len());
+        } else {
+            out.trace.record_tx(&p);
+        }
         link.write_all(&p)?;
     }
     Ok(())
@@ -988,7 +1005,14 @@ fn connect_and_hold(
                 break;
             }
             State::AwaitSecurityUpgrade => {
-                let selected = out.selected_protocol.unwrap_or(0);
+                // The Direct Approach has no Connection Confirm yet: CredSSP is hard-coded.
+                let selected = out
+                    .selected_protocol
+                    .unwrap_or(if opts.vmconnect.is_some() {
+                        PROTOCOL_HYBRID
+                    } else {
+                        0
+                    });
                 let Link::Plain(stream) = std::mem::replace(&mut link, Link::Gone) else {
                     out.error = Some("security upgrade requested twice".into());
                     break;

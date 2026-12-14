@@ -103,11 +103,7 @@ fn real_main() -> Result<ExitCode, String> {
         eprintln!("rdpconnect: --insecure-trust-any: the server's identity is NOT checked");
     }
 
-    let target = if cli.host.contains(':') {
-        cli.host.clone()
-    } else {
-        format!("{}:3389", cli.host)
-    };
+    let target = cli.target();
     let addr = target
         .to_socket_addrs()
         .map_err(|e| format!("resolve: {}", e.kind()))?
@@ -147,6 +143,7 @@ fn real_main() -> Result<ExitCode, String> {
     opts.script = script;
     opts.large_pointer = cli.large_pointer;
     opts.gfx = cli.gfx.clone();
+    opts.vmconnect.clone_from(&cli.vmconnect);
     if let Some(m) = &cli.multitransport {
         let mut o = rdpconnect::multitransport::MtOptions::new(m.flags, m.version, &rng)?;
         o.udp_only = m.udp_only;

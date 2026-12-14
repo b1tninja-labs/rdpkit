@@ -35,6 +35,11 @@
 //! The Connect Initial is sent with the `serverSelectedProtocol` the server returned (2.2.1.3.2).
 //! The server's finalization PDUs must arrive in the order of 1.3.1.1.
 //!
+//! The order above is the Negotiation-Based Approach (MS-RDPBCGR 5.4.2.1). The Direct Approach
+//! (5.4.2.2) is opt-in ([`Session::set_direct_approach`]): the pre-connection PDU, if any, goes in
+//! the clear, the caller runs TLS and `CredSSP` at once ([`State::AwaitSecurityUpgrade`]), and only
+//! after [`Session::security_upgrade_done`] is the Connection Request queued, inside that security.
+//!
 //! Standard RDP Security (MS-RDPBCGR 5.3, including FIPS: method 0x10 at level 4, Triple DES in CBC
 //! mode, the 16-octet FIPS security header on every encrypted PDU and `fipsInformation` on fast-path
 //! PDUs) is driven when the server selects
@@ -204,6 +209,8 @@ const PRIORITY_HIGH: u8 = 1;
 const SEGMENTATION_BEGIN_END: u8 = 3;
 /// `PROTOCOL_RDP`: no TLS or `CredSSP` between the Connection Confirm and the Connect Initial.
 const PROTOCOL_RDP: u32 = 0;
+/// `PROTOCOL_HYBRID` (MS-RDPBCGR 2.2.1.1.1): `CredSSP`.
+const PROTOCOL_HYBRID: u32 = 0x0000_0002;
 /// `PROTOCOL_HYBRID_EX` (MS-RDPBCGR 2.2.1.1.1, 2.2.10.2): `CredSSP` followed by the Early User
 /// Authorization Result PDU.
 pub const PROTOCOL_HYBRID_EX: u32 = 0x0000_0008;
@@ -1599,7 +1606,8 @@ pub enum State {
     /// Connection Request sent, waiting for the Connection Confirm.
     AwaitConnectionConfirm,
     /// The server selected TLS or `CredSSP`: the caller runs it, then calls
-    /// [`Session::security_upgrade_done`].
+    /// [`Session::security_upgrade_done`]. Also the state from
+    /// [`Session::set_direct_approach`] until that call, before any X.224 PDU.
     AwaitSecurityUpgrade,
     /// The server selected `PROTOCOL_HYBRID_EX` and the caller reported the `CredSSP` step done:
     /// the Early User Authorization Result PDU (four octets, no framing) is awaited before the
@@ -1913,6 +1921,11 @@ pub struct Session {
     licensing_done: bool,
     /// [`Session::set_preconnection`] queued a pre-connection PDU.
     preconnection_set: bool,
+    /// [`Session::set_direct_approach`].
+    direct_approach: bool,
+    /// The Direct Approach's Connection Request, held until the security upgrade is done. `Some`
+    /// exactly while that upgrade is pending.
+    held_request: Option<Vec<u8>>,
     /// [`Session::set_autodetect_answers`]: reply to RTT and bandwidth measure messages.
     autodetect_answers: bool,
     /// The caller's clock, milliseconds ([`Session::set_time_ms`]).
@@ -2109,6 +2122,8 @@ impl Session {
             count_mode: SaltedCountMode::Cumulative,
             licensing_done: false,
             preconnection_set: false,
+            direct_approach: false,
+            held_request: None,
             autodetect_answers: false,
             now_ms: 0,
             bw: None,
@@ -2153,7 +2168,9 @@ impl Session {
     /// request, which is still one whole TPKT. A caller that writes the items to the stream in
     /// order, back to back, sends what the specification describes; a caller that must not split
     /// them may concatenate the first two items. Nothing is expected back for it: the first
-    /// octets fed to the session are still the Connection Confirm.
+    /// octets fed to the session are still the Connection Confirm. With
+    /// [`Self::set_direct_approach`] (in either order) the PDU is the only item until the security
+    /// upgrade is done.
     ///
     /// The Hyper-V form is `PreconnectionPdu::hyperv(guid, enhanced_mode)`; the GUID reaches the
     /// wire only in the encoded item, never in `Debug` output or an error.
@@ -2166,7 +2183,9 @@ impl Session {
         if self.preconnection_set {
             return Err(Error::Invalid("pre-connection PDU already set"));
         }
-        if self.state != State::AwaitConnectionConfirm || self.tx.len() != 1 {
+        // The Connection Request is queued, or held by the Direct Approach.
+        let queued = usize::from(self.held_request.is_none());
+        if !self.confirm_pending() || self.tx.len() != queued {
             return Err(Error::Invalid(
                 "pre-connection PDU must precede the Connection Request",
             ));
@@ -2176,13 +2195,65 @@ impl Session {
         Ok(())
     }
 
+    /// Use the Direct Approach (MS-RDPBCGR 5.4.2.2) instead of the Negotiation-Based one: `CredSSP`
+    /// starts at once and the whole connection sequence, X.224 included, runs inside it.
+    ///
+    /// The Connection Request is taken back from the transmit queue and the session moves to
+    /// [`State::AwaitSecurityUpgrade`]. The caller then
+    ///
+    /// 1. writes what [`Self::poll_transmit`] returns in the clear: the pre-connection PDU of
+    ///    [`Self::set_preconnection`], or nothing;
+    /// 2. runs the TLS handshake and the whole `CredSSP` exchange, as after a negotiated
+    ///    `PROTOCOL_HYBRID`;
+    /// 3. calls [`Self::security_upgrade_done`], which queues the Connection Request, and from then
+    ///    on writes and reads everything through the TLS stream.
+    ///
+    /// The Connection Request carries `PROTOCOL_HYBRID` (added when the `Config` did not ask for
+    /// it) and the Connection Confirm must select exactly that, whatever
+    /// [`SecurityPolicy::require_requested_protocol`] says: a confirm with another protocol or no
+    /// negotiation data fails the session. No Early User Authorization Result is read (5.4.2.2: the
+    /// PDU is not supported here), and the Connect Initial follows the confirm with no second
+    /// upgrade. [`Event::ConnectionConfirmed`] arrives after the upgrade, not before it.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] if already set; once anything was drained or fed; if the request asks
+    /// for `PROTOCOL_HYBRID_EX`, `PROTOCOL_RDSTLS` or `PROTOCOL_RDSAAD`; encoding errors of the
+    /// request.
+    pub fn set_direct_approach(&mut self) -> Result<(), Error> {
+        if self.direct_approach {
+            return Err(Error::Invalid("Direct Approach already set"));
+        }
+        if self.state != State::AwaitConnectionConfirm
+            || !self.rx.is_empty()
+            || self.tx.len() != 1 + usize::from(self.preconnection_set)
+        {
+            return Err(Error::Invalid(
+                "Direct Approach must be set before anything is sent or received",
+            ));
+        }
+        if self.requested_protocols & (PROTOCOL_HYBRID_EX | PROTOCOL_RDSTLS | PROTOCOL_RDSAAD) != 0
+        {
+            return Err(Error::Invalid("the Direct Approach uses CredSSP only"));
+        }
+        self.request_protocol(PROTOCOL_HYBRID)?;
+        self.held_request = self.tx.pop_back();
+        self.direct_approach = true;
+        self.state = State::AwaitSecurityUpgrade;
+        Ok(())
+    }
+
+    /// No Connection Confirm was processed yet, by either approach.
+    fn confirm_pending(&self) -> bool {
+        self.state == State::AwaitConnectionConfirm || self.held_request.is_some()
+    }
+
     /// Set the [`SecurityPolicy`]. Takes effect at the Connect Response, so call it before
     /// feeding octets.
     ///
     /// # Errors
     /// [`Error::Invalid`] once the Connection Confirm has been processed.
     pub fn set_security_policy(&mut self, policy: SecurityPolicy) -> Result<(), Error> {
-        if self.state != State::AwaitConnectionConfirm {
+        if !self.confirm_pending() {
             return Err(Error::Invalid("security policy set after the negotiation"));
         }
         self.policy = policy;
@@ -2195,7 +2266,7 @@ impl Session {
     /// # Errors
     /// [`Error::Invalid`] once the Connection Confirm has been processed.
     pub fn set_x509_trust(&mut self, trust: X509Trust) -> Result<(), Error> {
-        if self.state != State::AwaitConnectionConfirm {
+        if !self.confirm_pending() {
             return Err(Error::Invalid("X.509 trust set after the negotiation"));
         }
         self.x509_trust = trust;
@@ -2322,13 +2393,23 @@ impl Session {
     /// sends it after an Early User Authorization Result of success (2.2.10.2, 5.4.2.1). With
     /// `PROTOCOL_RDSTLS` or `PROTOCOL_RDSAAD` selected it moves to [`State::AwaitRdstls`] or
     /// [`State::AwaitRdsaad`] ([`Self::enable_rdstls`], [`Self::enable_rds_aad`]) and sends the
-    /// Connect Initial when that exchange succeeds.
+    /// Connect Initial when that exchange succeeds. With [`Self::set_direct_approach`] it queues
+    /// the Connection Request instead and moves to [`State::AwaitConnectionConfirm`].
     ///
     /// # Errors
-    /// [`Error::Invalid`] in any other state.
+    /// [`Error::Invalid`] in any other state, and in the Direct Approach while the pre-connection
+    /// PDU has not been drained (it goes in the clear, ahead of TLS).
     pub fn security_upgrade_done(&mut self) -> Result<(), Error> {
         if self.state != State::AwaitSecurityUpgrade {
             return Err(Error::Invalid("no security upgrade pending"));
+        }
+        if self.held_request.is_some() {
+            if !self.tx.is_empty() {
+                return Err(Error::Invalid("pre-connection PDU not yet sent"));
+            }
+            self.tx.extend(self.held_request.take());
+            self.state = State::AwaitConnectionConfirm;
+            return Ok(());
         }
         if self.selected_protocol == PROTOCOL_HYBRID_EX {
             self.state = State::AwaitEarlyUserAuthorization;
@@ -2498,6 +2579,9 @@ impl Session {
         }
         if self.requested_protocols & bit != 0 {
             return Ok(());
+        }
+        if self.direct_approach {
+            return Err(Error::Invalid("the Direct Approach uses CredSSP only"));
         }
         if self.state != State::AwaitConnectionConfirm || self.tx.is_empty() {
             return Err(Error::Invalid("Connection Request already sent"));
@@ -3559,6 +3643,7 @@ impl Session {
         self.rdsaad = None;
         self.rdstls_target_cert = None;
         self.peer_cert = None;
+        self.held_request = None;
     }
 
     fn on_frame(&mut self, frame: &[u8]) -> Result<(), Error> {
@@ -3582,7 +3667,22 @@ impl Session {
     }
 
     fn on_connection_confirm(&mut self, frame: &[u8]) -> Result<(), Error> {
-        let selected_protocol = match ConnectionConfirm::decode(frame)?.neg_data()? {
+        let neg = ConnectionConfirm::decode(frame)?.neg_data()?;
+        // 5.4.2.2: in the Direct Approach the server MUST indicate CredSSP.
+        if self.direct_approach
+            && !matches!(
+                neg,
+                Some(NegData::Response {
+                    selected_protocol: PROTOCOL_HYBRID,
+                    ..
+                })
+            )
+        {
+            return Err(Error::Invalid(
+                "Direct Approach: the server did not confirm CredSSP",
+            ));
+        }
+        let selected_protocol = match neg {
             Some(NegData::Failure { .. }) => {
                 return Err(Error::Invalid("server refused the negotiation"));
             }
@@ -3607,7 +3707,8 @@ impl Session {
         self.selected_protocol = selected_protocol;
         self.events
             .push_back(Event::ConnectionConfirmed { selected_protocol });
-        if selected_protocol == PROTOCOL_RDP {
+        // In the Direct Approach the security is already in place.
+        if selected_protocol == PROTOCOL_RDP || self.direct_approach {
             self.send_connect_initial()
         } else {
             self.state = State::AwaitSecurityUpgrade;
