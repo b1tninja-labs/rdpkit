@@ -3,7 +3,7 @@
 //!
 //! The shape for a host application: [`Console::connect`] reports each [`Stage`] and returns an active console;
 //! [`Console::poll`] reads once and says what part of [`Console::screen`] changed; [`Console::send_input`] takes
-//! keyboard and mouse events. All calls block for at most the socket's read timeout except `connect`, which is bounded
+//! keyboard and mouse events; with [`Options::audio`], [`Console::take_audio`] hands out what the server plays. All calls block for at most the socket's read timeout except `connect`, which is bounded
 //! by [`Options::timeout`]. A `Console` is used from one thread; [`Console::connect_cancellable`] takes a
 //! [`Canceller`] through which another thread interrupts it.
 //!
@@ -32,6 +32,8 @@ use rdpkit::x224::{ConnectionRequest, NegReq};
 use tlskit::resume::{MemorySessionStore, Policy12};
 use tlskit::tls::{ConfigBuilder, ProtocolVersion};
 
+use crate::audio::Audio;
+pub use crate::audio::{AUDIO_QUEUE_BLOCKS, AUDIO_QUEUE_BYTES, AudioFormatInfo, AudioRead};
 pub use crate::cancel::Canceller;
 use crate::context::{SspiContext, console_spn};
 
@@ -77,6 +79,8 @@ pub struct Options {
     pub timeout: Duration,
     /// The longest one [`Console::poll`] waits for the server when it has sent nothing. It must not be zero.
     pub read_wait: Duration,
+    /// Ask for audio playback ([`Console::take_audio`]). Only the enhanced session has been seen to offer it.
+    pub audio: bool,
 }
 
 impl Options {
@@ -94,6 +98,7 @@ impl Options {
             height: 768,
             timeout: Duration::from_secs(30),
             read_wait: READ_TIMEOUT,
+            audio: false,
         }
     }
 }
@@ -223,6 +228,33 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// Why [`Console::take_audio`] gave nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioError {
+    /// The connection was made without [`Options::audio`].
+    Off,
+    /// The buffer does not hold one frame of the audio that waits.
+    TooSmall(AudioFormatInfo),
+    /// The confirm could not be sent.
+    Failed(Error),
+}
+
+impl fmt::Display for AudioError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Off => f.write_str("audio was not asked for"),
+            Self::TooSmall(format) => write!(
+                f,
+                "the buffer is under one frame of {} octets",
+                format.block_align
+            ),
+            Self::Failed(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for AudioError {}
+
 fn fail(what: impl Into<String>) -> Error {
     Error(what.into())
 }
@@ -258,6 +290,7 @@ pub struct Console {
     cancel: Canceller,
     /// Drawing events applied while connecting, for the first `poll` to report.
     uncounted: u32,
+    audio: Option<Audio>,
 }
 
 impl Drop for Console {
@@ -474,6 +507,11 @@ impl Console {
         let started = Instant::now();
         let deadline = started + options.timeout;
         let mut session = new_session(options).map_err(|e| fail(format!("session: {e}")))?;
+        let audio = options
+            .audio
+            .then(|| Audio::new(&mut session))
+            .transpose()
+            .map_err(fail)?;
 
         let mut stream = open_stream(options, cancel)?;
         stream
@@ -545,6 +583,7 @@ impl Console {
             ended: false,
             cancel: cancel.clone(),
             uncounted: 0,
+            audio,
         };
         console.flush()?;
         while console.session.state() != State::Active {
@@ -576,11 +615,16 @@ impl Console {
         Ok(())
     }
 
+    /// Milliseconds since the connect began: the clock of the session and of the channels.
+    fn millis(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
     /// One read, the session, the screen, the replies.
     fn pump(&mut self, report: &mut dyn FnMut(&Stage)) -> Result<u32, Error> {
         let step = self.channel.step().map_err(fail)?;
         let bytes = self.channel.take_plain();
-        let millis = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let millis = self.millis();
         self.session.set_time_ms(millis);
         let fed = if bytes.is_empty() {
             Ok(())
@@ -617,6 +661,11 @@ impl Console {
                 Event::Disconnected { .. } => self.ended = true,
                 _ => {}
             }
+            if let Some(audio) = self.audio.as_mut() {
+                audio
+                    .on_event(&mut self.session, millis, &event)
+                    .map_err(fail)?;
+            }
             self.screen
                 .on_event(&event)
                 .map_err(|e| fail(format!("screen: {e}")))?;
@@ -646,6 +695,25 @@ impl Console {
             drawing: drawing.saturating_add(std::mem::take(&mut self.uncounted)),
             ended: self.ended,
         })
+    }
+
+    /// Copies audio the server has sent into `out`: whole frames of one format, oldest first, at most what fits.
+    /// Each block used up is confirmed to the server. It does not read from the server; [`Console::poll`] does.
+    ///
+    /// # Errors
+    ///
+    /// See [`AudioError`]. [`AudioError::TooSmall`] takes nothing.
+    pub fn take_audio(&mut self, out: &mut [u8]) -> Result<AudioRead, AudioError> {
+        let millis = self.millis();
+        let audio = self.audio.as_mut().ok_or(AudioError::Off)?;
+        let read = audio.take(out).map_err(AudioError::TooSmall)?;
+        if !self.ended {
+            audio
+                .confirm_taken(&mut self.session, millis)
+                .map_err(|e| AudioError::Failed(fail(e)))?;
+            self.flush().map_err(AudioError::Failed)?;
+        }
+        Ok(read)
     }
 
     /// The pixels the server has drawn: BGRA, top down.

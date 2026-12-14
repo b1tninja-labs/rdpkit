@@ -94,6 +94,19 @@ fn the_structures_have_the_libraries_layout() {
         stride,
         dirty
     );
+    same_layout!(
+        "rdpvm_audio",
+        RdpvmAudio,
+        flags,
+        length,
+        sample_rate,
+        channels,
+        bits_per_sample,
+        format_tag,
+        block_align,
+        queued,
+        dropped
+    );
 }
 
 #[test]
@@ -127,6 +140,9 @@ fn every_define_is_the_libraries_value() {
         ("E_PANIC", status(Status::Panic)),
         ("E_CERTIFICATE", status(Status::Certificate)),
         ("OPTION_ENHANCED", RDPVM_OPTION_ENHANCED),
+        ("OPTION_AUDIO", RDPVM_OPTION_AUDIO),
+        ("AUDIO_CHANNEL", RDPVM_AUDIO_CHANNEL),
+        ("AUDIO_NEGOTIATED", RDPVM_AUDIO_NEGOTIATED),
         ("UPDATE_ENDED", RDPVM_UPDATE_ENDED),
         ("UPDATE_RESIZED", RDPVM_UPDATE_RESIZED),
         ("KEY_RELEASE", RDPVM_KEY_RELEASE),
@@ -190,6 +206,9 @@ fn every_prototype_matches_an_export_and_none_is_missing() {
             unsafe extern "C" fn(u64, u32, u32, *const RdpvmRect, *mut u8, usize, u32) -> Status
             => "int32_t rdpvm_copy_frame(rdpvm_handle handle, uint32_t width, uint32_t height, \
                 const rdpvm_rect *rect, uint8_t *destination, size_t length, uint32_t stride)";
+        rdpvm_copy_audio: unsafe extern "C" fn(u64, *mut u8, usize, *mut RdpvmAudio) -> Status
+            => "int32_t rdpvm_copy_audio(rdpvm_handle handle, uint8_t *destination, size_t capacity, \
+                rdpvm_audio *audio)";
         rdpvm_send_scancode: extern "C" fn(u64, u8, u32) -> Status
             => "int32_t rdpvm_send_scancode(rdpvm_handle handle, uint8_t scancode, uint32_t flags)";
         rdpvm_send_unicode: extern "C" fn(u64, u16, u32) -> Status

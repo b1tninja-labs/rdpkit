@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use rdpconnect::Fingerprint;
 use rdpkit::input::{self, FastPathEvent, PointerEvent};
-use rdpvm::console::{Options, Stage};
+use rdpvm::console::{AudioFormatInfo, Options, Stage};
 
 use crate::client::{self, Area, Fail, fail, set_last_error};
 
@@ -45,6 +45,12 @@ pub enum Status {
 
 /// Ask for the enhanced session.
 pub const RDPVM_OPTION_ENHANCED: u32 = 0x1;
+/// Ask for audio playback.
+pub const RDPVM_OPTION_AUDIO: u32 = 0x2;
+/// The server has opened an audio channel.
+pub const RDPVM_AUDIO_CHANNEL: u32 = 0x1;
+/// A format list has been agreed with the server.
+pub const RDPVM_AUDIO_NEGOTIATED: u32 = 0x2;
 /// The connection ended.
 pub const RDPVM_UPDATE_ENDED: u32 = 0x1;
 /// The screen's size differs from the one the previous poll reported.
@@ -188,6 +194,40 @@ pub struct RdpvmUpdate {
     pub dirty: RdpvmRect,
 }
 
+/// `rdpvm_audio`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RdpvmAudio {
+    /// `RDPVM_AUDIO_*`.
+    pub flags: u32,
+    /// Octets written.
+    pub length: u32,
+    /// Samples per second of one channel.
+    pub sample_rate: u32,
+    /// Interleaved channels.
+    pub channels: u16,
+    /// Bits of one sample of one channel.
+    pub bits_per_sample: u16,
+    /// `wFormatTag`; 1 is PCM.
+    pub format_tag: u16,
+    /// Octets of one frame.
+    pub block_align: u16,
+    /// Octets still queued.
+    pub queued: u32,
+    /// Octets dropped since the connection.
+    pub dropped: u64,
+}
+
+impl RdpvmAudio {
+    fn set_format(&mut self, format: AudioFormatInfo) {
+        self.sample_rate = format.samples_per_sec;
+        self.channels = format.channels;
+        self.bits_per_sample = format.bits_per_sample;
+        self.format_tag = format.format_tag;
+        self.block_align = format.block_align;
+    }
+}
+
 /// Runs one exported function: no unwinding out, the error kept for `rdpvm_last_error`.
 fn run(body: impl FnOnce() -> Result<(), Fail>) -> Status {
     match catch_unwind(AssertUnwindSafe(body)) {
@@ -244,7 +284,7 @@ unsafe fn read_options(options: *const RdpvmOptions) -> Result<Options, Fail> {
     }
     // SAFETY: not null, and the caller's structure has this one's size.
     let o = unsafe { options.read() };
-    if o.reserved != 0 || o.flags & !RDPVM_OPTION_ENHANCED != 0 {
+    if o.reserved != 0 || o.flags & !(RDPVM_OPTION_ENHANCED | RDPVM_OPTION_AUDIO) != 0 {
         return Err(argument("options has unknown flags"));
     }
     // SAFETY: the caller's strings, as the header describes them.
@@ -272,6 +312,7 @@ unsafe fn read_options(options: *const RdpvmOptions) -> Result<Options, Fail> {
         out.height = o.height;
     }
     out.enhanced = o.flags & RDPVM_OPTION_ENHANCED != 0;
+    out.audio = o.flags & RDPVM_OPTION_AUDIO != 0;
     if o.timeout_ms != 0 {
         out.timeout = Duration::from_millis(o.timeout_ms.into());
     }
@@ -492,6 +533,65 @@ pub unsafe extern "C" fn rdpvm_copy_frame(
             // SAFETY: the row lies in the frame, and `needed`, which covers the frame, fits in `length`.
             unsafe { ptr::copy_nonoverlapping(line.as_ptr(), destination.add(at), line.len()) };
         }
+        Ok(())
+    })
+}
+
+/// `rdpvm_copy_audio`.
+///
+/// # Safety
+///
+/// `audio` is null or points at a writable `rdpvm_audio`; `destination` has `capacity` writable octets that no other
+/// thread touches during the call, or is null with `capacity` 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rdpvm_copy_audio(
+    handle: u64,
+    destination: *mut u8,
+    capacity: usize,
+    audio: *mut RdpvmAudio,
+) -> Status {
+    run(|| {
+        if audio.is_null() {
+            return Err(argument("audio is null"));
+        }
+        // SAFETY: not null and writable. It is cleared first, so a failure leaves nothing stale.
+        unsafe { audio.write(RdpvmAudio::default()) };
+        if destination.is_null() && capacity != 0 {
+            return Err(argument("destination is null"));
+        }
+        let client = client::find(handle)?;
+        let mut out = RdpvmAudio::default();
+        let (data, read) = match client.audio(capacity)? {
+            Ok(taken) => taken,
+            Err(format) => {
+                out.set_format(format);
+                // SAFETY: as above.
+                unsafe { audio.write(out) };
+                return Err(fail(
+                    Status::Size,
+                    "the destination is under one frame of audio",
+                ));
+            }
+        };
+        if !data.is_empty() {
+            // SAFETY: `data` is at most `capacity` octets long, and not empty, so `destination` is not null.
+            unsafe { ptr::copy_nonoverlapping(data.as_ptr(), destination, data.len()) };
+        }
+        if let Some(format) = read.format {
+            out.set_format(format);
+        }
+        if read.channel {
+            out.flags |= RDPVM_AUDIO_CHANNEL;
+        }
+        if read.negotiated {
+            out.flags |= RDPVM_AUDIO_NEGOTIATED;
+        }
+        // Both are bounded by the queue.
+        out.length = u32::try_from(data.len()).unwrap_or(u32::MAX);
+        out.queued = u32::try_from(read.queued).unwrap_or(u32::MAX);
+        out.dropped = read.dropped;
+        // SAFETY: as above.
+        unsafe { audio.write(out) };
         Ok(())
     })
 }

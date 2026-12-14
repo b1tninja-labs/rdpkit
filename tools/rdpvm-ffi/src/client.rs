@@ -11,7 +11,9 @@ use std::time::Duration;
 
 use rdpconnect::Fingerprint;
 use rdpkit::input::{self, FastPathEvent, PointerEvent};
-use rdpvm::console::{Canceller, Console, Options, Stage};
+use rdpvm::console::{
+    AUDIO_QUEUE_BYTES, AudioError, AudioFormatInfo, AudioRead, Canceller, Console, Options, Stage,
+};
 
 use crate::ffi::Status;
 
@@ -349,6 +351,25 @@ impl Client {
                 out.extend_from_slice(&bgra[at..at + row]);
             }
             Ok(out)
+        })
+    }
+
+    /// Takes at most `capacity` octets of the queued audio. The inner `Err` is the format whose frame does not fit.
+    pub(crate) fn audio(
+        &self,
+        capacity: usize,
+    ) -> Result<Result<(Vec<u8>, AudioRead), AudioFormatInfo>, Fail> {
+        self.on_console(move |console, _| {
+            let mut out = vec![0; capacity.min(AUDIO_QUEUE_BYTES)];
+            match console.take_audio(&mut out) {
+                Ok(read) => {
+                    out.truncate(read.len);
+                    Ok(Ok((out, read)))
+                }
+                Err(AudioError::TooSmall(format)) => Ok(Err(format)),
+                Err(e @ AudioError::Off) => Err(fail(Status::State, e.to_string())),
+                Err(e @ AudioError::Failed(_)) => Err(fail(Status::Failed, e.to_string())),
+            }
         })
     }
 

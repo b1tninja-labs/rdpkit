@@ -2,6 +2,9 @@
  * rdpvm.h - the C interface of rdpvm_ffi.dll: the console of a Hyper-V virtual machine, signed in as the current
  * Windows user. x64 Windows. ABI version 1. Written by hand; tests/header.rs checks it against the library.
  *
+ * Audio playback (RDPVM_OPTION_AUDIO, rdpvm_audio, rdpvm_copy_audio) was added within ABI version 1: nothing that
+ * was there changed. An older DLL has no rdpvm_copy_audio and refuses the option with RDPVM_E_ARGUMENT.
+ *
  * Handles
  *   A handle is a number from rdpvm_new, never reused. 0 is never a handle. A stale or unknown one gives
  *   RDPVM_E_HANDLE, so use after free and double free are errors, not faults. One handle connects once: after a
@@ -9,7 +12,7 @@
  *
  * Threads
  *   Every function may be called from any thread. Calls on one handle that reach the connection (poll, copy_frame,
- *   send_*, disconnect) run one at a time, in the order they arrive; a send or a copy therefore waits for a poll in
+ *   copy_audio, send_*, disconnect) run one at a time, in the order they arrive; a send or a copy therefore waits for a poll in
  *   progress, at most read_wait_ms when the server is quiet.
  *   rdpvm_interrupt never waits. It is how another thread stops a blocking rdpvm_connect or a poll loop.
  *   rdpvm_disconnect is safe while another thread polls or connects. That thread's call then returns RDPVM_E_STATE
@@ -51,6 +54,11 @@ extern "C" {
 
 /* rdpvm_options.flags */
 #define RDPVM_OPTION_ENHANCED 0x1 /* the enhanced session instead of the basic console */
+#define RDPVM_OPTION_AUDIO 0x2    /* audio playback, read with rdpvm_copy_audio; off without it */
+
+/* rdpvm_audio.flags */
+#define RDPVM_AUDIO_CHANNEL 0x1    /* the server has opened an audio channel */
+#define RDPVM_AUDIO_NEGOTIATED 0x2 /* a format list has been agreed */
 
 /* rdpvm_update.flags */
 #define RDPVM_UPDATE_ENDED 0x1   /* the connection is over; stop polling */
@@ -124,10 +132,25 @@ typedef struct rdpvm_update {
     rdpvm_rect dirty; /* what changed since the previous poll; all 0 when nothing did */
 } rdpvm_update;
 
+/* What rdpvm_copy_audio wrote and what it left. The format members are those of the octets written; with none
+ * written, those of the audio that waits, or all 0. */
+typedef struct rdpvm_audio {
+    uint32_t flags;           /* RDPVM_AUDIO_* */
+    uint32_t length;          /* octets written to destination */
+    uint32_t sample_rate;     /* samples per second of one channel */
+    uint16_t channels;        /* interleaved */
+    uint16_t bits_per_sample; /* of one sample of one channel */
+    uint16_t format_tag;      /* 1: PCM (see rdpvm_copy_audio) */
+    uint16_t block_align;     /* octets of one frame */
+    uint32_t queued;          /* octets still waiting */
+    uint64_t dropped;         /* octets dropped since the connect because copies came too seldom */
+} rdpvm_audio;
+
 #define RDPVM_STATIC_SIZE(type, size) typedef char rdpvm_size_of_##type[sizeof(type) == (size) ? 1 : -1]
 RDPVM_STATIC_SIZE(rdpvm_options, 56);
 RDPVM_STATIC_SIZE(rdpvm_rect, 16);
 RDPVM_STATIC_SIZE(rdpvm_update, 36);
+RDPVM_STATIC_SIZE(rdpvm_audio, 32);
 #undef RDPVM_STATIC_SIZE
 
 /* RDPVM_ABI_VERSION of the library loaded. Check it first. */
@@ -168,6 +191,22 @@ int32_t rdpvm_poll(rdpvm_handle handle, rdpvm_update *update);
  */
 int32_t rdpvm_copy_frame(rdpvm_handle handle, uint32_t width, uint32_t height, const rdpvm_rect *rect,
                          uint8_t *destination, size_t length, uint32_t stride);
+
+/*
+ * Copies audio the server has sent, for a connection made with RDPVM_OPTION_AUDIO (RDPVM_E_STATE without): whole
+ * frames of one format, oldest first, as many as fit in `capacity`; a change of format ends a copy. It does not
+ * wait and does not read from the server: keep calling rdpvm_poll, and call this until length is 0.
+ *
+ * PCM is asked for, little-endian and interleaved. Only if the server lists no PCM at all is its own list accepted;
+ * format_tag then names a codec and the octets are its data, which the library does not decode.
+ *
+ * The library queues at most 512 KiB or 60 blocks and drops the oldest beyond that (`dropped`). The server is told a
+ * block was consumed when its last octet is copied out or it is dropped.
+ *
+ * `capacity` under one frame of the waiting audio gives RDPVM_E_SIZE, takes nothing and fills the format members;
+ * destination NULL with capacity 0 asks for the flags and the format. On any other failure *audio is all 0.
+ */
+int32_t rdpvm_copy_audio(rdpvm_handle handle, uint8_t *destination, size_t capacity, rdpvm_audio *audio);
 
 /* Input. One fast-path PDU per call; the server does not acknowledge it. */
 int32_t rdpvm_send_scancode(rdpvm_handle handle, uint8_t scancode, uint32_t flags);

@@ -19,7 +19,7 @@ use rdpvm_ffi::ffi::*;
 
 #[path = "../../rdpvm/tests/support/server.rs"]
 mod server;
-use server::{GUID, Mode, PAINT, spawn};
+use server::{BLOCK, GUID, Mode, PAINT, sound, spawn};
 
 /// The strings an `rdpvm_options` points into.
 struct Target {
@@ -428,7 +428,7 @@ fn misuse_is_a_status() {
             struct_size: 8,
             ..good
         },
-        RdpvmOptions { flags: 2, ..good },
+        RdpvmOptions { flags: 4, ..good },
         RdpvmOptions {
             reserved: 1,
             ..good
@@ -601,4 +601,101 @@ fn free_from_another_thread_ends_the_poll_loop() {
         "{status:?}"
     );
     assert!(disconnected);
+}
+
+fn copy_audio(handle: u64, out: &mut [u8]) -> (Status, RdpvmAudio) {
+    let mut audio = RdpvmAudio {
+        length: 77,
+        ..RdpvmAudio::default()
+    };
+    // SAFETY: `out` and its length, and a writable structure.
+    let status = unsafe { rdpvm_copy_audio(handle, out.as_mut_ptr(), out.len(), &raw mut audio) };
+    (status, audio)
+}
+
+#[test]
+fn audio_is_copied_into_the_callers_buffer() {
+    let server = spawn(Mode::Sound {
+        dynamic: true,
+        blocks: 2,
+    });
+    let target = Target::new(server.port, Some(server.fingerprint));
+    let mut options = target.options();
+    options.flags |= RDPVM_OPTION_AUDIO;
+    let handle = rdpvm_new();
+    // SAFETY: the options and their strings outlive the call; there is no callback.
+    let status = unsafe { rdpvm_connect(handle, &raw const options, None, ptr::null_mut()) };
+    assert_eq!(status, Status::Ok, "{}", last_error());
+    poll_until_painted(handle);
+
+    // Under one frame: nothing is taken, and the frame's size is told.
+    let mut out = [0xEE_u8; 3];
+    let (status, audio) = copy_audio(handle, &mut out);
+    assert_eq!((status, out), (Status::Size, [0xEE; 3]), "{}", last_error());
+    assert_eq!((audio.block_align, audio.length), (4, 0));
+
+    // A frame and a half takes a frame.
+    let mut out = [0xEE_u8; 6];
+    let (status, audio) = copy_audio(handle, &mut out);
+    assert_eq!(status, Status::Ok, "{}", last_error());
+    assert_eq!(out[..4], sound(1)[..4]);
+    assert_eq!(out[4..], [0xEE; 2]);
+    assert_eq!(
+        audio,
+        RdpvmAudio {
+            flags: RDPVM_AUDIO_CHANNEL | RDPVM_AUDIO_NEGOTIATED,
+            length: 4,
+            sample_rate: 44_100,
+            channels: 2,
+            bits_per_sample: 16,
+            format_tag: 1,
+            block_align: 4,
+            queued: u32::try_from(2 * BLOCK - 4).unwrap(),
+            dropped: 0,
+        }
+    );
+
+    let mut out = vec![0_u8; 4 * BLOCK];
+    let (status, audio) = copy_audio(handle, &mut out);
+    assert_eq!(status, Status::Ok);
+    assert_eq!((audio.length as usize, audio.queued), (2 * BLOCK - 4, 0));
+    assert_eq!(out[..2 * BLOCK - 4], [sound(1), sound(2)].concat()[4..]);
+    let (status, audio) = copy_audio(handle, &mut out);
+    assert_eq!(
+        (status, audio.length, audio.sample_rate),
+        (Status::Ok, 0, 0)
+    );
+
+    // SAFETY: a null buffer of no length is allowed, a null one with a length and a null structure are not.
+    unsafe {
+        let mut audio = RdpvmAudio::default();
+        assert_eq!(
+            rdpvm_copy_audio(handle, ptr::null_mut(), 0, &raw mut audio),
+            Status::Ok
+        );
+        assert_eq!(
+            rdpvm_copy_audio(handle, ptr::null_mut(), 4, &raw mut audio),
+            Status::Argument
+        );
+        assert_eq!(
+            rdpvm_copy_audio(handle, out.as_mut_ptr(), out.len(), ptr::null_mut()),
+            Status::Argument
+        );
+    }
+    assert_eq!(rdpvm_disconnect(handle), Status::Ok);
+    assert_eq!(rdpvm_free(handle), Status::Ok);
+    assert_eq!(copy_audio(handle, &mut out).0, Status::Handle);
+    assert_eq!(server.handle.join().unwrap().confirmed, [1, 2]);
+}
+
+#[test]
+fn audio_is_off_unless_asked_for() {
+    let server = spawn(Mode::Normal);
+    let target = Target::new(server.port, Some(server.fingerprint));
+    let handle = rdpvm_new();
+    assert_eq!(connect(handle, &target, &Stages::default()), Status::Ok);
+    let (status, audio) = copy_audio(handle, &mut [0; 16]);
+    assert_eq!((status, audio), (Status::State, RdpvmAudio::default()));
+    assert_eq!(rdpvm_free(handle), Status::Ok);
+    assert_eq!(server.handle.join().unwrap().channels, [] as [String; 0]);
 }

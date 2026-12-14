@@ -12,8 +12,9 @@ mod cli {
 
     const USAGE: &str =
         "usage: rdpvm --vm VM-ID [--host HOST] [--port N] [--enhanced] [--pin SHA256]
-             [--spn-host NAME] [--timeout SECONDS] [--hold SECONDS]
+             [--spn-host NAME] [--timeout SECONDS] [--hold SECONDS] [--audio]
 
+--audio asks for playback and counts what arrives; the samples are thrown away.
 Without --pin the run prints the server certificate's fingerprint and stops before authenticating.";
 
     fn parse(args: &[String]) -> Result<(Options, Duration), String> {
@@ -38,6 +39,7 @@ Without --pin the run prints the server certificate's fingerprint and stops befo
                     options.port = value()?.parse().map_err(|_| "not a port number")?;
                 }
                 "--enhanced" => options.enhanced = true,
+                "--audio" => options.audio = true,
                 "--pin" => options.pin = Some(Fingerprint::parse(&value()?)?),
                 "--spn-host" => options.spn_host = Some(value()?),
                 "--timeout" => options.timeout = seconds(value()?)?,
@@ -73,10 +75,29 @@ Without --pin the run prints the server certificate's fingerprint and stops befo
         };
         let until = Instant::now() + hold;
         let (mut drawing, mut failed) = (0, false);
+        let (mut sound, mut heard) = (vec![0_u8; 64 * 1024], 0);
+        let mut last = None;
         while Instant::now() < until {
             match console.poll() {
                 Ok(update) => {
                     drawing += update.drawing;
+                    if options.audio {
+                        loop {
+                            match console.take_audio(&mut sound) {
+                                Ok(read) => {
+                                    heard += read.len;
+                                    last = Some(read);
+                                    if read.len == 0 {
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    say(&format_args!("audio: {e}"));
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     if update.ended {
                         say(&"the server ended the connection");
                         break;
@@ -107,6 +128,12 @@ Without --pin the run prints the server certificate's fingerprint and stops befo
             colours.first(),
             screen.unsupported()
         ));
+        if let Some(read) = last {
+            say(&format_args!(
+                "audio: channel {}, formats agreed {}, {heard} octets, {} dropped, format {:?}",
+                read.channel, read.negotiated, read.dropped, read.format
+            ));
+        }
         if let Err(e) = console.disconnect() {
             say(&format_args!("{e}"));
         } else {

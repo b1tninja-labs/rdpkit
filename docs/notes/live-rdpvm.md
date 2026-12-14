@@ -50,9 +50,38 @@ allowed.
 
 Each run ended with the client's Disconnect Provider Ultimatum.
 
+## Audio output (2026-12-13)
+
+The same VM and host, five further connections, no keyboard or mouse input, so nothing was done to make the guest play a
+sound. No guest or host setting, service or VM was changed. Each client asked for the static channels `RDPSND`,
+`drdynvc` and, except in run 4, `RDPDR` with no device in it, and would accept `AUDIO_PLAYBACK_DVC`. Runs 1 to 4 were a
+temporary probe in `console.rs`; run 5 was `rdpvm --enhanced --audio`.
+
+| Run | Mode | `RDPDR` | Held | Static channels granted | Audio dynamic channels the server asked to create | Audio PDUs |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | enhanced | asked | 20 s | all three | `AUDIO_PLAYBACK_DVC`, `AUDIO_PLAYBACK_LOSSY_DVC` | none |
+| 2 | enhanced | asked | 60 s | all three | the same two | none |
+| 3 | basic | asked | 20 s | all three | none | none |
+| 4 | enhanced | **not asked** | 25 s | both | **none** | none |
+| 5 | enhanced | asked | 15 s | all three | a channel opened (the reliable one is the only one accepted) | none agreed |
+
+- "None" means that no Server Audio Formats and Version PDU, and nothing else, arrived on `RDPSND` or on the audio
+  dynamic channel. So no format, PCM or other, is known to be offered, and no block has been received from this server.
+- In runs 1 and 2 the create requests came a few hundred milliseconds after `Active`. In run 2 the `RDPDR` exchange
+  reached the Server Client ID Confirm; nothing further arrived on it.
+- In basic mode the dynamic channels asked for were `MouseCursor`, `ECHO` and `CoreInput` only, and nothing arrived on
+  `RDPDR` either. That run's screen had 23291 distinct colours, where the basic run above had one.
+- Without `RDPDR` the audio channels were not created: one run, so a dependence is indicated, not proved. MS-RDPEFS
+  2.1 note 1 states the opposite direction only (no `RDPDR` traffic without `RDPSND`).
+- **Why no format list came was not observed.** A guest whose Windows Audio service is not running (Windows Server does
+  not start it by default, as far as is known and unchecked here) or that has no signed-in user would be candidates.
+  The guest was not examined.
+
 ## Not verified
 
-- Input against this server, resizing, redirection, licensing beyond the valid-client answer, any virtual channel.
+- Input against this server, resizing, redirection, licensing beyond the valid-client answer, any virtual channel other
+  than the audio negotiation above.
+- Audio data from this server: formats, block sizes, pacing against Wave Confirms.
 - A remote Hyper-V host, Kerberos, a domain account, an account outside Hyper-V Administrators, another host or guest
   build.
 - Whether `vmms.exe` checks the SPN, or reads `authInfo` at all. A wrong SPN and other credentials were not tried.

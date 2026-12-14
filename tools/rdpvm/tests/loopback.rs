@@ -16,11 +16,11 @@ use rdpconnect::Fingerprint;
 use rdpkit::credssp::TsCredentials;
 use rdpkit::input::{FastPathEvent, PointerEvent};
 use rdpkit::preconnect::PreconnectionPdu;
-use rdpvm::console::{Console, Options, Stage};
+use rdpvm::console::{AUDIO_QUEUE_BLOCKS, AudioError, Console, Options, Stage};
 
 #[path = "support/server.rs"]
 mod server;
-use server::{GUID, Mode, Server, spawn};
+use server::{BLOCK, GUID, Mode, Server, sound, spawn};
 
 fn options(server: &Server, pin: Option<Fingerprint>) -> Options {
     let mut options = Options::new("127.0.0.1", GUID);
@@ -109,4 +109,86 @@ fn a_server_bound_to_another_key_gets_no_auth_info() {
     let report = server.handle.join().unwrap();
     assert!(report.client_binding_verified);
     assert_eq!(report.delegated, None);
+}
+
+/// A console with audio that has received everything the server played: the drawing comes after the blocks.
+fn listening(dynamic: bool, blocks: u8) -> (Server, Console) {
+    let server = spawn(Mode::Sound { dynamic, blocks });
+    let mut options = options(&server, Some(server.fingerprint));
+    options.audio = true;
+    let (console, _) = connect(&options);
+    let mut console = console.unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while console.poll().unwrap().drawing == 0 {
+        assert!(std::time::Instant::now() < deadline, "nothing was played");
+    }
+    (server, console)
+}
+
+/// Takes everything queued, `size` octets at a time.
+fn take_all(console: &mut Console, size: usize) -> (Vec<u8>, u64) {
+    let mut all = Vec::new();
+    let mut out = vec![0; size];
+    loop {
+        let read = console.take_audio(&mut out).unwrap();
+        if read.len == 0 {
+            assert_eq!(read.queued, 0);
+            return (all, read.dropped);
+        }
+        assert!(read.channel && read.negotiated);
+        let format = read.format.unwrap();
+        assert_eq!(
+            (
+                format.format_tag,
+                format.samples_per_sec,
+                format.channels,
+                format.bits_per_sample
+            ),
+            (1, 44_100, 2, 16)
+        );
+        all.extend_from_slice(&out[..read.len]);
+    }
+}
+
+#[test]
+fn audio_is_negotiated_as_pcm_handed_out_and_confirmed_on_both_transports() {
+    for dynamic in [true, false] {
+        let (server, mut console) = listening(dynamic, 3);
+        match console.take_audio(&mut [0; 3]) {
+            Err(AudioError::TooSmall(format)) => assert_eq!(format.block_align, 4),
+            other => panic!("{other:?}"),
+        }
+        let (heard, dropped) = take_all(&mut console, 1001);
+        assert_eq!(heard, [sound(1), sound(2), sound(3)].concat(), "{dynamic}");
+        assert_eq!(dropped, 0);
+        console.disconnect().unwrap();
+        let report = server.handle.join().unwrap();
+        assert_eq!(report.channels, ["RDPSND", "RDPDR", "drdynvc"]);
+        assert_eq!(report.accepted.len(), 1);
+        assert!(report.accepted[0].is_pcm());
+        assert_eq!(report.confirmed, [1, 2, 3], "{dynamic}");
+    }
+}
+
+#[test]
+fn a_caller_that_falls_behind_loses_the_oldest_blocks() {
+    let kept = u8::try_from(AUDIO_QUEUE_BLOCKS).unwrap();
+    let (server, mut console) = listening(true, kept + 5);
+    let (heard, dropped) = take_all(&mut console, 64 * 1024);
+    assert_eq!(dropped, 5 * BLOCK as u64);
+    assert_eq!(heard.len(), AUDIO_QUEUE_BLOCKS * BLOCK);
+    assert_eq!(heard[..BLOCK], sound(6));
+    console.disconnect().unwrap();
+    let confirmed = server.handle.join().unwrap().confirmed;
+    assert_eq!(confirmed, (1..=kept + 5).collect::<Vec<_>>());
+}
+
+#[test]
+fn without_the_option_no_channel_is_asked_for() {
+    let server = spawn(Mode::Normal);
+    let (console, _) = connect(&options(&server, Some(server.fingerprint)));
+    let mut console = console.unwrap();
+    assert_eq!(console.take_audio(&mut [0; 16]), Err(AudioError::Off));
+    console.disconnect().unwrap();
+    assert_eq!(server.handle.join().unwrap().channels, [] as [String; 0]);
 }

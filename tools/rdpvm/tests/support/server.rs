@@ -14,9 +14,11 @@ use rdpkit::credssp::{
     TsCredentials, TsRequest, client_binding_hash, server_binding_hash, subject_public_key,
 };
 use rdpkit::display::{BitmapRect, encode_bitmap_update};
+use rdpkit::dvc::{CapsRequest, DvcPdu, Sender as DvcSender};
 use rdpkit::fastpath::UpdateCode;
 use rdpkit::input::FastPathEvent;
 use rdpkit::preconnect::PreconnectionPdu;
+use rdpkit::rdpsnd::{AudioFormat, Formats, SndPdu, Wave2, format_tag};
 use rdpkit::server_session::{ServerConfig, ServerEvent, ServerSession};
 use rdpkit::x509::Certificate;
 use rdpvm::sspi::{ServerContext, ServerCredentials, accept_requirements};
@@ -186,6 +188,12 @@ pub struct Report {
     pub input: Vec<FastPathEvent>,
     /// Whether the client's Disconnect Provider Ultimatum arrived.
     pub disconnected: bool,
+    /// The names of the static channels the client asked for.
+    pub channels: Vec<String>,
+    /// The audio formats the client accepted.
+    pub accepted: Vec<AudioFormat>,
+    /// `cConfirmedBlockNo` of every Wave Confirm, in order of arrival.
+    pub confirmed: Vec<u8>,
 }
 
 /// What the server does differently.
@@ -198,6 +206,129 @@ pub enum Mode {
     Paint,
     /// Say nothing after `CredSSP`.
     Stall,
+    /// Play `blocks` blocks of [`sound`] once the session is active, on `AUDIO_PLAYBACK_DVC` or on the static
+    /// channel, then draw [`PAINT`].
+    Sound {
+        dynamic: bool,
+        blocks: u8,
+    },
+}
+
+/// The octets of each block [`Mode::Sound`] plays: 100 frames of 16-bit stereo.
+pub const BLOCK: usize = 400;
+
+/// Block `block_no`, counted from 1.
+pub fn sound(block_no: u8) -> Vec<u8> {
+    (0..BLOCK)
+        .map(|i| block_no.wrapping_add(u8::try_from(i % 251).unwrap()))
+        .collect()
+}
+
+/// The dynamic channel's id.
+const AUDIO_CHANNEL: u32 = 7;
+
+/// The server's side of MS-RDPEA, as much of it as the tests need. It offers A-law before PCM.
+fn audio_formats() -> Vec<u8> {
+    let pcm = AudioFormat::pcm(2, 44_100, 16).unwrap();
+    let a_law = AudioFormat {
+        format_tag: format_tag::ALAW,
+        bits_per_sample: 8,
+        block_align: 2,
+        avg_bytes_per_sec: 88_200,
+        ..pcm.clone()
+    };
+    SndPdu::Formats(Formats {
+        flags: 0,
+        volume: 0,
+        pitch: 0,
+        dgram_port: 0,
+        last_block_confirmed: 0,
+        version: 8,
+        formats: vec![a_law, pcm],
+    })
+    .encode()
+    .unwrap()
+}
+
+fn play(session: &mut ServerSession, dynamic: bool, message: &[u8]) {
+    if dynamic {
+        let pdu = DvcPdu::Data {
+            channel_id: AUDIO_CHANNEL,
+            data: message.to_vec(),
+        };
+        session
+            .send_channel("drdynvc", &pdu.encode().unwrap())
+            .unwrap();
+    } else {
+        session.send_channel("RDPSND", message).unwrap();
+    }
+}
+
+/// One audio message from the client; the blocks and the drawing follow its format list.
+fn audio_message(
+    session: &mut ServerSession,
+    report: &mut Report,
+    dynamic: bool,
+    blocks: u8,
+    message: &[u8],
+) {
+    match SndPdu::decode(message).unwrap() {
+        SndPdu::Formats(f) => {
+            report.accepted = f.formats;
+            for block_no in 1..=blocks {
+                let wave = SndPdu::Wave2(Wave2 {
+                    timestamp: u16::from(block_no),
+                    format_no: 0,
+                    block_no,
+                    audio_timestamp: 0,
+                    data: sound(block_no),
+                });
+                play(session, dynamic, &wave.encode().unwrap());
+            }
+            session
+                .send_fast_path_update(UpdateCode::Bitmap, &paint())
+                .unwrap();
+        }
+        SndPdu::WaveConfirm(c) => report.confirmed.push(c.block_no),
+        _ => {}
+    }
+}
+
+/// A message on a static channel.
+fn channel_message(
+    session: &mut ServerSession,
+    report: &mut Report,
+    mode: Mode,
+    name: &str,
+    data: &[u8],
+) {
+    let Mode::Sound { dynamic, blocks } = mode else {
+        return;
+    };
+    if name == "RDPSND" && !dynamic {
+        audio_message(session, report, dynamic, blocks, data);
+    } else if name == "drdynvc" && dynamic {
+        match DvcPdu::decode(data, DvcSender::Client).unwrap() {
+            DvcPdu::CapsResponse { .. } => {
+                let create = DvcPdu::CreateRequest {
+                    channel_id: AUDIO_CHANNEL,
+                    priority: 0,
+                    name: b"AUDIO_PLAYBACK_DVC".to_vec(),
+                };
+                session
+                    .send_channel(name, &create.encode().unwrap())
+                    .unwrap();
+            }
+            DvcPdu::CreateResponse { status, .. } => {
+                assert_eq!(status, 0, "the client refused the audio channel");
+                play(session, true, &audio_formats());
+            }
+            DvcPdu::Data { data, .. } => {
+                audio_message(session, report, true, blocks, &data);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
 }
 
 /// What [`Mode::Paint`] draws: left, top, width, height.
@@ -354,6 +485,16 @@ fn serve(listener: &TcpListener, cert: &[u8], key: p256::SecretKey, mode: Mode) 
             match event {
                 ServerEvent::Active => {
                     report.active = true;
+                    match mode {
+                        Mode::Sound { dynamic: true, .. } => {
+                            let caps = DvcPdu::CapsRequest(CapsRequest::V1);
+                            session
+                                .send_channel("drdynvc", &caps.encode().unwrap())
+                                .unwrap();
+                        }
+                        Mode::Sound { .. } => play(&mut session, false, &audio_formats()),
+                        _ => {}
+                    }
                     if mode == Mode::Paint {
                         session
                             .send_fast_path_update(UpdateCode::Bitmap, &paint())
@@ -361,6 +502,12 @@ fn serve(listener: &TcpListener, cert: &[u8], key: p256::SecretKey, mode: Mode) 
                     }
                 }
                 ServerEvent::Disconnected { .. } => report.disconnected = true,
+                ServerEvent::BasicSettingsExchanged {
+                    static_channels, ..
+                } => report.channels = static_channels.into_iter().map(|c| c.0).collect(),
+                ServerEvent::ChannelData { name, data, .. } => {
+                    channel_message(&mut session, &mut report, mode, &name, &data);
+                }
                 ServerEvent::FastPathInput(events) => report.input.extend(events),
                 _ => {}
             }
