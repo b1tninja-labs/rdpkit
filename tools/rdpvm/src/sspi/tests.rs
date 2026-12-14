@@ -250,3 +250,44 @@ fn debug_output_holds_no_token() {
         "ClientContext { context: SecurityContext { state: Continuing, .. }, .. }"
     );
 }
+
+/// An `NTLM` `NEGOTIATE_MESSAGE` ([MS-NLMP] 2.2.1.1) with no names.
+fn ntlm_negotiate() -> Vec<u8> {
+    let mut message = b"NTLMSSP\0".to_vec();
+    message.extend(1u32.to_le_bytes());
+    message.extend(0xA208_8207u32.to_le_bytes());
+    // Two empty name fields and the version.
+    message.extend([0; 24]);
+    message
+}
+
+/// The `AUTHENTICATE_MESSAGE` ([MS-NLMP] 2.2.1.3) of an anonymous client: empty user name and NT response and an LM
+/// response of one zero octet (3.2.5.1.2), which no password goes into.
+fn ntlm_anonymous_authenticate(challenge: &[u8]) -> Vec<u8> {
+    let flags = u32::from_le_bytes(challenge[20..24].try_into().unwrap());
+    // NTLMSSP_NEGOTIATE_ANONYMOUS set, NTLMSSP_NEGOTIATE_KEY_EXCH clear.
+    let flags = (flags | 0x0000_0800) & !0x4000_0000;
+    // The fixed fields and the version, with no MIC.
+    let payload = 72u32;
+    let mut message = b"NTLMSSP\0".to_vec();
+    message.extend(3u32.to_le_bytes());
+    // LM, NT, domain, user, workstation and session key: length, maximum length, offset.
+    for (length, offset) in [(1u16, payload), (0, 73), (0, 73), (0, 73), (0, 73), (0, 73)] {
+        message.extend(length.to_le_bytes());
+        message.extend(length.to_le_bytes());
+        message.extend(offset.to_le_bytes());
+    }
+    message.extend(flags.to_le_bytes());
+    message.extend([0; 8]);
+    message.push(0);
+    message
+}
+
+#[test]
+fn an_anonymous_client_is_refused() {
+    let mut context = server();
+    let challenge = context.step(&ntlm_negotiate()).unwrap().token;
+    let outcome = context.step(&ntlm_anonymous_authenticate(&challenge));
+    assert!(outcome.is_err(), "the server took an anonymous client");
+    assert!(!context.is_complete());
+}

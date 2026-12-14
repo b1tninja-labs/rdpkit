@@ -44,6 +44,9 @@ pub mod accept_requirements {
         MUTUAL_AUTH | REPLAY_DETECT | SEQUENCE_DETECT | CONFIDENTIALITY | INTEGRITY;
 }
 
+/// `ASC_RET_NULL_SESSION`: the server's context was established with nobody behind it (an anonymous `NTLM` client).
+const ASC_RET_NULL_SESSION: u32 = 0x0010_0000;
+
 /// `SECQOP_WRAP_NO_ENCRYPT`: the message was signed and not encrypted.
 pub const SECQOP_WRAP_NO_ENCRYPT: u32 = 0x8000_0001;
 
@@ -127,6 +130,8 @@ pub enum Error {
     State,
     /// A length does not fit a `SecBuffer`, or a package returned a buffer outside the one it was given.
     Buffer,
+    /// The peer authenticated as nobody. SSPI reports such a session as a success.
+    Anonymous,
 }
 
 impl fmt::Display for Error {
@@ -136,6 +141,7 @@ impl fmt::Display for Error {
             Self::TargetName => f.write_str("the target name is empty or holds a NUL character"),
             Self::State => f.write_str("the call does not fit the state of the security context"),
             Self::Buffer => f.write_str("a security buffer has an impossible length or place"),
+            Self::Anonymous => f.write_str("the peer authenticated as nobody"),
         }
     }
 }
@@ -511,7 +517,12 @@ impl ServerContext {
             .context
             .context
             .accept(&mut self.credentials.0, self.requirements, input);
-        self.context.advance(leg)
+        let step = self.context.advance(leg)?;
+        if step.complete && self.context.attributes() & ASC_RET_NULL_SESSION != 0 {
+            self.context.state = State::Failed;
+            return Err(Error::Anonymous);
+        }
+        Ok(step)
     }
 }
 
