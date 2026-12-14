@@ -1,0 +1,26 @@
+[package]
+name = "rdpvm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Windows host side of a Hyper-V VM console: SSPI Negotiate with the current user's credentials"
+license = "Apache-2.0"
+repository = "https://github.com/b1tninja-labs/rdpkit"
+publish = false
+
+# Standalone, like rdpconnect: the library's dependency graph (none) is unchanged.
+[workspace]
+
+# No dependency at all: the secur32 declarations are written by hand in `src/sspi/secur32.rs`.
+[dependencies]
+
+[lints.rust]
+# `deny`, not `forbid`: `src/sspi/secur32.rs` is the one module that allows it; its siblings forbid it.
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"

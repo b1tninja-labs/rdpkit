@@ -166,6 +166,7 @@ notes file is added):
 - `lab-runner.md`: the standalone lab runner `tools/labrun` (plain TCP, Standard RDP Security), how the owner runs it against a lab VM and what becomes a test vector.
 - `rdpconnect.md`: the standalone connection tool `tools/rdpconnect` (X.224 negotiation, TLS by tlskit, CredSSP with NTLM, trust by fingerprint, trace and PNG), what its loopback proves and what no real server has confirmed.
 - `rdpserve.md`: the standalone lab server `tools/rdpserve` (TLS 1.3 and 1.2 by tlskit's server roles, a generated or loaded certificate, CredSSP with NTLM, a test pattern by Bitmap Updates or EGFX, clipboard echo), what its loopback proves, the tlskit gaps found and what no real client has confirmed.
+- `rdpvm-sspi.md`: the Windows SSPI wrapper of `tools/rdpvm` (`Negotiate` with the current user's credentials), what was read, what the loopback showed and the Hyper-V console SPN.
 - `trace.md`: the redacted trace recorder for lab captures, its redaction rules and the lab procedure (`trace`).
 - `tsgu.md`: the Remote Desktop Gateway HTTP transport packets and client (MS-TSGU, `tsgu`).
 - `rpce.md`: connection-oriented RPC PDUs and client (MS-RPCE, `rpce`) and the NDR primitives (`ndr`); C706 is not in the store.
