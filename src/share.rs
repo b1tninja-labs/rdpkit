@@ -1,6 +1,7 @@
 //! Share Control Header, Share Data Header and the PDUs that carry the capability and input
 //! layers: Demand Active, Confirm Active, Client Input Event and the connection finalization
-//! Data PDUs (Synchronize, Control, Font List, Font Map).
+//! Data PDUs (Synchronize, Control, Font List, Font Map), and the body of the Persistent Key List
+//! PDU ([`PersistentKeyList`], 2.2.1.17.1).
 //!
 //! Layouts: MS-RDPBCGR 2.2.8.1.1.1.1 (`TS_SHARECONTROLHEADER`), 2.2.8.1.1.1.2
 //! (`TS_SHAREDATAHEADER`), 2.2.1.13.1.1 (`TS_DEMAND_ACTIVE_PDU`), 2.2.1.13.2.1
@@ -17,7 +18,7 @@
 use alloc::vec::Vec;
 
 use crate::Error;
-use crate::caps::{self, CapabilitySet};
+use crate::caps::{self, CapabilitySet, MAX_BITMAP_CELL_CACHES};
 use crate::input::InputPduData;
 
 /// Octets of the Share Control Header.
@@ -58,6 +59,18 @@ pub const PDUTYPE2_SYNCHRONIZE: u8 = 0x1F;
 pub const PDUTYPE2_FONTLIST: u8 = 0x27;
 /// `PDUTYPE2_FONTMAP` (2.2.8.1.1.1.2).
 pub const PDUTYPE2_FONTMAP: u8 = 0x28;
+/// `PDUTYPE2_BITMAPCACHE_PERSISTENT_LIST` (2.2.1.17.1): the body is a [`PersistentKeyList`].
+pub const PDUTYPE2_BITMAPCACHE_PERSISTENT_LIST: u8 = 0x2B;
+
+/// `PERSIST_PDU_FIRST` of `bBitMask` (2.2.1.17.1).
+pub const PERSIST_PDU_FIRST: u8 = 0x01;
+/// `PERSIST_PDU_LAST` of `bBitMask` (2.2.1.17.1).
+pub const PERSIST_PDU_LAST: u8 = 0x02;
+/// The most keys a Persistent Key List PDU SHOULD carry (2.2.1.17.1).
+pub const PERSISTENT_KEYS_PER_PDU: usize = 169;
+/// The most keys a sequence of Persistent Key List PDUs may announce, all caches together
+/// (2.2.1.17.1).
+pub const MAX_PERSISTENT_KEYS: usize = 262_144;
 
 /// `SYNCMSGTYPE_SYNC` (2.2.1.14.1).
 pub const SYNCMSGTYPE_SYNC: u16 = 0x0001;
@@ -675,6 +688,165 @@ impl DataPdu {
             body: DataBody::decode(dh.pdu_type2, body)?,
         })
     }
+}
+
+/// A persistent bitmap cache key (`TS_BITMAPCACHE_PERSISTENT_LIST_ENTRY`, 2.2.1.17.1.1): the
+/// pair a Cache Bitmap (Revision 2) order carries (`crate::orders::CacheBitmapV2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PersistentKey {
+    /// `Key1`, the low 32 bits of the 64-bit key.
+    pub key1: u32,
+    /// `Key2`, the high 32 bits.
+    pub key2: u32,
+}
+
+/// Keys by bitmap cache: element `n` holds those of Bitmap Cache `n`, in cache entry order.
+pub type PersistentKeys = [Vec<PersistentKey>; MAX_BITMAP_CELL_CACHES];
+
+/// Octets of the Persistent Key List PDU Data before the entries: ten counts, `bBitMask`,
+/// `Pad2` and `Pad3`.
+const KEY_LIST_FIXED_LEN: usize = 24;
+/// Octets of one `TS_BITMAPCACHE_PERSISTENT_LIST_ENTRY`.
+const KEY_ENTRY_LEN: usize = 8;
+
+/// The Persistent Key List PDU Data after its Share Data Header
+/// (`TS_BITMAPCACHE_PERSISTENT_LIST_PDU`, 2.2.1.17.1), the body of a Data PDU with
+/// [`PDUTYPE2_BITMAPCACHE_PERSISTENT_LIST`]. The `numEntriesCache` fields are the lengths of
+/// [`PersistentKeyList::entries`]; `Pad2` and `Pad3` are written as zero and ignored.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PersistentKeyList {
+    /// The keys this PDU carries, by cache.
+    pub entries: PersistentKeys,
+    /// `totalEntriesCache0` to `4`: the keys of the whole sequence, the same in each of its PDUs.
+    pub total_entries: [u16; MAX_BITMAP_CELL_CACHES],
+    /// `bBitMask`: [`PERSIST_PDU_FIRST`], [`PERSIST_PDU_LAST`], both or neither.
+    pub flags: u8,
+}
+
+impl PersistentKeyList {
+    /// The PDUs that carry `keys`, at most [`PERSISTENT_KEYS_PER_PDU`] each, lower caches first,
+    /// with the first and last flags set. No keys give no PDU.
+    ///
+    /// # Errors
+    /// [`Error::TooLong`] for more than 65535 keys in one cache or more than
+    /// [`MAX_PERSISTENT_KEYS`] in all.
+    pub fn sequence(keys: &PersistentKeys) -> Result<Vec<Self>, Error> {
+        let mut total_entries = [0u16; MAX_BITMAP_CELL_CACHES];
+        for (total, list) in total_entries.iter_mut().zip(keys) {
+            *total = u16::try_from(list.len())
+                .map_err(|_| Error::TooLong("persistent keys of a cache"))?;
+        }
+        check_key_total(&total_entries)?;
+        let empty = Self {
+            total_entries,
+            ..Self::default()
+        };
+        let mut out = Vec::new();
+        let mut pdu = empty.clone();
+        let mut held = 0;
+        for (cache, list) in keys.iter().enumerate() {
+            for key in list {
+                if held == PERSISTENT_KEYS_PER_PDU {
+                    out.push(core::mem::replace(&mut pdu, empty.clone()));
+                    held = 0;
+                }
+                pdu.entries[cache].push(*key);
+                held += 1;
+            }
+        }
+        if held != 0 {
+            out.push(pdu);
+        }
+        if let Some(first) = out.first_mut() {
+            first.flags |= PERSIST_PDU_FIRST;
+        }
+        if let Some(last) = out.last_mut() {
+            last.flags |= PERSIST_PDU_LAST;
+        }
+        Ok(out)
+    }
+
+    /// Encode the PDU Data that follows the Share Data Header.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] if a cache has more keys here than its total or the totals exceed
+    /// [`MAX_PERSISTENT_KEYS`].
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        check_key_total(&self.total_entries)?;
+        let count: usize = self.entries.iter().map(Vec::len).sum();
+        let mut out = Vec::new();
+        for (list, total) in self.entries.iter().zip(self.total_entries) {
+            let n = u16::try_from(list.len())
+                .ok()
+                .filter(|n| *n <= total)
+                .ok_or(Error::Invalid("more persistent keys than the total"))?;
+            out.extend_from_slice(&n.to_le_bytes());
+        }
+        for total in self.total_entries {
+            out.extend_from_slice(&total.to_le_bytes());
+        }
+        out.extend_from_slice(&[self.flags, 0, 0, 0]);
+        out.reserve(count * KEY_ENTRY_LEN);
+        for key in self.entries.iter().flatten() {
+            out.extend_from_slice(&key.key1.to_le_bytes());
+            out.extend_from_slice(&key.key2.to_le_bytes());
+        }
+        Ok(out)
+    }
+
+    /// Decode PDU Data that is exactly `body` (the octets after the Share Data Header).
+    ///
+    /// # Errors
+    /// [`Error::Truncated`] if `body` is shorter than its counts say; [`Error::Invalid`] for
+    /// octets after the entries, a cache count above its total or totals above
+    /// [`MAX_PERSISTENT_KEYS`].
+    pub fn decode(body: &[u8]) -> Result<Self, Error> {
+        let mut r = Reader(body);
+        let mut counts = [0u16; MAX_BITMAP_CELL_CACHES];
+        for n in &mut counts {
+            *n = r.u16()?;
+        }
+        let mut total_entries = [0u16; MAX_BITMAP_CELL_CACHES];
+        for n in &mut total_entries {
+            *n = r.u16()?;
+        }
+        check_key_total(&total_entries)?;
+        let flags = r.u8()?;
+        r.take(KEY_LIST_FIXED_LEN - 21)?; // Pad2, Pad3
+        if counts
+            .iter()
+            .zip(total_entries)
+            .any(|(n, total)| *n > total)
+        {
+            return Err(Error::Invalid("more persistent keys than the total"));
+        }
+        let mut entries = PersistentKeys::default();
+        for (list, n) in entries.iter_mut().zip(counts) {
+            // Taken whole before anything is allocated for it.
+            let octets = r.take(usize::from(n) * KEY_ENTRY_LEN)?;
+            list.reserve_exact(usize::from(n));
+            for e in octets.chunks_exact(KEY_ENTRY_LEN) {
+                list.push(PersistentKey {
+                    key1: u32::from_le_bytes([e[0], e[1], e[2], e[3]]),
+                    key2: u32::from_le_bytes([e[4], e[5], e[6], e[7]]),
+                });
+            }
+        }
+        r.done("octets after the persistent key entries")?;
+        Ok(Self {
+            entries,
+            total_entries,
+            flags,
+        })
+    }
+}
+
+fn check_key_total(total_entries: &[u16; MAX_BITMAP_CELL_CACHES]) -> Result<(), Error> {
+    let sum: usize = total_entries.iter().map(|&n| usize::from(n)).sum();
+    if sum > MAX_PERSISTENT_KEYS {
+        return Err(Error::Invalid("too many persistent keys"));
+    }
+    Ok(())
 }
 
 /// Any share PDU this module decodes.

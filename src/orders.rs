@@ -10,8 +10,9 @@
 //! the primary orders and keeps the same history. Bitmap data, glyph bitmaps and EMF+ records are
 //! opaque octets; the Rev3 extended bitmap data and the cache-brush data have typed views. ROP2,
 //! ROP3 and fill-mode values are typed, and [`OrderSupport`] maps the Order Capability Set's
-//! `orderSupport` array to the typed orders. See `docs/notes/orders.md` for what was read, what
-//! was not, and the inconsistencies found.
+//! `orderSupport` array to the typed orders. [`ClientErrorPdu`] is the client's side of 2.2.2.3:
+//! the bitmap cache, offscreen bitmap cache, `DrawNineGrid` cache and GDI+ error PDUs. See
+//! `docs/notes/orders.md` for what was read, what was not, and the inconsistencies found.
 //!
 //! After a decode error the [`OrderDecoder`] state may be half updated: the order stream is
 //! desynchronised and the decoder must be dropped. [`OrderEncoder::encode`] updates its history
@@ -1826,6 +1827,139 @@ pub enum Order {
     /// [`crate::rail::WindowOrder`]. Before 2026-12-05 the decoder refused these, which failed a whole update that
     /// carried one.
     Window(crate::rail::WindowOrder),
+}
+
+// ---------------------------------------------------------------------------------------------
+// Client error PDUs (MS-RDPEGDI 2.2.2.3)
+// ---------------------------------------------------------------------------------------------
+
+/// `PDUTYPE2_BITMAPCACHE_ERROR_PDU` (2.2.2.3.1.1).
+pub const PDUTYPE2_BITMAPCACHE_ERROR: u8 = 0x2C;
+/// `PDUTYPE2_OFFSCRCACHE_ERROR_PDU` (2.2.2.3.2.1).
+pub const PDUTYPE2_OFFSCRCACHE_ERROR: u8 = 0x2E;
+/// `PDUTYPE2_DRAWNINEGRID_ERROR_PDU` (2.2.2.3.3.1).
+pub const PDUTYPE2_DRAWNINEGRID_ERROR: u8 = 0x30;
+/// `PDUTYPE2_DRAWGDIPLUS_ERROR_PDU` (2.2.2.3.4.1).
+pub const PDUTYPE2_DRAWGDIPLUS_ERROR: u8 = 0x31;
+
+/// `BC_ERR_FLUSH_CACHE` of `bBitField` (2.2.2.3.1.1.1).
+pub const BC_ERR_FLUSH_CACHE: u8 = 0x01;
+/// `BC_ERR_NEWNUMENTRIES_VALID` of `bBitField` (2.2.2.3.1.1.1).
+pub const BC_ERR_NEWNUMENTRIES_VALID: u8 = 0x02;
+
+/// The one value of the `flags` field of the offscreen, `DrawNineGrid` and GDI+ error PDUs:
+/// flush and disable (2.2.2.3.2.1, 2.2.2.3.3.1, 2.2.2.3.4.1).
+const ERR_FLUSH_AND_DISABLE: u32 = 0x0000_0001;
+/// `NumInfoBlocks`, `Pad1` and `Pad2`.
+const CACHE_ERROR_FIXED_LEN: usize = 4;
+/// Octets of one `TS_BITMAP_CACHE_ERROR_INFO`.
+const CACHE_ERROR_INFO_LEN: usize = 8;
+
+/// What to do with one bitmap cache (`TS_BITMAP_CACHE_ERROR_INFO`, 2.2.2.3.1.1.1). `Pad` is
+/// written as zero and ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BitmapCacheErrorInfo {
+    /// `CacheID`.
+    pub cache_id: u8,
+    /// `bBitField`: [`BC_ERR_FLUSH_CACHE`], [`BC_ERR_NEWNUMENTRIES_VALID`].
+    pub flags: u8,
+    /// `NewNumEntries`, meaningful with [`BC_ERR_NEWNUMENTRIES_VALID`].
+    pub new_num_entries: u32,
+}
+
+/// A client drawing-order error PDU after its Share Data Header. [`ClientErrorPdu::pdu_type2`]
+/// and [`ClientErrorPdu::encode`] are the `pduType2` and body of the Data PDU
+/// ([`crate::share::DataBody::Other`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientErrorPdu {
+    /// Bitmap Cache Error PDU (`TS_BITMAP_CACHE_ERROR_PDU`, 2.2.2.3.1.1).
+    BitmapCache(Vec<BitmapCacheErrorInfo>),
+    /// Offscreen Bitmap Cache Error PDU (`TS_OFFSCRCACHE_ERROR_PDU`, 2.2.2.3.2.1): flush the
+    /// offscreen cache and disable offscreen caching.
+    OffscreenCache,
+    /// `DrawNineGrid` Cache Error PDU (`TS_DRAWNINEGRID_ERROR_PDU`, 2.2.2.3.3.1): flush the
+    /// `NineGrid` cache and disable `NineGrid` caching.
+    DrawNineGrid,
+    /// GDI+ Error PDU (`TS_DRAWGDIPLUS_ERROR_PDU`, 2.2.2.3.4.1): flush and disable GDI+
+    /// drawing.
+    GdiPlus,
+}
+
+impl ClientErrorPdu {
+    /// The `pduType2` of the Data PDU that carries this error.
+    #[must_use]
+    pub fn pdu_type2(&self) -> u8 {
+        match self {
+            Self::BitmapCache(_) => PDUTYPE2_BITMAPCACHE_ERROR,
+            Self::OffscreenCache => PDUTYPE2_OFFSCRCACHE_ERROR,
+            Self::DrawNineGrid => PDUTYPE2_DRAWNINEGRID_ERROR,
+            Self::GdiPlus => PDUTYPE2_DRAWGDIPLUS_ERROR,
+        }
+    }
+
+    /// Encode the octets after the Share Data Header.
+    ///
+    /// # Errors
+    /// [`Error::TooLong`] for more than 255 cache error blocks.
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        let Self::BitmapCache(infos) = self else {
+            return Ok(ERR_FLUSH_AND_DISABLE.to_le_bytes().to_vec());
+        };
+        let count = u8::try_from(infos.len()).map_err(|_| Error::TooLong("NumInfoBlocks"))?;
+        let mut out = alloc::vec![count, 0, 0, 0]; // NumInfoBlocks, Pad1, Pad2
+        for i in infos {
+            out.extend_from_slice(&[i.cache_id, i.flags, 0, 0]); // and Pad
+            out.extend_from_slice(&i.new_num_entries.to_le_bytes());
+        }
+        Ok(out)
+    }
+
+    /// Decode the octets after the Share Data Header of a Data PDU whose `pduType2` is
+    /// `pdu_type2`.
+    ///
+    /// # Errors
+    /// [`Error::Unsupported`] for a `pdu_type2` that is not one of the four; [`Error::Truncated`]
+    /// for a short body; [`Error::Invalid`] for octets after it or a `flags` value other than
+    /// the one the specification requires.
+    pub fn decode(pdu_type2: u8, body: &[u8]) -> Result<Self, Error> {
+        let fixed = match pdu_type2 {
+            PDUTYPE2_BITMAPCACHE_ERROR => return decode_cache_errors(body),
+            PDUTYPE2_OFFSCRCACHE_ERROR => Self::OffscreenCache,
+            PDUTYPE2_DRAWNINEGRID_ERROR => Self::DrawNineGrid,
+            PDUTYPE2_DRAWGDIPLUS_ERROR => Self::GdiPlus,
+            _ => return Err(Error::Unsupported("not a client drawing-order error PDU")),
+        };
+        let (flags, rest) = body.split_first_chunk::<4>().ok_or(Error::Truncated)?;
+        if !rest.is_empty() {
+            return Err(Error::Invalid("octets after the error PDU"));
+        }
+        if u32::from_le_bytes(*flags) != ERR_FLUSH_AND_DISABLE {
+            return Err(Error::Invalid("error PDU flags"));
+        }
+        Ok(fixed)
+    }
+}
+
+fn decode_cache_errors(body: &[u8]) -> Result<ClientErrorPdu, Error> {
+    let (head, rest) = body
+        .split_first_chunk::<CACHE_ERROR_FIXED_LEN>()
+        .ok_or(Error::Truncated)?;
+    let len = usize::from(head[0]) * CACHE_ERROR_INFO_LEN;
+    if rest.len() < len {
+        return Err(Error::Truncated);
+    }
+    if rest.len() > len {
+        return Err(Error::Invalid("octets after the cache error blocks"));
+    }
+    Ok(ClientErrorPdu::BitmapCache(
+        rest.chunks_exact(CACHE_ERROR_INFO_LEN)
+            .map(|e| BitmapCacheErrorInfo {
+                cache_id: e[0],
+                flags: e[1],
+                new_num_entries: u32::from_le_bytes([e[4], e[5], e[6], e[7]]),
+            })
+            .collect(),
+    ))
 }
 
 /// The stateful decoder: the last value of every field of every primary order, the last primary

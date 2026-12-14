@@ -370,6 +370,14 @@ pub struct CellCacheInfo {
     pub persistent: bool,
 }
 
+/// `PERSISTENT_KEYS_EXPECTED_FLAG` of [`BitmapCacheRev2::cache_flags`] (2.2.7.1.4.2): the client
+/// will send a Persistent Key List PDU during connection finalization.
+pub const PERSISTENT_KEYS_EXPECTED_FLAG: u16 = 0x0001;
+/// `ALLOW_CACHE_WAITING_LIST_FLAG` of [`BitmapCacheRev2::cache_flags`] (2.2.7.1.4.2).
+pub const ALLOW_CACHE_WAITING_LIST_FLAG: u16 = 0x0002;
+/// `TS_BITMAPCACHE_REV2`, the `cacheVersion` of [`BitmapCacheHostSupport`] (2.2.7.2.1).
+pub const TS_BITMAPCACHE_REV2: u8 = 0x01;
+
 /// The Revision 2 Bitmap Cache Capability Set (MS-RDPBCGR 2.2.7.1.4.2). `Pad2` and `Pad3` are
 /// ignored. Cell infos past `NumCellCaches` are "not valid"; they are written as zero.
 #[derive(Debug, Clone, PartialEq, Eq)]

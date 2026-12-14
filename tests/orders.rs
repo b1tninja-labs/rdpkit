@@ -15,14 +15,18 @@
 
 use rdpkit::Error;
 use rdpkit::orders::{
-    BITMAPCACHE_WAITING_LIST_INDEX, Bounds, BrushData, CBR3_DO_NOT_CACHE, CBR3_IGNORABLE_FLAG,
-    CacheBitmapV3, CacheGlyphV1, Color, CompressedColorBrush, DeltaRect, EllipseFillMode,
+    BC_ERR_FLUSH_CACHE, BC_ERR_NEWNUMENTRIES_VALID, BITMAPCACHE_WAITING_LIST_INDEX,
+    BitmapCacheErrorInfo, Bounds, BrushData, CBR3_DO_NOT_CACHE, CBR3_IGNORABLE_FLAG, CacheBitmapV3,
+    CacheGlyphV1, ClientErrorPdu, Color, CompressedColorBrush, DeltaRect, EllipseFillMode,
     EncodeOptions, ExBitmapDataHeader, ExtendedBitmapData, FastGlyphData, FillMode, Order,
-    OrderDecoder, OrderEncoder, OrderSupport, PrimaryOrder, Rop2, Support, decode_delta_points,
-    decode_delta_rects, encode_delta_points, encode_delta_rects, negotiation_index, order_flags,
-    paired_negotiation_index, primary_type, read_four_byte_unsigned, read_two_byte_signed,
-    read_two_byte_unsigned, rop3, save_bitmap_area, save_bitmap_position_xy,
+    OrderDecoder, OrderEncoder, OrderSupport, PDUTYPE2_BITMAPCACHE_ERROR,
+    PDUTYPE2_DRAWGDIPLUS_ERROR, PDUTYPE2_DRAWNINEGRID_ERROR, PDUTYPE2_OFFSCRCACHE_ERROR,
+    PrimaryOrder, Rop2, Support, decode_delta_points, decode_delta_rects, encode_delta_points,
+    encode_delta_rects, negotiation_index, order_flags, paired_negotiation_index, primary_type,
+    read_four_byte_unsigned, read_two_byte_signed, read_two_byte_unsigned, rop3, save_bitmap_area,
+    save_bitmap_position_xy,
 };
+use rdpkit::share::{DataBody, DataPdu};
 
 fn hex(s: &str) -> Vec<u8> {
     s.split_whitespace()
@@ -3018,4 +3022,144 @@ fn glyph_images_of_the_page_fit_the_cache_glyph_revision_2_layout() {
         assert_eq!(g.aj[..bitmap.len()], bitmap[..]);
         prefixes_fail(&OrderDecoder::new(), &b);
     }
+}
+
+// ---- Client error PDUs (MS-RDPEGDI 2.2.2.3) --------------------------------------------------
+
+/// The decrypted PDUs of MS-RDPEGDI 4.8.1 to 4.8.4 (SPEC), with their uninitialised
+/// `uncompressedLength` of 0xC0C0.
+const BITMAP_CACHE_ERROR: &str = "1e 00 17 00 ef 03 ea 03 01 00 00 01 c0 c0 2c 00 00 00 \
+     01 00 00 00 02 01 00 00 00 00 00 00";
+const OFFSCREEN_ERROR: &str = "16 00 17 00 ef 03 ea 03 01 00 00 01 c0 c0 2e 00 00 00 01 00 00 00";
+const NINEGRID_ERROR: &str = "16 00 17 00 ef 03 ea 03 01 00 00 01 c0 c0 30 00 00 00 01 00 00 00";
+const GDIPLUS_ERROR: &str = "16 00 17 00 ef 03 ea 03 01 00 00 01 c0 c0 31 00 00 00 01 00 00 00";
+
+fn error_dumps() -> [(&'static str, ClientErrorPdu); 4] {
+    [
+        (
+            BITMAP_CACHE_ERROR,
+            ClientErrorPdu::BitmapCache(vec![BitmapCacheErrorInfo {
+                cache_id: 2,
+                flags: BC_ERR_FLUSH_CACHE,
+                new_num_entries: 0,
+            }]),
+        ),
+        (OFFSCREEN_ERROR, ClientErrorPdu::OffscreenCache),
+        (NINEGRID_ERROR, ClientErrorPdu::DrawNineGrid),
+        (GDIPLUS_ERROR, ClientErrorPdu::GdiPlus),
+    ]
+}
+
+#[test]
+fn client_error_pdu_dumps_decode_and_re_encode() {
+    for (dump, expected) in error_dumps() {
+        let wire = hex(dump);
+        let pdu = DataPdu::decode(&wire).unwrap();
+        let DataBody::Other { pdu_type2, data } = &pdu.body else {
+            panic!("{:?}", pdu.body)
+        };
+        assert_eq!(
+            ClientErrorPdu::decode(*pdu_type2, data),
+            Ok(expected.clone())
+        );
+        let built = DataPdu {
+            body: DataBody::Other {
+                pdu_type2: expected.pdu_type2(),
+                data: expected.encode().unwrap(),
+            },
+            ..pdu
+        };
+        assert_eq!(built.encode().unwrap(), wire, "{expected:?}");
+    }
+}
+
+#[test]
+fn a_bitmap_cache_error_with_two_blocks_keeps_every_field() {
+    // DERIVED from 2.2.2.3.1.1 and 2.2.2.3.1.1.1; pads are ignored on receipt.
+    let error = ClientErrorPdu::BitmapCache(vec![
+        BitmapCacheErrorInfo {
+            cache_id: 0,
+            flags: BC_ERR_NEWNUMENTRIES_VALID,
+            new_num_entries: 0x0102_0304,
+        },
+        BitmapCacheErrorInfo {
+            cache_id: 4,
+            flags: BC_ERR_FLUSH_CACHE | BC_ERR_NEWNUMENTRIES_VALID,
+            new_num_entries: 5,
+        },
+    ]);
+    let body = hex("02 00 00 00 00 02 00 00 04 03 02 01 04 03 00 00 05 00 00 00");
+    assert_eq!(error.encode().unwrap(), body);
+    let mut padded = body.clone();
+    for i in [1, 2, 3, 6, 7, 14, 15] {
+        padded[i] = 0xaa;
+    }
+    assert_eq!(
+        ClientErrorPdu::decode(PDUTYPE2_BITMAPCACHE_ERROR, &padded),
+        Ok(error)
+    );
+}
+
+#[test]
+fn client_error_pdus_refuse_hostile_input() {
+    for (dump, error) in error_dumps() {
+        let body = &hex(dump)[18..];
+        let kind = error.pdu_type2();
+        for len in 0..body.len() {
+            assert_eq!(
+                ClientErrorPdu::decode(kind, &body[..len]),
+                Err(Error::Truncated),
+                "{kind:#x} {len}"
+            );
+        }
+        let mut long = body.to_vec();
+        long.push(0);
+        assert!(matches!(
+            ClientErrorPdu::decode(kind, &long),
+            Err(Error::Invalid(_))
+        ));
+    }
+    // NumInfoBlocks above and below the data.
+    let mut body = hex(BITMAP_CACHE_ERROR)[18..].to_vec();
+    body[0] = 255;
+    assert_eq!(
+        ClientErrorPdu::decode(PDUTYPE2_BITMAPCACHE_ERROR, &body),
+        Err(Error::Truncated)
+    );
+    body[0] = 0;
+    assert!(matches!(
+        ClientErrorPdu::decode(PDUTYPE2_BITMAPCACHE_ERROR, &body),
+        Err(Error::Invalid(_))
+    ));
+    // The flags of the other three MUST be 1.
+    for kind in [
+        PDUTYPE2_OFFSCRCACHE_ERROR,
+        PDUTYPE2_DRAWNINEGRID_ERROR,
+        PDUTYPE2_DRAWGDIPLUS_ERROR,
+    ] {
+        for flags in [0u32, 2, 3, 0x0100_0000] {
+            assert!(matches!(
+                ClientErrorPdu::decode(kind, &flags.to_le_bytes()),
+                Err(Error::Invalid(_))
+            ));
+        }
+    }
+    assert!(matches!(
+        ClientErrorPdu::decode(0x2f, &[1, 0, 0, 0]),
+        Err(Error::Unsupported(_))
+    ));
+    let info = BitmapCacheErrorInfo {
+        cache_id: 0,
+        flags: 0,
+        new_num_entries: 0,
+    };
+    assert!(
+        ClientErrorPdu::BitmapCache(vec![info; 255])
+            .encode()
+            .is_ok()
+    );
+    assert!(matches!(
+        ClientErrorPdu::BitmapCache(vec![info; 256]).encode(),
+        Err(Error::TooLong(_))
+    ));
 }

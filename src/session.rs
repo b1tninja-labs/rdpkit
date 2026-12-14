@@ -65,8 +65,13 @@
 //! advertisement they are [`Error::Unsupported`]. A Demand Active that changes the desktop size
 //! of the Bitmap capability set is an [`Event::DesktopResize`] after the capabilities.
 //!
-//! Out of scope, stated as such: the Persistent Key List, heartbeat and licensing
-//! requests (surfaced as events).
+//! Persistent bitmap caches (MS-RDPBCGR 2.2.1.17, 3.2.5.3.16 and .17): the caller owns the cache
+//! and hands its keys to [`Session::set_persistent_keys`]; the session advertises them in the
+//! Confirm Active and sends the Persistent Key List between the Request Control and the Font List.
+//! Drawing-order failures are reported with [`Session::send_drawing_error`] (MS-RDPEGDI 3.2.5.2).
+//! The session holds no bitmap cache and detects no such failure itself.
+//!
+//! Out of scope, stated as such: heartbeat and licensing requests (surfaced as events).
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -78,8 +83,8 @@ use crate::bulk::{
     Rdp61Level1Decompressor,
 };
 use crate::caps::{
-    CAPSTYPE_RAIL, CAPSTYPE_WINDOW, CapabilitySet, INPUT_FLAG_FASTPATH_INPUT,
-    INPUT_FLAG_FASTPATH_INPUT2,
+    BitmapCacheRev2, CAPSTYPE_RAIL, CAPSTYPE_WINDOW, CapabilitySet, INPUT_FLAG_FASTPATH_INPUT,
+    INPUT_FLAG_FASTPATH_INPUT2, PERSISTENT_KEYS_EXPECTED_FLAG, TS_BITMAPCACHE_REV2,
 };
 use crate::channel::{
     CHANNEL_COMPRESSION_TYPE_MASK, CHANNEL_FLAG_RESUME, CHANNEL_FLAG_SHOW_PROTOCOL,
@@ -108,7 +113,9 @@ use crate::info::{
 };
 use crate::input::{FastPathEvent, InputPduData};
 use crate::mcs::{ConnectInitial, ConnectResponse, McsResult};
-use crate::orders::{Order, OrderDecoder, UPDATETYPE_ORDERS};
+use crate::orders::{
+    BC_ERR_NEWNUMENTRIES_VALID, ClientErrorPdu, Order, OrderDecoder, UPDATETYPE_ORDERS,
+};
 use crate::preconnect::PreconnectionPdu;
 use crate::rail::{RemoteProgramsCaps, WindowListCaps};
 use crate::redirect::{
@@ -125,8 +132,8 @@ use crate::security::{
 use crate::share::{
     ConfirmActive, Control, ControlAction, DataBody, DataPdu, DemandActive, FontEntries,
     PDUTYPE_CONFIRMACTIVEPDU, PDUTYPE_DATAPDU, PDUTYPE_DEACTIVATEALLPDU, PDUTYPE_DEMANDACTIVEPDU,
-    PDUTYPE_SERVER_REDIR_PKT, SERVER_CHANNEL_ID, STREAM_LOW, ShareControlHeader, SharePdu,
-    Synchronize,
+    PDUTYPE_SERVER_REDIR_PKT, PDUTYPE2_BITMAPCACHE_PERSISTENT_LIST, PersistentKeyList,
+    PersistentKeys, SERVER_CHANNEL_ID, STREAM_LOW, ShareControlHeader, SharePdu, Synchronize,
 };
 use crate::tunnel::{
     AutoDetectStores, BandwidthMeasure, Subheader, TunnelClient, TunnelKind, TunnelOutput,
@@ -1417,7 +1424,9 @@ impl CapabilityProfile {
     ///
     /// The cache sets carry the values of the MS-RDPBCGR 4.1.13 dump (three cells of 120, 120 and
     /// 2555 entries, the glyph caches and `GlyphSupportLevel` of the dump), with the cells not
-    /// persistent and the waiting list flag only, since this crate sends no Persistent Key List.
+    /// persistent and the waiting list flag only. A caller with a persistent bitmap cache hands
+    /// its keys to [`Session::set_persistent_keys`], which changes those two in the Confirm
+    /// Active.
     #[must_use]
     pub fn with_orders(mut self, orders: crate::caps::Order) -> Self {
         self.orders = Some(orders);
@@ -1514,7 +1523,9 @@ impl CapabilityProfile {
 /// The cache sets that go with drawing orders: Bitmap Cache Revision 2 with the cell sizes of the
 /// MS-RDPBCGR 4.1.13 dump but not persistent, and the Glyph Cache set of that dump.
 fn order_cache_sets() -> [CapabilitySet; 2] {
-    use crate::caps::{BitmapCacheRev2, CacheDefinition, CellCacheInfo, GlyphCache};
+    use crate::caps::{
+        ALLOW_CACHE_WAITING_LIST_FLAG, BitmapCacheRev2, CacheDefinition, CellCacheInfo, GlyphCache,
+    };
     let cell = |num_entries| CellCacheInfo {
         num_entries,
         persistent: false,
@@ -1525,7 +1536,7 @@ fn order_cache_sets() -> [CapabilitySet; 2] {
     };
     [
         CapabilitySet::BitmapCacheRev2(BitmapCacheRev2 {
-            cache_flags: 0x0002,
+            cache_flags: ALLOW_CACHE_WAITING_LIST_FLAG,
             cells: alloc::vec![cell(120), cell(120), cell(2555)],
         }),
         CapabilitySet::GlyphCache(GlyphCache {
@@ -1545,6 +1556,17 @@ fn order_cache_sets() -> [CapabilitySet; 2] {
             glyph_support_level: 3,
         }),
     ]
+}
+
+/// The bit that records a sent "flush and disable" error; 0 for the Bitmap Cache Error, which
+/// disables nothing.
+fn disable_bit(error: &ClientErrorPdu) -> u8 {
+    match error {
+        ClientErrorPdu::BitmapCache(_) => 0,
+        ClientErrorPdu::OffscreenCache => 1,
+        ClientErrorPdu::DrawNineGrid => 2,
+        ClientErrorPdu::GdiPlus => 4,
+    }
 }
 
 /// A Client Info packet for `user_name`, `domain` and `password`, with `INFO_UNICODE`,
@@ -1857,6 +1879,15 @@ pub struct Session {
     chan_rx: Vec<(u16, ChannelReassembler)>,
     dvc_rx: Vec<(u32, DvcReassembler)>,
     orders: OrderDecoder,
+    /// The keys of the caller's persistent bitmap cache ([`Session::set_persistent_keys`]).
+    persistent_keys: PersistentKeys,
+    /// A Confirm Active went out, so a later one is part of a Deactivation-Reactivation
+    /// Sequence, which sends no Persistent Key List (3.2.5.3.16).
+    confirm_sent: bool,
+    /// The Demand Active carried the Bitmap Cache Host Support set (2.2.7.2.1).
+    server_bitmap_host_support: bool,
+    /// The disabling error PDUs already sent ([`disable_bit`]).
+    drawing_disabled: u8,
     fast_rx: FastReassembler,
     server_fastpath_input: bool,
     policy: SecurityPolicy,
@@ -2059,6 +2090,10 @@ impl Session {
             chan_rx: Vec::new(),
             dvc_rx: Vec::new(),
             orders: OrderDecoder::new(),
+            persistent_keys: PersistentKeys::default(),
+            confirm_sent: false,
+            server_bitmap_host_support: false,
+            drawing_disabled: 0,
             fast_rx: FastReassembler::new(DEFAULT_MAX_REASSEMBLED),
             server_fastpath_input: false,
             policy: SecurityPolicy::default(),
@@ -4845,6 +4880,10 @@ impl Session {
             CapabilitySet::Bitmap(b) => Some(*b),
             _ => None,
         });
+        self.server_bitmap_host_support = d.capabilities.iter().any(|c| {
+            matches!(c, CapabilitySet::BitmapCacheHostSupport(h)
+                if h.cache_version == TS_BITMAPCACHE_REV2)
+        });
         self.events.push_back(Event::DemandActive {
             share_id: d.share_id,
         });
@@ -5138,6 +5177,12 @@ impl Session {
                 });
             }
         }
+        let send_keys = self.advertise_persistent_keys(&mut capabilities);
+        let key_lists = if send_keys {
+            PersistentKeyList::sequence(&self.persistent_keys)?
+        } else {
+            Vec::new()
+        };
         let confirm = ConfirmActive {
             pdu_source: self.user_id,
             share_id: self.share_id,
@@ -5156,9 +5201,139 @@ impl Session {
                 control_id: 0,
             }))?;
         }
+        // 3.2.5.3.16 and .17: after the Request Control, before the Font List.
+        for list in key_lists {
+            self.queue_data_pdu(DataBody::Other {
+                pdu_type2: PDUTYPE2_BITMAPCACHE_PERSISTENT_LIST,
+                data: list.encode()?,
+            })?;
+        }
         self.queue_data_pdu(DataBody::FontList(FontEntries::FONT_LIST_DEFAULT))?;
+        self.confirm_sent = true;
         self.state = State::Finalizing;
         Ok(())
+    }
+
+    /// Make the Bitmap Cache Revision 2 set of a Confirm Active say what the session is about to
+    /// do with the caller's persistent keys, and return whether a Persistent Key List follows:
+    /// only for the first activation and only to a server with Bitmap Cache Host Support
+    /// (2.2.1.17). `PERSISTENT_KEYS_EXPECTED_FLAG` is set exactly then. The persistence bit of
+    /// each cache that has keys is set whenever the server has that support, so that it stays
+    /// set in a reactivation (this crate's reading: the cache is still persistent). Without keys
+    /// the list is left as the caller configured it.
+    fn advertise_persistent_keys(&self, capabilities: &mut [CapabilitySet]) -> bool {
+        if self.persistent_keys.iter().all(Vec::is_empty) {
+            return false;
+        }
+        let send = !self.confirm_sent && self.server_bitmap_host_support;
+        for set in capabilities {
+            let CapabilitySet::BitmapCacheRev2(cache) = set else {
+                continue;
+            };
+            if send {
+                cache.cache_flags |= PERSISTENT_KEYS_EXPECTED_FLAG;
+            } else {
+                cache.cache_flags &= !PERSISTENT_KEYS_EXPECTED_FLAG;
+            }
+            if self.server_bitmap_host_support {
+                for (cell, keys) in cache.cells.iter_mut().zip(&self.persistent_keys) {
+                    cell.persistent |= !keys.is_empty();
+                }
+            }
+        }
+        send
+    }
+
+    /// The Bitmap Cache Revision 2 set the Confirm Active is built from.
+    fn bitmap_cache_rev2(&self) -> Option<&BitmapCacheRev2> {
+        // [`default_capabilities`], used when the configuration is empty, has none.
+        self.config.capabilities.iter().find_map(|c| match c {
+            CapabilitySet::BitmapCacheRev2(v) => Some(v),
+            _ => None,
+        })
+    }
+
+    /// Hand over the keys of the caller's persistent bitmap cache (MS-RDPBCGR 3.2.1.14 and
+    /// .15), by cache and in entry order; empty lists take them back. With a server that
+    /// advertises Bitmap Cache Host Support, the Confirm Active of the first activation sets
+    /// `PERSISTENT_KEYS_EXPECTED_FLAG` and the persistence bit of each cache with keys, and the
+    /// Persistent Key List PDUs follow the Request Control ([`PersistentKeyList::sequence`]).
+    /// Nothing is sent to a server without that support, nor in a reactivation.
+    ///
+    /// The caller's [`Config::capabilities`] must hold a Bitmap Cache Revision 2 set
+    /// ([`CapabilityProfile::with_orders`] builds one) with room for the keys.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] after the first Confirm Active, in a failed or disconnected session,
+    /// without that capability set, or for a cache with more keys than the set gives it
+    /// entries; [`Error::TooLong`] for more keys than a Persistent Key List can announce.
+    pub fn set_persistent_keys(&mut self, keys: PersistentKeys) -> Result<(), Error> {
+        if self.confirm_sent || matches!(self.state, State::Failed | State::Disconnected) {
+            return Err(Error::Invalid(
+                "persistent keys after the capability exchange",
+            ));
+        }
+        if keys.iter().any(|k| !k.is_empty()) {
+            let cache = self
+                .bitmap_cache_rev2()
+                .ok_or(Error::Invalid("persistent keys without a revision 2 cache"))?;
+            let fits = keys.iter().enumerate().all(|(i, list)| {
+                list.is_empty()
+                    || cache.cells.get(i).is_some_and(|c| {
+                        u32::try_from(list.len()).is_ok_and(|n| n <= c.num_entries)
+                    })
+            });
+            if !fits {
+                return Err(Error::Invalid("more persistent keys than cache entries"));
+            }
+            PersistentKeyList::sequence(&keys)?;
+        }
+        self.persistent_keys = keys;
+        Ok(())
+    }
+
+    /// Queue a client drawing-order error PDU (MS-RDPEGDI 2.2.2.3): the caller, which executes
+    /// the orders, decides that one failed. Returns whether a PDU was queued: after an
+    /// offscreen, `DrawNineGrid` or GDI+ error the client ignores further errors of that kind
+    /// (3.2.5.2.2 to 3.2.5.2.4), so a second call for it queues nothing. A Bitmap Cache Error
+    /// is queued every time (a server honours up to five, 3.3.5.2.1). The PDU is not
+    /// compressed.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] unless the session is [`State::Active`], or for a Bitmap Cache Error
+    /// without a Bitmap Cache Revision 2 set in [`Config::capabilities`], naming a cache the set
+    /// does not have or giving it more entries than the set does (2.2.2.3.1.1.1);
+    /// [`Error::TooLong`] for more than 255 blocks.
+    pub fn send_drawing_error(&mut self, error: &ClientErrorPdu) -> Result<bool, Error> {
+        if self.state != State::Active {
+            return Err(Error::Invalid("error PDU before the session is active"));
+        }
+        if let ClientErrorPdu::BitmapCache(infos) = error {
+            let cache = self.bitmap_cache_rev2().ok_or(Error::Invalid(
+                "bitmap cache error without a revision 2 cache",
+            ))?;
+            for info in infos {
+                let cell = cache
+                    .cells
+                    .get(usize::from(info.cache_id))
+                    .ok_or(Error::Invalid("bitmap cache error for an unknown cache"))?;
+                if info.flags & BC_ERR_NEWNUMENTRIES_VALID != 0
+                    && info.new_num_entries > cell.num_entries
+                {
+                    return Err(Error::Invalid("NewNumEntries above the advertised size"));
+                }
+            }
+        }
+        let bit = disable_bit(error);
+        if self.drawing_disabled & bit != 0 {
+            return Ok(false);
+        }
+        self.queue_data_pdu(DataBody::Other {
+            pdu_type2: error.pdu_type2(),
+            data: error.encode()?,
+        })?;
+        self.drawing_disabled |= bit;
+        Ok(true)
     }
 
     fn queue_data_pdu(&mut self, body: DataBody) -> Result<(), Error> {

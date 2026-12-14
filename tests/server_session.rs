@@ -20,7 +20,8 @@
     clippy::default_trait_access
 )]
 
-use rdpkit::caps::CapabilitySet;
+use rdpkit::Error;
+use rdpkit::caps::{BitmapCacheHostSupport, CapabilitySet, Order};
 use rdpkit::credssp::{AuthInputs, CredSsp, CredSspConfig, Credentials, SecretKey, ntowf_v2};
 use rdpkit::credssp_server::{
     CredSspServer, CredSspServerConfig, CredentialLookup, NtlmServerConfig,
@@ -32,6 +33,7 @@ use rdpkit::input::{
     FastPathEvent, InputEvent, InputPduData, KeyboardEvent, PointerEvent, SlowPathEvent,
 };
 use rdpkit::mcs::{ConnectInitial, ConnectResponse, DomainParameters};
+use rdpkit::orders::{BitmapCacheErrorInfo, ClientErrorPdu};
 use rdpkit::security::{
     EncryptionMethod, RSA_MAGIC, RsaPrivateKey, certificate_signing_block,
     terminal_services_signing_key,
@@ -42,9 +44,12 @@ use rdpkit::server_session::{
     ServerEvent, ServerSession, ServerState, StandardSecurity, ValidClientLicensing,
 };
 use rdpkit::session::{
-    Config, DisconnectReason, EarlyUserAuthorization, Event, McsPdu, Session, State, client_info,
+    CapabilityProfile, Config, DisconnectReason, EarlyUserAuthorization, Event, McsPdu, Session,
+    State, client_info, default_capabilities,
 };
-use rdpkit::share::{DataBody, DataPdu, STREAM_LOW, SharePdu};
+use rdpkit::share::{
+    DataBody, DataPdu, PersistentKey, PersistentKeyList, PersistentKeys, STREAM_LOW, SharePdu,
+};
 use rdpkit::update::{
     InclusiveRect, PDUTYPE2_POINTER, PDUTYPE2_REFRESH_RECT, PDUTYPE2_SUPPRESS_OUTPUT, Point,
     PointerUpdate, RefreshRect, SuppressOutput,
@@ -3786,4 +3791,218 @@ fn message_channel_octets_without_the_autodetect_flag_are_not_an_autodetect_resp
         e,
         ServerEvent::AutoDetectResponse(AutoDetectResponse::RttResponse { sequence_number: 7 })
     )));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Persistent bitmap cache keys and drawing-order errors (MS-RDPBCGR 2.2.1.17, MS-RDPEGDI 2.2.2.3)
+// ---------------------------------------------------------------------------------------------
+
+/// A client that draws with orders: its list has the Revision 2 cache of 120, 120 and 2555
+/// entries, waiting list only.
+fn orders_client() -> Config {
+    let orders = Order::supporting(&[rdpkit::orders::neg_index::MEMBLT]);
+    Config {
+        capabilities: CapabilityProfile::bitmap_only()
+            .with_orders(orders)
+            .build(1024, 768)
+            .unwrap(),
+        ..client_config(Some(PROTOCOL_SSL), None)
+    }
+}
+
+fn caching_server(host_support: bool) -> ServerConfig {
+    let mut capabilities = default_capabilities(1024, 768);
+    if host_support {
+        capabilities.push(CapabilitySet::BitmapCacheHostSupport(
+            BitmapCacheHostSupport { cache_version: 1 },
+        ));
+    }
+    ServerConfig {
+        capabilities,
+        ..ServerConfig::default()
+    }
+}
+
+fn some_keys() -> PersistentKeys {
+    let mut keys = PersistentKeys::default();
+    let key = |n| PersistentKey { key1: n, key2: 7 };
+    keys[0] = (0..3).map(key).collect();
+    keys[2] = (100..300).map(key).collect();
+    keys
+}
+
+fn key_lists(p: &Pair) -> Vec<PersistentKeyList> {
+    p.server_events
+        .iter()
+        .filter_map(|e| match e {
+            ServerEvent::PersistentKeyList(body) => Some(PersistentKeyList::decode(body).unwrap()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `CacheFlags` and the persistence bits of the last Confirm Active the server read.
+fn confirmed_cache(p: &Pair) -> (u16, Vec<bool>) {
+    p.server
+        .client_capabilities()
+        .unwrap()
+        .iter()
+        .find_map(|c| match c {
+            CapabilitySet::BitmapCacheRev2(v) => Some((
+                v.cache_flags,
+                v.cells.iter().map(|c| c.persistent).collect(),
+            )),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn persistent_keys_are_advertised_and_sent_in_the_first_activation_only() {
+    let mut p = Pair::with(orders_client(), caching_server(true));
+    p.client.set_persistent_keys(some_keys()).unwrap();
+    p.through_security_upgrade();
+    // The server refuses a list anywhere but between the Request Control and the Font List.
+    p.assert_active();
+    assert_eq!(confirmed_cache(&p), (0x0003, vec![true, false, true]));
+    assert_eq!(
+        key_lists(&p),
+        PersistentKeyList::sequence(&some_keys()).unwrap()
+    );
+    assert_eq!(key_lists(&p).len(), 2);
+    assert!(matches!(
+        p.client.set_persistent_keys(some_keys()),
+        Err(Error::Invalid(_))
+    ));
+    // A reactivation sends no list and no longer promises one; the caches stay persistent.
+    p.server.begin_reactivation().unwrap();
+    p.run();
+    p.assert_active();
+    assert_eq!(confirmed_cache(&p), (0x0002, vec![true, false, true]));
+    assert_eq!(key_lists(&p).len(), 2);
+}
+
+#[test]
+fn persistent_keys_stay_at_home_without_host_support_or_keys() {
+    let mut p = Pair::with(orders_client(), caching_server(false));
+    p.client.set_persistent_keys(some_keys()).unwrap();
+    p.through_security_upgrade();
+    p.assert_active();
+    assert_eq!(confirmed_cache(&p), (0x0002, vec![false, false, false]));
+    assert_eq!(key_lists(&p), []);
+
+    // Keys taken back before the exchange leave the configured list alone.
+    let mut p = Pair::with(orders_client(), caching_server(true));
+    p.client.set_persistent_keys(some_keys()).unwrap();
+    p.client
+        .set_persistent_keys(PersistentKeys::default())
+        .unwrap();
+    p.through_security_upgrade();
+    assert_eq!(confirmed_cache(&p), (0x0002, vec![false, false, false]));
+    assert_eq!(key_lists(&p), []);
+}
+
+#[test]
+fn persistent_keys_must_fit_the_advertised_cache() {
+    let one = PersistentKey { key1: 1, key2: 2 };
+    let with = |cache: usize, n: usize| {
+        let mut keys = PersistentKeys::default();
+        keys[cache] = vec![one; n];
+        keys
+    };
+    // No Revision 2 set in the default list.
+    let mut s = Session::new(client_config(None, None)).unwrap();
+    assert!(matches!(
+        s.set_persistent_keys(with(0, 1)),
+        Err(Error::Invalid(_))
+    ));
+    s.set_persistent_keys(PersistentKeys::default()).unwrap();
+    let mut s = Session::new(orders_client()).unwrap();
+    s.set_persistent_keys(with(0, 120)).unwrap();
+    s.set_persistent_keys(with(2, 2555)).unwrap();
+    for (cache, n) in [(0, 121), (2, 2556), (3, 1)] {
+        assert!(
+            matches!(
+                s.set_persistent_keys(with(cache, n)),
+                Err(Error::Invalid(_))
+            ),
+            "{cache} {n}"
+        );
+    }
+}
+
+fn client_errors(p: &Pair) -> Vec<ClientErrorPdu> {
+    p.server_events
+        .iter()
+        .filter_map(|e| match e {
+            ServerEvent::ClientData { pdu_type2, data } => {
+                Some(ClientErrorPdu::decode(*pdu_type2, data).unwrap())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn drawing_errors_reach_the_server_and_disabling_ones_go_once() {
+    let flush = |cache_id, flags, new_num_entries| {
+        ClientErrorPdu::BitmapCache(vec![BitmapCacheErrorInfo {
+            cache_id,
+            flags,
+            new_num_entries,
+        }])
+    };
+    let mut p = Pair::with(orders_client(), caching_server(true));
+    assert!(matches!(
+        p.client.send_drawing_error(&ClientErrorPdu::GdiPlus),
+        Err(Error::Invalid(_))
+    ));
+    p.through_security_upgrade();
+    p.assert_active();
+    let cache = flush(2, 0x03, 2555);
+    for error in [
+        cache.clone(),
+        ClientErrorPdu::OffscreenCache,
+        ClientErrorPdu::DrawNineGrid,
+        ClientErrorPdu::GdiPlus,
+    ] {
+        assert_eq!(p.client.send_drawing_error(&error), Ok(true), "{error:?}");
+    }
+    assert_eq!(p.client.send_drawing_error(&cache), Ok(true));
+    for error in [
+        ClientErrorPdu::OffscreenCache,
+        ClientErrorPdu::DrawNineGrid,
+        ClientErrorPdu::GdiPlus,
+    ] {
+        assert_eq!(p.client.send_drawing_error(&error), Ok(false), "{error:?}");
+    }
+    // A cache the list does not have, and more entries than it gave one. Without the valid flag
+    // the count means nothing.
+    for bad in [flush(3, 0x01, 0), flush(0, 0x02, 121)] {
+        assert!(matches!(
+            p.client.send_drawing_error(&bad),
+            Err(Error::Invalid(_))
+        ));
+    }
+    let ignored = flush(0, 0x01, 121);
+    assert_eq!(p.client.send_drawing_error(&ignored), Ok(true));
+    p.run();
+    assert_eq!(
+        client_errors(&p),
+        [
+            cache.clone(),
+            ClientErrorPdu::OffscreenCache,
+            ClientErrorPdu::DrawNineGrid,
+            ClientErrorPdu::GdiPlus,
+            cache,
+            ignored,
+        ]
+    );
+    // Without a Revision 2 set there is no bitmap cache to report.
+    let mut p = Pair::new(Some(PROTOCOL_SSL), enhanced_config());
+    p.through_security_upgrade();
+    assert!(matches!(
+        p.client.send_drawing_error(&flush(0, 0x01, 0)),
+        Err(Error::Invalid(_))
+    ));
 }

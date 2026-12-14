@@ -7,8 +7,9 @@ use rdpkit::caps::CapabilitySet;
 use rdpkit::input::{InputEvent, InputPduData, PointerEvent, SlowPathEvent};
 use rdpkit::share::{
     ConfirmActive, Control, ControlAction, DataBody, DataPdu, DemandActive, FontEntries,
-    PDUTYPE_DATAPDU, SERVER_CHANNEL_ID, STREAM_LOW, ShareControlHeader, SharePdu, Synchronize,
-    TS_PROTOCOL_VERSION,
+    PDUTYPE_DATAPDU, PDUTYPE2_BITMAPCACHE_PERSISTENT_LIST, PERSIST_PDU_FIRST, PERSIST_PDU_LAST,
+    PersistentKey, PersistentKeyList, PersistentKeys, SERVER_CHANNEL_ID, STREAM_LOW,
+    ShareControlHeader, SharePdu, Synchronize, TS_PROTOCOL_VERSION,
 };
 
 fn hex(s: &str) -> Vec<u8> {
@@ -471,4 +472,180 @@ fn encode_too_long() {
         },
     };
     assert!(matches!(pdu.encode(), Err(Error::TooLong(_))));
+}
+
+// ---- Persistent Key List (MS-RDPBCGR 2.2.1.17) -----------------------------------------------
+
+/// The decrypted `TS_BITMAPCACHE_PERSISTENT_LIST` of MS-RDPBCGR 4.1.17: 25 keys of cache 2.
+const CLIENT_KEY_LIST: &str = "
+    f2 00 17 00 ef 03 ea 03 01 00 00 01 00 00 2b 00
+    00 00 00 00 00 00 19 00 00 00 00 00 00 00 00 00
+    19 00 00 00 00 00 03 00 00 00 a3 1e 51 16 48 29
+    22 78 61 f7 89 9c cd a9 66 a8 44 4e b7 bd b4 6d
+    9e f6 39 91 64 af bc c3 70 02 9f aa fa fd 6e ba
+    58 dc 7b af de 06 56 3a c2 ce 68 ba 54 b6 bf 9e
+    bc d6 d1 22 c0 98 63 e9 41 fe 38 6c 50 35 0e db
+    b3 f5 45 cc 18 2d 30 44 fc 88 e5 c3 5d 23 63 f6
+    cf 53 0a a8 01 b6 10 51 a5 28 70 81 6c 59 19 29
+    00 c9 e2 b5 e7 a7 46 04 4e 1b 72 8d 4a dd 81 bb
+    14 16 53 6a 4e 3c 48 72 66 c9 6c 77 4b 4a 32 48
+    2c c6 02 54 56 f2 81 c9 85 56 2c 0a 3d 54 86 9d
+    2b 97 63 0f 0a 36 f8 63 79 3e c9 70 41 4b ec a8
+    7c 7b 79 28 b6 b4 a6 43 24 de cb 9c ff a2 29 3c
+    02 56 64 df 80 b0 0d 6e e7 1a 83 c7 54 31 aa 8a
+    90 b3";
+
+fn key(n: u32) -> PersistentKey {
+    PersistentKey { key1: n, key2: !n }
+}
+
+#[test]
+fn the_persistent_key_list_dump_decodes_and_re_encodes() {
+    let wire = hex(CLIENT_KEY_LIST);
+    let pdu = DataPdu::decode(&wire).unwrap();
+    let DataBody::Other { pdu_type2, data } = &pdu.body else {
+        panic!("{:?}", pdu.body)
+    };
+    assert_eq!(*pdu_type2, PDUTYPE2_BITMAPCACHE_PERSISTENT_LIST);
+    let list = PersistentKeyList::decode(data).unwrap();
+    assert_eq!(list.total_entries, [0, 0, 25, 0, 0]);
+    assert_eq!(list.flags, PERSIST_PDU_FIRST | PERSIST_PDU_LAST);
+    assert_eq!(
+        list.entries.iter().map(Vec::len).collect::<Vec<_>>(),
+        [0, 0, 25, 0, 0]
+    );
+    assert_eq!(
+        list.entries[2][0],
+        PersistentKey {
+            key1: 0x1651_1ea3,
+            key2: 0x7822_2948
+        }
+    );
+    assert_eq!(
+        list.entries[2][24],
+        PersistentKey {
+            key1: 0x3154_c783,
+            key2: 0xb390_8aaa
+        }
+    );
+    // The one sequence for those keys is this PDU, octet for octet.
+    let sequence = PersistentKeyList::sequence(&list.entries).unwrap();
+    assert_eq!(sequence, std::slice::from_ref(&list));
+    assert_eq!(list.encode().unwrap(), *data);
+    assert_eq!(pdu.encode().unwrap(), wire);
+}
+
+#[test]
+fn persistent_keys_split_into_pdus_of_169_from_the_low_cache_up() {
+    let mut keys = PersistentKeys::default();
+    keys[0] = (0..100).map(key).collect();
+    keys[2] = (100..300).map(key).collect();
+    keys[4] = (300..339).map(key).collect();
+    let pdus = PersistentKeyList::sequence(&keys).unwrap();
+    let shape: Vec<(Vec<usize>, u8)> = pdus
+        .iter()
+        .map(|p| (p.entries.iter().map(Vec::len).collect(), p.flags))
+        .collect();
+    assert_eq!(
+        shape,
+        [
+            (vec![100, 0, 69, 0, 0], PERSIST_PDU_FIRST),
+            (vec![0, 0, 131, 0, 38], 0),
+            (vec![0, 0, 0, 0, 1], PERSIST_PDU_LAST),
+        ]
+    );
+    assert!(pdus.iter().all(|p| p.total_entries == [100, 0, 200, 0, 39]));
+    // Nothing is lost or reordered across the PDUs.
+    for cache in 0..5 {
+        let joined: Vec<PersistentKey> =
+            pdus.iter().flat_map(|p| p.entries[cache].clone()).collect();
+        assert_eq!(joined, keys[cache]);
+    }
+    // The fixed part and one entry, by hand.
+    let last = pdus[2].encode().unwrap();
+    assert_eq!(
+        last,
+        hex(
+            "00 00 00 00 00 00 00 00 01 00 64 00 00 00 c8 00 00 00 27 00 02 00 00 00
+             52 01 00 00 ad fe ff ff"
+        )
+    );
+    // Exactly 169 keys are one PDU, first and last; none are no PDU.
+    let mut one = PersistentKeys::default();
+    one[1] = (0..169).map(key).collect();
+    let pdus = PersistentKeyList::sequence(&one).unwrap();
+    assert_eq!(pdus.len(), 1);
+    assert_eq!(pdus[0].flags, PERSIST_PDU_FIRST | PERSIST_PDU_LAST);
+    assert_eq!(
+        PersistentKeyList::sequence(&PersistentKeys::default()).unwrap(),
+        []
+    );
+}
+
+#[test]
+fn the_persistent_key_list_refuses_hostile_input() {
+    let wire = hex(CLIENT_KEY_LIST);
+    let body = &wire[18..];
+    for len in 0..body.len() {
+        assert_eq!(
+            PersistentKeyList::decode(&body[..len]),
+            Err(Error::Truncated),
+            "{len}"
+        );
+    }
+    let mut long = body.to_vec();
+    long.push(0);
+    assert!(matches!(
+        PersistentKeyList::decode(&long),
+        Err(Error::Invalid(_))
+    ));
+    // More keys of a cache in this PDU than in the whole sequence.
+    let mut above = body.to_vec();
+    above[14] = 24; // totalEntriesCache2
+    assert!(matches!(
+        PersistentKeyList::decode(&above),
+        Err(Error::Invalid(_))
+    ));
+    // Totals of 5 times 65535 are more than 262144.
+    let mut many = vec![0u8; 24];
+    many[10..20].fill(0xff);
+    assert!(matches!(
+        PersistentKeyList::decode(&many),
+        Err(Error::Invalid(_))
+    ));
+    // 262144 itself is allowed: 4 times 65535 and 4.
+    let mut limit = vec![0u8; 24];
+    limit[10..18].fill(0xff);
+    limit[18] = 4;
+    assert!(PersistentKeyList::decode(&limit).is_ok());
+    // Counts with no entries behind them.
+    let mut forged = vec![0xffu8; 24];
+    forged[8..10].fill(0);
+    forged[18..20].fill(0);
+    assert_eq!(PersistentKeyList::decode(&forged), Err(Error::Truncated));
+    // Pad2 and Pad3 are ignored.
+    let mut padded = body.to_vec();
+    padded[21..24].fill(0xaa);
+    assert_eq!(
+        PersistentKeyList::decode(&padded).unwrap(),
+        PersistentKeyList::decode(body).unwrap()
+    );
+    // The encoder refuses what the decoder would.
+    let mut list = PersistentKeyList::decode(body).unwrap();
+    list.total_entries[2] = 24;
+    assert!(matches!(list.encode(), Err(Error::Invalid(_))));
+    let mut keys = PersistentKeys::default();
+    keys[0] = vec![key(1); 65536];
+    assert!(matches!(
+        PersistentKeyList::sequence(&keys),
+        Err(Error::TooLong(_))
+    ));
+    let mut keys = PersistentKeys::default();
+    for list in &mut keys {
+        *list = vec![key(1); 60_000];
+    }
+    assert!(matches!(
+        PersistentKeyList::sequence(&keys),
+        Err(Error::Invalid(_))
+    ));
 }
