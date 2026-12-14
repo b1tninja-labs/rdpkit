@@ -256,6 +256,8 @@ pub struct Console {
     started: Instant,
     ended: bool,
     cancel: Canceller,
+    /// Drawing events applied while connecting, for the first `poll` to report.
+    uncounted: u32,
 }
 
 impl Drop for Console {
@@ -542,6 +544,7 @@ impl Console {
             started,
             ended: false,
             cancel: cancel.clone(),
+            uncounted: 0,
         };
         console.flush()?;
         while console.session.state() != State::Active {
@@ -554,7 +557,8 @@ impl Console {
                     console.session.state()
                 )));
             }
-            console.pump(report)?;
+            // Drawing that came in with the last of the connection sequence is still news to the first `poll`.
+            console.uncounted = console.uncounted.saturating_add(console.pump(report)?);
             if console.ended {
                 return Err(fail(format!(
                     "the server ended the connection, state {:?}",
@@ -639,7 +643,7 @@ impl Console {
         };
         Ok(Update {
             dirty: self.screen.take_dirty(),
-            drawing,
+            drawing: drawing.saturating_add(std::mem::take(&mut self.uncounted)),
             ended: self.ended,
         })
     }

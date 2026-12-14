@@ -65,6 +65,15 @@ pub struct TlsChannel<S: Read + Write> {
     wire: Option<WireLog>,
 }
 
+/// The kind of a socket error and, when the system gave one, its code: several Windows codes share the kind
+/// "uncategorized error", which on its own says nothing.
+fn io_text(e: &io::Error) -> String {
+    match e.raw_os_error() {
+        Some(code) => format!("{} (os error {code})", e.kind()),
+        None => e.kind().to_string(),
+    }
+}
+
 fn is_timeout(e: &io::Error) -> bool {
     matches!(
         e.kind(),
@@ -110,7 +119,7 @@ impl<S: Read + Write> TlsChannel<S> {
         self.stream
             .write_all(&out)
             .and_then(|()| self.stream.flush())
-            .map_err(|e| format!("write failed: {}", e.kind()))
+            .map_err(|e| format!("write failed: {}", io_text(&e)))
     }
 
     #[allow(clippy::match_wildcard_for_single_variants)] // the wildcard arm is for a newer `tlskit`'s variants
@@ -184,7 +193,7 @@ impl<S: Read + Write> TlsChannel<S> {
                 })
             }
             Err(e) if is_timeout(&e) => Ok(Step::Idle),
-            Err(e) => Err(format!("read failed: {}", e.kind())),
+            Err(e) => Err(format!("read failed: {}", io_text(&e))),
         }
     }
 
@@ -330,6 +339,14 @@ mod tests {
     fn alerts_are_named_with_their_wire_code() {
         assert_eq!(alert_text(Alert::BadCertificate), "BadCertificate (42)");
         assert_eq!(alert_text(Alert::Unknown(21)), "Unknown(21) (21)");
+    }
+
+    #[test]
+    fn a_socket_error_keeps_the_systems_code() {
+        let text = io_text(&io::Error::from_raw_os_error(997));
+        assert!(text.ends_with("(os error 997)"), "{text}");
+        let text = io_text(&io::Error::from(io::ErrorKind::UnexpectedEof));
+        assert_eq!(text, io::ErrorKind::UnexpectedEof.to_string());
     }
 
     #[test]
