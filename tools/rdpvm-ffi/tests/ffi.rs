@@ -62,6 +62,8 @@ struct Stages {
     seen: Mutex<Vec<(u32, String)>>,
     /// Told when this stage arrives.
     tell: Option<(u32, Sender<()>)>,
+    /// `rdpvm_disconnect` is called on this handle, from the callback, when this stage arrives.
+    close_at: Option<(u32, u64)>,
 }
 
 impl Stages {
@@ -85,6 +87,11 @@ unsafe extern "C" fn record(user: *mut c_void, stage: u32, text: *const c_char) 
     if let Some((wanted, tell)) = &stages.tell {
         if *wanted == stage {
             let _ = tell.send(());
+        }
+    }
+    if let Some((wanted, handle)) = stages.close_at {
+        if wanted == stage {
+            assert_eq!(rdpvm_disconnect(handle), Status::Ok);
         }
     }
 }
@@ -494,6 +501,48 @@ fn interrupt_before_connect() {
         connect(handle, &target, &Stages::default()),
         Status::Cancelled
     );
+    assert_eq!(rdpvm_free(handle), Status::Ok);
+}
+
+#[test]
+fn a_connect_that_finishes_after_a_disconnect_is_not_ok() {
+    let server = spawn(Mode::Normal);
+    let target = Target::new(server.port, Some(server.fingerprint));
+    let handle = rdpvm_new();
+    // The callback runs on the connecting thread once the console is active, and the disconnect it makes closes the
+    // handle at the last moment of the connect, with no race about when.
+    let stages = Stages {
+        close_at: Some((stage::ACTIVE, handle)),
+        ..Stages::default()
+    };
+    let status = connect(handle, &target, &stages);
+    assert!(stages.codes().contains(&stage::ACTIVE));
+    assert!(
+        matches!(status, Status::Cancelled | Status::State),
+        "{status:?}"
+    );
+    // The handle is closed: nothing can be polled on it.
+    let (polled, _) = poll(handle);
+    assert!(matches!(polled, Status::Cancelled | Status::State));
+    assert_eq!(rdpvm_free(handle), Status::Ok);
+}
+
+#[test]
+fn the_first_poll_counts_drawing_seen_while_connecting() {
+    // The server sends its drawing ahead of the packet that makes the session active, so the connect reads it.
+    let server = spawn(Mode::PaintEarly);
+    let target = Target::new(server.port, Some(server.fingerprint));
+    let handle = rdpvm_new();
+    assert_eq!(
+        connect(handle, &target, &Stages::default()),
+        Status::Ok,
+        "{}",
+        last_error()
+    );
+    let (status, update) = poll(handle);
+    assert_eq!(status, Status::Ok, "{}", last_error());
+    assert!(update.drawing > 0, "{update:?}");
+    assert_ne!(update.dirty, RdpvmRect::default());
     assert_eq!(rdpvm_free(handle), Status::Ok);
 }
 
