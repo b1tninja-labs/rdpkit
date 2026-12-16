@@ -281,6 +281,19 @@ fn invalid_packets_are_refused() {
     ));
     // limits on encode
     assert!(Packet::new(16).encode().is_err());
+    // MaxDelayedAcks is limited to 15 (MS-RDPEUDP2 3.1.5.2): 15 is carried, 16 is refused, on encode and
+    // on decode.
+    let mut p = Packet::new(1);
+    p.delay_ack_info = Some(DelayAckInfo {
+        max_delayed_acks: 15,
+        delayed_ack_timeout_ms: 1,
+    });
+    let ok = p.encode().unwrap();
+    assert_eq!(Packet::decode(&ok).unwrap(), p);
+    let mut bad = ok.clone();
+    let at = bad.iter().rposition(|&b| b == 15).unwrap();
+    bad[at] = 16;
+    assert!(matches!(Packet::decode(&bad), Err(Error::Invalid(_))));
     let mut p = Packet::new(1);
     p.delay_ack_info = Some(DelayAckInfo {
         max_delayed_acks: 16,

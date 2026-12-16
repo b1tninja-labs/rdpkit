@@ -192,6 +192,12 @@ fn monitor_block_limits() {
     assert!(enc(vec![def(0, 0, 32_766, 299, MONITOR_PRIMARY)]).is_err());
     assert!(enc(vec![def(0, 0, 198, 299, MONITOR_PRIMARY)]).is_err());
     assert!(enc(vec![def(0, 0, 199, 199, MONITOR_PRIMARY)]).is_ok());
+    // The minimum is 200 x 200 in each dimension on its own: a height of 199 is refused although the
+    // width is fine, and a width of 199 although the height is fine; 200 passes in both.
+    assert!(enc(vec![def(0, 0, 299, 198, MONITOR_PRIMARY)]).is_err());
+    assert!(enc(vec![def(0, 0, 198, 299, MONITOR_PRIMARY)]).is_err());
+    assert!(enc(vec![def(0, 0, 299, 199, MONITOR_PRIMARY)]).is_ok());
+    assert!(enc(vec![def(0, 0, 199, 299, MONITOR_PRIMARY)]).is_ok());
     // The union, not a single monitor, is measured; extreme coordinates do not overflow.
     assert!(enc(vec![def(i32::MIN, 0, 0, 299, 0)]).is_err());
     assert!(enc(vec![def(0, 0, i32::MAX, i32::MAX, 0)]).is_err());

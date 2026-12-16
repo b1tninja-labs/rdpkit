@@ -261,6 +261,11 @@ fn encoding_refuses_what_the_layout_cannot_carry() {
         Pdu::Data(Samples(vec![0; MAX_DATA + 1])).encode(),
         Err(Error::TooLong("audio data"))
     );
+    // Exactly MAX_DATA octets encodes, and decodes back (the bound is chosen; the specification states
+    // none, so only the comparison is pinned. Unverified against the specification).
+    let raw = Pdu::Data(Samples(vec![0; MAX_DATA])).encode().unwrap();
+    assert_eq!(raw.len(), 1 + MAX_DATA);
+    assert!(matches!(Pdu::decode(&raw), Ok(Pdu::Data(_))));
 }
 
 #[test]
@@ -286,6 +291,12 @@ fn the_extensible_structure_is_checked() {
     let mut o = open_pdu();
     o.capture_format.extra[0] = 17;
     assert_eq!(o.extensible(), Err(Error::Invalid("wValidBitsPerSample")));
+    // wValidBitsPerSample equal to wBitsPerSample (16) is allowed: "less than or equal" (2.2.2.3.1).
+    let mut e = open_pdu();
+    e.capture_format.extra[0] = 16;
+    assert!(matches!(e.extensible(), Ok(Some(_))));
+    e.capture_format.extra[0] = 15;
+    assert!(matches!(e.extensible(), Ok(Some(_))));
     // A plain format has no extensible structure.
     o.capture_format.format_tag = 1;
     assert_eq!(o.extensible(), Ok(None));
