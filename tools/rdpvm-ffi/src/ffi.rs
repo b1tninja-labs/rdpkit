@@ -182,7 +182,7 @@ pub struct RdpvmRect {
 pub struct RdpvmUpdate {
     /// `RDPVM_UPDATE_*`.
     pub flags: u32,
-    /// Drawing events applied by this poll.
+    /// Drawing events applied since the previous poll; the first poll includes those seen while connecting.
     pub drawing: u32,
     /// The screen's width.
     pub width: u32,

@@ -654,6 +654,9 @@ impl Console {
                 Event::Bitmap(_) | Event::Orders(_) | Event::SurfaceCommands(_) => drawing += 1,
                 // MS-RDPBCGR 2.2.5.1.1: ERRINFO_NONE is no error and SHOULD be ignored.
                 Event::ErrorInfo(info) if !info.is_none() => {
+                    // The connection is over: later polls report it ended, and what was drawn first is not lost.
+                    self.ended = true;
+                    self.uncounted = self.uncounted.saturating_add(drawing);
                     return Err(fail(format!("the server sent error info {info:?}")));
                 }
                 Event::Redirect(_) => {

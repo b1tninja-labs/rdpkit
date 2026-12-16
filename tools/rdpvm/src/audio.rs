@@ -74,6 +74,8 @@ struct Block {
     epoch: u32,
     number: u8,
     format: AudioFormatInfo,
+    /// The index in the negotiated list: two entries can look alike in `format` and still differ (`cbSize` data).
+    format_no: u16,
     data: Vec<u8>,
     taken: usize,
 }
@@ -137,9 +139,14 @@ impl Queue {
         &mut self,
         out: &mut [u8],
     ) -> Result<(usize, Option<AudioFormatInfo>), AudioFormatInfo> {
-        let Some(format) = self.blocks.front().map(|b| b.format) else {
+        let Some(front) = self.blocks.front() else {
             return Ok((0, None));
         };
+        let (format, format_no, epoch) = (front.format, front.format_no, front.epoch);
+        // No room at all is a question (what waits?), not a copy that is too small.
+        if out.is_empty() {
+            return Ok((0, Some(format)));
+        }
         let unit = unit(format);
         if out.len() < unit {
             return Err(format);
@@ -150,7 +157,7 @@ impl Queue {
             let Some(block) = self.blocks.front_mut() else {
                 break;
             };
-            if block.format != format {
+            if (block.format, block.format_no, block.epoch) != (format, format_no, epoch) {
                 break;
             }
             let n = block.remaining().min(room - written);
@@ -162,8 +169,25 @@ impl Queue {
                 self.pop();
             }
         }
-        Ok((written, Some(format)))
+        // With nothing written (only empty blocks were waiting), the format is that of what still waits.
+        let shown = if written > 0 {
+            Some(format)
+        } else {
+            self.blocks.front().map(|b| b.format)
+        };
+        Ok((written, shown))
     }
+}
+
+/// A PCM format worth offering: a frame is every channel's sample, so `block_align` must say so, or a caller that
+/// computes frames from the other fields splits them differently from [`Queue::take`].
+fn usable_pcm(f: &rdpsnd::AudioFormat) -> bool {
+    f.is_pcm()
+        && f.channels > 0
+        && f.samples_per_sec > 0
+        && f.bits_per_sample > 0
+        && f.bits_per_sample % 8 == 0
+        && u32::from(f.block_align) == u32::from(f.channels) * u32::from(f.bits_per_sample) / 8
 }
 
 /// What is not split between two reads: a PCM frame; anything else is a stream of octets here.
@@ -212,11 +236,12 @@ impl Shared {
                 let mut formats: Vec<_> = offer
                     .formats
                     .iter()
-                    .filter(|f| f.is_pcm())
+                    .filter(|f| usable_pcm(f))
                     .cloned()
                     .collect();
                 if formats.is_empty() {
-                    formats = offer.formats;
+                    // No PCM the caller could rely on: the server's other formats, never a PCM entry that lies.
+                    formats = offer.formats.into_iter().filter(|f| !f.is_pcm()).collect();
                 }
                 let policy = Policy {
                     transport: if origin == STATIC {
@@ -230,7 +255,12 @@ impl Shared {
                     max_sample: AUDIO_QUEUE_BYTES,
                     ..Policy::default()
                 };
-                self.players[origin].client = SndClient::new(policy).ok();
+                // With nothing the caller can use there is no player, and the server hears nothing back.
+                self.players[origin].client = if policy.formats.is_empty() {
+                    None
+                } else {
+                    SndClient::new(policy).ok()
+                };
             }
         }
         let now = self.now_ms;
@@ -265,6 +295,7 @@ impl Shared {
                         epoch: player.epoch,
                         number: sample.block_no,
                         format,
+                        format_no: sample.format_no,
                         data,
                         taken: 0,
                     });
@@ -659,5 +690,78 @@ mod tests {
         assert_eq!(confirmed(&mut shared), [0_u8; 0], "the old block");
         shared.queue.take(&mut [0; 8]).unwrap();
         assert_eq!(confirmed(&mut shared), [1]);
+    }
+
+    #[test]
+    fn a_pcm_format_that_misdescribes_its_frames_is_not_offered() {
+        let mut shared = Shared::default();
+        let mut torn = pcm(2, 44_100);
+        torn.block_align = 1;
+        let mut huge = pcm(2, 44_100);
+        huge.block_align = 65_535;
+        let mut no_rate = pcm(2, 44_100);
+        no_rate.samples_per_sec = 0;
+        let mut no_channels = pcm(2, 44_100);
+        no_channels.channels = 0;
+        let mut odd_depth = pcm(2, 44_100);
+        odd_depth.bits_per_sample = 12;
+        let replies = shared.message(
+            STATIC,
+            &formats(vec![
+                torn,
+                huge,
+                no_rate,
+                no_channels,
+                odd_depth,
+                pcm(1, 8_000),
+            ]),
+        );
+        assert_eq!(accepted(&replies), [pcm(1, 8_000)]);
+        // With nothing else to offer there is no player at all, and no reply.
+        let mut shared = Shared::default();
+        let mut torn = pcm(2, 44_100);
+        torn.block_align = 1;
+        let replies = shared.message(STATIC, &formats(vec![torn]));
+        assert_eq!(replies.len(), 0);
+        assert!(shared.players[STATIC].client.is_none());
+    }
+
+    #[test]
+    fn no_room_asks_what_waits_and_takes_nothing() {
+        let mut shared = ready();
+        assert_eq!(shared.queue.take(&mut []).unwrap(), (0, None));
+        shared.message(STATIC, &wave(1, 0, vec![1; 8]));
+        let (n, format) = shared.queue.take(&mut []).unwrap();
+        assert_eq!((n, format.unwrap().channels), (0, 2));
+        assert_eq!(shared.queue.octets, 8);
+        assert_eq!(confirmed(&mut shared), [0_u8; 0]);
+    }
+
+    #[test]
+    fn empty_blocks_leave_the_format_of_what_still_waits() {
+        let mut shared = ready();
+        // Three octets are under one four-octet frame: the block is empty.
+        shared.message(STATIC, &wave(1, 0, vec![1; 3]));
+        shared.message(STATIC, &wave(2, 1, vec![2; 8]));
+        let mut out = [0; 64];
+        let (n, format) = shared.queue.take(&mut out).unwrap();
+        assert_eq!((n, format.unwrap().channels), (0, 1));
+        assert_eq!(confirmed(&mut shared), [1]);
+        let (n, format) = shared.queue.take(&mut out).unwrap();
+        assert_eq!((n, format.unwrap().channels), (8, 1));
+        assert_eq!(shared.queue.take(&mut out).unwrap(), (0, None));
+    }
+
+    #[test]
+    fn two_entries_that_look_alike_are_not_joined() {
+        let mut shared = Shared::default();
+        shared.message(STATIC, &formats(vec![pcm(2, 48_000), pcm(2, 48_000)]));
+        shared.message(STATIC, &wave(1, 0, vec![1; 8]));
+        shared.message(STATIC, &wave(2, 1, vec![2; 8]));
+        let mut out = [0; 64];
+        assert_eq!(shared.queue.take(&mut out).unwrap().0, 8);
+        assert_eq!(out[..8], [1; 8]);
+        assert_eq!(shared.queue.take(&mut out).unwrap().0, 8);
+        assert_eq!(out[..8], [2; 8]);
     }
 }

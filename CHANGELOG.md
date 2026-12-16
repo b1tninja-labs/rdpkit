@@ -85,6 +85,11 @@ different octets on the wire.
 - `tools/rdpvm`: Set Error Info with `ERRINFO_NONE` no longer ends the session.
 - `tools/rdpvm`: the first `poll` counts drawing that arrived while connecting; `tools/rdpconnect`: a socket failure names
   the system's error code.
+- `tools/rdpvm` and `rdpvm_ffi.dll`: audio formats are checked before they are offered (a PCM format whose `block_align` is not
+  channels times bytes per sample, or with no rate or channels, is not accepted); `rdpvm_copy_audio` with no destination and capacity 0
+  now answers with the flags, counts and format of what waits, as the header said; two negotiated formats that look alike are not
+  joined in one copy; after a server's error info the next poll reports the console ended. `rdpvm.h` documents that
+  `rdpvm_disconnect` can wait for a running SSPI call, and what the first poll's `drawing` counts.
 
 ## 0.1.0 - 2026-12-05
 

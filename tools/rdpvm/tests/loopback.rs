@@ -227,3 +227,23 @@ fn any_other_error_info_ends_the_session() {
     };
     assert!(error.contains("error info"), "{error}");
 }
+
+#[test]
+fn after_an_error_info_the_console_reports_that_it_ended() {
+    let server = spawn(Mode::ErrorInfo(3));
+    let (console, _) = connect(&options(&server, Some(server.fingerprint)));
+    // The report may arrive with the last of the connection sequence, in which case there is no console.
+    let Ok(mut console) = console else { return };
+    let mut failed = false;
+    for _ in 0..200 {
+        match console.poll() {
+            Err(_) => failed = true,
+            Ok(update) => {
+                assert!(failed, "a poll succeeded before the error was reported");
+                assert!(update.ended, "the poll after the error must report the end");
+                return;
+            }
+        }
+    }
+    panic!("no poll reported the error");
+}

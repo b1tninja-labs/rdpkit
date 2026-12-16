@@ -125,7 +125,8 @@ typedef struct rdpvm_rect {
 
 typedef struct rdpvm_update {
     uint32_t flags;   /* RDPVM_UPDATE_* */
-    uint32_t drawing; /* drawing events applied by this poll */
+    uint32_t drawing; /* drawing events applied since the previous poll; the first poll includes those seen while
+                         rdpvm_connect ran */
     uint32_t width;   /* the frame; 0 until the server has set a size */
     uint32_t height;
     uint32_t stride;  /* width * 4 */
@@ -203,8 +204,10 @@ int32_t rdpvm_copy_frame(rdpvm_handle handle, uint32_t width, uint32_t height, c
  * The library queues at most 512 KiB or 60 blocks and drops the oldest beyond that (`dropped`). The server is told a
  * block was consumed when its last octet is copied out or it is dropped.
  *
- * `capacity` under one frame of the waiting audio gives RDPVM_E_SIZE, takes nothing and fills the format members;
- * destination NULL with capacity 0 asks for the flags and the format. On any other failure *audio is all 0.
+ * `capacity` under one frame of the waiting audio gives RDPVM_E_SIZE, takes nothing and fills the format members.
+ * destination NULL with capacity 0 is a question, not a copy: it takes nothing, returns RDPVM_OK and fills the flags,
+ * `queued`, `dropped` and the format of the audio that waits (all 0 when none does). On any other failure *audio is
+ * all 0. Only PCM whose block_align equals channels * bits_per_sample / 8 is asked for.
  */
 int32_t rdpvm_copy_audio(rdpvm_handle handle, uint8_t *destination, size_t capacity, rdpvm_audio *audio);
 
@@ -230,7 +233,9 @@ int32_t rdpvm_interrupt(rdpvm_handle handle);
 
 /*
  * Tells the server (Disconnect Provider Ultimatum, close_notify) and closes. It does not log the guest session
- * off. It may wait for a poll in progress, and after 2 seconds cuts the socket. During a connect it cancels it.
+ * off. It may wait for a poll in progress, and after 2 seconds cuts the socket; it then still waits for a security
+ * call (SSPI) that is running, which cannot be interrupted and can take as long as a Kerberos timeout. During a
+ * connect it cancels it. For a call that never waits use rdpvm_interrupt first.
  */
 int32_t rdpvm_disconnect(rdpvm_handle handle);
 
