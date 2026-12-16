@@ -7,6 +7,8 @@ in the repository; every live run was against one Windows Server 2025 build (261
 
 ## Unreleased
 
+- `rdpvm`: `Console::take_audio` returns the audio it copied even when sending the confirm fails (the failure comes with the next call), and a Wave Confirm refused by a full DVC send queue stays owed and is sent again instead of being dropped.
+
 ## 0.2.0 - 2026-12-14
 
 Metadata and documentation, and the changes below under `src/`. Some can affect an existing caller: new `FsctlRequest`

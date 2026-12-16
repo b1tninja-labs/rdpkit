@@ -259,6 +259,23 @@ fn fail(what: impl Into<String>) -> Error {
     Error(what.into())
 }
 
+/// The outcome of one `take_audio`: what was copied is returned even when its confirm failed, the failure waiting in
+/// `deferred`; with nothing copied the failure is returned at once.
+fn settle(
+    read: AudioRead,
+    sent: Result<(), Error>,
+    deferred: &mut Option<Error>,
+) -> Result<AudioRead, AudioError> {
+    match sent {
+        Ok(()) => Ok(read),
+        Err(e) if read.len == 0 => Err(AudioError::Failed(e)),
+        Err(e) => {
+            *deferred = Some(e);
+            Ok(read)
+        }
+    }
+}
+
 fn cancelled() -> Error {
     fail("cancelled")
 }
@@ -291,6 +308,8 @@ pub struct Console {
     /// Drawing events applied while connecting, for the first `poll` to report.
     uncounted: u32,
     audio: Option<Audio>,
+    /// A confirm that failed to go out after audio had been copied; the next `take_audio` reports it.
+    audio_failure: Option<Error>,
 }
 
 impl Drop for Console {
@@ -584,6 +603,7 @@ impl Console {
             cancel: cancel.clone(),
             uncounted: 0,
             audio,
+            audio_failure: None,
         };
         console.flush()?;
         while console.session.state() != State::Active {
@@ -703,6 +723,8 @@ impl Console {
 
     /// Copies audio the server has sent into `out`: whole frames of one format, oldest first, at most what fits.
     /// Each block used up is confirmed to the server. It does not read from the server; [`Console::poll`] does.
+    /// Audio that was copied is never lost to a confirm that fails: the call returns it, and the failure comes with
+    /// the next call (which takes nothing), the confirms still owed being sent again then.
     ///
     /// # Errors
     ///
@@ -710,14 +732,19 @@ impl Console {
     pub fn take_audio(&mut self, out: &mut [u8]) -> Result<AudioRead, AudioError> {
         let millis = self.millis();
         let audio = self.audio.as_mut().ok_or(AudioError::Off)?;
+        if let Some(e) = self.audio_failure.take() {
+            return Err(AudioError::Failed(e));
+        }
         let read = audio.take(out).map_err(AudioError::TooSmall)?;
-        if !self.ended {
+        let sent = if self.ended {
+            Ok(())
+        } else {
             audio
                 .confirm_taken(&mut self.session, millis)
-                .map_err(|e| AudioError::Failed(fail(e)))?;
-            self.flush().map_err(AudioError::Failed)?;
-        }
-        Ok(read)
+                .map_err(fail)
+                .and_then(|()| self.flush())
+        };
+        settle(read, sent, &mut self.audio_failure)
     }
 
     /// The pixels the server has drawn: BGRA, top down.
@@ -754,5 +781,26 @@ impl Console {
         };
         self.channel.close();
         sent
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_copied_survives_a_failed_confirm_and_the_failure_comes_next() {
+        let read = AudioRead {
+            len: 8,
+            ..AudioRead::default()
+        };
+        let mut deferred = None;
+        let got = settle(read, Err(fail("flush")), &mut deferred);
+        assert_eq!(got, Ok(read));
+        assert_eq!(deferred, Some(fail("flush")));
+        let mut deferred = None;
+        let got = settle(AudioRead::default(), Err(fail("flush")), &mut deferred);
+        assert_eq!(got, Err(AudioError::Failed(fail("flush"))));
+        assert_eq!(deferred, None);
     }
 }

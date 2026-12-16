@@ -216,6 +216,8 @@ struct Shared {
     players: [Player; 2],
     /// Confirms for the static channel.
     static_out: Vec<Vec<u8>>,
+    /// Confirms already made (the client has forgotten the block) that a full send queue refused: still owed.
+    retry: Vec<(usize, Option<u32>, Vec<u8>)>,
 }
 
 impl Shared {
@@ -224,6 +226,8 @@ impl Shared {
         player.client = None;
         player.negotiated = false;
         player.epoch = player.epoch.wrapping_add(1);
+        // A confirm for the old session's block means nothing to the new one.
+        self.retry.retain(|(o, ..)| *o != origin);
     }
 
     /// One whole channel message; the replies. A PDU the client refuses is ignored, as MS-RDPEA 3.1.5 asks.
@@ -313,7 +317,7 @@ impl Shared {
     /// The confirms of the blocks that left the queue, with where each goes.
     fn confirms(&mut self) -> Vec<(usize, Option<u32>, Vec<u8>)> {
         let now = self.now_ms;
-        let mut out = Vec::new();
+        let mut out = std::mem::take(&mut self.retry);
         for gone in std::mem::take(&mut self.queue.departed) {
             let player = &mut self.players[gone.origin];
             if player.epoch != gone.epoch {
@@ -329,6 +333,21 @@ impl Shared {
             }
         }
         out
+    }
+
+    /// Hands every owed confirm to its channel. `queue` files one on the dynamic channel; a refusal because the
+    /// send queue is full keeps the confirm owed for the next call, any other refusal (the channel is closed or on
+    /// its way out, so the server is not waiting) drops it.
+    fn deliver(&mut self, mut queue: impl FnMut(u32, &[u8]) -> Result<(), rdpkit::Error>) {
+        for (origin, channel, bytes) in self.confirms() {
+            if origin == STATIC {
+                self.static_out.push(bytes);
+            } else if let Some(id) = channel {
+                if let Err(rdpkit::Error::TooLong(_)) = queue(id, &bytes) {
+                    self.retry.push((origin, channel, bytes));
+                }
+            }
+        }
     }
 }
 
@@ -490,18 +509,13 @@ impl Audio {
     }
 
     fn send_confirms(&mut self, session: &mut Session) -> Result<(), String> {
-        let confirms = self.shared.borrow_mut().confirms();
-        for (origin, channel, bytes) in confirms {
-            if origin == STATIC {
-                self.shared.borrow_mut().static_out.push(bytes);
-            } else if let (Some(id), Some(dvc)) = (
-                channel,
-                self.host.endpoint_mut::<DvcChannel>(DvcChannel::NAME),
-            ) {
-                // A channel on its way out takes no more; the server is not waiting for this one.
-                let _ = dvc.queue_message(id, &bytes);
-            }
-        }
+        let mut dvc = self.host.endpoint_mut::<DvcChannel>(DvcChannel::NAME);
+        self.shared.borrow_mut().deliver(|id, bytes| {
+            dvc.as_mut()
+                .map_or(Err(rdpkit::Error::Invalid("DVC channel absent")), |d| {
+                    d.manager_mut().queue_message(id, bytes)
+                })
+        });
         Self::keep_going(self.host.pump(session))
     }
 
@@ -763,5 +777,54 @@ mod tests {
         assert_eq!(out[..8], [1; 8]);
         assert_eq!(shared.queue.take(&mut out).unwrap().0, 8);
         assert_eq!(out[..8], [2; 8]);
+    }
+
+    /// Takes the block-number list of what `deliver` filed or was refused.
+    fn delivered(shared: &mut Shared, refuse: Option<rdpkit::Error>) -> Vec<u8> {
+        let mut filed = Vec::new();
+        shared.deliver(|_, bytes| {
+            if let Some(e) = refuse {
+                return Err(e);
+            }
+            match SndPdu::decode(bytes).unwrap() {
+                SndPdu::WaveConfirm(c) => filed.push(c.block_no),
+                other => panic!("{other:?}"),
+            }
+            Ok(())
+        });
+        filed
+    }
+
+    fn on_the_dynamic_channel() -> Shared {
+        let mut shared = Shared::default();
+        shared.players[DYNAMIC].channel = Some(7);
+        shared.message(DYNAMIC, &formats(vec![pcm(2, 48_000)]));
+        shared.message(DYNAMIC, &wave(1, 0, vec![1; 8]));
+        shared.message(DYNAMIC, &wave(2, 0, vec![2; 8]));
+        shared.queue.take(&mut [0; 16]).unwrap();
+        shared
+    }
+
+    #[test]
+    fn a_confirm_the_full_send_queue_refused_is_owed_once() {
+        let mut shared = on_the_dynamic_channel();
+        let full = Some(rdpkit::Error::TooLong("DVC send queue"));
+        assert_eq!(delivered(&mut shared, full), [0_u8; 0]);
+        assert_eq!(shared.retry.len(), 2);
+        assert_eq!(delivered(&mut shared, None), [1, 2]);
+        assert_eq!(delivered(&mut shared, None), [0_u8; 0], "not twice");
+    }
+
+    #[test]
+    fn a_confirm_for_a_closed_channel_is_dropped_and_so_is_one_a_restart_outdates() {
+        let mut shared = on_the_dynamic_channel();
+        let closed = Some(rdpkit::Error::Invalid("DVC channel not open"));
+        assert_eq!(delivered(&mut shared, closed), [0_u8; 0]);
+        assert_eq!(shared.retry.len(), 0);
+        let mut shared = on_the_dynamic_channel();
+        let full = Some(rdpkit::Error::TooLong("DVC send queue"));
+        delivered(&mut shared, full);
+        shared.restart(DYNAMIC);
+        assert_eq!(shared.retry.len(), 0);
     }
 }
