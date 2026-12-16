@@ -19,7 +19,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
+      # A tool is built and tested below only when the tag names its own version, the same comparison `publish` makes.
+      # A tag that releases rdpkit alone must not fail on a tool that is not being released (whose tlskit family may
+      # be at a version that is not on crates.io yet).
       - name: The tag names at least one crate version
+        id: crates
         run: |
           tag="${GITHUB_REF_NAME}"
           found=0
@@ -28,6 +32,9 @@ jobs:
             if test "v${version}" = "${tag}"; then
               echo "${dir}: version ${version} matches ${tag}"
               found=1
+              case "${dir}" in
+                tools/*) echo "${dir#tools/}=true" >> "${GITHUB_OUTPUT}" ;;
+              esac
             else
               echo "${dir}: version ${version} differs from ${tag}: it will be skipped"
             fi
@@ -44,8 +51,10 @@ jobs:
       # only this repository, so the path part of those dependencies is dropped and the published versions are used,
       # which is also what the published package builds against. rdpkit stays the checked-out one.
       - name: Use the published tlskit family for the tools
+        if: steps.crates.outputs.rdpconnect == 'true' || steps.crates.outputs.rdpserve == 'true'
         run: sed -i -E 's/, path = "\.\.\/\.\.\/\.\.\/[^"]*"//' tools/rdpconnect/Cargo.toml tools/rdpserve/Cargo.toml
       - name: rdpconnect
+        if: steps.crates.outputs.rdpconnect == 'true'
         working-directory: tools/rdpconnect
         run: |
           cargo fmt --check
@@ -54,6 +63,7 @@ jobs:
           RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
       # tests/loopback.rs of rdpserve reads PEM files from a tlskit checkout, which this runner does not have.
       - name: rdpserve
+        if: steps.crates.outputs.rdpserve == 'true'
         working-directory: tools/rdpserve
         run: |
           cargo fmt --check
