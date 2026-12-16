@@ -87,3 +87,7 @@ Fixed:
 Checked and found consistent with the text: the zero count (Y only, LL3 excluded, tie to original), the reference cleared for an original tile, `Ref = Ref + DTS` against `DecDwtQ`, the raw or SRL choice by `DAS`, LL3 always raw in an upgrade, LL3 deltas summed for a difference tile too (3.3.8.2.1.1 says MUST; 3.1.8.1.2 writes `Diff-LL` without deltas, and the 4.1.2 frame 2 stream agrees with 3.3.8.2.1.1).
 
 Left as documented: an encoder stream with difference tiles should declare `RFX_SUBBAND_DIFFING` in its context, which is the caller's to set; a difference that does not fit 16 bits is an error rather than a fallback to the original tile (not reachable from pixels).
+
+## What the text settles, read again (2026-12-16)
+
+See the last section of `rfx.md`. For this codec: the 12.4 dequantisation shift is the factor minus 2 (a reading of the MS-RDPRFX 4.2.4.3 dumps; pinned by `rfx::twelve_four_dumps_are_the_eleven_five_dumps_halved_towards_zero`), but neither MS-RDPEGFX nor MS-RDPRFX says a progressive stream or a client selects 12.4, so `TileState::pixels` keeps 11.5. MS-RDPEGFX 3.3.8.2.2 points at the same lifting equations as the original method (Figure 14, whose floor the original-method dumps contradict) and 3.3.8.2.3 at the same colour step, so no text separates the Progressive pixel path from the unresolved original-method questions. The ROADMAP row stays `[open]`; its wording now says which parts the text settles and which it cannot.
