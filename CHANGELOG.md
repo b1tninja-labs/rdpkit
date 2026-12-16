@@ -7,6 +7,8 @@ in the repository; every live run was against one Windows Server 2025 build (261
 
 ## Unreleased
 
+- `Screen` paints the GlyphIndex, FastIndex and FastGlyph orders and keeps the glyph and fragment caches (Cache Glyph revisions 1 and 2); the placement and pixel rules the specification does not state are chosen readings listed in `docs/notes/screen.md`, and an advance it does not state is counted.
+
 ## 0.2.0 - 2026-12-14
 
 Metadata and documentation, and the changes below under `src/`. Some can affect an existing caller: new `FsctlRequest`

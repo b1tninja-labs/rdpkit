@@ -993,5 +993,5 @@ fn arbitrary_field_values_do_not_panic() {
 }
 
 #[test]
-#[ignore = "not implemented: lines, polygons, ellipses, glyph, NineGrid, GDI+ and stream bitmap orders; hatched and colour brushes"]
+#[ignore = "not implemented: lines, polygons, ellipses, NineGrid, GDI+ and stream bitmap orders; hatched and colour brushes (glyph orders: tests/screen_glyph.rs)"]
 fn the_orders_that_are_only_counted_are_painted() {}

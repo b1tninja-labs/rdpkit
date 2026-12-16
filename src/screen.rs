@@ -46,8 +46,8 @@
 //!
 //! # What is not drawn
 //!
-//! Lines, polylines, polygons and ellipses (which pixels they cover is not stated), glyph
-//! orders, `NineGrid`, GDI+ and stream bitmap orders, hatched brushes (the figures do not give
+//! Lines, polylines, polygons and ellipses (which pixels they cover is not stated),
+//! `NineGrid`, GDI+ and stream bitmap orders, hatched brushes (the figures do not give
 //! the 8 by 8 tile) and colour brushes (the pixel order is not stated) are counted (see
 //! [`Screen::unrendered_orders`]), as is every order that names a cache entry or surface that
 //! is not held, or that could not be drawn whole. So are progressive, AVC, planar and alpha
@@ -65,6 +65,8 @@
 
 // Coordinates and colour channels are short names by convention.
 #![allow(clippy::many_single_char_names)]
+
+mod glyph;
 
 use alloc::collections::BTreeMap;
 use alloc::vec;
@@ -192,7 +194,8 @@ pub enum Unsupported {
     OffscreenOrder,
     /// A nine-grid or GDI+ order (decoded, not rendered).
     NineGridOrGdiPlusOrder,
-    /// A cache or unknown secondary order whose entry was not stored (glyphs, colour brushes,
+    /// A cache or unknown secondary order whose entry was not stored (colour brushes, a glyph
+    /// that did not fit,
     /// a bitmap that did not decode or did not fit).
     CacheOrder,
     /// Set or Stream Surface Bits whose `codecID` is neither configured id nor zero.
@@ -315,6 +318,8 @@ struct DrawState {
     color_tables: [Option<Vec<[u8; 3]>>; 6],
     /// The mono brush cache: rows bottom first.
     brushes: BTreeMap<u8, [u8; 8]>,
+    /// The ten glyph caches and the fragment cache (MS-RDPEGDI 3.1.1.1.2).
+    glyphs: glyph::GlyphCache,
     offscreen: BTreeMap<u16, Surface>,
     offscreen_bytes: usize,
     target: Target,
@@ -1144,12 +1149,13 @@ impl Screen {
     }
 
     /// Set the memory bounds of the drawing-order caches. Every bitmap and offscreen entry held
-    /// is dropped, so call it before the first order.
+    /// is dropped, as is every glyph, so call it before the first order.
     pub fn set_order_limits(&mut self, limits: OrderLimits) {
         let d = &mut self.draw;
         d.limits = limits;
         d.bitmaps.clear();
         d.bitmap_bytes = 0;
+        d.glyphs = glyph::GlyphCache::default();
         d.offscreen.clear();
         d.offscreen_bytes = 0;
         if d.target != Target::Screen {
@@ -1214,9 +1220,9 @@ impl Screen {
                     )
                 }
                 Order::CacheBrush(c) => (self.cache_brush(c), Unsupported::CacheOrder),
-                Order::CacheGlyphV1(_)
-                | Order::CacheGlyphV2(_)
-                | Order::SecondaryUnknown { .. } => (false, Unsupported::CacheOrder),
+                Order::CacheGlyphV1(c) => (self.cache_glyph_v1(c), Unsupported::CacheOrder),
+                Order::CacheGlyphV2(c) => (self.cache_glyph_v2(c), Unsupported::CacheOrder),
+                Order::SecondaryUnknown { .. } => (false, Unsupported::CacheOrder),
                 // A frame marker draws nothing; a windowing order describes windows, not pixels
                 // (a RAIL client applies it to its window table).
                 Order::FrameMarker { .. } | Order::Window(_) => continue,
@@ -1307,7 +1313,9 @@ impl Screen {
     fn bitmap_room(&mut self, key: (u8, u16), w: usize, h: usize, octets: usize) -> bool {
         let d = &mut self.draw;
         d.forget_bitmap(key);
-        let room = d.limits.bitmap_cache_bytes.saturating_sub(d.bitmap_bytes);
+        let room = (d.limits.bitmap_cache_bytes)
+            .saturating_sub(d.bitmap_bytes)
+            .saturating_sub(d.glyphs.bytes());
         let fits = w > 0
             && h > 0
             && key.0 < BITMAP_CACHES
@@ -1864,8 +1872,11 @@ impl Screen {
                 self.blt(&blt, area, from)
             }
             PrimaryOrder::SaveBitmap(o) => self.save_bitmap(o, bounds),
-            // Which pixels a line, polygon or ellipse covers is not stated; glyph and NineGrid
-            // orders are not built.
+            PrimaryOrder::GlyphIndex(o) => self.glyph_index(o, bounds),
+            PrimaryOrder::FastIndex(o) => self.fast_index(o, bounds),
+            PrimaryOrder::FastGlyph(o) => self.fast_glyph(o, bounds),
+            // Which pixels a line, polygon or ellipse covers is not stated; NineGrid orders are
+            // not built.
             _ => false,
         }
     }
