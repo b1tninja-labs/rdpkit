@@ -303,6 +303,40 @@ fn reassembly_rejects_bad_sequences_and_resets() {
     );
     assert!(r.push(&upd(c, Fragmentation::Single, &[0; 9])).is_err());
     assert!(r.push(&upd(c, Fragmentation::First, &[0; 9])).is_err());
+    // Exactly `max` octets is accepted, in every way of reaching it (the bound is the caller's, here 8;
+    // the specification states none, so this pins the comparison, not a specified value). Unverified
+    // against the specification.
+    let one = r
+        .push(&upd(c, Fragmentation::Single, &[7; 8]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(one.data, vec![7; 8]);
+    assert!(
+        r.push(&upd(c, Fragmentation::First, &[1; 8]))
+            .unwrap()
+            .is_none()
+    );
+    let done = r.push(&upd(c, Fragmentation::Last, &[])).unwrap().unwrap();
+    assert_eq!(done.data, vec![1; 8]);
+    assert!(
+        r.push(&upd(c, Fragmentation::First, &[1; 5]))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        r.push(&upd(c, Fragmentation::Next, &[2; 2]))
+            .unwrap()
+            .is_none()
+    );
+    let done = r.push(&upd(c, Fragmentation::Last, &[3])).unwrap().unwrap();
+    assert_eq!(done.data, [1, 1, 1, 1, 1, 2, 2, 3]);
+    // One octet over on the last fragment of a sequence that was at the bound minus one.
+    assert!(
+        r.push(&upd(c, Fragmentation::First, &[1; 7]))
+            .unwrap()
+            .is_none()
+    );
+    assert!(r.push(&upd(c, Fragmentation::Last, &[3, 3])).is_err());
     // Compressed updates are unsupported, whatever the fragmentation.
     let comp = Update {
         code: c,
