@@ -227,7 +227,9 @@ int32_t rdpvm_send_mouse_wheel(rdpvm_handle handle, int32_t delta, uint32_t hori
 
 /*
  * Breaks the connection at once, from any thread, without telling the server. It does not block. Calls on the
- * handle then return RDPVM_E_CANCELLED. Free the handle afterwards.
+ * handle then return RDPVM_E_CANCELLED, for good. A poll or copy that was running when it came returns
+ * RDPVM_E_CANCELLED too, and what that call had taken (drawing counted, a dirty rectangle, audio) is lost: no later
+ * read on the handle succeeds to report it. Free the handle afterwards.
  */
 int32_t rdpvm_interrupt(rdpvm_handle handle);
 

@@ -196,7 +196,9 @@ impl Client {
             None => Err(not_connected()),
         })?;
         // An interrupted read fails in words of its own, or looks like the server ending the connection; say what
-        // happened instead.
+        // happened instead. What the call had applied (a poll's drawing count and dirty rectangle, audio taken) is
+        // discarded with it, and nothing could carry it over: cancelling shuts the socket and is never undone, so no
+        // later read on this handle succeeds.
         if self.cancel.is_cancelled() {
             return Err(cancelled());
         }
@@ -258,12 +260,15 @@ impl Client {
         let ran = self.run_connect(options, true, report);
         let connected = matches!(ran, Ok((Ok(()), _)));
         // A disconnect may have closed the handle meanwhile; it stays closed.
-        let _ = self.phase.compare_exchange(
-            CONNECTING,
-            if connected { CONNECTED } else { CLOSED },
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        );
+        let kept = self
+            .phase
+            .compare_exchange(
+                CONNECTING,
+                if connected { CONNECTED } else { CLOSED },
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok();
         let (result, certificate) = ran?;
         result.map_err(|message| {
             if self.cancel.is_cancelled() {
@@ -273,7 +278,19 @@ impl Client {
             } else {
                 fail(Status::Failed, message)
             }
-        })
+        })?;
+        // The connection was made, but the handle was closed while it was: the console is gone with it, and the
+        // caller must not be told it can poll.
+        if kept {
+            Ok(())
+        } else if self.cancel.is_cancelled() {
+            Err(cancelled())
+        } else {
+            Err(fail(
+                Status::State,
+                "the handle was closed while connecting",
+            ))
+        }
     }
 
     /// The certificate the server presents, without authenticating. The handle stays new.

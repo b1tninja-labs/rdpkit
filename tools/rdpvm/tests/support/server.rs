@@ -205,6 +205,9 @@ pub enum Mode {
     WrongServerBinding,
     /// Draw [`PAINT`] once the session is active.
     Paint,
+    /// Draw [`PAINT`] once the session is active, but send it ahead of the last Font Map of the connection sequence,
+    /// so a client has the drawing before it has seen the session become active.
+    PaintEarly,
     /// Say nothing after `CredSSP`.
     Stall,
     /// Send Set Error Info with this code once the session is active, then draw [`PAINT`].
@@ -484,9 +487,11 @@ fn serve(listener: &TcpListener, cert: &[u8], key: p256::SecretKey, mode: Mode) 
         if !plain.is_empty() {
             session.feed(&plain).unwrap();
         }
+        let mut activated = false;
         while let Some(event) = session.poll_event() {
             match event {
                 ServerEvent::Active => {
+                    activated = true;
                     report.active = true;
                     match mode {
                         Mode::Sound { dynamic: true, .. } => {
@@ -504,7 +509,7 @@ fn serve(listener: &TcpListener, cert: &[u8], key: p256::SecretKey, mode: Mode) 
                         }
                         _ => {}
                     }
-                    if mode == Mode::Paint {
+                    if matches!(mode, Mode::Paint | Mode::PaintEarly) {
                         session
                             .send_fast_path_update(UpdateCode::Bitmap, &paint())
                             .unwrap();
@@ -521,7 +526,16 @@ fn serve(listener: &TcpListener, cert: &[u8], key: p256::SecretKey, mode: Mode) 
                 _ => {}
             }
         }
+        let mut packets = Vec::new();
         while let Some(packet) = session.poll_transmit() {
+            packets.push(packet);
+        }
+        if mode == Mode::PaintEarly && activated && packets.len() > 1 {
+            // The drawing was queued last, behind the Font Map that makes the client active.
+            let last = packets.len() - 1;
+            packets.swap(last - 1, last);
+        }
+        for packet in packets {
             peer.send(&packet);
         }
         if !peer.read() && peer.plain.is_empty() {
