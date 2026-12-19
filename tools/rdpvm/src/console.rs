@@ -35,6 +35,7 @@ use tlskit::tls::{ConfigBuilder, ProtocolVersion};
 use crate::audio::Audio;
 pub use crate::audio::{AUDIO_QUEUE_BLOCKS, AUDIO_QUEUE_BYTES, AudioFormatInfo, AudioRead};
 pub use crate::cancel::Canceller;
+use crate::cancel::Shared;
 use crate::context::{SspiContext, console_spn};
 
 /// The port a Hyper-V host serves VM consoles on.
@@ -299,7 +300,7 @@ pub struct Update {
 pub struct Console {
     session: Session,
     screen: Screen,
-    channel: Box<TlsChannel<TcpStream>>,
+    channel: Box<TlsChannel<Shared>>,
     license: LicenseClient,
     rng: SharedRng,
     started: Instant,
@@ -380,7 +381,7 @@ fn request_stage(sent: bool, der: &[u8]) -> Option<Stage> {
 }
 
 fn credssp(
-    channel: &mut TlsChannel<TcpStream>,
+    channel: &mut TlsChannel<Shared>,
     options: &Options,
     server_public_key: Vec<u8>,
     deadline: Instant,
@@ -532,13 +533,14 @@ impl Console {
             .transpose()
             .map_err(fail)?;
 
-        let mut stream = open_stream(options, cancel)?;
+        let stream = open_stream(options, cancel)?;
         stream
             .set_read_timeout(Some(options.read_wait))
             .and_then(|()| stream.set_write_timeout(Some(WRITE_TIMEOUT)))
             .and_then(|()| stream.set_nodelay(true))
-            .and_then(|()| cancel.attach(&stream))
             .map_err(io_fail("TCP options"))?;
+        let mut stream = Shared::new(stream);
+        cancel.attach(&stream);
         report(&Stage::TcpConnected);
 
         // In the Direct Approach the only thing queued now is the pre-connection PDU.

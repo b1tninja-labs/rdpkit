@@ -9,6 +9,7 @@ in the repository; every live run was against one Windows Server 2025 build (261
 
 - `rdpvm`: `Console::take_audio` returns the audio it copied even when sending the confirm fails (the failure comes with the next call), and a Wave Confirm refused by a full DVC send queue stays owed and is sent again instead of being dropped.
 - `rdpvm_ffi`: `rdpvm_connect` no longer returns `RDPVM_OK` for a handle that `rdpvm_disconnect` closed while the connect was finishing; it returns `RDPVM_E_CANCELLED` (or `RDPVM_E_STATE`). The header now says that a poll or copy cut short by `rdpvm_interrupt` loses what it had taken.
+- `rdpvm`: `Canceller::cancel` (and so `rdpvm_interrupt`, and a disconnect that has to cut the socket) now shuts down the connection's own socket instead of a duplicate of it. On Windows the duplicate of a socket that had only just connected could report "not connected", and the cut then did nothing: the server never saw the connection end until the handle was freed.
 
 ## 0.2.0 - 2026-12-14
 
