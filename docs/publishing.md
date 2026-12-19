@@ -63,7 +63,8 @@ Steps: bump `version` in the `Cargo.toml` of each crate to release, commit, tag 
 `.github/workflows/release.yml`:
 
 1. `verify`: at least one crate matches the tag; `cargo fmt --check`, `clippy -D warnings`, `cargo test`, `cargo doc` and
-   `cargo package --list` for the root; then, for each tool, the same checks. The tools name `tlskit` and its siblings by
+   `cargo package --list` for the root; then, for each tool whose own `version` equals the tag, the same checks (a tag that
+   releases `rdpkit` alone verifies `rdpkit` alone, so a tool that is not being released cannot fail the job). The tools name `tlskit` and its siblings by
    path and by version (`version = "0.1.0", path = "../../../tlskit"`, a local checkout beside this one); the runner has
    only this repository, so the job drops the path part with `sed` and builds against the published crates. `rdpserve`'s
    `tests/loopback.rs` reads PEM files from a tlskit checkout, so the job runs the other rdpserve tests only (`--lib --bins
