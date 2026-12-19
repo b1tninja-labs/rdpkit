@@ -754,8 +754,9 @@ fn all_dc_tile_is_flat_after_three_level_inverse_dwt() {
 // (a dequantisation shift one smaller, `factor - 2` where the 11.5 code shifts `factor - 1`), and the LL1
 // dump in 12.4 is the 11.5 dump divided by two truncating towards zero (every odd value shows it: a floor
 // would differ on the negative ones). So the 12.4 dumps carry no lifting or colour information of their
-// own; they are the 11.5 dumps rescaled. Measured the same way on all 21 dumps that
-// exist in both forms (docs/notes/rfx.md); this test pins the four bands and LL1.
+// own; they look like the 11.5 dumps rescaled (an inference, not stated by the text). Measured once on
+// all 21 dumps that exist in both forms (docs/notes/rfx.md); this test pins only five of them, the four
+// bands and LL1 (1,280 values).
 #[test]
 fn twelve_four_dumps_are_the_eleven_five_dumps_halved_towards_zero() {
     // 4.2.4.3.1.1, the 12.4 dump
