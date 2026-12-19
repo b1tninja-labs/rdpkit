@@ -171,6 +171,29 @@ fn audio_is_negotiated_as_pcm_handed_out_and_confirmed_on_both_transports() {
 }
 
 #[test]
+fn take_audio_sends_a_wave_confirm_with_the_blocks_number_and_its_timestamp_plus_the_wait() {
+    // MS-RDPEA 2.2.3.8 and 3.2.5.2.1.6: cConfirmedBlockNo is the block's cBlockNo; wTimeStamp is the Wave2 PDU's
+    // timestamp (the server sends the block number there, see `server::audio_message`) plus the milliseconds the
+    // client held the block. The confirm leaves only through `Console::take_audio`, on the transport the block used.
+    for dynamic in [true, false] {
+        let (server, mut console) = listening(dynamic, 3);
+        let mut out = vec![0; 4 * BLOCK];
+        let read = console.take_audio(&mut out).unwrap();
+        assert_eq!(read.len, 3 * BLOCK, "{dynamic}");
+        assert_eq!(read.queued, 0);
+        console.disconnect().unwrap();
+        let report = server.handle.join().unwrap();
+        let blocks: Vec<u8> = report.confirms.iter().map(|c| c.1).collect();
+        assert_eq!(blocks, [1, 2, 3], "{dynamic}");
+        for (stamp, block_no) in report.confirms {
+            let waited = stamp.wrapping_sub(u16::from(block_no));
+            // The wait is the time between the block's arrival and the take, bounded by the test's 20 s deadline.
+            assert!(waited < 30_000, "{dynamic}: block {block_no} stamp {stamp}");
+        }
+    }
+}
+
+#[test]
 fn a_caller_that_falls_behind_loses_the_oldest_blocks() {
     let kept = u8::try_from(AUDIO_QUEUE_BLOCKS).unwrap();
     let (server, mut console) = listening(true, kept + 5);

@@ -195,6 +195,8 @@ pub struct Report {
     pub accepted: Vec<AudioFormat>,
     /// `cConfirmedBlockNo` of every Wave Confirm, in order of arrival.
     pub confirmed: Vec<u8>,
+    /// `wTimeStamp` and `cConfirmedBlockNo` of every Wave Confirm (MS-RDPEA 2.2.3.8), in order of arrival.
+    pub confirms: Vec<(u16, u8)>,
 }
 
 /// What the server does differently.
@@ -295,7 +297,10 @@ fn audio_message(
                 .send_fast_path_update(UpdateCode::Bitmap, &paint())
                 .unwrap();
         }
-        SndPdu::WaveConfirm(c) => report.confirmed.push(c.block_no),
+        SndPdu::WaveConfirm(c) => {
+            report.confirmed.push(c.block_no);
+            report.confirms.push((c.timestamp, c.block_no));
+        }
         _ => {}
     }
 }
