@@ -295,9 +295,12 @@ Chosen readings, not checked against a server's picture (each is a CHOSEN commen
 1. A set bit of the 1 bpp bitmap takes the text colour; a clear bit leaves the pixel alone. The text gives the bitmap
    and never says what a bit means. The most significant bit of an octet is the left pixel (the "h" of 4.1.15 lists
    `0x80` as `X.....`).
-2. The glyph's top left pixel is the glyph origin plus the glyph's own `(x, y)`. The text says `(x, y)` is the origin
-   of the character within the bitmap whose top left is `(0, 0)`; the examples give `y` as minus the height (the "d" of
-   4.6.1 is 9 high with origin `(0, -9)`; the "h" of 4.1.15 has `y` -10 and is 10 high), which only fits this.
+2. The glyph's top left pixel is the glyph origin plus the glyph's own `(x, y)`. The wording of 2.2.2.2.1.2.5.1 is
+   literally the inverse: it says `(x, y)` is the origin of the character within the bitmap whose top left is `(0, 0)`,
+   which would put the bitmap's top left at the order's origin minus `(x, y)`. The examples contradict that reading: they
+   give `y` as minus the height (the "d" of 4.6.1 is 9 high with origin `(0, -9)`; the "h" of 4.1.15 has `y` -10 and is
+   10 high), and the glyph then sits on the baseline only if top left = origin plus `(x, y)`, which is the reading
+   chosen (the 4.1.15 pixel numbers match it).
 3. The opaque rectangle's right and bottom edges are exclusive (a GDI `RECTL`). The text names four coordinates and
    gives no edge rule; T.128 rectangles are inclusive but this field is not a T.128 one. The order's bounds stay
    inclusive and clip both the rectangle and the glyphs. The text background rectangle (`BkLeft`...) is used only to
@@ -308,15 +311,31 @@ Chosen readings, not checked against a server's picture (each is a CHOSEN commen
 5. `SO_VERTICAL` moves along the y axis, otherwise along x, and `SO_REVERSED` negates the distance (the text names the
    directions and not how a delta applies to them). `SO_FLAG_DEFAULT_PLACEMENT` and the other accelerator flags are not
    read.
-6. A fragment is the `size` octets of the field before the `ADD` byte. `USE` applies its own delta (or pitch) and then
-   walks the stored octets from there, so the stored fragment's first delta (0 in the dumps) is applied too; the position
-   ends on the last glyph of the fragment. Fragments may use fragments to a depth of 4, which the text does not bound.
+6. A fragment is the `size` octets of the field before the `ADD` byte. `USE` applies its own delta (or pitch) to reach
+   the beginning of the fragment and walks the stored octets from there. The stored fragment's first delta was the
+   distance from whatever preceded it when it was added (0 in every dump, which is the start of the order); the text is
+   silent on it, so it is read and not applied on replay (chosen; a fragment added mid-order starts at its `USE`). With
+   delta bytes the position then returns to the beginning of the fragment, because the text measures the delta of the
+   next fragment or glyph from the beginning of the previous one ("from the beginning of the first fragment to the
+   beginning of the next", 2.2.2.2.1.1.2.13; the first revision of this code left the position on the last glyph of the
+   fragment, which the text contradicts). With a fixed pitch there is no such distance and the text gives none: the
+   position stays on the last glyph of the fragment and the next item is one pitch on (chosen). An empty fragment (`ADD`
+   with size 0) is still an item: the walk is no longer at its first. Fragments may use fragments to a depth of 4, which
+   the text does not bound.
 7. The glyph caches share the bitmap cache's byte budget of `OrderLimits` (an entry costs its octets and 64).
+
+Bounds on a walk: the fragment cache lets an order name a fragment that names fragments, so a few 255-octet orders could
+expand to billions of placements (83 uses of 83 uses of 83 uses of 83 uses of a 126-glyph fragment). Nothing is collected:
+each glyph is drawn as the walk meets it, and every placement (drawn, clipped away or missing) is charged at least one
+pixel of the call's work budget, so an order that runs the budget out is counted and stops there. The number of `USE`
+operations one order may expand is also capped (16384), which bounds the time of a walk of empty fragments. Neither
+number is from the text.
 
 Counted, not drawn: `ulCharInc` 0 with `SO_CHAR_INC_EQUAL_BM_BASE` set has no delta bytes and no stated advance, so
 every glyph after the first is counted (the first is drawn); a glyph or fragment the order names and the screen does not
 hold; an `ADD` that is not last or whose size is larger than the octets before it; a FastIndex whose opaque rectangle
-flags leave the top or bottom without a value (only 0x0F and 0x0D are defined); a cache id above 9. The order is
+flags leave the top or bottom without a value (only 0x0F and 0x0D are defined); a cache id above 9 (the text requires 0 to 9 and says nothing about what a client does with the rest of such an order; the
+opaque rectangle is still filled, which is left as it was and stays open with the rung 2 comparison). The order is
 counted as `PrimaryOrder` (the rest of it is still painted); a Cache Glyph entry that does not fit is `CacheOrder`.
 The cache capability (`GlyphCache` of MS-RDPBCGR 2.2.7.1.8) is not consulted, so an index past the negotiated size is
 stored all the same. Nothing else on this screen's picture of a glyph (anti-aliasing, a font's sub-pixel placement) is

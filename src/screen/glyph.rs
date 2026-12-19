@@ -67,12 +67,12 @@ impl GlyphCache {
     }
 }
 
-/// A glyph the walk placed: the cache entry and where its origin goes.
-struct Placed {
-    key: (u8, u16),
-    x: i64,
-    y: i64,
-}
+/// The shared work budget ran out; the walk stops.
+struct Exhausted;
+
+/// Most `USE` operations one order may expand, however deep. The text does not bound it; with
+/// the per-placement work charge this bounds the time of an order made of empty fragments.
+const MAX_USES: u32 = 1 << 14;
 
 /// How the position moves from one glyph to the next.
 #[derive(Clone, Copy)]
@@ -85,14 +85,26 @@ enum Advance {
     Unstated,
 }
 
-struct Walk {
+/// Where the next item stands in its sequence.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum At {
+    /// Not the first.
+    Later,
+    /// The first item of the order.
+    First,
+    /// The first item of a replayed fragment: its delta is read and not applied.
+    FragmentFirst,
+}
+
+struct Walk<'a> {
+    fragments: &'a BTreeMap<u8, Vec<u8>>,
     id: u8,
     advance: Advance,
     vertical: bool,
     reversed: bool,
     pos: (i64, i64),
-    first: bool,
-    placed: Vec<Placed>,
+    at: At,
+    uses: u32,
 }
 
 enum End {
@@ -102,7 +114,7 @@ enum End {
     Bad,
 }
 
-impl Walk {
+impl Walk<'_> {
     /// Move the position `d` pixels along the writing direction. CHOSEN: `SO_VERTICAL` means
     /// the y axis, anything else the x axis; `SO_REVERSED` negates the distance.
     fn step(&mut self, d: i64) {
@@ -134,17 +146,26 @@ impl Walk {
                     }
                     _ => return None,
                 };
-                self.step(d);
+                if self.at != At::FragmentFirst {
+                    self.step(d);
+                }
             }
-            Advance::Fixed(inc) if !self.first => self.step(inc),
-            Advance::Unstated if !self.first => return None,
+            Advance::Fixed(inc) if self.at == At::Later => self.step(inc),
+            Advance::Unstated if self.at == At::Later => return None,
             Advance::Fixed(_) | Advance::Unstated => {}
         }
-        self.first = false;
+        self.at = At::Later;
         Some(())
     }
 
-    fn run(&mut self, cache: &GlyphCache, bytes: &[u8], depth: u8) -> End {
+    /// Walk `bytes`, handing every placed glyph to `place` (the cache key and the origin); a
+    /// `false` from it ends the walk. Nothing is collected: memory does not grow with the input.
+    fn run(
+        &mut self,
+        bytes: &[u8],
+        depth: u8,
+        place: &mut dyn FnMut((u8, u16), i64, i64) -> bool,
+    ) -> End {
         let mut i = 0;
         while let Some(&b) = bytes.get(i) {
             i += 1;
@@ -155,29 +176,40 @@ impl Walk {
                         return End::Bad;
                     };
                     i += 1;
-                    let Some(fragment) = cache.fragments.get(&index) else {
+                    let Some(fragment) = self.fragments.get(&index) else {
                         return End::Bad;
                     };
-                    if depth >= MAX_NESTING || self.arrive(bytes, &mut i).is_none() {
+                    if depth >= MAX_NESTING
+                        || self.uses == 0
+                        || self.arrive(bytes, &mut i).is_none()
+                    {
                         return End::Bad;
                     }
-                    // CHOSEN: a fragment is replayed by walking its stored bytes from the
-                    // position the `USE` reached; a fixed pitch does not move again before its
-                    // first glyph, and the position stays on the last glyph of the fragment.
-                    self.first = true;
-                    if !matches!(self.run(cache, fragment, depth + 1), End::Done) {
+                    self.uses -= 1;
+                    // CHOSEN: a fragment is replayed by walking its stored bytes with its first
+                    // glyph at the position the `USE` reached (the stored first delta was
+                    // relative to whatever preceded the fragment when it was added, and is read
+                    // and not applied). With delta bytes the position then returns to the
+                    // beginning of the fragment, because the delta of the next fragment or glyph
+                    // is measured from the beginning of this one (MS-RDPEGDI 2.2.2.2.1.1.2.13);
+                    // with a fixed pitch the text has no such distance and the position stays on
+                    // the last glyph of the fragment.
+                    let start = self.pos;
+                    self.at = At::FragmentFirst;
+                    if !matches!(self.run(fragment, depth + 1, place), End::Done) {
                         return End::Bad;
+                    }
+                    self.at = At::Later;
+                    if matches!(self.advance, Advance::Deltas) {
+                        self.pos = start;
                     }
                 }
                 glyph => {
-                    if self.arrive(bytes, &mut i).is_none() {
+                    if self.arrive(bytes, &mut i).is_none()
+                        || !place((self.id, u16::from(glyph)), self.pos.0, self.pos.1)
+                    {
                         return End::Bad;
                     }
-                    self.placed.push(Placed {
-                        key: (self.id, u16::from(glyph)),
-                        x: self.pos.0,
-                        y: self.pos.1,
-                    });
                 }
             }
         }
@@ -313,7 +345,9 @@ impl Screen {
         let (x, y) = o.origin();
         let colour = self.colour(o.back);
         let key = (o.cache_id, u16::from(index));
-        self.draw_glyph(key, i64::from(x), i64::from(y), colour, bounds) && ok
+        self.draw_glyph(key, i64::from(x), i64::from(y), colour, bounds)
+            .is_ok_and(|drawn| drawn)
+            && ok
     }
 
     fn fill_opaque(
@@ -346,20 +380,29 @@ impl Screen {
         } else {
             Advance::Deltas
         };
+        // The fragments are taken out for the walk so the glyphs can be drawn as they are met.
+        let fragments = core::mem::take(&mut self.draw.glyphs.fragments);
         let mut walk = Walk {
+            fragments: &fragments,
             id: t.cache_id,
             advance,
             vertical: t.accel & SO_VERTICAL != 0,
             reversed: t.accel & SO_REVERSED != 0,
             pos: (i64::from(t.origin.0), i64::from(t.origin.1)),
-            first: true,
-            placed: Vec::new(),
+            at: At::First,
+            uses: MAX_USES,
         };
-        let end = walk.run(&self.draw.glyphs, t.bytes, 0);
         let colour = self.colour(t.ink);
-        for p in &walk.placed {
-            ok &= self.draw_glyph(p.key, p.x, p.y, colour, bounds);
-        }
+        let end = walk.run(t.bytes, 0, &mut |key, x, y| match self
+            .draw_glyph(key, x, y, colour, bounds)
+        {
+            Ok(drawn) => {
+                ok &= drawn;
+                true
+            }
+            Err(Exhausted) => false,
+        });
+        self.draw.glyphs.fragments = fragments;
         match end {
             End::Done => {}
             End::Bad => ok = false,
@@ -393,9 +436,11 @@ impl Screen {
         y: i64,
         colour: u32,
         bounds: Option<Area>,
-    ) -> bool {
+    ) -> Result<bool, Exhausted> {
+        // Every placement costs at least one unit of the order budget, drawn, clipped away or
+        // missing, so no input makes the walk run without bound.
         let Some(g) = self.draw.glyphs.glyphs.get(&key) else {
-            return false;
+            return self.spend(1).map(|()| false);
         };
         let (left, top) = (x + i64::from(g.x), y + i64::from(g.y));
         let whole = Area {
@@ -405,21 +450,19 @@ impl Screen {
             y1: top + i64::from(g.cy),
         };
         let Some(dst) = self.drawing_surface() else {
-            return false;
+            return self.spend(1).map(|()| false);
         };
         let mut part = whole.and(Area::whole(dst));
         if let Some(b) = bounds {
             part = part.and(b);
         }
+        self.spend(part.pixels())?;
         if part.is_empty() {
-            return true;
-        }
-        if !self.draw.charge(part.pixels()) {
-            return false;
+            return Ok(true);
         }
         let draw = &mut self.draw;
         let Some(g) = draw.glyphs.glyphs.get(&key) else {
-            return false;
+            return Ok(false);
         };
         let target = draw.target;
         let dst = match target {
@@ -428,7 +471,7 @@ impl Screen {
             Target::Missing => None,
         };
         let Some(dst) = dst else {
-            return false;
+            return Ok(false);
         };
         let stride = usize::from(g.cx).div_ceil(8);
         let rgb = bgr(colour);
@@ -451,6 +494,15 @@ impl Screen {
                 self.drawn_palettized = true;
             }
         }
-        true
+        Ok(true)
+    }
+
+    /// Charge `pixels` (at least one) to the order's work budget.
+    fn spend(&mut self, pixels: usize) -> Result<(), Exhausted> {
+        if self.draw.charge(pixels) {
+            Ok(())
+        } else {
+            Err(Exhausted)
+        }
     }
 }

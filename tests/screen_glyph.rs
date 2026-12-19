@@ -613,3 +613,193 @@ fn a_fixed_pitch_fragment_replays_at_the_pitch_and_a_bad_add_is_counted() {
     ]);
     assert_eq!(s.unsupported(), vec![(Unsupported::PrimaryOrder, 2)]);
 }
+
+/// Row of the screen at `y` as the x positions that are not the background.
+fn inked(s: &Screen, y: usize, width: usize) -> Vec<usize> {
+    (0..width).filter(|&x| px(s, x, y) != TAG).collect()
+}
+
+fn add_fragment(cache: u8, at: (i16, i16), bytes: &[u8]) -> Order {
+    primary(PrimaryOrder::GlyphIndex(index_order(
+        cache, 0x03, 0, at, bytes,
+    )))
+}
+
+#[test]
+fn nested_fragments_stop_at_the_work_budget_instead_of_growing_without_bound() {
+    // B: 126 glyph/delta-0 pairs; C: 83 USE of B; D: 83 USE of C; E: 83 USE of D; the last order
+    // uses E 83 times. Walked in full that is 83^4 * 126 placements from five 255-octet orders.
+    let mut b: Vec<u8> = (0..126).flat_map(|_| [0u8, 0]).collect();
+    b.extend([0xFF, 0, 252]);
+    let layer = |inner: u8, store: Option<u8>| -> Vec<u8> {
+        let mut v: Vec<u8> = (0..83).flat_map(|_| [0xFEu8, inner, 0]).collect();
+        if let Some(to) = store {
+            v.extend([0xFF, to, 249]);
+        }
+        v
+    };
+    let mut s = screen(40, 20);
+    s.apply_orders(&[cache_v2(0, vec![dots(0)])]);
+    // One call per order: the work budget is per call.
+    for (i, bytes) in [b, layer(0, Some(1)), layer(1, Some(2))].iter().enumerate() {
+        s.apply_orders(&[add_fragment(0, (5, 5), bytes)]);
+        // B, C and D (83 * 83 * 126 placements of four pixels) fit the budget of 2^22.
+        assert_eq!(s.unsupported(), vec![], "order {i}");
+    }
+    // E would place 83^3 * 126 glyphs and the last order 83^4 * 126: both stop at the budget
+    // and are counted, and nothing is stored or drawn past it.
+    s.apply_orders(&[add_fragment(0, (5, 5), &layer(2, Some(3)))]);
+    s.apply_orders(&[add_fragment(0, (5, 5), &layer(3, None))]);
+    assert_eq!(s.unsupported(), vec![(Unsupported::PrimaryOrder, 2)]);
+    // Every placement is at the origin: the only pixels touched are the two dots there.
+    for y in 0..20 {
+        let want: Vec<usize> = match y {
+            5 => vec![5],
+            6 => vec![6],
+            _ => vec![],
+        };
+        assert_eq!(inked(&s, y, 40), want, "row {y}");
+    }
+}
+
+#[test]
+fn the_work_budget_charges_every_placement_below_the_use_cap() {
+    // A 4 by 4 glyph: 126 of them per use of B, 83 * 83 uses of B in D, which is about 13.9
+    // million pixels against a budget of 2^22, with far fewer expansions than the use cap.
+    let mut four = dots(0);
+    four.cx = 4;
+    four.cy = 4;
+    four.aj = vec![0xF0; 4];
+    let mut b: Vec<u8> = (0..126).flat_map(|_| [0u8, 0]).collect();
+    b.extend([0xFF, 0, 252]);
+    let layer = |inner: u8, to: Option<u8>| -> Vec<u8> {
+        let mut v: Vec<u8> = (0..83).flat_map(|_| [0xFEu8, inner, 0]).collect();
+        if let Some(to) = to {
+            v.extend([0xFF, to, 249]);
+        }
+        v
+    };
+    let mut s = screen(40, 20);
+    s.apply_orders(&[cache_v2(0, vec![four]), add_fragment(0, (5, 5), &b)]);
+    s.apply_orders(&[add_fragment(0, (5, 5), &layer(0, Some(1)))]);
+    clean(&s);
+    s.apply_orders(&[add_fragment(0, (5, 5), &layer(1, None))]);
+    assert_eq!(s.unsupported(), vec![(Unsupported::PrimaryOrder, 1)]);
+}
+
+#[test]
+fn the_use_delta_is_measured_from_the_beginning_of_one_fragment_to_the_next() {
+    // MS-RDPEGDI 2.2.2.2.1.1.2.13: the distance between consecutive fragments, from the
+    // beginning of the first to the beginning of the next. F is two glyphs six apart.
+    let mut s = screen(80, 30);
+    s.apply_orders(&[
+        cache_v2(0, vec![dots(0)]),
+        add_fragment(0, (0, 2), &[0, 0, 0, 6, 0xFF, 1, 4]),
+        add_fragment(0, (0, 10), &[0xFE, 1, 0, 0xFE, 1, 20]),
+        // A glyph after a fragment is also measured from the beginning of the fragment.
+        add_fragment(0, (0, 18), &[0xFE, 1, 0, 0, 9]),
+    ]);
+    clean(&s);
+    assert_eq!(inked(&s, 2, 80), vec![0, 6]);
+    assert_eq!(inked(&s, 10, 80), vec![0, 6, 20, 26]);
+    assert_eq!(inked(&s, 18, 80), vec![0, 6, 9]);
+}
+
+#[test]
+fn the_first_delta_of_a_fragment_added_mid_order_is_not_applied_on_replay() {
+    // The fragment is the last two glyphs of the order: [dots 0, delta 5][dots 0, delta 7]; the
+    // 5 was the distance from the glyph before it. Replayed, its first glyph is at the USE.
+    let mut s = screen(60, 20);
+    s.apply_orders(&[
+        cache_v2(0, vec![dots(0)]),
+        add_fragment(0, (0, 2), &[0, 0, 0, 5, 0, 7, 0xFF, 3, 4]),
+        add_fragment(0, (30, 10), &[0xFE, 3, 0]),
+    ]);
+    clean(&s);
+    assert_eq!(inked(&s, 2, 60), vec![0, 5, 12]);
+    assert_eq!(inked(&s, 10, 60), vec![30, 37]);
+}
+
+#[test]
+fn an_empty_fragment_still_counts_as_the_first_item_of_a_fixed_pitch_walk() {
+    let mut s = screen(40, 20);
+    s.apply_orders(&[
+        cache_v2(0, vec![dots(0)]),
+        // ADD fragment 4 with size 0.
+        add_fragment(0, (0, 2), &[0xFF, 4, 0]),
+        // Fixed pitch 7: the USE is at 0, so the glyph after it is at 7.
+        primary(PrimaryOrder::GlyphIndex(index_order(
+            0,
+            0x03,
+            7,
+            (0, 10),
+            &[0xFE, 4, 0],
+        ))),
+    ]);
+    clean(&s);
+    assert_eq!(inked(&s, 10, 40), vec![7]);
+}
+
+#[test]
+fn a_fragment_is_the_size_octets_before_the_add_byte_not_the_whole_field() {
+    // Two glyphs, then ADD with a size of 2: only the second glyph (and its delta) is stored.
+    let mut s = screen(40, 30);
+    let mut full = dots(1);
+    full.aj = vec![0xC0, 0xC0, 0, 0];
+    s.apply_orders(&[
+        cache_v2(0, vec![dots(0), full]),
+        add_fragment(0, (0, 2), &[0, 0, 1, 6, 0xFF, 5, 2]),
+        add_fragment(0, (10, 10), &[0xFE, 5, 0]),
+    ]);
+    clean(&s);
+    assert_eq!(inked(&s, 10, 40), vec![10, 11]);
+    assert_eq!(inked(&s, 11, 40), vec![10, 11]);
+}
+
+#[test]
+fn a_glyph_wider_than_eight_pixels_uses_a_row_stride_of_two_octets() {
+    let mut s = screen(30, 10);
+    let wide = GlyphRev2 {
+        cache_index: 0,
+        x: 0,
+        y: 0,
+        cx: 12,
+        cy: 2,
+        // Row 0: pixels 0 and 11; row 1: pixel 8.
+        aj: vec![0x80, 0x10, 0x00, 0x80],
+    };
+    s.apply_orders(&[cache_v2(0, vec![wide]), add_fragment(0, (4, 3), &[0, 0])]);
+    clean(&s);
+    assert_eq!(inked(&s, 3, 30), vec![4, 15]);
+    assert_eq!(inked(&s, 4, 30), vec![12]);
+}
+
+#[test]
+fn reversed_horizontal_text_moves_left_and_vertical_text_down_without_the_flag() {
+    let mut s = screen(40, 40);
+    s.apply_orders(&[
+        cache_v2(0, vec![dots(0)]),
+        // SO_HORIZONTAL | SO_REVERSED: right to left.
+        primary(PrimaryOrder::GlyphIndex(index_order(
+            0,
+            0x01 | 0x02 | 0x08,
+            0,
+            (30, 3),
+            &[0, 0, 0, 5],
+        ))),
+        // SO_VERTICAL alone: top to bottom.
+        primary(PrimaryOrder::GlyphIndex(index_order(
+            0,
+            0x01 | 0x04,
+            0,
+            (5, 10),
+            &[0, 0, 0, 7],
+        ))),
+    ]);
+    clean(&s);
+    assert_eq!(inked(&s, 3, 40), vec![25, 30]);
+    assert_eq!(px(&s, 5, 10), RED);
+    assert_eq!(px(&s, 5, 17), RED);
+    assert_eq!(px(&s, 12, 10), TAG);
+    assert_eq!(px(&s, 5, 3), TAG);
+}
