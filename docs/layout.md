@@ -4,6 +4,8 @@ A single crate: `Cargo.toml`, `src/lib.rs`, `tests/`, `docs/`, plus the test-onl
 
 - Library code lives under `src/`, one flat module per file. `lib.rs` holds the crate documentation (the layering, the
   module map and the doctests), the module declarations and the re-export of `Error`; no code.
+- One module has a child file: `src/screen/glyph.rs` (the glyph orders of `screen`, tested by `tests/screen_glyph.rs`), kept out
+  of `src/screen.rs` to hold its size down.
 - Integration tests live in `tests/`, about one file per module with the same name, and use only the public API. Unit
   tests sit beside the code in `#[cfg(test)]` modules.
 - Lints are configured in the manifest (`[lints]`), not with `#![...]` attributes scattered in files.
