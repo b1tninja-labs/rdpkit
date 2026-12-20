@@ -53,7 +53,7 @@ this table only orients. `docs/notes/<module>.md` says, per module, which sectio
 Open at the top of the ladder (`PLAN.md`): the Hyper-V socket transport, which no official document describes, and a
 committed capture of a real server session (the only octets taken from a server that the tree holds are two RDP 6.0 packets in `tests/live_pixels.rs`). `tools/labrun` (a separate std-only crate, `docs/notes/lab-runner.md`) is the runner for
 that capture; it has passed a scripted loopback test only. `tools/rdpconnect` is its TLS and CredSSP sibling for a current Windows server
-(`docs/notes/rdpconnect.md`) and has run against Windows Server 2025 (section above); `tools/rdpserve` is a lab server on `ServerSession` (in progress as of `1400d0b`; its merge status is in `docs/guide.md`) and has run against this repository's own client only.
+(`docs/notes/rdpconnect.md`) and has run against Windows Server 2025 (section above); `tools/rdpserve` is a lab server on `ServerSession` (in progress as of `1400d0b`; its merge status is in `docs/guide.md`) and has run against this repository's own client and, once, the Windows client engine `mstscax.dll` (`docs/notes/live-server.md`).
 What each is, how to build and run it and the credential and trust rules are in `docs/guide.md`, section 9.
 
 ## Caveats
@@ -67,7 +67,7 @@ What each is, how to build and run it and the credential and trust rules are in 
   `update` and `fastpath`, most of `egfx` (its client side ran live) and `usb`, the server side of SPNEGO, the Kerberos exchanges and the CredSSP server side. The server drivers and encoders listed under "Open" are
   checked only against this crate's own client and decoders. Per-module
   detail is in `docs/notes/`.
-- **Open** (`ROADMAP.md` is the list: 68 `[open]` rows, counted 2026-12-05 with `grep -c '^| \[open\]' ROADMAP.md`): the Hyper-V socket transport; a committed capture of a real
+- **Open** (`ROADMAP.md` is the list: 71 `[open]` rows, counted 2026-12-19 with `grep -c '^| \[open\]' ROADMAP.md`): the Hyper-V socket transport; a committed capture of a real
   server session; exact RemoteFX colour pixels, Progressive tile pixels and difference tiles, and AVC payloads and the decoding of redirected media
   (H.264); USB IO control and URB numbers; the Wave Encrypt check of `rdpsnd`; server reactivation; congestion control for RDP-UDP2; and a
   live-peer check of everything that talks to a peer and was not run in `docs/live-testing.md`: the CredSSP server side and Kerberos, the server drivers and encoders (`server_session`,
@@ -89,7 +89,7 @@ the first round; the findings are behavioural, strictness and test-gap items, ea
 
 ## Tools
 
-Three standalone crates under `tools/`, each with an empty `[workspace]`, `publish = false` and no third-party crate (`rdpconnect` and `rdpserve` name `tlskit` by path). They are not built by
+Standalone crates under `tools/` (`labrun`, `rdpconnect`, `rdpserve`, `rdpvm`, `rdpvm-ffi`, `rdpwin` and the `rdpweb` workspace; `docs/layout.md`), each with an empty `[workspace]`, `publish = false` and no third-party crate (`rdpconnect` and `rdpserve` name `tlskit` by path). They are not built by
 `cargo test` in this directory. `labrun` (plain TCP, Standard RDP Security) has only `rdpkit`, by path. `rdpconnect` and `rdpserve` (TLS) also
 name the portfolio's native `tlskit` by **path** (`../../../tlskit`, `D:\code\tlskit` from the main checkout); a checkout at another depth links it with
 a junction outside any repository. Credentials come from the environment, never from an argument. Details: `docs/guide.md`, section 9.
@@ -112,8 +112,8 @@ The only dev-dependency is `testsupport/alloc_counter`, our own test-only crate 
 global allocator is `unsafe`, and the codec forbids `unsafe` in every target it owns, so that one `unsafe` lives in the
 helper, which the library itself never links (`docs/layout.md`).
 
-Size of the suite, counted with `grep` on 2026-12-05 at `1400d0b` and not run for this file: 2,778 `#[test]` functions (`grep -r '#\[test\]' tests` 2,773, `src` 5) in 121 `.rs` files under
-`tests/`, and 68 lines that begin `#[ignore` (`grep -rE '^\s*#\[ignore' tests src`), the stubs for open rows; doctests are extra. Whether they pass is for CI to say.
+Size of the suite, counted with `grep` on 2026-12-19 at `86e2796` and not run for this file: 3,035 `#[test]` functions (`grep -r '#\[test\]' tests` 3,030, `src` 5) in 131 `.rs` files under
+`tests/`, and 71 lines that begin `#[ignore` (`grep -rE '^\s*#\[ignore' tests src`), the stubs for open rows; doctests are extra. Whether they pass is for CI to say.
 
 Minimum supported Rust version: 1.85 (see `docs/msrv.md`). Contributing: `CONTRIBUTING.md`. Agents: `AGENTS.md`.
 New module: `docs/layout.md`. Using the crate and the tools: `docs/guide.md`. Every module at a glance: `docs/index.md`.

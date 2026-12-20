@@ -6,12 +6,12 @@ of them, as state machines. It owns no socket, timer, thread, clock or random nu
 runs TLS, supplies the time and the random bytes.
 
 - `no_std` with `alloc`, no dependencies, `unsafe` forbidden by the lint table.
-- 84 public modules, from X.224 and MCS framing to the graphics pipeline, clipboard, drive, printer and smart card redirection,
+- 86 public modules, from X.224 and MCS framing to the graphics pipeline, clipboard, drive, printer and smart card redirection,
   CredSSP with NTLM and Kerberos, RDP-UDP and the Remote Desktop Gateway packets.
 - Every layout was read from the specification (through a document store, not from memory) and cited in the repository's
   [`docs/sources.md`](https://github.com/b1tninja-labs/rdpkit/blob/main/docs/sources.md). No specification text is held here, and
   no third-party RDP implementation is wrapped or copied.
-- Version 0.1: the API is not stable.
+- Version 0.2: the API is not stable.
 
 ## What has been checked against a real server
 
@@ -126,8 +126,8 @@ cargo build
 cargo test        # runs the doctests and builds the examples
 ```
 
-The repository also holds three lab tools under `tools/` (`rdpconnect`, `rdpserve`, `labrun`). They are separate crates that are not
-published; `rdpconnect` and `rdpserve` name a TLS library of the same author by path, so they are not part of this package.
+The repository also holds lab tools under `tools/` (`rdpconnect`, `rdpserve`, `labrun`, `rdpvm`, `rdpvm-ffi`, `rdpwin`, `rdpweb`). They are separate crates that are not
+published (`publish = false`); `rdpconnect` and `rdpserve` name a TLS library of the same author by path, so they are not part of this package.
 How to use the library and the tools: [`docs/guide.md`](https://github.com/b1tninja-labs/rdpkit/blob/main/docs/guide.md);
 every module with its specification and status:
 [`docs/index.md`](https://github.com/b1tninja-labs/rdpkit/blob/main/docs/index.md); the longer status by layer and the list of
