@@ -1778,3 +1778,29 @@ fn a_windows_server_2025_opening_is_answered_and_a_refused_id_can_be_reused() {
     assert!(!m.is_dead());
     assert!(m.is_open(7) && !m.is_open(11));
 }
+
+#[test]
+fn a_message_of_exactly_the_cap_is_reassembled_from_pieces() {
+    let limits = DvcLimits {
+        max_message: 8,
+        ..DvcLimits::default()
+    };
+    let (mut m, log) = opened(limits);
+    let first = enc(DvcPdu::DataFirst {
+        channel_id: 3,
+        total_length: 8,
+        data: vec![1; 4],
+    });
+    assert_eq!(m.handle(&first).unwrap().len(), 0);
+    let rest = enc(DvcPdu::Data {
+        channel_id: 3,
+        data: vec![2; 4],
+    });
+    assert_eq!(m.handle(&rest).unwrap().len(), 1);
+    assert!(m.is_open(3));
+    assert_eq!(
+        log.borrow().messages,
+        vec![(3, vec![1, 1, 1, 1, 2, 2, 2, 2])]
+    );
+    assert_eq!(log.borrow().closed.len(), 0);
+}

@@ -927,3 +927,38 @@ fn kerberos_as_reply_authtime_replaces_an_unauthenticated_clock_correction() {
     assert!(matches!(step, Ok(KdcStep::Granted(_))), "{step:?}");
     assert_eq!(x.clock_offset(), ClockOffset::ZERO);
 }
+
+#[test]
+fn kerberos_as_exchange_takes_an_iteration_count_exactly_at_the_cap() {
+    // The ceiling is the caller's policy (at most MAX_S2K_ITERATIONS): a count equal to it is taken,
+    // one above is not. 5000 keeps the key derivation cheap.
+    let aes = ETYPE_AES128_CTS_HMAC_SHA1_96;
+    let client = as_client("A").with_policy(AsPolicy {
+        max_s2k_iterations: 5000,
+        ..AsPolicy::default()
+    });
+    let mut x = AsExchange::new(client, KdcPolicy::default());
+    let _ = request(&mut x, t(NOW), 1);
+    assert!(x.process(&preauth_required_with("A", aes, 5001)).is_err());
+    assert_eq!(
+        x.process(&preauth_required_with("A", aes, 5000)),
+        Ok(KdcStep::Send)
+    );
+}
+
+#[test]
+fn kerberos_tcp_framing_takes_a_message_of_exactly_max_message() {
+    // MAX_MESSAGE is this crate's bound (RFC 4120 7.2.2 sets none); the test pins where it falls.
+    let body = vec![0x7e; MAX_MESSAGE];
+    let framed = tcp_frame(&body).unwrap();
+    assert_eq!(
+        framed[..4],
+        u32::try_from(MAX_MESSAGE).unwrap().to_be_bytes()
+    );
+    assert_eq!(
+        tcp_unframe(&framed).unwrap(),
+        Some((&body[..], 4 + MAX_MESSAGE))
+    );
+    // The length alone is judged: four octets saying MAX_MESSAGE wait for the body.
+    assert_eq!(tcp_unframe(&framed[..4]).unwrap(), None);
+}
