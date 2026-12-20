@@ -7,8 +7,8 @@ for how to drive the modules see [`guide.md`](guide.md), for what is built and w
 This table is written by hand from the module docs and counted from the matrix; keep it in step when a module or a matrix
 row is added (a throwaway script that checks every module appears and every link resolves is described at the end).
 
-Re-measured 2026-12-05 at `1400d0b`: 84 `pub mod` lines in `src/lib.rs`, 84 rows below (`rdpeeco` included, none missing, none twice), and the Status
-and Rows cells of every row recomputed from `ROADMAP.md` (33 rows had drifted since the last count).
+Module count re-measured 2026-12-19 at `86e2796`: 86 `pub mod` lines in `src/lib.rs`, 86 rows below (none missing, none twice). The Status
+and Rows cells were last recomputed from `ROADMAP.md` on 2026-12-05 at `1400d0b`; they were not recomputed on 2026-12-19.
 
 **Role.** `client`: the end that connects. `server`: the end that accepts, for lab servers and test peers. `both`: wire
 layouts or a codec that either end uses (decoder and encoder). `support`: not a protocol role.
@@ -116,7 +116,7 @@ this crate's own peer has exercised, and the live runs of 2026-12-05 covered the
 
 Matrix rows that name no module by that rule (2 `[ok]` and 7 `[open]` at 2026-12-05: the crate-wide robustness sweep, the
 no-credential rule, the Hyper-V transport, the real-server capture and similar) are not in the Rows column. Totals over the
-whole matrix at 2026-12-13, `c2211fb` plus the rows added with this count: 406 `[ok]` and 70 `[open]` rows, 476 in all (`grep -c '^| \[ok\]' ROADMAP.md` and
+whole matrix at 2026-12-19, `86e2796`: 410 `[ok]` and 71 `[open]` rows, 481 in all (`grep -c '^| \[ok\]' ROADMAP.md` and
 `grep -c '^| \[open\]' ROADMAP.md`). The per-module counts add up to more than the total because a row that names several modules counts for each.
 
 ## Not modules
@@ -126,18 +126,19 @@ whole matrix at 2026-12-13, `c2211fb` plus the rows added with this count: 406 `
 | Lab runner, plain TCP and Standard RDP Security | `tools/labrun`, [`notes/lab-runner.md`](notes/lab-runner.md) |
 | Connection tool, TLS and CredSSP | `tools/rdpconnect`, [`notes/rdpconnect.md`](notes/rdpconnect.md) |
 | Lab server on `ServerSession` | `tools/rdpserve`, [`notes/rdpserve.md`](notes/rdpserve.md) |
+| Native Windows window around `rdpconnect`'s session; the client in a browser | `tools/rdpwin` (its `README.md`), `tools/rdpweb` (its `README.md`) |
 | Running against a Windows server: the lab, a flag per scenario, specification text against the observed server, what was not tested | [`live-testing.md`](live-testing.md) |
 | Publishing to crates.io with Trusted Publishing: the one-time setup, a release by tag, the family order | [`publishing.md`](publishing.md) |
 | Status by layer, the caveats and the 2026-12-02 review (moved out of the README for crates.io) | [`status.md`](status.md) |
 | Offline examples (`cargo run --example <name>`), run by `tests/examples_smoke.rs` | `examples/` ([`../README.md`](../README.md)) |
 | Release history | [`../CHANGELOG.md`](../CHANGELOG.md) |
 | The live findings by commit, 2026-12-05 | [`history.md`](history.md) |
-| Per-run live notes | [`notes/live-nla.md`](notes/live-nla.md), [`notes/live-dvc.md`](notes/live-dvc.md), [`notes/live-dvc2.md`](notes/live-dvc2.md), [`notes/live-input.md`](notes/live-input.md), [`notes/live-channels.md`](notes/live-channels.md), [`notes/live-std-security.md`](notes/live-std-security.md), [`notes/live-pixels.md`](notes/live-pixels.md), [`notes/live-rail.md`](notes/live-rail.md), [`notes/live-rdpvm.md`](notes/live-rdpvm.md) |
+| Per-run live notes | [`notes/live-nla.md`](notes/live-nla.md), [`notes/live-dvc.md`](notes/live-dvc.md), [`notes/live-dvc2.md`](notes/live-dvc2.md), [`notes/live-input.md`](notes/live-input.md), [`notes/live-channels.md`](notes/live-channels.md), [`notes/live-std-security.md`](notes/live-std-security.md), [`notes/live-pixels.md`](notes/live-pixels.md), [`notes/live-rail.md`](notes/live-rail.md), [`notes/live-rdpvm.md`](notes/live-rdpvm.md), [`notes/live-devices.md`](notes/live-devices.md), [`notes/live-reconnect.md`](notes/live-reconnect.md), [`notes/live-udp.md`](notes/live-udp.md), [`notes/live-server.md`](notes/live-server.md), [`notes/live-gateway.md`](notes/live-gateway.md), [`notes/live-hvsocket.md`](notes/live-hvsocket.md), [`notes/kerberos-live.md`](notes/kerberos-live.md) |
 | Hyper-V VM console host side (Windows) and its C ABI DLL | `tools/rdpvm`, [`notes/rdpvm-sspi.md`](notes/rdpvm-sspi.md), `tools/rdpvm-ffi/include/rdpvm.h` |
 | Scripts that reproduce embedded tables and vectors | `tools/provenance/` (see its `README.md`) |
 | Test-only counting allocator | `testsupport/alloc_counter` ([`layout.md`](layout.md)) |
 | Specification spine and where each document was read | [`sources.md`](sources.md) |
-| Research and review notes that belong to no one module | [`notes/native-stack-plan.md`](notes/native-stack-plan.md), [`notes/hyperv-transport.md`](notes/hyperv-transport.md), [`notes/review-2026-12-02.md`](notes/review-2026-12-02.md), [`notes/second-reader.md`](notes/second-reader.md), [`notes/coverage-audit-2026-12-03.md`](notes/coverage-audit-2026-12-03.md), [`notes/kerberos-interop.md`](notes/kerberos-interop.md) |
+| Research and review notes that belong to no one module | [`notes/native-stack-plan.md`](notes/native-stack-plan.md), [`notes/hyperv-transport.md`](notes/hyperv-transport.md), [`notes/review-2026-12-02.md`](notes/review-2026-12-02.md), [`notes/second-reader.md`](notes/second-reader.md), [`notes/coverage-audit-2026-12-03.md`](notes/coverage-audit-2026-12-03.md), [`notes/kerberos-interop.md`](notes/kerberos-interop.md), [`notes/ok-row-audit-2026-12-16.md`](notes/ok-row-audit-2026-12-16.md) |
 
 ## Checking this page
 

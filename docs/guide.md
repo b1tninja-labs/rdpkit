@@ -7,8 +7,8 @@ flow is assembled from two tests and is not itself a test, it says so.
 
 What is built and what is not is decided by [`ROADMAP.md`](../ROADMAP.md), not by this page. Every module, its
 specification, its role and its status is in [`index.md`](index.md). **The client side has been run against one real Windows server** (Windows Server 2025, through
-`tools/rdpconnect`, 2026-12-04 and 2026-12-05; [`live-testing.md`](live-testing.md)); **the server side has never talked to a real Windows
-client**, and every end-to-end flow below that is a test runs the crate's own client against the crate's own server (`README.md`, "Against a
+`tools/rdpconnect`, 2026-12-04 and 2026-12-05; [`live-testing.md`](live-testing.md)); **the server side has met a real Windows client once, the client engine `mstscax.dll` in a lab guest**
+([`notes/live-server.md`](notes/live-server.md), 2026-12-05), and every end-to-end flow below that is a test runs the crate's own client against the crate's own server (`README.md`, "Against a
 real Windows server" and "Caveats"). A passing test means the code agrees with our reading of the specifications.
 
 ## 1. The sans-I/O model in one page
@@ -484,7 +484,7 @@ Updates or EGFX frames, with clipboard echo. One client at a time, no rate limit
 you do not control.**
 
 **Status of this section.** `tools/rdpserve` is in the tree with `docs/notes/rdpserve.md` and its own `README.md`; the
-tool's README is the authority for its options. It is in progress as of `1400d0b`. Nothing has been tried against mstsc or FreeRDP.
+tool's README is the authority for its options. It is in progress as of `1400d0b`. It has run once against the Windows client engine `mstscax.dll` (`docs/notes/live-server.md`); nothing has been tried against FreeRDP.
 
     $env:RDPSERVE_USER = "alice"; $env:RDPSERVE_PASSWORD = "..."
     cargo run --release -- --generate-cert --listen 127.0.0.1:3389
@@ -497,7 +497,7 @@ tool's README is the authority for its options. It is in progress as of `1400d0b
   `--no-clipboard`, `--audio-tone` (a generated tone on `RDPSND`), `--share` and `--share-read PATH` (list the client's drives
   and print the length and checksum of one file, never its contents), `--once`, `--quiet`. Its channels are hosted by
   `ServerChannelHost`; only a channel the client requested and this run enables is attached.
-- Nothing was tried against a real Windows client or FreeRDP: the only peer in its tests is this repository's own client.
+- Apart from one run against the Windows client engine `mstscax.dll` (`docs/notes/live-server.md`), nothing was tried against a real client or FreeRDP: the only peer in its tests is this repository's own client.
 
 ## 10. Where to go next
 

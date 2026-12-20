@@ -29,7 +29,7 @@ The list grows with the matrix; the crate documentation in `src/lib.rs` is the m
 | Channels, servers | `server_channel_host`, `dvc_server`, `egfx_server`, `rdpdr_server`, `rail_server`, `camera_server`, `rdpeai_server`, `rdpegt_server`, `rdpev_server`, `rdpevor_server`, `scard_server`, `rdpepc_server`, `rdpesp_server`, `rdpepnp_server`, `rdpexps_server` |
 | Datagram transport | `udp`, `udp2`, `udp2cc` |
 | Authentication | `credssp`, `credssp_server`, `spnego`, `kerberos`, `rdstls`, `rdsaad`, `licensing_server` |
-| Gateway | `tsgu`, `tsgu_rpc`, `rpce`, `ndr`, `rdgudp` |
+| Gateway | `tsgu`, `tsgu_rpc`, `rpce`, `rpce_auth`, `ndr`, `rdgudp` |
 | Support | `error` (private; `Error` is re-exported), `provenance`, `screen`, `trace` |
 
 ## Tests
@@ -62,9 +62,9 @@ never links it. Do not put other helpers there without the same reason.
 `docs/notes/` is the per-module reading record (what was read, what was not, decisions, open points). Most files are
 named after a module; some cover several modules, a row or a research question. `tools/provenance/` holds the scripts
 that reproduce tables and vectors the crate embeds (not part of the crate or CI; see its `README.md`); `tools/labrun/` is
-a separate std-only crate, outside any workspace, that runs the library against a lab VM (`docs/notes/lab-runner.md`). `tools/rdpconnect/` is the sibling for a real server: TLS by `tlskit` (a path dependency), CredSSP and NTLM, a PNG or PPM of the screen (`docs/notes/rdpconnect.md`). `tools/rdpserve/` is its mirror, a lab RDP server: TCP, `ServerSession`, TLS by `tlskit`'s server roles, CredSSP with NTLM, a moving test pattern by Bitmap Updates or EGFX, clipboard echo (`docs/notes/rdpserve.md`). The generic extension host for WebAssembly in a local browser is not here: it is `wasihost`, a sibling project beside this repository (local, no remote yet), and `tools/rdpweb/` is its first user: the client with TLS and CredSSP compiled to wasm32, and the loopback host that relays its TCP connection (`tools/rdpweb/README.md`).
+a separate std-only crate, outside any workspace, that runs the library against a lab VM (`docs/notes/lab-runner.md`). `tools/rdpconnect/` is the sibling for a real server: TLS by `tlskit` (a path dependency), CredSSP and NTLM, a PNG or PPM of the screen (`docs/notes/rdpconnect.md`). `tools/rdpserve/` is its mirror, a lab RDP server: TCP, `ServerSession`, TLS by `tlskit`'s server roles, CredSSP with NTLM, a moving test pattern by Bitmap Updates or EGFX, clipboard echo (`docs/notes/rdpserve.md`). `tools/rdpvm/` is a Hyper-V VM console client for Windows (`docs/notes/rdpvm-sspi.md`, `docs/notes/live-rdpvm.md`), `tools/rdpvm-ffi/` a C ABI over it, and `tools/rdpwin/` a native Windows window around `rdpconnect`'s session (its `README.md`). The generic extension host for WebAssembly in a local browser is not here: it is `wasihost`, a sibling project beside this repository (local, no remote yet), and `tools/rdpweb/` is its first user: the client with TLS and CredSSP compiled to wasm32, and the loopback host that relays its TCP connection (`tools/rdpweb/README.md`).
 
-Every file in `docs/notes/`, one line each (checked against the directory on 2026-12-05; keep it in step when a
+Every file in `docs/notes/`, one line each (checked against the directory on 2026-12-19; keep it in step when a
 notes file is added):
 
 - `audit-codecs.md`: the mutation audit of the codec modules (`nscodec`, `planar`, `clearcodec`, `rfx`, `progressive`, `bulk`, `display`, `egfx`): method, counts, the tests it added and the mutants that are equivalent.
@@ -177,6 +177,15 @@ notes file is added):
 - `rdgudp.md`: the Remote Desktop Gateway UDP transport packets and client (MS-TSGU 2.2.11, `rdgudp`); DTLS is the caller's.
 - `tunnel.md`: the MS-RDPEMT tunnel PDUs and the auto-detect answers inside them, and the tunnel parts of the DVC manager (`tunnel`, `dvc_manager`).
 - `x509.md`: X.509 server certificate chains for Standard RDP Security (`x509`).
+
+- `kerberos-live.md`: the Kerberos CredSSP client against a real Windows KDC and acceptor (2026-12-05).
+- `live-devices.md`: the printer, smart card, serial and parallel port and Plug and Play drivers against Windows Server 2025.
+- `live-gateway.md`: the RD Gateway against a live Windows Server 2025 (`rdgprobe`, `rpcprobe`, 2026-12-06).
+- `live-hvsocket.md`: RDP to a Windows guest over a Hyper-V socket (ROADMAP rung 0, D4); no Hyper-V socket service of the guest carried RDP.
+- `live-reconnect.md`: automatic reconnection (`rdpconnect --reconnect`) against a real Windows server.
+- `live-server.md`: the server side (`rdpserve`, `ServerSession`) against the real Windows client engine `mstscax.dll`.
+- `live-udp.md`: the RDP-UDP reliable transport (`rdpconnect --multitransport`) against a real Windows server.
+- `ok-row-audit-2026-12-16.md`: a mutation audit of 30 `[ok]` rows: does the test a row names fail when the behaviour breaks.
 
 `provenance` and `error` have no notes file.
 

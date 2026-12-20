@@ -148,7 +148,7 @@ Against any Windows peer, none of the following has run (some are not reachable 
 
 - **Everything on the server side.** `server_session`, `credssp_server`, `egfx_server`, `dvc_server`, `licensing_server`,
   `rdpdr_server`, `rail_server`, `update_server`, `server_channel_host` and `tools/rdpserve` have only the crate's own client
-  as a peer; nothing was tried against `mstsc` or FreeRDP. `tools/rdpserve` is in progress as of `1400d0b`.
+  as a peer in this section's measurement (`1400d0b`); since then `ServerSession` and `tools/rdpserve` have run once against the Windows client engine `mstscax.dll` (`notes/live-server.md`), and nothing was tried against FreeRDP.
 - **Kerberos** (a KDC and a domain account), `HYBRID_EX`, RDSTLS and RDS AAD: in progress as of `1400d0b` for Kerberos; none run.
 - **A real licence exchange** (a Remote Desktop licensing server), **auto-reconnect** with the cookie (needs the client random
   as 32 zero octets under Enhanced RDP Security and a second connection; in progress as of `1400d0b`), **server redirection**.

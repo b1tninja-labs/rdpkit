@@ -4,7 +4,7 @@
 1,059,927 octets; `publish = false` was removed in commit `17aa6cd`). A published version cannot be replaced or deleted, only yanked. The sections
 below were written before that; steps 1 to 4 of the one-time setup are done, steps 5 to 7 (Trusted Publishing, the `release`
 environment, revoking the first token) are the owner's and were not checked from this repository. The version string is now
-0.2.0 (breaking changes since 0.1.0; `CHANGELOG.md`); crates.io still has only 0.1.0.
+0.2.0 (breaking changes since 0.1.0; `CHANGELOG.md`); the tag `v0.2.0` exists (2026-12-14), but the crates.io sparse index listed only 0.1.0 for `rdpkit` on 2026-12-19, and `rdpconnect` and `rdpserve` are not on crates.io at all.
 Before a release, run `cargo package --list` and `cargo package` with a scratch `CARGO_TARGET_DIR` and compare with the list below.
 
 Source for the Trusted Publishing facts below: the crates.io page <https://crates.io/docs/trusted-publishing>, read
@@ -65,7 +65,7 @@ Steps: bump `version` in the `Cargo.toml` of each crate to release, commit, tag 
 1. `verify`: at least one crate matches the tag; `cargo fmt --check`, `clippy -D warnings`, `cargo test`, `cargo doc` and
    `cargo package --list` for the root; then, for each tool whose own `version` equals the tag, the same checks (a tag that
    releases `rdpkit` alone verifies `rdpkit` alone, so a tool that is not being released cannot fail the job). The tools name `tlskit` and its siblings by
-   path and by version (`version = "0.1.0", path = "../../../tlskit"`, a local checkout beside this one); the runner has
+   path and by version (`version = "0.2.0", path = "../../../tlskit"`, a local checkout beside this one); the runner has
    only this repository, so the job drops the path part with `sed` and builds against the published crates. `rdpserve`'s
    `tests/loopback.rs` reads PEM files from a tlskit checkout, so the job runs the other rdpserve tests only (`--lib --bins
    --test channels --test interop`); the full suite runs locally.
@@ -83,14 +83,15 @@ does that at publish time), carries its own `LICENSE`, `README.md` and `CHANGELO
 README, CHANGELOG, LICENSE, manifest); their tests, which need files outside the package, and their `docs/` stay in the
 repository (the READMEs link to them on GitHub). Measured 2026-12-05 with `cargo package` (it builds the extracted package
 against crates.io): `rdpconnect` 29 files, 465.7 KiB (124.5 KiB compressed); `rdpserve` 20 files, 203.7 KiB (57.2 KiB
-compressed). Their dependencies, `rdpkit`, `tlskit`, `tlskit-io`, `tlskit-pki`, `pemkit` and `x509kit`, are all `0.1.0` on
-crates.io (`rdpserve`'s dev-dependency on `rdpconnect` is by path only and is left out of the package).
+compressed). Their manifests ask for `rdpkit` 0.2.0, `tlskit`, `tlskit-io` and `tlskit-pki` 0.2.0, and `pemkit` and `x509kit` 0.1.0; on 2026-12-19 the
+sparse index listed `rdpkit` 0.1.0, the tlskit family 0.1.0 and 0.1.1, and `pemkit` and `x509kit` 0.1.0, so the tools cannot be packaged
+from crates.io until `rdpkit` 0.2.0 and the tlskit family 0.2.0 are published (`rdpserve`'s dev-dependency on `rdpconnect` is by path only and is left out of the package).
 
 For each of the two crates, in order:
 
 1. First publish with an API token made by the owner (`cargo login`, then `cargo publish` from `tools/rdpconnect` and
-   `tools/rdpserve`, after `rdpkit` 0.1.0 is up, which it is). Trusted Publishing cannot make a crate's first release.
-   A later `v0.1.0` tag then skips all three, which are already on crates.io; use a new version for the first workflow release.
+   `tools/rdpserve`, after `rdpkit` 0.2.0 and the tlskit family 0.2.0 are up, which they were not on 2026-12-19). Trusted Publishing cannot make a crate's first release.
+   A later `v0.1.0` tag then skips `rdpconnect` and `rdpserve` (already on crates.io) and `rdpkit` (its version is not the tag); use a new version for the first workflow release.
 2. On crates.io, for **each** of `rdpconnect` and `rdpserve`: the crate's Settings, Trusted Publishing, Add, GitHub:
    repository owner `b1tninja-labs`, repository `rdpkit`, workflow filename `release.yml`, environment `release`.
    `rdpkit` itself has its own entry with the same four values.
