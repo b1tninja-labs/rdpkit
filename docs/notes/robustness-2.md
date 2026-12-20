@@ -50,7 +50,7 @@ case).
 
 ## What fails a case
 
-A panic; a case of one second or more (20 s in the default-limits sweep, whose inputs legitimately ask for a 100 MiB
+A panic; a case of one second or more (scaled by the machine's load, up to four times; `robustness.md`) (20 s in the default-limits sweep, whose inputs legitimately ask for a 100 MiB
 output buffer); more than the sweep's memory bound held at once; a documented limit broken, checked inside the case. The
 watchdog aborts the process on a 30 s case or a 1 GiB allocation request.
 

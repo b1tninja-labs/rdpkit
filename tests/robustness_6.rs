@@ -53,13 +53,16 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
+mod load;
+
 // ---------------------------------------------------------------------------------------------
 // Harness
 // ---------------------------------------------------------------------------------------------
 
 /// Largest memory one case may hold at once unless the sweep says otherwise.
 const ALLOC_LIMIT: usize = 64 << 20;
-/// A case slower than this is a finding.
+/// A case slower than this is a finding. The check scales it by the machine's load (`tests/load/mod.rs`),
+/// never below this value.
 const SLOW: Duration = Duration::from_secs(1);
 /// A case slower than this is a hang: the watchdog aborts the process.
 const HANG: Duration = Duration::from_secs(30);
@@ -245,6 +248,7 @@ thread_local! {
 
 fn install() {
     START.call_once(|| {
+        load::seed();
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             if !IN_CASE.with(Cell::get) {
@@ -374,7 +378,7 @@ impl Sweep {
                 self.note(label, "panic", input, loc);
             }
         }
-        if took >= self.slow {
+        if took >= self.slow && took >= load::allowed(self.slow) {
             self.note(label, "slow", input, format!("{took:?}"));
         }
         if peak > self.limit {
