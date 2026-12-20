@@ -19,11 +19,20 @@ Per module, one `#[test]` (`sweep_<module>`), over the module's seed vectors:
   12 inputs of distinct lengths that decode are added to the seeds. This reaches exact-size PDUs and nested
   structures for which no seed has the right size on its own.
 
-A case fails when it panics, takes one second or longer, or holds more than 64 MiB at once for an input
+A case fails when it panics, takes one second or longer (see below for how a loaded machine moves that), or holds more than 64 MiB at once for an input
 under 64 KiB. A watchdog thread aborts the process, naming the target and the input, if one case runs
 30 s or one allocation asks for 1 GiB or more (an out-of-memory abort would not name the input). Whatever
 decodes is re-encoded where an encoder exists; the re-encode must not panic. All findings of a module are
 reported in one assertion, with the first input of each kind.
+
+The slow-case threshold is wall clock, which on a machine running many builds measures the machine as much as the
+code (two sweeps failed at 1.1 s and 1.9 s on a loaded machine and passed when rerun alone). `tests/load/mod.rs`,
+included by every `robustness*.rs`, scales the threshold: only for a case that has already reached it, it times a
+fixed piece of CPU work three times, divides the median by the quickest the same work has run in the process (the
+baseline is taken when the harness installs), and multiplies the threshold by that factor, within 1 and 4. The
+threshold therefore never falls below the stated one second (or the sweep's own 5 to 60 s) and never rises above
+four times it. A sleep or a quadratic loop does not slow the calibration, so its factor stays near one and it is
+found as before. `HANG` (30 s) stays on the plain wall clock.
 
 Allocation is measured by `testsupport/alloc_counter`, a per-thread counting `GlobalAlloc`. It is a
 separate path dev-dependency because the crate's lint table forbids `unsafe` in every target, tests

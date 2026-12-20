@@ -105,13 +105,16 @@ use rdpkit::usb::{self, TsUrb, TsUrbKind, TsUrbResult, TsUrbResultKind};
 use rdpkit::webauthn::{self, Value as CborValue};
 use rdpkit::x224::{self, ConnectionConfirm, ConnectionRequest, NegData};
 
+mod load;
+
 // ---------------------------------------------------------------------------------------------
 // Harness
 // ---------------------------------------------------------------------------------------------
 
 /// Largest memory one decode of an input under 64 KiB may hold at once.
 const ALLOC_LIMIT: usize = 64 << 20;
-/// A case slower than this is a finding.
+/// A case slower than this is a finding. The check scales it by the machine's load (`tests/load/mod.rs`),
+/// never below this value.
 const SLOW: Duration = Duration::from_secs(1);
 /// A case slower than this is a hang: the watchdog aborts the process.
 const HANG: Duration = Duration::from_secs(30);
@@ -180,6 +183,7 @@ thread_local! {
 
 fn install() {
     START.call_once(|| {
+        load::seed();
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             if !IN_CASE.with(std::cell::Cell::get) {
@@ -345,7 +349,7 @@ fn run_case(
         };
         f.note(&label, "panic", input, loc);
     }
-    if took >= SLOW {
+    if took >= SLOW && took >= load::allowed(SLOW) {
         f.note(&label, "slow", input, format!("{took:?}"));
     }
     if input.len() < 64 << 10 && peak > ALLOC_LIMIT {
@@ -5786,7 +5790,8 @@ fn harness_detects_panic_slow_and_allocation() {
     let mut t = tg("bad", |b| {
         assert!(b.len() < 3, "boom");
         if b.len() == 2 {
-            std::thread::sleep(Duration::from_millis(1100));
+            // Slower than the threshold at its most scaled, so a loaded machine cannot excuse it.
+            std::thread::sleep(SLOW * load::MAX_FACTOR + Duration::from_millis(100));
         }
         if b.len() == 1 {
             let v = std::hint::black_box(vec![1u8; 80 << 20]);
@@ -5801,6 +5806,17 @@ fn harness_detects_panic_slow_and_allocation() {
     assert!(kinds.contains(&"panic"), "{kinds:?}");
     assert!(kinds.contains(&"slow"), "{kinds:?}");
     assert!(kinds.contains(&"allocation"), "{kinds:?}");
+}
+
+#[test]
+fn the_slow_threshold_scales_with_load_within_bounds() {
+    install();
+    let allowed = load::allowed(SLOW);
+    assert!(
+        allowed >= SLOW,
+        "never stricter than the documented value: {allowed:?}"
+    );
+    assert!(allowed <= SLOW * load::MAX_FACTOR, "capped: {allowed:?}");
 }
 
 #[test]

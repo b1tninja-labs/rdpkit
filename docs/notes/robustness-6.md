@@ -51,7 +51,7 @@ ways, 6 s), about a minute of thread time in all; `RDPKIT_R6_SCALE=4` 25 s.
 
 ## What fails a case
 
-A panic; a case of one second or more (twenty seconds for the storms, five for the hostile sizes); more than 64 MiB held at
+A panic; a case of one second or more (scaled by the machine's load, up to four times; `robustness.md`) (twenty seconds for the storms, five for the hostile sizes); more than 64 MiB held at
 once; a limit broken, checked inside the case. The watchdog aborts on a 30 s case or a 1 GiB request.
 
 | Sweep | Limit checked in the case |

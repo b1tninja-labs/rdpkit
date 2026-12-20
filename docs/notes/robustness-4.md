@@ -42,7 +42,7 @@ fractions were halved.
 
 ## What fails a case
 
-A panic; a case of one second or more; more than the sweep's memory bound held at once; a limit broken, checked inside the
+A panic; a case of one second or more (scaled by the machine's load, up to four times; `robustness.md`); more than the sweep's memory bound held at once; a limit broken, checked inside the
 case. The watchdog aborts on a 30 s case or a 1 GiB request.
 
 | Sweep | Limit checked in the case |
