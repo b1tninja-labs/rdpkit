@@ -1724,3 +1724,33 @@ fn debug_output_shows_no_payload() {
 #[test]
 #[ignore = "not implemented: needs a capture of a real Windows client taking this server stream (flag masking, relabelled compression, large uncompressed segments)"]
 fn a_real_client_accepts_the_servers_confirmation_and_stream() {}
+
+#[test]
+fn the_last_slot_of_the_cache_is_usable_and_the_one_after_is_not() {
+    for (set, slots) in [(CapSet::V103(0), 4096u16), (CapSet::V10(0), 25_600)] {
+        let mut s = solo(ServerConfig::new(), vec![set]);
+        assert_eq!(s.cache_slot_count(), slots);
+        s.create_surface(1, 8, 8, XRGB).unwrap();
+        s.begin_frame(None).unwrap();
+        s.surface_to_cache(1, 1, slots, rect(0, 0, 1, 1)).unwrap();
+        assert!(
+            s.surface_to_cache(1, 2, slots + 1, rect(0, 0, 1, 1))
+                .is_err()
+        );
+        assert!(s.surface_to_cache(1, 3, 0, rect(0, 0, 1, 1)).is_err());
+    }
+}
+
+#[test]
+fn the_large_cache_holds_exactly_100_mib() {
+    let mut s = solo(ServerConfig::new(), vec![CapSet::V10(0)]);
+    s.create_surface(1, 4096, 1024, XRGB).unwrap();
+    s.begin_frame(None).unwrap();
+    // Six bitmaps of 4096 x 1024 x 4 octets (16 MiB) and one of 1024 x 1024 x 4 (4 MiB) fill it.
+    for slot in 1..=6u16 {
+        s.surface_to_cache(1, u64::from(slot), slot, rect(0, 0, 4096, 1024))
+            .unwrap();
+    }
+    s.surface_to_cache(1, 7, 7, rect(0, 0, 1024, 1024)).unwrap();
+    assert!(s.surface_to_cache(1, 8, 8, rect(0, 0, 1, 1)).is_err());
+}

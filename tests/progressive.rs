@@ -2110,3 +2110,14 @@ mod encoder {
         assert!(forward_dwt_reduce_extrapolate(&wild).is_ok());
     }
 }
+
+#[test]
+fn a_region_may_carry_the_most_the_specification_allows_derived() {
+    // The limits a_region_that_breaks_a_must_is_refused_derived refuses one past: seven
+    // quantisation tables and a progressive table value of 8.
+    let t = || tile_first([0; 3], 0, 0, 0, FULL_QUALITY, [&[], &[], &[]]);
+    let seven = region(0, &[[0; 4]], &[quant_all(6); 7], &[], &[t()]);
+    assert!(parse_blocks(&seven).is_ok());
+    let eight = region(0, &[[0; 4]], &[quant_all(6)], &[prog_all(1, 8)], &[t()]);
+    assert!(parse_blocks(&eight).is_ok());
+}
