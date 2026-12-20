@@ -37,7 +37,7 @@ Run from this directory, never from `D:\code`:
    in our reading of a specification is allowed; the specification stays the source of truth.
 5. **No credential in a log or an error message.** Credentials arrive per connection from the caller (`ROADMAP.md`, D3).
 6. **`unsafe` is forbidden** by the lint table; the crate is `no_std` with `alloc`.
-7. **The name is not cleared to publish.** `publish = false` stays until `ROADMAP.md` D1 is decided.
+7. **`rdpkit` is published; the tools are not.** `rdpkit` 0.1.0 went to crates.io on 2026-12-05 and its `Cargo.toml` no longer sets `publish = false` (commit `17aa6cd`, `docs/publishing.md`). `publish = false` stays in `tools/labrun`, `tools/rdpvm`, `tools/rdpvm-ffi` and `tools/rdpwin`; `rdpconnect` and `rdpserve` have it too and are the release candidates in `docs/publishing.md`. `ROADMAP.md` D1 (the name) is still recorded there as not cleared: do not treat a release as decided by this file.
 
 ## Rules
 

@@ -120,7 +120,7 @@ The ROADMAP rows keep the lifting-rounding and colour-conversion questions `[ope
 
 ## How a run was made
 
-A guest of its own (`new-guest-vm.ps1`, then connect the NIC and enable its port by WMI, as the lab recipe says), RDP
+A guest of its own (`hyperward`'s `scripts/new-guest-vm.ps1`, a sibling repository, not in this one; then connect the NIC and enable its port by WMI, as the lab recipe says), RDP
 enabled, `ColorDepth` 5, the Terminal Services policy values above set and `TermService` restarted between variants
 (no reboot). `rdpconnect --update-stats --screen both --hold-s 40` with the variant's flags; two in-guest captures during
 the hold; a std-only comparison script (scratch). The tool builds against a tlskit snapshot when the sibling junction

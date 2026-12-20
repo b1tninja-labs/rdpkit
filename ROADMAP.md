@@ -2,7 +2,7 @@
 
 Written 2026-12-02. `rdpkit` is a Rust library crate, a sans-I/O codec; `PLAN.md` holds the design and the ladder.
 Rows are `Status | Obligation | Anchor | Test`, the grammar `projecthub sync` reads for Rust projects. Rung numbers are
-those of the ladder in `PLAN.md`. Counted 2026-12-05 at `1400d0b`: 367 `[ok]` and 68 `[open]` rows (`grep -c '^| \[ok\]'` and `'^| \[open\]'`
+those of the ladder in `PLAN.md`. Counted 2026-12-20 at `2984e01`: 410 `[ok]` and 71 `[open]` rows (`grep -c '^| \[ok\]'` and `'^| \[open\]'`
 on this file). `[ok]` means a test existed and passed when its row was written; the full suite was not re-run for those counts, and CI is the judge.
 What has run against a real Windows server is in `docs/live-testing.md` and `README.md`, not in this table's status alone.
 

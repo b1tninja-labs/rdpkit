@@ -12,7 +12,7 @@
 //!   be chosen by accident.
 //!
 //! Under every policy that accepts, the server's signature (`CertificateVerify` in TLS 1.3, `ServerKeyExchange` in
-//! TLS 1.2) is verified against the leaf's public key. tlskit's engine does not do it (`docs/usage.md` section 3 of
+//! TLS 1.2) is verified against the leaf's public key. tlskit's engine does not do it (`docs/usage.md`, section 3, of
 //! tlskit); an authenticator that skipped it would have authenticated nothing, even against a pinned fingerprint,
 //! because the fingerprint is public.
 

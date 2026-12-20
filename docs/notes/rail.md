@@ -71,7 +71,7 @@ The PDUs of all of 2.2.2 (both directions), the windowing orders of 2.2.1.3, the
 
 - The server role (3.3) is built: see "The server" below. What stays open is its confirmation against a real client.
 - The window-to-local-window association and the geometry of the resize margins are built: see "Local windows" below. The Server Move/Size End adjustment and hit testing across windows in Z-order are built too: see "Move/Size End and desktop hit testing" below.
-- Anything about Enhanced RemoteApp beyond the handshake flag: the window mapping PDU lives in `egfx.md` / `egfx_client.md`.
+- Anything about Enhanced RemoteApp beyond the handshake flag: the window mapping PDU lives in `egfx.md` / `egfx-client.md`.
 - Session wiring: done in `Session::set_remote_programs` and `ChannelHost` (`channel-host.md`); the Window List caps the client confirmed reach the table through `RailClient::set_window_caps` and the server's Remote Programs level through `RailClient::set_server_rail_level` (the host calls them after the Demand Active).
 - Confirmation against a real peer (widths, padding, strictness above).
 

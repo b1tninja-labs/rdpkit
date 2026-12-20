@@ -11,7 +11,7 @@ names the user) is replaced in the tests by zeros of the same length, and the tr
 ## The lab
 
 - A new guest `gwguest` (Windows Server 2025 Datacenter Evaluation, `10.0.26100`, a differencing disk over the prepared
-  evaluation image, `hyperward` `new-guest-vm.ps1`), one NIC on the Default Switch. The host's Hyper-V WMI provider failed
+  evaluation image, `hyperward`'s `scripts/new-guest-vm.ps1`, a sibling repository, not in this one), one NIC on the Default Switch. The host's Hyper-V WMI provider failed
   to load (`0x80041013`) for several minutes after the guest was created; it came back by itself.
 - `Install-WindowsFeature RDS-Gateway -IncludeManagementTools` worked offline from the image: `Success True`, `RestartNeeded
   No`. Nothing needed a download or a licence step.

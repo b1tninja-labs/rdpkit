@@ -19,7 +19,7 @@ settles nothing about other Windows versions, domain accounts, Kerberos or any o
   (the script's own header says so). The notes add the steps after it: connect the network adapter and enable its port by
   WMI, enable Remote Desktop, one local Administrator account, the Remote Desktop certificate self-signed and pinned by
   SHA-256 (`notes/live-nla.md`, `notes/live-pixels.md`, "How a run was made"). I did not re-read the hyperward scripts beyond
-  the header of `new-guest-vm.ps1`; the recipe is `hyperward`'s, not this repository's.
+  the header of `hyperward`'s `scripts/new-guest-vm.ps1` (`D:\code\hyperward`); the recipe is `hyperward`'s, not this repository's.
 - **A guest of one's own.** The first lab guest was shared with other agents, whose connections take over the one
   Administrator session: a run then ends with Set Error Info `0x5` (`ERRINFO_DISCONNECTED_BY_OTHERCONNECTION`) or a
   `closed_by_peer` after a few seconds to a few tens of seconds (`notes/live-input.md`, `notes/live-channels.md`). The input,
