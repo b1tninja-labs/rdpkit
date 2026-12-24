@@ -62,3 +62,14 @@ Re-read through `openspecs_read` (`MS-RDPEWA` 2.2.2 and 4.4.1.2). 2.2.2: the mes
 ## Figures pass (2026-12-02): nothing changed
 
 Where looked: `openspecs_read` still serves the old pages, so the pinned PDF `[MS-RDPEWA].pdf` (v20260330, member of `D:\reference\msos\zips\windows.zip`) was read with `pdftotext -layout`. The PDF holds no raster figures at all (0 images in 41 pages); its "bit diagrams" are the same text tables. 2.2.2 reads exactly as above: "a 32-bit value followed by bytes", `hresult` "A 32-bit HRESULT", the Boolean and API version "in little endian format", no statement of the HRESULT byte order. The examples read identically: 4.1.2 and 4.2.2 print `0x00000004` and `0x00000001` with the text "0x00000000 as first 32 bits" and version 4; 4.3.2 prints `0x0000`; 4.4.1.2, 4.4.2.2 and 4.5.2 print `0x0000` followed by the CBOR. Three CBOR dumps therefore still show a two-octet prefix and the HRESULT width and byte order stay undecided; wire behaviour is unchanged. GUID: 2.2.1 says only "a GUID" for `transactionid`, `cancellationId` and the cancel `request`; the 4.3.1 value is `7FDFBDDF` then twelve zero octets, with no statement of field order, so no mixed-endian handling is applied (a layout cannot be inferred from a value whose last twelve octets are zero). No structure beyond those in 2.2.1 and 2.2.2 appears in a figure. All items above remain open.
+
+## Forwarding seam (`webauthn_forward`)
+
+`ForwardAuthenticator` implements `Authenticator` by passing the command and the request's `request` byte string to a caller-supplied `HostWebAuthn::send(command, bytes) -> Reply` and returning the host's HRESULT and body unchanged. The `Command`/`Reply` types of the codec are reused. No transport and no real host call are in the crate; the tests use a fake host.
+
+Assumptions, all UNVERIFIED:
+
+- UNVERIFIED: the HRESULT is four octets, little-endian, as already decided above; a host adapter that holds a native `HRESULT` must convert it to the same `u32`.
+- UNVERIFIED: the cancel GUID is passed as the raw 16 octets of the `request` byte string, in the order they sit on the wire; no mixed-endian GUID conversion is applied, so a host adapter that needs a Windows `GUID` structure must decide the field order itself.
+- UNVERIFIED: whether a real host accepts the `WebAuthn` payload (command byte 0x01 or 0x02 then the CBOR map) in exactly this form; nothing here has talked to a host.
+- The size checks of `respond` for API version, IUVPAA and cancel apply to the host's reply as they do to any authenticator.

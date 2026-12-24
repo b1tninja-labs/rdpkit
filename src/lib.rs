@@ -286,6 +286,7 @@ pub mod update;
 pub mod update_server;
 pub mod usb;
 pub mod webauthn;
+pub mod webauthn_forward;
 pub mod x224;
 pub mod x509;
 
