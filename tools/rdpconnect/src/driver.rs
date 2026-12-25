@@ -756,6 +756,24 @@ fn serve_viewer(
             ch.set_view_clipboard(text);
         }
     }
+    if let Some(disp) = channels.as_ref().and_then(Channels::disp_state) {
+        // Held until the Display Control channel is open and the server's limits are known, then sent once the
+        // requests have been quiet (`resize::QUIET_MS`).
+        let (ready, opened, caps) = {
+            let s = disp.borrow();
+            (s.channel.is_some() && s.caps.is_some(), s.opened, s.caps)
+        };
+        if let Some((w, h)) = viewer.due_resize(now, active && ready, opened) {
+            let note = match crate::script::monitor_layout_bytes(caps.as_ref(), w, h) {
+                Ok(bytes) => {
+                    disp.borrow_mut().outgoing.push(bytes);
+                    "layout queued".to_string()
+                }
+                Err(e) => e,
+            };
+            out.events.push(format!("t={now} resize {w}x{h}: {note}"));
+        }
+    }
     if let (true, Some((w, h))) = (active, out.screen.size()) {
         let size = (
             u16::try_from(w).unwrap_or(u16::MAX),

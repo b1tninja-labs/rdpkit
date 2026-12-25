@@ -35,6 +35,8 @@ usage: rdpserve [options]
   --fps N                  frames a second, 1 to 60 (default 10)
   --frames N               stop after N frames and disconnect (default 0: until the client leaves)
   --no-egfx                never offer the graphics pipeline
+  --disp                   serve Display Control on drdynvc: resize the desktop to a valid layout the client sends (bitmap
+                           pipeline only: with the graphics pipeline in use the layout is counted, not applied; use --no-egfx)
   --egfx-codec uncompressed|clear
                            wire-to-surface coding of graphics pipeline frames (default clear)
   --egfx-version V         confirm only graphics capability set V (8.0, 8.1, 10.0 to 10.7); default the highest the client lists
@@ -107,6 +109,8 @@ pub struct Cli {
     pub frames: u32,
     /// Offer EGFX.
     pub egfx: bool,
+    /// Serve Display Control.
+    pub disp: bool,
     /// EGFX coding.
     pub egfx_codec: EgfxCodec,
     /// Confirm only this graphics capability set version.
@@ -179,6 +183,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Cli>, Stri
         fps: 10,
         frames: 0,
         egfx: true,
+        disp: false,
         egfx_codec: EgfxCodec::Clear,
         egfx_version: None,
         clipboard: true,
@@ -245,6 +250,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Cli>, Stri
                     .map_err(|_| "--frames takes a number")?;
             }
             "--no-egfx" => cli.egfx = false,
+            "--disp" => cli.disp = true,
             "--egfx-codec" => {
                 cli.egfx_codec = match value("--egfx-codec")?.as_str() {
                     "uncompressed" => EgfxCodec::Uncompressed,
@@ -441,6 +447,12 @@ mod tests {
         assert!(p(&["--generate-cert", "--frobnicate"]).is_err());
         assert!(p(&["--generate-cert", "--frames"]).is_err());
         assert!(p(&["--help"]).unwrap().is_none());
+    }
+
+    #[test]
+    fn disp_is_off_unless_asked_for() {
+        assert!(!p(&["--generate-cert"]).unwrap().unwrap().disp);
+        assert!(p(&["--generate-cert", "--disp"]).unwrap().unwrap().disp);
     }
 
     #[test]

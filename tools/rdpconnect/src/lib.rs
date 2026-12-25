@@ -40,6 +40,7 @@ pub mod output;
 pub mod png;
 pub mod rawdump;
 pub mod reconnect;
+pub mod resize;
 pub mod rng;
 pub mod script;
 pub mod share;

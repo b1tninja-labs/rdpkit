@@ -96,6 +96,7 @@ fn a_missing_or_wrong_token_and_a_foreign_host_or_origin_are_refused_on_every_re
         ("GET", "clipboard"),
         ("POST", "input"),
         ("POST", "clipboard"),
+        ("POST", "resize"),
         ("POST", "disconnect"),
     ] {
         let good = format!("/{}/{resource}", s.token());
@@ -149,6 +150,80 @@ fn view_only_refuses_input_and_clipboard_but_can_disconnect() {
         204
     );
     assert!(hub.disconnect_requested());
+}
+
+#[test]
+fn a_resize_post_reaches_the_hub_and_each_refusal_leaves_it_empty() {
+    let (s, hub) = server(false);
+    let at = format!("/{}/resize", s.token());
+    let ok = request(&s, "POST", &at, None, None, "1281x720");
+    assert_eq!((ok.status, ok.body.len()), (204, 0), "{}", ok.head);
+    assert_eq!(hub.take_resize(), Some((1280, 720)), "evened and queued");
+
+    // The last request wins; a size outside the range is clamped by the hub, not refused.
+    for body in ["800x600", "99999x50"] {
+        assert_eq!(request(&s, "POST", &at, None, None, body).status, 204);
+    }
+    assert_eq!(hub.take_resize(), Some((8192, 200)));
+
+    let wrong = format!("/{}/resize", "0".repeat(32));
+    let refused = [
+        request(&s, "POST", &wrong, None, None, "1280x720"),
+        request(
+            &s,
+            "POST",
+            &at,
+            None,
+            Some("http://evil.example"),
+            "1280x720",
+        ),
+        request(&s, "POST", &at, None, Some(""), "1280x720"),
+        request(
+            &s,
+            "POST",
+            &at,
+            Some("rebound.example:80"),
+            None,
+            "1280x720",
+        ),
+        request(&s, "POST", &at, None, None, "1280"),
+        request(&s, "POST", &at, None, None, "1280x720; cad"),
+        request(&s, "POST", &at, None, None, "-1x720"),
+        request(&s, "POST", &at, None, None, "cad"),
+        request(&s, "POST", &at, None, None, ""),
+        request(&s, "GET", &at, None, None, ""),
+    ];
+    let codes: Vec<u16> = refused.iter().map(|a| a.status).collect();
+    assert_eq!(codes, [404, 403, 403, 403, 400, 400, 400, 400, 400, 405]);
+    assert_eq!(hub.take_resize(), None, "nothing refused had an effect");
+    for a in &refused {
+        let text = format!("{}{}", a.head, String::from_utf8_lossy(&a.body));
+        assert!(!text.contains(s.token()), "a response repeats the token");
+    }
+}
+
+#[test]
+fn view_only_refuses_a_resize_with_403() {
+    let (s, hub) = server(true);
+    let at = format!("/{}/resize", s.token());
+    assert_eq!(request(&s, "POST", &at, None, None, "1280x720").status, 403);
+    assert_eq!(hub.take_resize(), None);
+}
+
+#[test]
+fn the_page_offers_resize_only_when_the_run_does_and_posts_it_debounced() {
+    let (s, hub) = server(false);
+    let frame = |s: &Server| {
+        let at = format!("/{}/frame?since=0&ptr=0&clip=0&state=0", s.token());
+        request(s, "GET", &at, None, None, "").body
+    };
+    assert_eq!(frame(&s)[13] & 4, 0, "off by default");
+    hub.set_resize_offered(true);
+    assert_eq!(frame(&s)[13] & 4, 4);
+    let page = request(&s, "GET", &format!("/{}/", s.token()), None, None, "");
+    let text = String::from_utf8(page.body).unwrap();
+    assert!(text.contains("\"resize\", { method: \"POST\""));
+    assert!(text.contains("ResizeObserver") && text.contains("setTimeout(askSize"));
 }
 
 #[test]
@@ -236,6 +311,15 @@ fn the_command_line_of_the_viewer() {
     assert!(c.channels.view_clipboard && c.channels.any());
     let c = parse("--view --host h").unwrap();
     assert_eq!((c.view.unwrap().port, c.host.as_str()), (0, "h"));
+    let c = parse("--view --resize --host h").unwrap();
+    assert!(
+        c.view.unwrap().resize && c.channels.disp,
+        "--resize offers Display Control"
+    );
+    assert!(
+        !parse("--view --host h").unwrap().channels.disp,
+        "off by default"
+    );
     for bad in [
         "--host h",
         "--host h --view nine",
@@ -245,6 +329,8 @@ fn the_command_line_of_the_viewer() {
         "--host h --view --reconnect",
         "--host h --view --script f",
         "--host h --view --screen png",
+        "--host h --out d --resize",
+        "--host h --view --view-only --resize",
     ] {
         assert!(parse(bad).is_err(), "{bad}");
     }

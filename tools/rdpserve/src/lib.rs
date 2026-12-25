@@ -44,6 +44,7 @@ pub mod channels;
 pub mod cli;
 pub mod clipboard;
 pub mod conn;
+pub mod disp;
 pub mod display;
 pub mod log;
 pub mod mtlab;

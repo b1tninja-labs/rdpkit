@@ -21,6 +21,8 @@ interactive viewer (the desktop in a browser on this machine; the run lasts unti
   --view [PORT]             serve it on 127.0.0.1 (any free port when none is given) and print its URL, which carries a
                             per-run token; --out is optional then (nothing is written without it)
   --view-only               show the desktop; take no keyboard, mouse or clipboard from the page
+  --resize                  let the page resize the remote desktop to its window: offers the Display Control channel on
+                            drdynvc, which changes what the server sees (off by default; not with --view-only)
   --view-clipboard          host the clipboard: the page shows the text the server copies and can send text
 
 trust (one is needed to get past the certificate; with neither, the run prints the fingerprint and stops):
@@ -157,6 +159,8 @@ pub struct ViewOptions {
     pub port: u16,
     /// Take nothing from the page but the Disconnect button.
     pub view_only: bool,
+    /// Let the page resize the remote desktop (`--resize`): the Display Control endpoint is offered on `drdynvc`.
+    pub resize: bool,
 }
 
 /// A parsed command line.
@@ -308,7 +312,7 @@ fn parse_protocols(list: &str) -> Result<u32, String> {
 #[allow(clippy::too_many_lines)] // one arm per option
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
     let mut args = args.into_iter().peekable();
-    let (mut view_only, mut view_clipboard) = (false, false);
+    let (mut view_only, mut view_clipboard, mut resize) = (false, false, false);
     let (mut vm_guid, mut enhanced, mut protocols_set): (Option<String>, bool, bool) =
         (None, false, false);
     let mut host = None;
@@ -373,11 +377,16 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
                 cli.view = Some(ViewOptions {
                     port,
                     view_only: false,
+                    resize: false,
                 });
                 continue;
             }
             "--view-only" => {
                 view_only = true;
+                continue;
+            }
+            "--resize" => {
+                resize = true;
                 continue;
             }
             "--view-clipboard" => {
@@ -764,6 +773,11 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
     }
     if let Some(v) = &mut cli.view {
         v.view_only = view_only;
+        if resize && view_only {
+            return Err("--resize and --view-only exclude each other".into());
+        }
+        v.resize = resize;
+        cli.channels.disp |= resize;
         cli.channels.view_clipboard = view_clipboard;
         if cli.reconnect.is_some() || cli.script.is_some() {
             return Err("--view excludes --reconnect and --script".into());
@@ -773,8 +787,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
         }
         cli.out = out.unwrap_or_default();
     } else {
-        if view_only || view_clipboard {
-            return Err("--view-only and --view-clipboard need --view".into());
+        if view_only || view_clipboard || resize {
+            return Err("--view-only, --view-clipboard and --resize need --view".into());
         }
         cli.out = out.ok_or_else(|| format!("--out is required\n{USAGE}"))?;
     }
@@ -842,6 +856,25 @@ mod tests {
 
     fn p(args: &[&str]) -> Result<Cli, String> {
         parse(args.iter().map(|s| (*s).to_string()))
+    }
+
+    #[test]
+    fn resize_needs_an_interactive_viewer_and_offers_display_control() {
+        let base = ["--host", "h", "--insecure-trust-any"];
+        let with = |extra: &[&str]| {
+            let mut a = base.to_vec();
+            a.extend_from_slice(extra);
+            p(&a)
+        };
+        let off = with(&["--view"]).unwrap();
+        assert!(
+            !off.channels.disp && !off.view.unwrap().resize,
+            "off by default"
+        );
+        let on = with(&["--view", "--resize"]).unwrap();
+        assert!(on.channels.disp && on.view.unwrap().resize);
+        assert!(with(&["--view", "--view-only", "--resize"]).is_err());
+        assert!(with(&["--out", "o", "--resize"]).is_err(), "needs --view");
     }
 
     const FP: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";

@@ -40,7 +40,7 @@ const $ = (id) => document.getElementById(id);
 const canvas = $("screen");
 const g = canvas.getContext("2d", { alpha: false });
 const NAMES = ["connecting", "connected", "disconnected"];
-let seq = 0, ptr = 0, clip = 0, state = 0, viewOnly = false, over = false;
+let seq = 0, ptr = 0, clip = 0, state = 0, viewOnly = false, over = false, canResize = false, watching = false;
 
 function show(text) { $("state").textContent = text; }
 
@@ -89,6 +89,8 @@ async function frame() {
   seq = v.getUint32(4, true);
   state = v.getUint8(12);
   viewOnly = (v.getUint8(13) & 1) !== 0;
+  canResize = (v.getUint8(13) & 4) !== 0 && !viewOnly;
+  if (canResize && !watching) watchSize();
   const hasClip = (v.getUint8(13) & 2) !== 0;
   $("cliptoggle").hidden = !hasClip;
   $("cad").hidden = viewOnly;
@@ -216,6 +218,30 @@ document.addEventListener("visibilitychange", () => { if (document.hidden) relea
 window.addEventListener("pagehide", () => {
   if (!viewOnly && !over) fetch("input", { method: "POST", body: "r", keepalive: true }).catch(() => {});
 });
+
+// ---- resize: the remote desktop follows the window (only when the run offers it with --resize) ----
+
+let lastAsked = "", sizeTimer = 0;
+
+function askSize() {
+  sizeTimer = 0;
+  if (!canResize || over) return;
+  if (state !== 1) { sizeTimer = setTimeout(askSize, 500); return; }
+  const m = $("main");
+  const text = Math.floor(m.clientWidth) + "x" + Math.floor(m.clientHeight);
+  if (text === lastAsked || m.clientWidth < 1 || m.clientHeight < 1) return;
+  lastAsked = text;
+  fetch("resize", { method: "POST", body: text }).catch(() => {});
+}
+
+function watchSize() {
+  watching = true;
+  // The viewer waits for quiet as well; this only keeps a drag from sending a request per pixel.
+  const later = () => { clearTimeout(sizeTimer); sizeTimer = setTimeout(askSize, 150); };
+  if (typeof ResizeObserver === "function") new ResizeObserver(later).observe($("main"));
+  window.addEventListener("resize", later);
+  later();
+}
 
 // ---- buttons ----
 

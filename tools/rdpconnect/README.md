@@ -94,6 +94,16 @@ Disconnect, the server leaving, or Ctrl+C (`--hold-s` does not apply).
     rdpconnect --host HOST --view --view-only --trust-fingerprint FP
 
 - `--view-only` takes no keyboard, mouse or clipboard from the page (Disconnect still works).
+- `--resize` lets the page resize the remote desktop to its window. It offers the Display Control endpoint on
+  `drdynvc`, which changes what the server sees, so it is off by default, and it is refused with `--view-only`. The page
+  sends its size (`POST /resize`, same token and `Origin` checks as the other requests; the width is rounded down to even
+  and both edges are clamped to 200..=8192); the tool waits for 300 ms without a new size, then sends one monitor layout
+  once the channel is open and the server's limits are known (a request made earlier is held, with no time limit). Only
+  the Bitmap Update path was exercised: with the graphics pipeline active, whether the picture follows a resize is
+  not verified (this tool reads `ResetGraphics`, and `rdpserve --disp` does not send it). Not verified: whether a server
+  accepts a layout equal to the current size (the tool sends the first one it is asked for), and any Windows server
+  beyond the one run of `docs/notes/live-input.md` in the rdpkit repository, which accepted a scripted resize. Checked
+  against `rdpserve --disp --no-egfx` only.
 - `--view-clipboard` hosts the clipboard channel. The page has a text box that shows what the server copied, and a button
   that makes its contents the clipboard the server may paste (64 KiB at most from the page). It does not touch this
   machine's clipboard.
@@ -109,7 +119,7 @@ same machine that can read loopback traffic. Do not forward the port to another 
 
 **Limits.** Keys are sent as US-keyboard-position scancodes, so the server's layout decides the character; the browser
 and the operating system keep some combinations for themselves (Ctrl+W, Alt+Tab, the Windows key on some systems); no
-IME or touch input; the browser does not resize the remote desktop; no sound; pointer images larger than the browser's
+IME or touch input; the browser resizes the remote desktop only with `--resize` (see above; no DPI scaling, one monitor); no sound; pointer images larger than the browser's
 cursor limit show as the default arrow.
 
 ## Flags
@@ -138,7 +148,7 @@ cursor limit show as the default arrow.
 | `--audio-input` (with `--audio-input-refuse HEX`, `--audio-input-version N`, `--audio-input-packets N`), `--compdesk` | the `AUDIO_INPUT` channel with a made-up microphone (`audio-input.txt`); the Desktop Composition capability set and `compdesk.txt`. Neither was offered by the server tried |
 | `--printer NAME`, `--smartcard`, `--serial`, `--parallel`, `--pnp` | redirect a fake device (no hardware is touched) |
 | `--script FILE` | run scripted input, resize and disconnect steps once active |
-| `--view [PORT]`, `--view-only`, `--view-clipboard` | the interactive viewer (see above) |
+| `--view [PORT]`, `--view-only`, `--view-clipboard`, `--resize` | the interactive viewer (see above) |
 | `--update-stats`, `--bpp N`, `--codecs LIST`, `--orders`, `--connection-type N`, `--compression N` | measure the classic output path |
 | `--reconnect` (and `--reconnect-*`) | connect, take the auto-reconnect cookie, disconnect and reconnect with it |
 | `--multitransport r\|l\|both`, `--mt-version 1\|2\|3`, `--mt-*` | RDP-UDP side channels |

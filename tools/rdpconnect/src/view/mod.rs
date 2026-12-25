@@ -17,6 +17,7 @@ pub mod http;
 pub mod input;
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -26,6 +27,7 @@ use rdpkit::session::Session;
 
 pub use http::Server;
 
+use crate::resize::Debounce;
 use crate::script::DEFAULT_PACE_MS;
 
 /// The most commands waiting for the connection thread.
@@ -36,6 +38,10 @@ const PER_PDU: usize = 16;
 const PUBLISH_MS: u64 = 20;
 /// With keys or buttons held and no request from any page for this long, they are released.
 const ABANDONED: Duration = Duration::from_secs(15);
+/// The smallest and largest desktop edge a resize request is clamped to (MS-RDPEDISP 2.2.2.2.1: 200 to 8192).
+pub const RESIZE_MIN: u32 = 200;
+/// See [`RESIZE_MIN`].
+pub const RESIZE_MAX: u32 = 8192;
 
 /// The connection as the page shows it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -72,6 +78,7 @@ struct Inner {
     closing: bool,
     last_request: Instant,
     end_delivered: bool,
+    resize: Option<(u32, u32)>,
 }
 
 /// The meeting point of the connection and the web server. It holds pixels, pointer images, clipboard text and pending
@@ -81,6 +88,7 @@ pub struct Hub {
     changed: Condvar,
     view_only: bool,
     clipboard: bool,
+    resize_offered: AtomicBool,
 }
 
 impl std::fmt::Debug for Hub {
@@ -125,10 +133,12 @@ impl Hub {
                 closing: false,
                 last_request: Instant::now(),
                 end_delivered: false,
+                resize: None,
             }),
             changed: Condvar::new(),
             view_only,
             clipboard,
+            resize_offered: AtomicBool::new(false),
         })
     }
 
@@ -169,7 +179,9 @@ impl Hub {
         }
         let meta = frame::Meta {
             state: g.connection as u8,
-            flags: u8::from(self.view_only) | (u8::from(self.clipboard) << 1),
+            flags: u8::from(self.view_only)
+                | (u8::from(self.clipboard) << 1)
+                | (u8::from(self.resize_offered()) << 2),
             pointer_seq: g.pointer_seq,
             clip_seq: g.clip_seq,
         };
@@ -218,6 +230,35 @@ impl Hub {
         }
         self.lock().clip_local = Some(text);
         Ok(())
+    }
+
+    /// Asks for the remote desktop to be `width` by `height`. The width is rounded down to even and both edges are
+    /// clamped to [`RESIZE_MIN`]..=[`RESIZE_MAX`] (MS-RDPEDISP 2.2.2.2.1); only the latest request is kept. It stays
+    /// pending until the connection side takes it with [`Self::take_resize`].
+    ///
+    /// # Errors
+    /// [`Refused::NotAllowed`] for a view-only viewer; nothing is kept then.
+    pub fn request_resize(&self, width: u32, height: u32) -> Result<(), Refused> {
+        if self.view_only {
+            return Err(Refused::NotAllowed);
+        }
+        let w = (width & !1).clamp(RESIZE_MIN, RESIZE_MAX);
+        let h = height.clamp(RESIZE_MIN, RESIZE_MAX);
+        let mut g = self.lock();
+        g.last_request = Instant::now();
+        g.resize = Some((w, h));
+        Ok(())
+    }
+
+    /// Says that this run can resize the remote desktop (the page then sends its size). Off by default.
+    pub fn set_resize_offered(&self, offered: bool) {
+        self.resize_offered.store(offered, Ordering::Relaxed);
+    }
+
+    /// Whether this run can resize the remote desktop.
+    #[must_use]
+    pub fn resize_offered(&self) -> bool {
+        self.resize_offered.load(Ordering::Relaxed)
     }
 
     /// Asks the connection thread to leave.
@@ -284,6 +325,12 @@ impl Hub {
         self.lock().clip_local.take()
     }
 
+    /// The size the page asked for since the last call (the latest request only).
+    #[must_use]
+    pub fn take_resize(&self) -> Option<(u32, u32)> {
+        self.lock().resize.take()
+    }
+
     /// Whether the person asked to disconnect.
     #[must_use]
     pub fn disconnect_requested(&self) -> bool {
@@ -328,6 +375,7 @@ pub struct Bridge {
     queue: VecDeque<FastPathEvent>,
     next_send: u64,
     next_publish: u64,
+    debounce: Debounce,
 }
 
 fn is_motion(e: FastPathEvent) -> bool {
@@ -344,6 +392,7 @@ impl Bridge {
             queue: VecDeque::new(),
             next_send: 0,
             next_publish: 0,
+            debounce: Debounce::default(),
         }
     }
 
@@ -351,6 +400,16 @@ impl Bridge {
     #[must_use]
     pub fn hub(&self) -> &Hub {
         &self.hub
+    }
+
+    /// Feeds the page's latest resize request into the debounce and returns the size to send now, if one is due. A
+    /// request is held until `ready` (the Display Control channel is open and the server limits are known) and until
+    /// it has been quiet for [`crate::resize::QUIET_MS`]; `generation` changes when the channel was opened afresh.
+    pub fn due_resize(&mut self, now_ms: u64, ready: bool, generation: u32) -> Option<(u32, u32)> {
+        if let Some(size) = self.hub.take_resize() {
+            self.debounce.request(now_ms, size);
+        }
+        self.debounce.poll(now_ms, ready, generation)
     }
 
     /// Copies the screen to the viewer, at most every few milliseconds unless `force`.
@@ -496,5 +555,53 @@ mod tests {
         assert_eq!(msg[13], 2, "clipboard flag");
         hub.set_remote_clipboard("private words".into());
         assert!(!format!("{hub:?}").contains("private"));
+    }
+
+    #[test]
+    fn a_resize_request_is_clamped_evened_and_the_last_one_wins() {
+        let hub = Hub::new(false, false);
+        assert_eq!(hub.take_resize(), None);
+        hub.request_resize(10, 10).unwrap();
+        assert_eq!(hub.take_resize(), Some((RESIZE_MIN, RESIZE_MIN)));
+        hub.request_resize(20_000, 9000).unwrap();
+        assert_eq!(hub.take_resize(), Some((RESIZE_MAX, RESIZE_MAX)));
+        hub.request_resize(1025, 769).unwrap();
+        assert_eq!(
+            hub.take_resize(),
+            Some((1024, 769)),
+            "width even, height as is"
+        );
+        hub.request_resize(800, 600).unwrap();
+        hub.request_resize(1281, 721).unwrap();
+        assert_eq!(hub.take_resize(), Some((1280, 721)));
+        assert_eq!(hub.take_resize(), None, "taking empties it");
+        // An odd width just above the minimum rounds down below it and is clamped back up.
+        hub.request_resize(201, 200).unwrap();
+        assert_eq!(hub.take_resize(), Some((200, 200)));
+    }
+
+    #[test]
+    fn a_view_only_viewer_takes_no_resize() {
+        let hub = Hub::new(true, false);
+        assert_eq!(hub.request_resize(800, 600), Err(Refused::NotAllowed));
+        assert_eq!(hub.take_resize(), None);
+    }
+
+    #[test]
+    fn the_resize_flag_reaches_the_page() {
+        let hub = Hub::new(false, false);
+        assert_eq!(hub.frame(Seen::default(), Duration::ZERO)[13] & 4, 0);
+        hub.set_resize_offered(true);
+        assert_eq!(hub.frame(Seen::default(), Duration::ZERO)[13] & 4, 4);
+    }
+
+    #[test]
+    fn the_bridge_debounces_what_the_hub_holds() {
+        let hub = Hub::new(false, false);
+        let mut bridge = Bridge::new(Arc::clone(&hub));
+        hub.request_resize(1280, 720).unwrap();
+        assert_eq!(bridge.due_resize(0, false, 0), None);
+        assert_eq!(bridge.due_resize(10_000, true, 1), Some((1280, 720)));
+        assert_eq!(bridge.due_resize(20_000, true, 1), None);
     }
 }

@@ -817,31 +817,13 @@ impl Runner {
         let Some(d) = disp else {
             return "no Display Control state".into();
         };
-        let layout = MonitorLayoutPdu {
-            monitors: vec![Monitor {
-                flags: MONITOR_PRIMARY,
-                left: 0,
-                top: 0,
-                width: w,
-                height: h,
-                physical_width: 0,
-                physical_height: 0,
-                orientation: 0,
-                desktop_scale_factor: 100,
-                device_scale_factor: 100,
-            }],
-        };
-        if let Some(c) = d.borrow().caps {
-            if let Err(e) = c.check_layout(&layout) {
-                return format!("refused locally against the server limits: {e}");
-            }
-        }
-        match DispPdu::MonitorLayout(layout).encode() {
+        let caps = d.borrow().caps;
+        match monitor_layout_bytes(caps.as_ref(), w, h) {
             Ok(b) => {
                 d.borrow_mut().outgoing.push(b);
                 format!("layout queued on dynamic channel {channel}")
             }
-            Err(e) => format!("not encodable: {e}"),
+            Err(e) => e,
         }
     }
 
@@ -850,6 +832,41 @@ impl Runner {
     pub fn finished(&self) -> bool {
         self.next >= self.steps.len() && self.wait_until.is_none()
     }
+}
+
+/// The Display Control Monitor Layout PDU for one primary monitor of `w` by `h` at 0,0 with scale factors 100/100,
+/// checked against the server's `caps` when they are known.
+///
+/// # Errors
+/// The text a script step logs: the layout refused locally against the server limits, or not encodable (a width or
+/// height outside 200..=8192, an odd width).
+pub fn monitor_layout_bytes(
+    caps: Option<&disp::CapsPdu>,
+    w: u32,
+    h: u32,
+) -> Result<Vec<u8>, String> {
+    let layout = MonitorLayoutPdu {
+        monitors: vec![Monitor {
+            flags: MONITOR_PRIMARY,
+            left: 0,
+            top: 0,
+            width: w,
+            height: h,
+            physical_width: 0,
+            physical_height: 0,
+            orientation: 0,
+            desktop_scale_factor: 100,
+            device_scale_factor: 100,
+        }],
+    };
+    if let Some(c) = caps {
+        if let Err(e) = c.check_layout(&layout) {
+            return Err(format!("refused locally against the server limits: {e}"));
+        }
+    }
+    DispPdu::MonitorLayout(layout)
+        .encode()
+        .map_err(|e| format!("not encodable: {e}"))
 }
 
 /// One line for an event worth writing down: lifecycle and pointer events, with codes and sizes and never contents.
@@ -1061,5 +1078,47 @@ mod tests {
         assert_eq!(ascii_scancode('0'), Some((0x0B, false)));
         assert_eq!(ascii_scancode(':'), Some((0x27, true)));
         assert_eq!(ascii_scancode('é'), None);
+    }
+
+    #[test]
+    fn the_monitor_layout_is_one_primary_monitor_at_the_origin() {
+        let caps = disp::CapsPdu {
+            max_num_monitors: 1,
+            max_monitor_area_factor_a: 1920,
+            max_monitor_area_factor_b: 1080,
+        };
+        let bytes = monitor_layout_bytes(Some(&caps), 1280, 720).unwrap();
+        let DispPdu::MonitorLayout(l) = DispPdu::decode(&bytes).unwrap() else {
+            panic!("not a monitor layout");
+        };
+        assert_eq!(l.monitors.len(), 1);
+        let m = l.monitors[0];
+        assert!(m.is_primary());
+        assert_eq!((m.left, m.top, m.width, m.height), (0, 0, 1280, 720));
+        assert_eq!((m.desktop_scale_factor, m.device_scale_factor), (100, 100));
+        assert_eq!(m.width % 2, 0);
+        // Without the server's limits the layout is still built.
+        assert!(monitor_layout_bytes(None, 1280, 720).is_ok());
+    }
+
+    #[test]
+    fn a_layout_larger_than_the_server_area_or_not_encodable_is_refused() {
+        let caps = disp::CapsPdu {
+            max_num_monitors: 1,
+            max_monitor_area_factor_a: 1920,
+            max_monitor_area_factor_b: 1080,
+        };
+        let e = monitor_layout_bytes(Some(&caps), 2560, 1440).unwrap_err();
+        assert!(
+            e.starts_with("refused locally against the server limits"),
+            "{e}"
+        );
+        assert!(
+            monitor_layout_bytes(Some(&caps), 1920, 1080).is_ok(),
+            "at the limit"
+        );
+        let odd = monitor_layout_bytes(None, 801, 600).unwrap_err();
+        assert!(odd.starts_with("not encodable"), "{odd}");
+        assert!(monitor_layout_bytes(None, 100, 600).is_err());
     }
 }
