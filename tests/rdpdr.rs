@@ -4014,3 +4014,46 @@ fn the_attribute_tag_class_is_answered_from_the_basic_information() {
     }
     assert_eq!(attribute_tag(Nothing).io_status, NtStatus::NOT_SUPPORTED);
 }
+
+#[test]
+fn the_drive_bound_is_inclusive() {
+    // `max_drives` drives are accepted, one more is refused.
+    let drive = |device_id| DriveSpec {
+        device_id,
+        name: format!("D{device_id}"),
+        read_only: false,
+    };
+    let with = |max_drives, n: u32| {
+        Session::new(
+            MemFs::new(),
+            Policy {
+                max_drives,
+                ..policy()
+            },
+            (1..=n).map(drive).collect(),
+        )
+        .map(|_| ())
+    };
+    assert_eq!(with(2, 2), Ok(()));
+    assert_eq!(with(2, 3), Err(SessionError::LimitExceeded("drives")));
+}
+
+#[test]
+fn the_path_bound_is_inclusive() {
+    // A path of exactly `max_units` UTF-16 units (the leading backslash counts) is parsed, one more
+    // is an invalid name.
+    assert_eq!(
+        DrivePath::parse("\\abcd", 5).unwrap().components(),
+        ["abcd"]
+    );
+    assert_eq!(
+        DrivePath::parse("\\abcde", 5),
+        Err(NtStatus::OBJECT_NAME_INVALID)
+    );
+    // Units, not characters: one astral character is two.
+    assert!(DrivePath::parse("\\ab\u{1F600}", 5).is_ok());
+    assert_eq!(
+        DrivePath::parse("\\abc\u{1F600}", 5),
+        Err(NtStatus::OBJECT_NAME_INVALID)
+    );
+}

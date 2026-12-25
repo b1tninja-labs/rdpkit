@@ -2849,6 +2849,52 @@ fn window_table_bounds_are_enforced() {
     assert_eq!(t.icon_octets(), 18);
 }
 
+#[test]
+fn the_icon_octet_bound_is_inclusive() {
+    // An icon is 18 octets; cached it is held twice (owner and cache). A total equal to the bound is
+    // within it, one more is not.
+    let limited = |max_icon_octets| {
+        let mut t = table();
+        t.set_limits(WindowLimits {
+            max_windows: 4,
+            max_notify_icons: 4,
+            max_icon_octets,
+        });
+        t.apply(&WindowOrder::Window(new_window(1))).unwrap();
+        t.apply(&WindowOrder::Window(new_window(2))).unwrap();
+        t
+    };
+    let mut t = limited(36);
+    t.apply(&win_icon(1, false, icon(0, 0, 1))).unwrap();
+    assert_eq!(t.icon_octets(), 36);
+    let mut t = limited(35);
+    assert_eq!(
+        t.apply(&win_icon(1, false, icon(0, 0, 1))),
+        Err(RailError::LimitExceeded("icon octets"))
+    );
+    // Not cached: one copy.
+    let mut t = limited(18);
+    t.apply(&win_icon(1, false, icon(0xFF, 0, 1))).unwrap();
+    assert_eq!(t.icon_octets(), 18);
+    let mut t = limited(17);
+    assert_eq!(
+        t.apply(&win_icon(1, false, icon(0xFF, 0, 1))),
+        Err(RailError::LimitExceeded("icon octets"))
+    );
+    // A second owner of a cached icon adds one copy: 36 + 18.
+    let mut t = limited(54);
+    t.apply(&win_icon(1, false, icon(0, 0, 1))).unwrap();
+    t.apply(&cached(2, false, 0, 0)).unwrap();
+    assert_eq!(t.icon_octets(), 54);
+    let mut t = limited(53);
+    t.apply(&win_icon(1, false, icon(0, 0, 1))).unwrap();
+    assert_eq!(
+        t.apply(&cached(2, false, 0, 0)),
+        Err(RailError::LimitExceeded("icon octets"))
+    );
+    assert_eq!(t.icon_octets(), 36);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Local windows (MS-RDPERP 3.2.5.1.6, 1.3.4, 2.2.1.3.1.2.1, 2.2.2.7.4): the association with the table, resize
 // margins, boundaries. The backend is a recorder; the crate makes no windows.

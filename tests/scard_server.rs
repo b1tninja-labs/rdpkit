@@ -1380,3 +1380,54 @@ fn random_octets_as_completions_never_panic() {
 #[test]
 #[ignore = "not implemented: needs a capture of a Windows smart card redirection session to confirm the chosen readings"]
 fn scard_server_against_a_real_client_confirms_the_readings() {}
+
+#[test]
+fn the_doubled_buffer_length_may_equal_the_policy_bound() {
+    // 200 names of 17 octets need 3,400: 2,048 is refused and its double, 4,096, is the bound itself,
+    // which is allowed ("up to" the bound); a bound of 4,095 refuses it with the status that caused it.
+    let names: Vec<String> = (0..200).map(|i| format!("Reader number {i:03}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut rig = Rig::new(
+        reader(&refs),
+        ScardServerPolicy {
+            max_output_buffer: 4096,
+            ..ScardServerPolicy::default()
+        },
+    );
+    rig.open();
+    let context = rig.establish();
+    let (_, ev) = rig.send(calls::list_readers(&context, &[], Charset::Ascii));
+    assert!(
+        matches!(
+            ev.as_slice(),
+            [
+                ScardEvent::Retried {
+                    output_buffer_length: 4096,
+                    ..
+                },
+                ScardEvent::Reply { .. }
+            ]
+        ),
+        "{ev:?}"
+    );
+    assert_eq!(rig.sc.outstanding(), 0);
+
+    let mut rig = Rig::new(
+        reader(&refs),
+        ScardServerPolicy {
+            max_output_buffer: 4095,
+            ..ScardServerPolicy::default()
+        },
+    );
+    rig.open();
+    let context = rig.establish();
+    let (id, ev) = rig.send(calls::list_readers(&context, &[], Charset::Ascii));
+    assert_eq!(
+        ev,
+        [ScardEvent::Failed {
+            completion_id: id,
+            call: calls::list_readers(&context, &[], Charset::Ascii),
+            status: NtStatus::BUFFER_TOO_SMALL
+        }]
+    );
+}

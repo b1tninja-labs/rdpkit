@@ -1066,3 +1066,29 @@ fn a_file_contents_request_needs_a_remote_format_list() {
         Err(ClipError::NotAvailable(_))
     ));
 }
+
+#[test]
+fn no_file_paths_advertised_by_this_end_alone_is_applied() {
+    // The server's own capabilities carry the flag and the client's do not (the server's local flags
+    // are its policy, its remote flags the client's): the server hands up the names cut, as the
+    // client does when only the peer advertised it.
+    let (mut client, mut server) = connected(ALL, ALL | NO_PATHS);
+    assert_eq!(server.local_flags() & NO_PATHS, NO_PATHS);
+    copy_to(&mut client, &mut server, &[fmt(0xc001, FGD)]);
+    let req = server.request_file_list().unwrap();
+    deliver(&mut client, [req]);
+    let data = FileList {
+        files: vec![descriptor("C:\\Users\\me\\a.txt", 1, FD_FILESIZE)],
+    }
+    .encode()
+    .unwrap();
+    let resp = client.respond_data(0xc001, Some(data)).unwrap();
+    let mut out = deliver(&mut server, [resp]);
+    let Event::FileList(files) = out.events.remove(0) else {
+        panic!("not a file list event");
+    };
+    assert_eq!(
+        files.into_iter().map(|f| f.name).collect::<Vec<_>>(),
+        ["a.txt"]
+    );
+}

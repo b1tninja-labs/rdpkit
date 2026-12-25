@@ -4261,3 +4261,20 @@ fn the_direct_approach_server_refuses_a_request_without_protocol_hybrid() {
             .is_err()
     );
 }
+
+#[test]
+fn the_chunk_size_range_is_inclusive_at_both_ends() {
+    // 2.2.7.1.10: a VCChunkSize of the server's set counts from 1600 to 16256; outside the range the
+    // default 1600 stays. (server value, client value, chunk size used)
+    for (server, client, want) in [
+        (Some(1599), Some(4000), 1600),
+        (Some(1600), Some(4000), 1600),
+        (Some(1601), Some(4000), 1601),
+        (Some(16255), Some(4000), 16255),
+        (Some(16256), Some(4000), 16256),
+        (Some(16257), Some(4000), 1600),
+    ] {
+        let p = chunk_pair(server, client);
+        assert_eq!(p.server.send_chunk_size(), want, "{server:?} {client:?}");
+    }
+}

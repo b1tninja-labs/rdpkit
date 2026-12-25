@@ -1607,3 +1607,18 @@ fn three_later_acknowledgements_declare_a_datagram_lost_before_the_timer() {
     assert!(c.stats().retransmits >= 1, "resent within 40 ms");
     assert_eq!(stream(&mut s).len(), 50);
 }
+
+#[test]
+fn a_best_effort_datagram_of_exactly_the_payload_limit_is_taken_and_delivered() {
+    let mut cc = Config::client(0);
+    cc.mode = Mode::Lossy;
+    let (mut c, mut s) = pair_with(cc, Config::server(0));
+    let n = c.max_payload();
+    c.send(&vec![7; n]).unwrap();
+    assert!(matches!(c.send(&vec![7; n + 1]), Err(Error::TooLong(_))));
+    let d = c.poll_transmit(0).unwrap();
+    s.handle_datagram(0, &d).unwrap();
+    let got = drain(&mut s);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].len(), n);
+}
