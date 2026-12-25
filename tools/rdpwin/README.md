@@ -19,7 +19,8 @@ PowerShell, from the repository root:
 
 With no arguments a connect window asks for the server, user name, domain and password. Then, because nothing is pinned,
 the server's certificate fingerprint is shown and you are asked whether to trust it for this connection (the default is
-No; nothing but the TLS handshake has happened until you say Yes). The choice is not saved.
+No; nothing but the TLS handshake has happened until you say Yes). A Yes lasts for that connection; to keep it, save a
+profile (next section).
 
 With the account in the environment and the certificate pinned, it connects at once:
 
@@ -48,6 +49,55 @@ In another:
 
 Compare the fingerprint in the box with the one `rdpserve` printed, then choose Yes.
 
+## Profiles
+
+The connect window has a **Profile** picker above the Server row (the first entry, **New**, is a blank form). Choosing
+a profile fills server, user name, domain, the clipboard checkbox and the desktop size, and puts the cursor in the
+password box. **The password is never filled in and never saved**: there is no password field in the profile type, in the
+file, or in any option. Tick **Save as profile**, give it a name and connect to write the profile (server, user, domain,
+size, clipboard; a name that exists is replaced after you confirm). Command line:
+
+    rdpwin --list-profiles                 # name, server and user, tab separated
+    rdpwin --profile lab                   # fills the connect window; with RDP_PASSWORD set it connects at once
+    rdpwin --profile lab --size 1600x900   # an option given here wins over the profile
+    rdpwin --profiles-file D:\lab\p.txt ...  # another file
+
+`--clipboard` can only turn sharing on (a profile that has it on keeps it). A trust option on the command line
+(`--trust-fingerprint`, `--insecure-trust-any`) wins over the profile's pin.
+
+**The file** is `%APPDATA%\rdpwin\profiles.txt` (`%USERPROFILE%\.rdpwin\profiles.txt` when `APPDATA` is not set). It is
+plain text, at most 64 KiB, and may be edited by hand:
+
+    rdpwin-profiles 1
+
+    [lab]
+    host = 192.0.2.10:3389
+    user = alice
+    domain = LAB
+    fingerprint = 3b1f...(64 hex digits; colons and capitals are read and written back as lowercase hex)
+    width = 1280
+    height = 800
+    clipboard = false
+
+`host` is required (`host`, `host:port`, or `[v6]:port`); the rest are optional (size defaults to 1280x800). The reader is
+strict: an unknown key (so a `password` line too), a key twice, a name twice (ignoring ASCII case), a control character,
+a bad port or fingerprint, a size outside 200 to 8192, a missing or other header version, or a file over 64 KiB makes the
+whole file an error, reported with a line number and fixed text and **never the text of the line**. A leading byte order
+mark is stripped and `\r\n` line ends are accepted; blank lines and `#` comment lines are skipped (and are not written
+back when the program saves). A malformed file is never overwritten: the picker is empty, the window says so, and saving
+is refused until you fix or move the file. Saving writes a temporary file beside it and renames it over the old one.
+
+**The certificate pin.** The first time a profile meets a server nothing is pinned: you get the usual question with the
+fingerprint, default No. Yes connects with exactly that certificate, and the fingerprint is written to the profile
+only **after the desktop is live**, not when you click Yes. From then on the profile connects only to that certificate.
+If the server presents a different one, the window says the certificate **changed**, shows the saved and the new
+fingerprint, and offers a separate question, default No, to replace the pin; nothing is replaced unless you answer Yes,
+and (as for first use) the new fingerprint is written only after the desktop is live. A failed save is reported and the
+connection goes on. Changing the server name of a profile in the window drops its pin for that connection.
+
+This is application policy, so there is no specification to cite. How `mstsc` treats saved certificates is **not
+verified** here and nothing above relies on it.
+
 ## In the window
 
 - The desktop is scaled to the window with its aspect kept; the title shows connecting, connected or why it ended.
@@ -64,7 +114,7 @@ Compare the fingerprint in the box with the one `rdpserve` printed, then choose 
 
 `src/ffi.rs` is the only module with `unsafe` (the crate lint denies it and `src/main.rs` forbids it on every other
 module), with a safety comment per block and size and offset assertions for the 64-bit layouts. `keys.rs`, `scale.rs`,
-`framebuf.rs` and `args.rs` are pure and tested; `session.rs` runs the connection thread and reads the viewer `Hub`
+`framebuf.rs`, `args.rs` and `profiles.rs` are pure and tested; `session.rs` runs the connection thread and reads the viewer `Hub`
 through the same calls the browser page uses.
 
 ## Verified and not verified
@@ -80,7 +130,26 @@ the window with messages posted to it and capturing it with `PrintWindow`:
   horizontal wheel was held back because `rdpserve` does not advertise it;
 - Disconnect and closing the window end the connection without an error.
 
+Profiles, run on 2026-12-25 on Windows 11 (the window was not driven):
+
+- `cargo test` (unit tests for the file format, the store in a temporary directory, the arguments, and the trust decision
+  in every case), `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` pass;
+- an ignored loopback test against two `tools/rdpserve --generate-cert` servers on 127.0.0.1 (test account of its own):
+  the first certificate was observed with `Refuse` (no sign-in), written to a profile file, reloaded and used as a pin
+  to reach the desktop; the second server's different certificate gave a mismatch, and the file was byte-identical
+  afterwards. Run it with `RDPWIN_LOOPBACK=ADDR1,ADDR2 RDPWIN_LOOPBACK_USER=.. RDPWIN_LOOPBACK_PASSWORD=.. cargo test
+  -- --ignored loopback`;
+- `rdpwin --list-profiles --profiles-file F` printed the profiles; a file with a `password` line was refused with a line
+  number and without the value; an unknown `--profile` name did not echo the name.
+
 Not verified:
+
+- the connect window's profile picker, its focus order, the Save as profile checkbox and the message boxes (the
+  certificate question and the certificate-changed question use a Yes/No box whose buttons cannot be relabelled): the
+  code compiles and is lint-clean, but no window was opened or driven;
+- a pin saved from a real window session (the save is unit-tested and the loopback test reaches the desktop with a
+  saved pin, but the path through `App::on_active` itself ran only in the compiler);
+- how `mstsc` treats saved certificates, and any Windows RDP server;
 
 - any Windows RDP server (so also: real scancode handling there, Num Lock, Pause, Print Screen, AltGr, IME input);
 - a real keyboard and mouse (posted messages only), and the horizontal wheel on the wire;

@@ -1,6 +1,10 @@
 //! The command line. No option takes an account name or a password.
 
+use std::path::PathBuf;
+
 use rdpconnect::{Fingerprint, TrustPolicy};
+
+use crate::profiles::{self, Profile};
 
 /// The usage text.
 pub const USAGE: &str = "\
@@ -18,6 +22,10 @@ usage: rdpwin [options]
   --size WxH                requested desktop size, 200x200 to 8192x8192 (default 1280x800)
   --clipboard               share clipboard text with the server, both ways (off by default)
   --view-only               send no keyboard, mouse or clipboard
+  --profile NAME            fill host, user, domain, pinned certificate, size and clipboard from a saved profile;
+                            an option given here wins over the profile (a password is never stored)
+  --list-profiles           print the saved profiles (name, host, user) and exit
+  --profiles-file PATH      the profiles file (default %APPDATA%\\rdpwin\\profiles.txt)
   --help                    this text
 ";
 
@@ -33,6 +41,7 @@ pub enum CredentialSource {
 
 /// A parsed command line.
 #[derive(Clone, Debug)]
+#[allow(clippy::struct_excessive_bools)] // one switch per option
 pub struct Args {
     /// `--host`.
     pub host: Option<String>,
@@ -50,17 +59,48 @@ pub struct Args {
     pub clipboard: bool,
     /// `--view-only`.
     pub view_only: bool,
+    /// `--profile`.
+    pub profile: Option<String>,
+    /// `--list-profiles`.
+    pub list_profiles: bool,
+    /// `--profiles-file`.
+    pub profiles_file: Option<PathBuf>,
+    /// `--size` was given, so a profile does not change it.
+    pub size_set: bool,
+    /// The account name of the profile in use; fills the connect window, never a credential.
+    pub user: String,
+    /// The domain of the profile in use.
+    pub domain: String,
+    /// The certificate pinned by the profile in use. Only used when no trust option was given.
+    pub pin: Option<Fingerprint>,
+}
+
+impl Args {
+    /// Fills what the command line left open from `p`. An explicit `--host` and `--size` win; `--clipboard` can
+    /// only turn sharing on, so a profile that has it on keeps it. The trust option is never changed here: the
+    /// profile's pin is carried in [`Args::pin`] and applied only when none was given.
+    pub fn apply(&mut self, p: &Profile) {
+        self.host.get_or_insert_with(|| p.host.clone());
+        if !self.size_set {
+            (self.width, self.height) = (p.width, p.height);
+        }
+        self.clipboard |= p.clipboard;
+        self.user.clone_from(&p.user);
+        self.domain.clone_from(&p.domain);
+        self.pin = p.fingerprint;
+    }
+
+    /// Where the profiles file is.
+    #[must_use]
+    pub fn store(&self) -> Option<PathBuf> {
+        self.profiles_file.clone().or_else(profiles::path)
+    }
 }
 
 fn size(s: &str) -> Result<(u16, u16), String> {
     let bad = || "--size takes WxH, each side 200 to 8192".to_string();
     let (w, h) = s.split_once(['x', 'X']).ok_or_else(bad)?;
-    let edge = |t: &str| {
-        t.parse::<u16>()
-            .ok()
-            .filter(|v| (200..=8192).contains(v))
-            .ok_or_else(bad)
-    };
+    let edge = |t: &str| profiles::edge(t).ok_or_else(bad);
     Ok((edge(w)?, edge(h)?))
 }
 
@@ -78,6 +118,13 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, Str
         height: 800,
         clipboard: false,
         view_only: false,
+        profile: None,
+        list_profiles: false,
+        profiles_file: None,
+        size_set: false,
+        user: String::new(),
+        domain: String::new(),
+        pin: None,
     };
     let mut pins = Vec::new();
     let mut insecure = false;
@@ -99,9 +146,15 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, Str
                 }
             }
             "--password-env" => out.password_env = value("--password-env")?,
-            "--size" => (out.width, out.height) = size(&value("--size")?)?,
+            "--size" => {
+                (out.width, out.height) = size(&value("--size")?)?;
+                out.size_set = true;
+            }
             "--clipboard" => out.clipboard = true,
             "--view-only" => out.view_only = true,
+            "--profile" => out.profile = Some(value("--profile")?),
+            "--list-profiles" => out.list_profiles = true,
+            "--profiles-file" => out.profiles_file = Some(PathBuf::from(value("--profiles-file")?)),
             _ => return Err("unknown option (see --help)".into()),
         }
     }
@@ -119,6 +172,19 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn profile() -> Profile {
+        Profile {
+            name: "lab".into(),
+            host: "192.0.2.1:3390".into(),
+            user: "alice".into(),
+            domain: "LAB".into(),
+            fingerprint: Some(Fingerprint([7; 32])),
+            width: 1024,
+            height: 768,
+            clipboard: true,
+        }
+    }
 
     fn p(args: &[&str]) -> Result<Option<Args>, String> {
         parse(args.iter().map(ToString::to_string))
@@ -155,5 +221,70 @@ mod tests {
             assert!(p(&["--size", bad]).is_err(), "{bad}");
         }
         assert!(p(&["--help"]).unwrap().is_none());
+    }
+
+    #[test]
+    fn the_profile_options_parse() {
+        let a = p(&["--profile", "lab", "--profiles-file", "C:/x/p.txt"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.profile.as_deref(), Some("lab"));
+        assert_eq!(a.profiles_file, Some(PathBuf::from("C:/x/p.txt")));
+        assert!(!a.list_profiles);
+        assert!(p(&["--list-profiles"]).unwrap().unwrap().list_profiles);
+        assert_eq!(a.store(), Some(PathBuf::from("C:/x/p.txt")));
+        for flag in ["--profile", "--profiles-file"] {
+            assert!(p(&[flag]).is_err(), "{flag} needs a value");
+        }
+    }
+
+    #[test]
+    fn a_profile_fills_what_was_left_open() {
+        let mut a = p(&[]).unwrap().unwrap();
+        a.apply(&profile());
+        assert_eq!(a.host.as_deref(), Some("192.0.2.1:3390"));
+        assert_eq!((a.width, a.height), (1024, 768));
+        assert!(a.clipboard);
+        assert_eq!((a.user.as_str(), a.domain.as_str()), ("alice", "LAB"));
+        assert_eq!(a.pin, Some(Fingerprint([7; 32])));
+        // The pin does not change the trust option by itself.
+        assert_eq!(a.trust, TrustPolicy::Refuse);
+    }
+
+    #[test]
+    fn explicit_options_override_the_profile() {
+        let mut a = p(&["--host", "other", "--size", "800x600"])
+            .unwrap()
+            .unwrap();
+        a.apply(&profile());
+        assert_eq!(a.host.as_deref(), Some("other"));
+        assert_eq!((a.width, a.height), (800, 600));
+        // `--size` equal to the default still counts as given.
+        let mut a = p(&["--size", "1280x800"]).unwrap().unwrap();
+        a.apply(&profile());
+        assert_eq!((a.width, a.height), (1280, 800));
+        // `--clipboard` turns sharing on for a profile that has it off.
+        let mut off = profile();
+        off.clipboard = false;
+        let mut a = p(&["--clipboard"]).unwrap().unwrap();
+        a.apply(&off);
+        assert!(a.clipboard);
+        let mut a = p(&[]).unwrap().unwrap();
+        a.apply(&off);
+        assert!(!a.clipboard);
+        // An explicit trust option stays.
+        let mut a = p(&["--insecure-trust-any"]).unwrap().unwrap();
+        a.apply(&profile());
+        assert_eq!(a.trust, TrustPolicy::InsecureAny);
+    }
+
+    #[test]
+    fn an_unknown_option_and_the_profile_options_never_echo_their_argument() {
+        for flag in ["--profil", "--profile-password", "--profiles", "-p"] {
+            let e = p(&[flag, "SECRET-xyz"]).unwrap_err();
+            assert!(!e.contains("SECRET-xyz") && !e.contains(flag), "{e}");
+        }
+        let e = p(&["--size", "SECRET-xyz"]).unwrap_err();
+        assert!(!e.contains("SECRET-xyz"), "{e}");
     }
 }

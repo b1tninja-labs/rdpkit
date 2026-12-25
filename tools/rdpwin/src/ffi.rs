@@ -62,6 +62,14 @@ pub const ES_AUTOHSCROLL: u32 = 0x0080;
 pub const ES_PASSWORD: u32 = 0x0020;
 pub const BS_DEFPUSHBUTTON: u32 = 0x0001;
 pub const BS_AUTOCHECKBOX: u32 = 0x0003;
+pub const CBS_DROPDOWNLIST: u32 = 0x0003;
+pub const WS_VSCROLL: u32 = 0x0020_0000;
+/// `CBN_SELCHANGE`: in the high word of `wParam` of the `WM_COMMAND` a combo box sends when the choice changes.
+pub const CBN_SELCHANGE: u16 = 1;
+const CB_ADDSTRING: u32 = 0x0143;
+const CB_GETCURSEL: u32 = 0x0147;
+const CB_SETCURSEL: u32 = 0x014E;
+const CB_ERR: isize = -1;
 
 pub const MB_ICONERROR: u32 = 0x0010;
 pub const MB_ICONWARNING: u32 = 0x0030;
@@ -565,6 +573,40 @@ pub fn set_checked(checkbox: Window, checked: bool) {
 pub fn is_checked(checkbox: Window) -> bool {
     // SAFETY: BM_GETCHECK takes and returns numbers.
     unsafe { SendMessageW(checkbox.raw(), BM_GETCHECK, 0, 0) == 1 }
+}
+
+/// Sends a message whose two arguments are plain numbers. Private on purpose: a message that takes a pointer in
+/// either argument has its own wrapper, so no caller can pass an address this function would not vouch for.
+fn send_message(window: Window, msg: u32, wparam: usize, lparam: isize) -> isize {
+    // SAFETY: the callers below send messages (CB_GETCURSEL, CB_SETCURSEL) whose arguments are numbers, to a window
+    // of ours on this thread; no memory is read or written through them.
+    unsafe { SendMessageW(window.raw(), msg, wparam, lparam) }
+}
+
+/// Appends a line to a combo box. Returns its index.
+pub fn combo_add(combo: Window, text: &str) -> Option<usize> {
+    let text = wide(text);
+    // SAFETY: CB_ADDSTRING takes a pointer to a NUL-terminated string in lParam and copies it before returning;
+    // `text` outlives the call.
+    let at = unsafe {
+        SendMessageW(
+            combo.raw(),
+            CB_ADDSTRING,
+            0,
+            number(text.as_ptr().expose_provenance()),
+        )
+    };
+    (at != CB_ERR).then(|| usize::try_from(at).unwrap_or(0))
+}
+
+/// Makes line `index` of a combo box the choice. Does not send `CBN_SELCHANGE`.
+pub fn combo_select(combo: Window, index: usize) {
+    send_message(combo, CB_SETCURSEL, index, 0);
+}
+
+/// The chosen line of a combo box, if any.
+pub fn combo_selected(combo: Window) -> Option<usize> {
+    usize::try_from(send_message(combo, CB_GETCURSEL, 0, 0)).ok()
 }
 
 pub fn show(window: Window) {
