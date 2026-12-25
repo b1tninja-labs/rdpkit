@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "tlskit"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cryptokit",
  "x509kit",
@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "tlskit-io"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tlskit",
 ]

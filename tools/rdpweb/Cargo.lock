@@ -14,7 +14,7 @@ checksum = "205376fa61e9ffa0d7efa4720f45e0613192733aff098e3afe26f741f631819e"
 
 [[package]]
 name = "pemkit"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "berkit",
 ]
@@ -57,21 +57,22 @@ dependencies = [
 
 [[package]]
 name = "tlskit"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cryptokit",
+ "x509kit",
 ]
 
 [[package]]
 name = "tlskit-io"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tlskit",
 ]
 
 [[package]]
 name = "tlskit-pki"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "pemkit",
  "tlskit",
@@ -98,7 +99,7 @@ version = "0.1.0"
 
 [[package]]
 name = "x509kit"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "berkit",
 ]

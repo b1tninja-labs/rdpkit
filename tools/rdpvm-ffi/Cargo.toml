@@ -23,7 +23,7 @@ rdpvm = { version = "0.1.0", path = "../rdpvm" }
 
 # The loopback server of `tools/rdpvm/tests/support`.
 [dev-dependencies]
-tlskit = { version = "0.2.0", path = "../../../tlskit" }
+tlskit = { version = "0.3.0", path = "../../../tlskit" }
 
 [lints.rust]
 # `deny`, not `forbid`: `src/ffi.rs` is the one module that allows it.
