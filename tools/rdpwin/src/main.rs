@@ -106,14 +106,15 @@ fn credentials_from_env(args: &args::Args) -> Result<rdpconnect::Credentials, St
 
     Credentials::from_env(&args.password_env).or_else(|e| {
         let password = std::env::var(&args.password_env).unwrap_or_default();
-        if args.user.is_empty() || password.is_empty() {
-            return Err(e);
-        }
-        let credentials = Credentials::new(&args.domain, &args.user, &password);
-        let mut bytes = password.into_bytes();
-        bytes.fill(0);
-        std::hint::black_box(&bytes);
-        Ok(credentials)
+        // The helper wipes the password on the early return as on the other path.
+        args::with_secret(password, |p| {
+            if args.user.is_empty() || p.is_empty() {
+                None
+            } else {
+                Some(Credentials::new(&args.domain, &args.user, p))
+            }
+        })
+        .ok_or(e)
     })
 }
 

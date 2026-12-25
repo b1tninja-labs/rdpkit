@@ -123,25 +123,31 @@ fn write_profile(store: Option<&Path>, profile: Profile) -> Result<(), String> {
     profiles::save(path, &list).map_err(|e| e.to_string())
 }
 
-/// Sets the pin of the saved profile `name`; when there is none, writes `fallback` with the pin.
+/// Sets the pin of the saved profile `name` when it is the profile of `host`; when there is no such profile, writes
+/// `fallback` with the pin. `Ok(false)` means the profile is for another server and nothing was written.
 fn write_pin(
     store: Option<&Path>,
     name: &str,
+    host: &str,
     fp: Fingerprint,
     fallback: Option<Profile>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let path = store
         .ok_or("there is no place for the profiles file (APPDATA and USERPROFILE are not set)")?;
     let mut list = profiles::load(path).map_err(|e| e.to_string())?;
     if let Some(p) = list.iter_mut().find(|p| p.name.eq_ignore_ascii_case(name)) {
+        if !profiles::may_pin(p, host) {
+            return Ok(false);
+        }
         p.fingerprint = Some(fp);
     } else if let Some(mut p) = fallback {
         p.fingerprint = Some(fp);
         profiles::upsert(&mut list, p);
     } else {
-        return Ok(());
+        return Ok(true);
     }
-    profiles::save(path, &list).map_err(|e| e.to_string())
+    profiles::save(path, &list).map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 #[derive(Default)]
@@ -367,11 +373,23 @@ impl App {
             // Trusted for this session only: there is no profile to hold it.
             return;
         };
-        match write_pin(self.store.as_deref(), name, fp, self.fallback.clone()) {
-            Ok(()) => {
+        match write_pin(
+            self.store.as_deref(),
+            name,
+            &self.host,
+            fp,
+            self.fallback.clone(),
+        ) {
+            Ok(true) => {
                 self.pin.set(Some(fp));
                 eprintln!("rdpwin: certificate pinned in the profile");
             }
+            Ok(false) => ffi::message_box(
+                Some(window),
+                "rdpwin",
+                "The certificate was not saved: the profile is for a different server. Tick Save as profile to keep this server.",
+                ffi::MB_ICONWARNING,
+            ),
             Err(e) => ffi::message_box(
                 Some(window),
                 "rdpwin",
@@ -821,7 +839,7 @@ mod tests {
             save_profile: true,
         };
         write_profile(Some(&file), base_profile(&target, "lab")).unwrap();
-        write_pin(Some(&file), "lab", fp(3), None).unwrap();
+        assert!(write_pin(Some(&file), "lab", "192.0.2.5", fp(3), None).unwrap());
         let bytes = std::fs::read(&file).unwrap();
         let text = String::from_utf8(bytes.clone()).unwrap();
         assert!(!bytes.windows(CANARY.len()).any(|w| w == CANARY.as_bytes()));
@@ -838,9 +856,33 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rdpwin-app2-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let file = dir.join("profiles.txt");
-        write_pin(Some(&file), "ghost", fp(1), None).unwrap();
+        write_pin(Some(&file), "ghost", "h", fp(1), None).unwrap();
         assert!(!file.exists());
-        write_pin(None, "ghost", fp(1), None).unwrap_err();
+        write_pin(None, "ghost", "h", fp(1), None).unwrap_err();
+    }
+
+    #[test]
+    fn a_pin_is_not_written_into_a_profile_of_another_server() {
+        let dir = std::env::temp_dir().join(format!("rdpwin-app4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("profiles.txt");
+        let lab = Profile {
+            name: "lab".into(),
+            host: "host-a".into(),
+            user: String::new(),
+            domain: String::new(),
+            fingerprint: Some(fp(1)),
+            width: 800,
+            height: 600,
+            clipboard: false,
+        };
+        write_profile(Some(&file), lab).unwrap();
+        let before = std::fs::read(&file).unwrap();
+        assert!(!write_pin(Some(&file), "lab", "host-b:3389", fp(9), None).unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert!(write_pin(Some(&file), "lab", "HOST-A:3389", fp(9), None).unwrap());
+        assert_eq!(profiles::load(&file).unwrap()[0].fingerprint, Some(fp(9)));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -861,7 +903,7 @@ mod tests {
             clipboard: false,
         };
         assert!(write_profile(Some(&file), p.clone()).is_err());
-        assert!(write_pin(Some(&file), "a", fp(1), Some(p)).is_err());
+        assert!(write_pin(Some(&file), "a", "h", fp(1), Some(p)).is_err());
         assert_eq!(std::fs::read(&file).unwrap(), b"garbage");
         std::fs::remove_dir_all(&dir).unwrap();
     }

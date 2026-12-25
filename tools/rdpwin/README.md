@@ -149,8 +149,7 @@ Not verified:
   code compiles and is lint-clean, but no window was opened or driven;
 - a pin saved from a real window session (the save is unit-tested and the loopback test reaches the desktop with a
   saved pin, but the path through `App::on_active` itself ran only in the compiler);
-- how `mstsc` treats saved certificates, and any Windows RDP server;
-
+- how `mstsc` treats saved certificates;
 - any Windows RDP server (so also: real scancode handling there, Num Lock, Pause, Print Screen, AltGr, IME input);
 - a real keyboard and mouse (posted messages only), and the horizontal wheel on the wire;
 - remote pointer shapes in the window (`rdpserve` sends none; only cursor creation is unit tested);

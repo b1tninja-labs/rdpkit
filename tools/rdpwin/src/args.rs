@@ -78,8 +78,14 @@ pub struct Args {
 impl Args {
     /// Fills what the command line left open from `p`. An explicit `--host` and `--size` win; `--clipboard` can
     /// only turn sharing on, so a profile that has it on keeps it. The trust option is never changed here: the
-    /// profile's pin is carried in [`Args::pin`] and applied only when none was given.
+    /// profile's pin is carried in [`Args::pin`] and applied only when none was given. A pin belongs to the
+    /// profile's server: an explicit `--host` for another server drops it and detaches the run from the profile,
+    /// so nothing is written back into it.
     pub fn apply(&mut self, p: &Profile) {
+        let other = self
+            .host
+            .as_deref()
+            .is_some_and(|h| !profiles::same_host(h, &p.host));
         self.host.get_or_insert_with(|| p.host.clone());
         if !self.size_set {
             (self.width, self.height) = (p.width, p.height);
@@ -87,7 +93,12 @@ impl Args {
         self.clipboard |= p.clipboard;
         self.user.clone_from(&p.user);
         self.domain.clone_from(&p.domain);
-        self.pin = p.fingerprint;
+        if other {
+            self.pin = None;
+            self.profile = None;
+        } else {
+            self.pin = p.fingerprint;
+        }
     }
 
     /// Where the profiles file is.
@@ -95,6 +106,20 @@ impl Args {
     pub fn store(&self) -> Option<PathBuf> {
         self.profiles_file.clone().or_else(profiles::path)
     }
+}
+
+/// Runs `f` on the password text and wipes the password on every path, whatever `f` returns.
+pub fn with_secret<T>(secret: String, f: impl FnOnce(&str) -> T) -> T {
+    with_secret_bytes(secret, f).0
+}
+
+/// [`with_secret`], also handing back the wiped buffer so a test can see it is all zero.
+fn with_secret_bytes<T>(secret: String, f: impl FnOnce(&str) -> T) -> (T, Vec<u8>) {
+    let out = f(&secret);
+    let mut bytes = secret.into_bytes();
+    bytes.fill(0);
+    std::hint::black_box(&bytes);
+    (out, bytes)
 }
 
 fn size(s: &str) -> Result<(u16, u16), String> {
@@ -188,6 +213,41 @@ mod tests {
 
     fn p(args: &[&str]) -> Result<Option<Args>, String> {
         parse(args.iter().map(ToString::to_string))
+    }
+
+    #[test]
+    fn a_pin_does_not_follow_an_explicit_other_host() {
+        // Both orders of the flags parse to the same thing; the host is explicit either way.
+        for flags in [
+            ["--profile", "lab", "--host", "192.0.2.99"],
+            ["--host", "192.0.2.99", "--profile", "lab"],
+        ] {
+            let mut a = p(&flags).unwrap().unwrap();
+            a.apply(&profile());
+            assert_eq!(a.host.as_deref(), Some("192.0.2.99"));
+            assert_eq!(a.pin, None);
+            assert_eq!(a.profile, None, "nothing is written back to the profile");
+        }
+        // The same server keeps the pin and the profile.
+        let mut a = p(&["--profile", "lab", "--host", "192.0.2.1:3390"])
+            .unwrap()
+            .unwrap();
+        a.apply(&profile());
+        assert_eq!(a.pin, Some(Fingerprint([7; 32])));
+        assert_eq!(a.profile.as_deref(), Some("lab"));
+        let mut a = p(&["--profile", "lab"]).unwrap().unwrap();
+        a.apply(&profile());
+        assert_eq!(a.pin, Some(Fingerprint([7; 32])));
+    }
+
+    #[test]
+    fn the_password_is_wiped_on_every_path() {
+        let (kept, bytes) = with_secret_bytes("hunter2".to_string(), |s| Some(s.len()));
+        assert_eq!(kept, Some(7));
+        assert_eq!(bytes, vec![0; 7]);
+        let (none, bytes) = with_secret_bytes("hunter2".to_string(), |_| None::<()>);
+        assert!(none.is_none());
+        assert_eq!(bytes, vec![0; 7]);
     }
 
     #[test]

@@ -200,6 +200,19 @@ pub fn valid_host(host: &str) -> bool {
     }
 }
 
+/// Whether two `host[:port]` texts name the same server: the default port (3389) is filled in and the case of a
+/// name is ignored. A pin belongs to one server, so this is the test before one is carried or written.
+#[must_use]
+pub fn same_host(a: &str, b: &str) -> bool {
+    crate::session::target(a).eq_ignore_ascii_case(&crate::session::target(b))
+}
+
+/// Whether a pin taken from a connection to `host` may be written into `p`: only when `p` is that server's profile.
+#[must_use]
+pub fn may_pin(p: &Profile, host: &str) -> bool {
+    same_host(&p.host, host)
+}
+
 /// The same name, ignoring ASCII case.
 fn same(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
@@ -517,6 +530,25 @@ mod tests {
         let v = sample();
         assert_eq!(parse(&render(&v)).unwrap(), v);
         assert_eq!(parse(&render(&[])).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn a_pin_is_written_only_for_the_same_server() {
+        let p = Profile {
+            name: "lab".into(),
+            host: "Host-A".into(),
+            user: String::new(),
+            domain: String::new(),
+            fingerprint: None,
+            width: 800,
+            height: 600,
+            clipboard: false,
+        };
+        assert!(may_pin(&p, "host-a:3389"));
+        assert!(may_pin(&p, "HOST-A"));
+        assert!(!may_pin(&p, "host-b"));
+        assert!(!may_pin(&p, "host-a:3390"));
+        assert!(same_host("[::1]:3389", "[::1]:3389"));
     }
 
     #[test]
