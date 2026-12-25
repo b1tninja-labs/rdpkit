@@ -2,17 +2,20 @@
 //! title.
 
 use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use rdpconnect::trust::Refusal;
 use rdpconnect::view::input::Command;
-use rdpconnect::{Options, TrustPolicy};
+use rdpconnect::{Fingerprint, Options, TrustPolicy};
 
 use crate::args::Args;
 use crate::connect::Target;
 use crate::ffi::{self, Window};
+use crate::profiles::{self, Profile};
 use crate::session::{Ended, Session};
 use crate::{framebuf, keys, scale};
 
@@ -22,6 +25,130 @@ const DISCONNECT: u16 = 102;
 /// Closing waits this long for the connection to say goodbye.
 const CLOSE_TIMER: usize = 1;
 const CLOSE_MS: u32 = 3000;
+
+/// What to ask the person, when the certificate is not one that was already trusted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Prompt {
+    /// Nothing is pinned: trust what the server showed?
+    FirstUse(Fingerprint),
+    /// A pin is saved and the server showed another certificate.
+    Changed { old: Fingerprint, new: Fingerprint },
+}
+
+/// What to do about the certificate after an attempt ended (or the desktop went live).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Decision {
+    /// Not a certificate matter: report the end as usual.
+    Nothing,
+    /// Ask the person, then call again with the answer.
+    Ask(Prompt),
+    /// The person said yes: connect again with a pin of exactly this fingerprint.
+    Connect(Fingerprint),
+    /// The person said no: stop. Nothing is saved.
+    Refuse,
+    /// The desktop went live with a certificate the person accepted: write it to the profile now, and not before.
+    SavePin(Fingerprint),
+}
+
+/// The trust decision, apart from the window. `pin` is the profile's saved fingerprint, `pending` the one the person
+/// accepted for the connection now running, `ended` what the attempt saw (for "the desktop is live", pass
+/// `reached_active` set), and `answer` the reply to a prompt, `None` before it was asked.
+///
+/// A changed certificate is never accepted without an answer, and no answer here changes the saved pin: only
+/// [`Decision::SavePin`] does, and only once the desktop is live.
+fn decide(
+    pin: Option<Fingerprint>,
+    pending: Option<Fingerprint>,
+    ended: &Ended,
+    answer: Option<bool>,
+) -> Decision {
+    if ended.reached_active {
+        return match pending {
+            Some(fp) if pin != Some(fp) => Decision::SavePin(fp),
+            _ => Decision::Nothing,
+        };
+    }
+    let Some(seen) = ended.fingerprint else {
+        return Decision::Nothing;
+    };
+    let prompt = match (ended.refusal, pin) {
+        (Some(Refusal::NoPolicy), _) => Prompt::FirstUse(seen),
+        (Some(Refusal::FingerprintMismatch), Some(old)) if old != seen => {
+            Prompt::Changed { old, new: seen }
+        }
+        _ => return Decision::Nothing,
+    };
+    match answer {
+        None => Decision::Ask(prompt),
+        Some(true) => Decision::Connect(seen),
+        Some(false) => Decision::Refuse,
+    }
+}
+
+/// The policy the first attempt uses: what the command line said, else the profile's pin, else refuse and show.
+fn initial_policy(given: &TrustPolicy, pin: Option<Fingerprint>) -> TrustPolicy {
+    match (given, pin) {
+        (TrustPolicy::Refuse, Some(fp)) => TrustPolicy::Pin(vec![fp]),
+        _ => given.clone(),
+    }
+}
+
+/// Two lines of sixteen octets.
+fn two_lines(fp: Fingerprint) -> String {
+    let shown = fp.colon_hex();
+    let (left, right) = shown.split_at(shown.len() / 2);
+    format!("{left}\n{}", right.trim_start_matches(':'))
+}
+
+/// The profile this connection is, without the pin and without any secret.
+fn base_profile(target: &Target, name: &str) -> Profile {
+    Profile {
+        name: name.to_string(),
+        host: target.host.clone(),
+        user: target.credentials.user().to_string(),
+        domain: target.credentials.domain().to_string(),
+        fingerprint: None,
+        width: target.width,
+        height: target.height,
+        clipboard: target.clipboard,
+    }
+}
+
+/// Writes `profile` over the one of its name. A file that cannot be read is reported and left as it is.
+fn write_profile(store: Option<&Path>, profile: Profile) -> Result<(), String> {
+    let path = store
+        .ok_or("there is no place for the profiles file (APPDATA and USERPROFILE are not set)")?;
+    let mut list = profiles::load(path).map_err(|e| e.to_string())?;
+    profiles::upsert(&mut list, profile);
+    profiles::save(path, &list).map_err(|e| e.to_string())
+}
+
+/// Sets the pin of the saved profile `name` when it is the profile of `host`; when there is no such profile, writes
+/// `fallback` with the pin. `Ok(false)` means the profile is for another server and nothing was written.
+fn write_pin(
+    store: Option<&Path>,
+    name: &str,
+    host: &str,
+    fp: Fingerprint,
+    fallback: Option<Profile>,
+) -> Result<bool, String> {
+    let path = store
+        .ok_or("there is no place for the profiles file (APPDATA and USERPROFILE are not set)")?;
+    let mut list = profiles::load(path).map_err(|e| e.to_string())?;
+    if let Some(p) = list.iter_mut().find(|p| p.name.eq_ignore_ascii_case(name)) {
+        if !profiles::may_pin(p, host) {
+            return Ok(false);
+        }
+        p.fingerprint = Some(fp);
+    } else if let Some(mut p) = fallback {
+        p.fingerprint = Some(fp);
+        profiles::upsert(&mut list, p);
+    } else {
+        return Ok(true);
+    }
+    profiles::save(path, &list).map_err(|e| e.to_string())?;
+    Ok(true)
+}
 
 #[derive(Default)]
 enum Pointer {
@@ -64,6 +191,14 @@ impl Pointer {
 
 struct App {
     host: String,
+    /// The profile's saved fingerprint; changes only after a save.
+    pin: Cell<Option<Fingerprint>>,
+    /// Accepted by the person for the attempt now running; saved when the desktop is live.
+    pending: Cell<Option<Fingerprint>>,
+    store: Option<PathBuf>,
+    profile_name: Option<String>,
+    /// What to write if the profile is not in the file when its pin is saved (only when "Save as profile" was ticked).
+    fallback: Option<Profile>,
     options: RefCell<Options>,
     view_only: bool,
     clipboard: bool,
@@ -216,11 +351,111 @@ impl App {
             if ffi::has_focus(window) {
                 self.sync_toggles();
             }
+            self.on_active(window);
         }
         ffi::invalidate(window);
         if let Some(ended) = ended {
             self.ended(window, ended);
         }
+    }
+
+    /// The desktop is live: a certificate the person accepted is now saved, not before.
+    fn on_active(&self, window: Window) {
+        let live = Ended {
+            reached_active: true,
+            ..Ended::default()
+        };
+        let Decision::SavePin(fp) = decide(self.pin.get(), self.pending.get(), &live, None) else {
+            return;
+        };
+        self.pending.set(None);
+        let Some(name) = self.profile_name.as_deref() else {
+            // Trusted for this session only: there is no profile to hold it.
+            return;
+        };
+        match write_pin(
+            self.store.as_deref(),
+            name,
+            &self.host,
+            fp,
+            self.fallback.clone(),
+        ) {
+            Ok(true) => {
+                self.pin.set(Some(fp));
+                eprintln!("rdpwin: certificate pinned in the profile");
+            }
+            Ok(false) => ffi::message_box(
+                Some(window),
+                "rdpwin",
+                "The certificate was not saved: the profile is for a different server. Tick Save as profile to keep this server.",
+                ffi::MB_ICONWARNING,
+            ),
+            Err(e) => ffi::message_box(
+                Some(window),
+                "rdpwin",
+                &format!(
+                    "The certificate could not be saved to the profile; the connection goes on.\n\n{e}"
+                ),
+                ffi::MB_ICONWARNING,
+            ),
+        }
+    }
+
+    /// Asks what `decision` asks, and acts on the answer. True when the end was handled here.
+    fn trust(&self, window: Window, decision: Decision, ended: &Ended) -> bool {
+        let Decision::Ask(prompt) = decision else {
+            return false;
+        };
+        // Nothing but the TLS handshake has happened: no credential has left this machine.
+        let (title, question, refused) = match prompt {
+            Prompt::FirstUse(fp) => {
+                eprintln!("rdpwin: server certificate SHA-256: {}", fp.colon_hex());
+                self.title(window, "certificate not trusted yet");
+                (
+                    "rdpwin - server certificate",
+                    format!(
+                        "The server presented this certificate (SHA-256):\n\n{}\n\n\
+                         It has not been checked. Compare it with the fingerprint you know for this server.\n\n\
+                         Trust it for this connection and sign in?",
+                        two_lines(fp)
+                    ),
+                    "certificate refused",
+                )
+            }
+            Prompt::Changed { old, new } => {
+                eprintln!(
+                    "rdpwin: the server certificate CHANGED: saved {}, now {}",
+                    old.colon_hex(),
+                    new.colon_hex()
+                );
+                self.title(window, "certificate changed");
+                (
+                    "rdpwin - CERTIFICATE CHANGED",
+                    format!(
+                        "The certificate of this server has CHANGED since the profile was saved.\n\n\
+                         Saved (SHA-256):\n{}\n\nNow presented (SHA-256):\n{}\n\n\
+                         A renewed or reinstalled server explains this; so does someone standing between you and \
+                         the server. No credential has been sent.\n\n\
+                         Replace the saved pin with the new certificate and sign in? Choose No unless you know why \
+                         it changed.",
+                        two_lines(old),
+                        two_lines(new)
+                    ),
+                    "certificate changed - refused",
+                )
+            }
+        };
+        let yes = ffi::ask_yes_no(window, title, &question);
+        if let Decision::Connect(fp) = decide(self.pin.get(), self.pending.get(), ended, Some(yes))
+        {
+            self.options.borrow_mut().trust = TrustPolicy::Pin(vec![fp]);
+            self.pending.set(Some(fp));
+            self.start(window);
+        } else {
+            self.failed.set(true);
+            self.title(window, refused);
+        }
+        true
     }
 
     fn ended(&self, window: Window, ended: Ended) {
@@ -245,27 +480,8 @@ impl App {
             ffi::destroy(window);
             return;
         }
-        let refused = matches!(self.options.borrow().trust, TrustPolicy::Refuse);
-        if let (true, false, Some(fp)) = (refused, ended.reached_active, ended.fingerprint) {
-            // Nothing but the TLS handshake has happened: no credential has left this machine.
-            let shown = fp.colon_hex();
-            eprintln!("rdpwin: server certificate SHA-256: {shown}");
-            self.title(window, "certificate not trusted yet");
-            // Two lines of sixteen octets.
-            let (left, right) = shown.split_at(shown.len() / 2);
-            let right = right.trim_start_matches(':');
-            let question = format!(
-                "The server presented this certificate (SHA-256):\n\n{left}\n{right}\n\n\
-                 It has not been checked. Compare it with the fingerprint you know for this server.\n\n\
-                 Trust it for this connection and sign in?"
-            );
-            if ffi::ask_yes_no(window, "rdpwin - server certificate", &question) {
-                self.options.borrow_mut().trust = TrustPolicy::Pin(vec![fp]);
-                self.start(window);
-            } else {
-                self.failed.set(true);
-                self.title(window, "certificate refused");
-            }
+        let decision = decide(self.pin.get(), self.pending.get(), &ended, None);
+        if self.trust(window, decision, &ended) {
             return;
         }
         // No error is an ordinary end: the person asked, or the server closed a live session.
@@ -399,23 +615,55 @@ impl ffi::Handler for App {
 /// # Errors
 /// The window could not be made.
 pub fn run(args: &Args, target: Target) -> Result<ExitCode, String> {
+    // A pin saved in a profile is for the case where nothing else said what to trust.
+    let pin = if args.trust == TrustPolicy::Refuse {
+        target.fingerprint
+    } else {
+        None
+    };
+    let fallback = target
+        .profile_name
+        .as_deref()
+        .filter(|_| target.save_profile)
+        .map(|n| base_profile(&target, n));
+    let store = args.store();
+    if let Some(profile) = fallback.clone() {
+        let saved = Profile {
+            fingerprint: target.fingerprint,
+            ..profile
+        };
+        if let Err(e) = write_profile(store.as_deref(), saved) {
+            ffi::message_box(
+                None,
+                "rdpwin",
+                &format!("The profile could not be saved; the connection goes on.\n\n{e}"),
+                ffi::MB_ICONWARNING,
+            );
+        }
+    }
+    let (width, height) = (target.width, target.height);
     let mut options = Options::new(target.credentials);
-    options.width = args.width;
-    options.height = args.height;
-    options.trust = args.trust.clone();
+    options.width = width;
+    options.height = height;
+    options.trust = initial_policy(&args.trust, pin);
     options.connect_timeout = Duration::from_secs(30);
     options.channels.view_clipboard = target.clipboard && !args.view_only;
     let clipboard = options.channels.view_clipboard;
 
     let app = Rc::new(App {
         host: target.host,
+        pin: Cell::new(pin),
+        pending: Cell::new(None),
+        store,
+        profile_name: target.profile_name,
+        fallback,
         options: RefCell::new(options),
         view_only: args.view_only,
         clipboard,
         session: RefCell::new(None),
         pointer: RefCell::default(),
         active: Cell::new(false),
-        desktop: Cell::new((i32::from(args.width), i32::from(args.height))),
+        desktop: Cell::new((i32::from(width), i32::from(height))),
         buttons: Cell::new(0),
         own_clip: Cell::new(0),
         closing: Cell::new(false),
@@ -438,7 +686,7 @@ pub fn run(args: &Args, target: Target) -> Result<ExitCode, String> {
         handler,
     )
     .ok_or("cannot create the window")?;
-    ffi::size_client(window, (i32::from(args.width), i32::from(args.height)));
+    ffi::size_client(window, (i32::from(width), i32::from(height)));
     if clipboard {
         ffi::watch_clipboard(window);
     }
@@ -450,4 +698,311 @@ pub fn run(args: &Args, target: Target) -> Result<ExitCode, String> {
     } else {
         ExitCode::SUCCESS
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use rdpconnect::Credentials;
+
+    use super::*;
+
+    const CANARY: &str = "CANARY-pw-91c2";
+
+    fn fp(b: u8) -> Fingerprint {
+        Fingerprint([b; 32])
+    }
+
+    fn ended(reached: bool, seen: Option<Fingerprint>, refusal: Option<Refusal>) -> Ended {
+        Ended {
+            error: Some("x".into()),
+            fingerprint: seen,
+            reached_active: reached,
+            refusal,
+        }
+    }
+
+    fn first_use(seen: u8) -> Ended {
+        ended(false, Some(fp(seen)), Some(Refusal::NoPolicy))
+    }
+
+    #[test]
+    fn no_pin_and_not_active_offers_first_use_pinning() {
+        let d = decide(None, None, &first_use(1), None);
+        assert_eq!(d, Decision::Ask(Prompt::FirstUse(fp(1))));
+    }
+
+    #[test]
+    fn first_use_yes_connects_with_that_pin_and_no_refuses() {
+        assert_eq!(
+            decide(None, None, &first_use(1), Some(true)),
+            Decision::Connect(fp(1))
+        );
+        assert_eq!(
+            decide(None, None, &first_use(1), Some(false)),
+            Decision::Refuse
+        );
+    }
+
+    #[test]
+    fn an_accepted_pin_is_saved_only_after_the_desktop_was_live() {
+        // Yes was said, the attempt is running: nothing is saved while it has not reached active.
+        let not_yet = ended(false, Some(fp(1)), None);
+        assert_eq!(decide(None, Some(fp(1)), &not_yet, None), Decision::Nothing);
+        let live = ended(true, None, None);
+        assert_eq!(
+            decide(None, Some(fp(1)), &live, None),
+            Decision::SavePin(fp(1))
+        );
+        // Nothing accepted, nothing to save; already saved, nothing to save again.
+        assert_eq!(decide(None, None, &live, None), Decision::Nothing);
+        assert_eq!(
+            decide(Some(fp(1)), Some(fp(1)), &live, None),
+            Decision::Nothing
+        );
+    }
+
+    #[test]
+    fn a_matching_pin_connects_without_a_question() {
+        let p = initial_policy(&TrustPolicy::Refuse, Some(fp(5)));
+        assert_eq!(p, TrustPolicy::Pin(vec![fp(5)]));
+        let live = ended(true, Some(fp(5)), None);
+        assert_eq!(decide(Some(fp(5)), None, &live, None), Decision::Nothing);
+    }
+
+    #[test]
+    fn an_explicit_trust_option_is_not_replaced_by_the_profile_pin() {
+        assert_eq!(
+            initial_policy(&TrustPolicy::InsecureAny, Some(fp(5))),
+            TrustPolicy::InsecureAny
+        );
+        let given = TrustPolicy::Pin(vec![fp(9)]);
+        assert_eq!(initial_policy(&given, Some(fp(5))), given);
+        assert_eq!(
+            initial_policy(&TrustPolicy::Refuse, None),
+            TrustPolicy::Refuse
+        );
+    }
+
+    #[test]
+    fn a_changed_certificate_is_reported_and_never_replaced_without_an_answer() {
+        let e = ended(false, Some(fp(2)), Some(Refusal::FingerprintMismatch));
+        let d = decide(Some(fp(1)), None, &e, None);
+        assert_eq!(
+            d,
+            Decision::Ask(Prompt::Changed {
+                old: fp(1),
+                new: fp(2)
+            })
+        );
+        // No answer: no connection and no save.
+        assert!(!matches!(d, Decision::Connect(_) | Decision::SavePin(_)));
+        // No: refused, and the pin is not part of any outcome.
+        assert_eq!(decide(Some(fp(1)), None, &e, Some(false)), Decision::Refuse);
+        // The distinct yes connects with the new certificate; it is saved only once the desktop is live.
+        assert_eq!(
+            decide(Some(fp(1)), None, &e, Some(true)),
+            Decision::Connect(fp(2))
+        );
+    }
+
+    #[test]
+    fn other_failures_are_not_certificate_questions() {
+        // No certificate seen (TCP failure).
+        assert_eq!(
+            decide(None, None, &ended(false, None, None), None),
+            Decision::Nothing
+        );
+        // A mismatch with an explicit pin and no profile pin is the ordinary error.
+        let e = ended(false, Some(fp(2)), Some(Refusal::FingerprintMismatch));
+        assert_eq!(decide(None, None, &e, None), Decision::Nothing);
+        // Another refusal reason.
+        let e = ended(false, Some(fp(2)), Some(Refusal::BadSignature));
+        assert_eq!(decide(Some(fp(1)), None, &e, None), Decision::Nothing);
+        // The same certificate refused for some other reason is no change.
+        let e = ended(false, Some(fp(1)), Some(Refusal::FingerprintMismatch));
+        assert_eq!(decide(Some(fp(1)), None, &e, None), Decision::Nothing);
+    }
+
+    #[test]
+    fn saving_a_profile_writes_no_password_anywhere() {
+        let dir = std::env::temp_dir().join(format!("rdpwin-app-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("profiles.txt");
+        let target = Target {
+            host: "192.0.2.5:3389".into(),
+            credentials: Credentials::new("LAB", "alice", CANARY),
+            clipboard: true,
+            fingerprint: None,
+            width: 1024,
+            height: 768,
+            profile_name: Some("lab".into()),
+            save_profile: true,
+        };
+        write_profile(Some(&file), base_profile(&target, "lab")).unwrap();
+        assert!(write_pin(Some(&file), "lab", "192.0.2.5", fp(3), None).unwrap());
+        let bytes = std::fs::read(&file).unwrap();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(!bytes.windows(CANARY.len()).any(|w| w == CANARY.as_bytes()));
+        assert!(!text.to_lowercase().contains("password"));
+        let list = profiles::load(&file).unwrap();
+        assert_eq!(list[0].user, "alice");
+        assert_eq!(list[0].fingerprint, Some(fp(3)));
+        assert!(!format!("{:?}", target.credentials).contains(CANARY));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_pin_for_a_profile_that_is_not_there_is_not_invented() {
+        let dir = std::env::temp_dir().join(format!("rdpwin-app2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("profiles.txt");
+        write_pin(Some(&file), "ghost", "h", fp(1), None).unwrap();
+        assert!(!file.exists());
+        write_pin(None, "ghost", "h", fp(1), None).unwrap_err();
+    }
+
+    #[test]
+    fn a_pin_is_not_written_into_a_profile_of_another_server() {
+        let dir = std::env::temp_dir().join(format!("rdpwin-app4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("profiles.txt");
+        let lab = Profile {
+            name: "lab".into(),
+            host: "host-a".into(),
+            user: String::new(),
+            domain: String::new(),
+            fingerprint: Some(fp(1)),
+            width: 800,
+            height: 600,
+            clipboard: false,
+        };
+        write_profile(Some(&file), lab).unwrap();
+        let before = std::fs::read(&file).unwrap();
+        assert!(!write_pin(Some(&file), "lab", "host-b:3389", fp(9), None).unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert!(write_pin(Some(&file), "lab", "HOST-A:3389", fp(9), None).unwrap());
+        assert_eq!(profiles::load(&file).unwrap()[0].fingerprint, Some(fp(9)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_corrupt_file_is_not_overwritten_by_a_pin_save() {
+        let dir = std::env::temp_dir().join(format!("rdpwin-app3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("profiles.txt");
+        std::fs::write(&file, "garbage").unwrap();
+        let p = Profile {
+            name: "a".into(),
+            host: "h".into(),
+            user: String::new(),
+            domain: String::new(),
+            fingerprint: None,
+            width: 800,
+            height: 600,
+            clipboard: false,
+        };
+        assert!(write_profile(Some(&file), p.clone()).is_err());
+        assert!(write_pin(Some(&file), "a", "h", fp(1), Some(p)).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"garbage");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Needs two `rdpserve --generate-cert` servers on this machine and test credentials; see the README. Run with
+    /// `RDPWIN_LOOPBACK=127.0.0.1:33900,127.0.0.1:33901 RDPWIN_LOOPBACK_USER=.. RDPWIN_LOOPBACK_PASSWORD=.. cargo test
+    /// -- --ignored loopback`. The first server's certificate is observed with `Refuse`, written to a profile,
+    /// reloaded and used as a pin; the second server's different certificate must give a mismatch and leave the file
+    /// as it was.
+    #[test]
+    #[ignore = "needs two running rdpserve servers"]
+    fn loopback_observe_pin_reload_connect_and_a_second_certificate() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let var = |n: &str| std::env::var(n).expect(n);
+        let servers = var("RDPWIN_LOOPBACK");
+        let (one, two) = servers.split_once(',').expect("two addresses");
+        let attempt = |host: &str, trust: TrustPolicy| -> Ended {
+            let (tx, rx) = mpsc::channel();
+            let tx = std::sync::Mutex::new(tx);
+            let notify = Arc::new(move || {
+                let _ = tx.lock().unwrap().send(());
+            });
+            let credentials = Credentials::new(
+                "",
+                &var("RDPWIN_LOOPBACK_USER"),
+                &var("RDPWIN_LOOPBACK_PASSWORD"),
+            );
+            let mut options = Options::new(credentials);
+            options.trust = trust;
+            options.connect_timeout = Duration::from_secs(10);
+            let s = Session::start(host.to_string(), options, true, notify);
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            loop {
+                let _ = rx.recv_timeout(Duration::from_millis(500));
+                let (active, ended) = {
+                    let r = s.remote();
+                    (r.active, r.ended.clone())
+                };
+                if let Some(e) = ended {
+                    return e;
+                }
+                if active {
+                    // Reached the desktop: ask it to leave and take the end.
+                    s.hub.request_disconnect();
+                }
+                assert!(std::time::Instant::now() < deadline, "timed out");
+            }
+        };
+        let dir = std::env::temp_dir().join(format!("rdpwin-loop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("profiles.txt");
+
+        // 1. Observed, refused, nothing signed in.
+        let seen = attempt(one, TrustPolicy::Refuse);
+        assert!(!seen.reached_active && seen.refusal == Some(Refusal::NoPolicy));
+        let fp1 = seen.fingerprint.expect("a fingerprint");
+        assert_eq!(
+            decide(None, None, &seen, None),
+            Decision::Ask(Prompt::FirstUse(fp1))
+        );
+        // 2. Written, reloaded.
+        let mut p = Profile {
+            name: "loop".into(),
+            host: one.into(),
+            user: var("RDPWIN_LOOPBACK_USER"),
+            domain: String::new(),
+            fingerprint: Some(fp1),
+            width: 800,
+            height: 600,
+            clipboard: false,
+        };
+        profiles::save(&file, std::slice::from_ref(&p)).unwrap();
+        let loaded = profiles::load(&file).unwrap();
+        assert_eq!(loaded[0].fingerprint, Some(fp1));
+        // 3. Active with the pin.
+        let ok = attempt(
+            one,
+            initial_policy(&TrustPolicy::Refuse, loaded[0].fingerprint),
+        );
+        assert!(ok.reached_active, "{:?}", ok.error);
+        // 4. Another server, another certificate: a mismatch, and the file is as it was.
+        let before = std::fs::read(&file).unwrap();
+        let other = attempt(
+            two,
+            initial_policy(&TrustPolicy::Refuse, loaded[0].fingerprint),
+        );
+        assert!(!other.reached_active);
+        assert_eq!(other.refusal, Some(Refusal::FingerprintMismatch));
+        let fp2 = other.fingerprint.expect("a fingerprint");
+        assert_ne!(fp1, fp2);
+        assert_eq!(
+            decide(Some(fp1), None, &other, None),
+            Decision::Ask(Prompt::Changed { old: fp1, new: fp2 })
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        p.fingerprint = Some(fp1);
+        assert_eq!(profiles::load(&file).unwrap(), vec![p]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

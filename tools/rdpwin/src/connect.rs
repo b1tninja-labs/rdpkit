@@ -1,13 +1,14 @@
-//! The connect window: server, account and a password box. What is typed stays in this process: it is not logged and
-//! not saved.
+//! The connect window: a profile picker, server, account and a password box. What is typed in the password box stays in
+//! this process: it is not logged and not saved, and choosing a profile never fills it.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use rdpconnect::Credentials;
+use rdpconnect::{Credentials, Fingerprint};
 
 use crate::args::Args;
 use crate::ffi::{self, Window};
+use crate::profiles::{self, Profile};
 
 /// What to connect to, and as whom.
 pub struct Target {
@@ -17,6 +18,16 @@ pub struct Target {
     pub credentials: Credentials,
     /// Share clipboard text.
     pub clipboard: bool,
+    /// The certificate pinned by the profile, when the server shown is still the profile's.
+    pub fingerprint: Option<Fingerprint>,
+    /// Requested desktop width.
+    pub width: u16,
+    /// Requested desktop height.
+    pub height: u16,
+    /// The profile this connection belongs to: the one saved under, or the one picked.
+    pub profile_name: Option<String>,
+    /// "Save as profile" was ticked: write the profile when the connection starts.
+    pub save_profile: bool,
 }
 
 const CLASS: &str = "rdpwin.connect";
@@ -24,20 +35,33 @@ const CLASS: &str = "rdpwin.connect";
 const OK: u16 = 1;
 /// `IDCANCEL`: what Escape sends.
 const CANCEL: u16 = 2;
+/// The profile picker.
+const PICKER: u16 = 10;
 
 #[derive(Clone, Copy, Default)]
 struct Controls {
+    picker: Window,
     host: Window,
     user: Window,
     domain: Window,
     password: Window,
     clipboard: Window,
+    save: Window,
+    save_name: Window,
 }
 
 struct Form {
     password_env: String,
     controls: Cell<Controls>,
     result: RefCell<Option<Target>>,
+    profiles: Vec<Profile>,
+    /// Index into `profiles` of the one in use.
+    chosen: Cell<Option<usize>>,
+    /// Its pinned certificate.
+    pin: Cell<Option<Fingerprint>>,
+    size: Cell<(u16, u16)>,
+    /// What "New" goes back to.
+    default_size: (u16, u16),
 }
 
 fn wipe(secret: String) {
@@ -47,6 +71,32 @@ fn wipe(secret: String) {
 }
 
 impl Form {
+    /// The picker changed: fill the fields from the profile, or leave them for a new one. The password box is emptied
+    /// and focused; it is never filled.
+    fn pick(&self) {
+        let c = self.controls.get();
+        let index = ffi::combo_selected(c.picker)
+            .and_then(|i| i.checked_sub(1))
+            .filter(|i| *i < self.profiles.len());
+        self.chosen.set(index);
+        let Some(p) = index.map(|i| &self.profiles[i]) else {
+            self.pin.set(None);
+            self.size.set(self.default_size);
+            ffi::focus(c.host);
+            return;
+        };
+        ffi::set_title(c.host, &p.host);
+        ffi::set_title(c.user, &p.user);
+        ffi::set_title(c.domain, &p.domain);
+        ffi::set_title(c.password, "");
+        ffi::set_checked(c.clipboard, p.clipboard);
+        ffi::set_checked(c.save, false);
+        ffi::set_title(c.save_name, &p.name);
+        self.pin.set(p.fingerprint);
+        self.size.set((p.width, p.height));
+        ffi::focus(c.password);
+    }
+
     fn submit(&self, window: Window) {
         let c = self.controls.get();
         let host = ffi::text(c.host).trim().to_string();
@@ -60,6 +110,38 @@ impl Form {
             );
             return;
         }
+        let chosen = self.chosen.get().map(|i| &self.profiles[i]);
+        let (profile_name, save_profile) = if ffi::is_checked(c.save) {
+            let name = ffi::text(c.save_name).trim().to_string();
+            if !profiles::valid_name(&name) {
+                ffi::message_box(
+                    Some(window),
+                    "rdpwin",
+                    "The profile name must be 1 to 64 characters, with no brackets or control characters.",
+                    ffi::MB_ICONWARNING,
+                );
+                return;
+            }
+            let other = profiles::find(&self.profiles, &name)
+                .is_some_and(|p| chosen.is_none_or(|c| !c.name.eq_ignore_ascii_case(&p.name)));
+            if other
+                && !ffi::ask_yes_no(
+                    window,
+                    "rdpwin - save profile",
+                    "A profile with this name already exists. Replace it? (Its pinned certificate is dropped.)",
+                )
+            {
+                return;
+            }
+            (Some(name), true)
+        } else {
+            (chosen.map(|p| p.name.clone()), false)
+        };
+        // A pin belongs to the server it was taken from: another host name starts without one.
+        let fingerprint = chosen
+            .filter(|p| p.host.eq_ignore_ascii_case(&host))
+            .and_then(|_| self.pin.get());
+        let (width, height) = self.size.get();
         let mut password = ffi::take_secret(c.password);
         if password.is_empty() {
             password = std::env::var(&self.password_env).unwrap_or_default();
@@ -79,6 +161,11 @@ impl Form {
             host,
             credentials,
             clipboard: ffi::is_checked(c.clipboard),
+            fingerprint,
+            width,
+            height,
+            profile_name,
+            save_profile,
         });
         ffi::destroy(window);
     }
@@ -88,9 +175,12 @@ impl ffi::Handler for Form {
     fn message(&self, window: Window, msg: u32, wparam: usize, _: isize) -> Option<isize> {
         match msg {
             ffi::WM_COMMAND => {
-                match u16::try_from(wparam & 0xFFFF).unwrap_or(0) {
+                let id = u16::try_from(wparam & 0xFFFF).unwrap_or(0);
+                let code = u16::try_from((wparam >> 16) & 0xFFFF).unwrap_or(0);
+                match id {
                     OK => self.submit(window),
                     CANCEL => ffi::destroy(window),
+                    PICKER if code == ffi::CBN_SELCHANGE => self.pick(),
                     _ => return None,
                 }
                 Some(0)
@@ -108,12 +198,28 @@ impl ffi::Handler for Form {
 ///
 /// # Errors
 /// The window could not be made.
+#[allow(clippy::too_many_lines)] // one control per line
 pub fn ask(args: &Args) -> Result<Option<Target>, String> {
     ffi::register_class(CLASS, true);
+    // A file that cannot be read is not replaced: the list stays empty and saving reads the file again first.
+    let (profiles, unreadable) = match args.store().map(|p| profiles::load(&p)) {
+        Some(Ok(list)) => (list, false),
+        Some(Err(_)) => (Vec::new(), true),
+        None => (Vec::new(), false),
+    };
+    let chosen = args
+        .profile
+        .as_deref()
+        .and_then(|n| profiles.iter().position(|p| p.name.eq_ignore_ascii_case(n)));
     let form = Rc::new(Form {
         password_env: args.password_env.clone(),
         controls: Cell::default(),
         result: RefCell::new(None),
+        chosen: Cell::new(chosen),
+        pin: Cell::new(chosen.and(args.pin)),
+        size: Cell::new((args.width, args.height)),
+        default_size: (args.width, args.height),
+        profiles,
     });
     let handler: Rc<dyn ffi::Handler> = Rc::clone(&form) as _;
     let window = ffi::create_window(CLASS, "rdpwin - connect", ffi::WS_DIALOG, None, handler)
@@ -134,26 +240,70 @@ pub fn ask(args: &Args) -> Result<Option<Target>, String> {
         add("EDIT", value, style, (108, y, 258, 24), 0)
     };
     let env = |name: &str| std::env::var(name).unwrap_or_default();
+    // The account of a profile wins over the environment; an empty one falls back to it.
+    let or_env = |own: &str, var: &str| {
+        if own.is_empty() {
+            env(var)
+        } else {
+            own.to_string()
+        }
+    };
+    let user = or_env(&args.user, "RDP_USER");
+    // Created first, so the picker is first in the tab order.
+    add("STATIC", "Profile", 0, (14, 17, 90, 20), 0);
+    let picker = add(
+        "COMBOBOX",
+        "",
+        ffi::WS_TABSTOP | ffi::WS_VSCROLL | ffi::CBS_DROPDOWNLIST,
+        (108, 14, 258, 160),
+        PICKER,
+    );
     let controls = Controls {
-        host: row(0, "Server", args.host.as_deref().unwrap_or(""), edit),
-        user: row(1, "User name", &env("RDP_USER"), edit),
-        domain: row(2, "Domain", &env("RDP_DOMAIN"), edit),
-        password: row(3, "Password", "", edit | ffi::ES_PASSWORD),
+        picker,
+        host: row(1, "Server", args.host.as_deref().unwrap_or(""), edit),
+        user: row(2, "User name", &user, edit),
+        domain: row(3, "Domain", &or_env(&args.domain, "RDP_DOMAIN"), edit),
+        password: row(4, "Password", "", edit | ffi::ES_PASSWORD),
         clipboard: add(
             "BUTTON",
             "Share clipboard text with the server",
             ffi::WS_TABSTOP | ffi::BS_AUTOCHECKBOX,
-            (108, 142, 258, 22),
+            (108, 174, 258, 22),
             0,
         ),
+        save: add(
+            "BUTTON",
+            "Save as profile",
+            ffi::WS_TABSTOP | ffi::BS_AUTOCHECKBOX,
+            (108, 202, 120, 22),
+            0,
+        ),
+        save_name: add("EDIT", "", edit, (232, 200, 134, 24), 0),
     };
+    ffi::combo_add(picker, "New");
+    for p in &form.profiles {
+        ffi::combo_add(picker, &p.name);
+    }
+    ffi::combo_select(picker, chosen.map_or(0, |i| i + 1));
+    if let Some(i) = chosen {
+        ffi::set_title(controls.save_name, &form.profiles[i].name);
+    }
     ffi::set_checked(controls.clipboard, args.clipboard);
     if std::env::var_os(&args.password_env).is_some() {
         add(
             "STATIC",
             "An empty password box uses the environment variable.",
             0,
-            (14, 170, 352, 20),
+            (14, 232, 352, 20),
+            0,
+        );
+    }
+    if unreadable {
+        add(
+            "STATIC",
+            "The profiles file could not be read; it was left as it is.",
+            0,
+            (14, 252, 352, 20),
             0,
         );
     }
@@ -161,23 +311,23 @@ pub fn ask(args: &Args) -> Result<Option<Target>, String> {
         "BUTTON",
         "Connect",
         ffi::WS_TABSTOP | ffi::BS_DEFPUSHBUTTON,
-        (180, 196, 90, 28),
+        (180, 276, 90, 28),
         OK,
     );
     add(
         "BUTTON",
         "Cancel",
         ffi::WS_TABSTOP,
-        (276, 196, 90, 28),
+        (276, 276, 90, 28),
         CANCEL,
     );
     form.controls.set(controls);
 
-    ffi::size_client(window, (px(380), px(238)));
+    ffi::size_client(window, (px(380), px(318)));
     ffi::show(window);
     let first = if args.host.is_none() {
         controls.host
-    } else if env("RDP_USER").is_empty() {
+    } else if user.is_empty() {
         controls.user
     } else {
         controls.password

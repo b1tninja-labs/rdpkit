@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
+use rdpconnect::trust::Refusal;
 use rdpconnect::view::{Connection, Hub, Seen};
 use rdpconnect::{Fingerprint, Options, SharedRng, monotonic_ms, run};
 
@@ -23,6 +24,9 @@ pub struct Ended {
     pub fingerprint: Option<Fingerprint>,
     /// Whether the desktop was ever live.
     pub reached_active: bool,
+    /// Why the certificate was refused, when it was: `NoPolicy` is "nothing was pinned", `FingerprintMismatch` is "a
+    /// different certificate than the pin". `None` when it was accepted or never judged.
+    pub refusal: Option<Refusal>,
 }
 
 /// What the window reads.
@@ -102,6 +106,7 @@ impl Session {
                             error: out.error,
                             fingerprint: out.observed.leaf(),
                             reached_active: out.reached_active,
+                            refusal: out.observed.refusal,
                         }
                     }
                     Err(e) => Ended {
@@ -195,7 +200,7 @@ mod tests {
                 break e;
             }
         };
-        assert!(!ended.reached_active && ended.fingerprint.is_none());
+        assert!(!ended.reached_active && ended.fingerprint.is_none() && ended.refusal.is_none());
         let why = ended.error.unwrap();
         assert!(why.starts_with("connect:"), "{why}");
         assert!(!why.contains("password"));
