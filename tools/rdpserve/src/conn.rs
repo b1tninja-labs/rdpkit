@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use rdpkit::caps::CapabilitySet;
 use rdpkit::channel_host::HostError;
+use rdpkit::disp;
 use rdpkit::dvc_server::{DvcServerLimits, DvcServerManager};
 use rdpkit::egfx;
 use rdpkit::fastpath::UpdateCode;
@@ -45,6 +46,7 @@ use crate::channels::{
     AudioStats, ClipboardEndpoint, ShareProbe, ShareReport, ToneState, tone_format,
 };
 use crate::clipboard::ClipStats;
+use crate::disp::DispServer;
 use crate::display::{self, EgfxChannel, EgfxCodec, Painter};
 use crate::log::Log;
 use crate::tlsserver::{self, Engine, TlsSetup, Versions};
@@ -104,6 +106,10 @@ pub struct ServeOptions {
     pub egfx_version: Option<u32>,
     /// How long to wait for the graphics pipeline before falling back to Bitmap Updates.
     pub egfx_wait: Duration,
+    /// Serve the Display Control channel on `drdynvc` (`--disp`): send its capabilities, and resize the desktop to a valid
+    /// monitor layout the client sends. Off by default. With the graphics pipeline in use the layout is counted and
+    /// logged but not applied (no `ResetGraphics` here).
+    pub disp: bool,
     /// Serve the clipboard channel.
     pub clipboard: bool,
     /// Send a generated tone on the audio output channel (`RDPSND`) when the client requests it. Off by default.
@@ -140,6 +146,7 @@ impl ServeOptions {
             egfx_codec: EgfxCodec::Clear,
             egfx_version: None,
             egfx_wait: Duration::from_millis(2500),
+            disp: false,
             clipboard: true,
             audio_tone: false,
             share: false,
@@ -230,6 +237,12 @@ pub struct Report {
     pub egfx_acked: u32,
     /// Bitmap Update PDUs sent.
     pub bitmap_updates: u32,
+    /// Display Control layouts that passed every check.
+    pub disp_layouts: u32,
+    /// Display Control messages refused.
+    pub disp_rejected: u32,
+    /// Desktop resizes applied (a Deactivate All and a Demand Active with the new size).
+    pub resizes: u32,
     /// Input by kind.
     pub input: InputCounts,
     /// Refresh Rect requests.
@@ -401,6 +414,7 @@ struct Conn<'a> {
     t0: Instant,
     dvc_since: Option<Instant>,
     egfx_id: Option<u32>,
+    disp_id: Option<u32>,
     dvc_name: Option<String>,
     clip_name: Option<String>,
     snd_name: Option<String>,
@@ -508,20 +522,39 @@ impl Conn<'_> {
     fn attach_channels(&mut self, granted: &[(String, u16)]) {
         let opts = self.opts;
         for (name, _) in granted {
-            let attached = if name.eq_ignore_ascii_case("drdynvc") && opts.egfx {
+            let attached = if name.eq_ignore_ascii_case("drdynvc") && (opts.egfx || opts.disp) {
                 let mut dvc =
                     DvcServerChannel::new(DvcServerManager::new(DvcServerLimits::default()));
-                let handler =
-                    EgfxChannel::new(opts.width, opts.height, opts.egfx_codec, opts.egfx_version);
-                match dvc.create_channel(egfx::CHANNEL_NAME, 0, Box::new(handler)) {
-                    Ok(id) => {
-                        self.egfx_id = Some(id);
-                        self.dvc_name = Some(name.clone());
-                        self.host
-                            .attach(name, Box::new(dvc))
-                            .map_err(|e| e.to_string())
+                let mut failed = None;
+                if opts.egfx {
+                    let handler = EgfxChannel::new(
+                        opts.width,
+                        opts.height,
+                        opts.egfx_codec,
+                        opts.egfx_version,
+                    );
+                    match dvc.create_channel(egfx::CHANNEL_NAME, 0, Box::new(handler)) {
+                        Ok(id) => self.egfx_id = Some(id),
+                        Err(e) => failed = Some(e.to_string()),
                     }
-                    Err(e) => Err(e.to_string()),
+                }
+                if opts.disp && failed.is_none() {
+                    match dvc.create_channel(
+                        disp::CHANNEL_NAME.as_bytes(),
+                        0,
+                        Box::new(DispServer::default()),
+                    ) {
+                        Ok(id) => self.disp_id = Some(id),
+                        Err(e) => failed = Some(e.to_string()),
+                    }
+                }
+                if let Some(e) = failed {
+                    Err(e)
+                } else {
+                    self.dvc_name = Some(name.clone());
+                    self.host
+                        .attach(name, Box::new(dvc))
+                        .map_err(|e| e.to_string())
                 }
             } else if name.eq_ignore_ascii_case("cliprdr") && opts.clipboard {
                 self.clip_name = Some(name.clone());
@@ -620,6 +653,68 @@ impl Conn<'_> {
             self.painter.forget();
         }
         self.pump_host();
+    }
+
+    fn disp_state(&mut self) -> Option<&mut DispServer> {
+        let id = self.disp_id?;
+        self.dvc_channel()?
+            .manager_mut()
+            .handler_as_mut::<DispServer>(id)
+    }
+
+    /// Logs what the Display Control endpoint saw and applies the layout it accepted.
+    fn check_disp(&mut self) {
+        let Some(d) = self.disp_state() else {
+            return;
+        };
+        let lines = d.drain_lines();
+        let pending = d.take_pending();
+        let (accepted, rejected) = (d.accepted(), d.rejected());
+        self.report.disp_layouts = accepted;
+        self.report.disp_rejected = rejected;
+        for l in lines {
+            self.log.line(&l);
+        }
+        if let Some((w, h)) = pending {
+            self.apply_resize(w, h);
+        }
+    }
+
+    /// A Deactivate All and a Demand Active whose Bitmap capability set carries `w` by `h`, a new painter for that size
+    /// and a full repaint with the next frame. Not with the graphics pipeline: its surface would need `ResetGraphics`
+    /// (MS-RDPEGFX), which this server does not send, so there the layout is only counted.
+    fn apply_resize(&mut self, w: u32, h: u32) {
+        if self.use_egfx {
+            self.log.line(&format!(
+                "resize {w}x{h} not applied: the graphics pipeline is active (no ResetGraphics here)"
+            ));
+            return;
+        }
+        let (Ok(w16), Ok(h16)) = (u16::try_from(w), u16::try_from(h)) else {
+            self.log
+                .line(&format!("resize {w}x{h} not applied: too large"));
+            return;
+        };
+        let mut painter = match Painter::new(w16, h16) {
+            Ok(p) => p,
+            Err(e) => {
+                self.log.line(&format!("resize {w}x{h} not applied: {e}"));
+                return;
+            }
+        };
+        if let Some(n) = self.opts.freeze_at {
+            painter.freeze_at(n);
+        }
+        match self.session.resize_desktop(w16, h16, None) {
+            Ok(()) => {
+                self.painter = painter;
+                self.report.resizes += 1;
+                self.log.line(&format!(
+                    "resize {w}x{h}: Deactivate All and Demand Active sent"
+                ));
+            }
+            Err(e) => self.log.line(&format!("resize {w}x{h} not applied: {e}")),
+        }
     }
 
     fn count_slow(&mut self, events: &[rdpkit::input::SlowPathEvent]) {
@@ -733,6 +828,14 @@ impl Conn<'_> {
                     if self.fast_path { "yes" } else { "no" }
                 ));
             }
+            ServerEvent::Active if self.report.active => {
+                // The finalization ran again after a Demand Active with a new desktop size. The channels stay as
+                // they are; the client was told the new size, so the next frame is the whole picture.
+                self.active_at = Some(Instant::now());
+                self.next_tick = Instant::now();
+                self.painter.forget();
+                self.log.line("active again after the resize");
+            }
             ServerEvent::Active => {
                 self.report.active = true;
                 self.active_at = Some(Instant::now());
@@ -748,10 +851,13 @@ impl Conn<'_> {
                         self.log.line(&format!("{label} channel started"));
                     }
                 }
-                if self.egfx_id.is_some() {
+                if self.dvc_name.is_some() {
                     self.dvc_since = Some(Instant::now());
-                    self.log
-                        .line("dynamic channel transport started, graphics pipeline requested");
+                    self.log.line(if self.egfx_id.is_some() {
+                        "dynamic channel transport started, graphics pipeline requested"
+                    } else {
+                        "dynamic channel transport started"
+                    });
                 }
             }
             ServerEvent::SlowPathInput(d) => self.count_slow(&d.events),
@@ -798,6 +904,7 @@ impl Conn<'_> {
                 if self.host_event(&ev) && is_dvc {
                     self.dvc_since = None;
                     self.check_egfx();
+                    self.check_disp();
                 }
             }
             ServerEvent::ChannelsConnected => {
@@ -968,7 +1075,12 @@ impl Conn<'_> {
         let Some(active_at) = self.active_at else {
             return;
         };
-        if self.suppressed || self.finish_at.is_some() || Instant::now() < self.next_tick {
+        // Not between a Deactivate All and the end of the finalization that follows the new Demand Active.
+        if self.session.state() != ServerState::Active
+            || self.suppressed
+            || self.finish_at.is_some()
+            || Instant::now() < self.next_tick
+        {
             return;
         }
         // With the graphics pipeline requested, give it a moment before falling back to Bitmap Updates.
@@ -1088,6 +1200,7 @@ impl Conn<'_> {
                 self.check_egfx();
             }
             self.service_channels();
+            self.check_disp();
             if !self.done {
                 self.tick();
             }
@@ -1220,6 +1333,7 @@ pub fn serve_connection(stream: TcpStream, opts: &ServeOptions, log: &Log) -> Re
         t0: Instant::now(),
         dvc_since: None,
         egfx_id: None,
+        disp_id: None,
         dvc_name: None,
         clip_name: None,
         snd_name: None,

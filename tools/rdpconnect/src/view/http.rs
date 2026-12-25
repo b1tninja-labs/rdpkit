@@ -279,11 +279,18 @@ fn route(hub: &Hub, head: &Head, resource: &str, body: Vec<u8>) -> Reply {
             Ok(text) => acted(hub.push_clipboard(text)),
             Err(_) => Reply::status(400),
         },
+        (true, "resize") => match std::str::from_utf8(&body)
+            .ok()
+            .and_then(|t| input::parse_resize(t).ok())
+        {
+            Some((w, h)) => acted(hub.request_resize(w, h)),
+            None => Reply::status(400),
+        },
         (true, "disconnect") => {
             hub.request_disconnect();
             Reply::status(204)
         }
-        (_, "" | "frame" | "pointer" | "input" | "disconnect") => Reply::status(405),
+        (_, "" | "frame" | "pointer" | "input" | "resize" | "disconnect") => Reply::status(405),
         _ => Reply::status(404),
     }
 }

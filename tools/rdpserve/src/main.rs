@@ -100,6 +100,7 @@ fn real_main() -> Result<(), String> {
     opts.fps = cli.fps;
     opts.frames = cli.frames;
     opts.egfx = cli.egfx;
+    opts.disp = cli.disp;
     opts.egfx_codec = cli.egfx_codec;
     opts.egfx_version = cli.egfx_version;
     opts.clipboard = cli.clipboard;

@@ -12,7 +12,7 @@
 //! | 4 | sequence number of the picture |
 //! | 2, 2 | desktop width and height (0, 0 before there is a picture) |
 //! | 1 | connection state: 0 connecting, 1 active, 2 ended |
-//! | 1 | flags: bit 0 view only, bit 1 clipboard |
+//! | 1 | flags: bit 0 view only, bit 1 clipboard, bit 2 resize offered |
 //! | 2 | number of rectangles |
 //! | 4 | pointer sequence number |
 //! | 4 | clipboard sequence number |

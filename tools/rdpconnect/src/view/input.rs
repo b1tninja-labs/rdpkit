@@ -258,6 +258,23 @@ fn line(text: &str) -> Result<Option<Command>, &'static str> {
     }))
 }
 
+/// The body of a resize request: `WIDTHxHEIGHT` in decimal digits and nothing else (at most six digits each, so
+/// nothing overflows; the hub clamps the range).
+///
+/// # Errors
+/// A fixed message for anything else.
+pub fn parse_resize(body: &str) -> Result<(u32, u32), &'static str> {
+    const BAD: &str = "resize takes WIDTHxHEIGHT in digits";
+    let (w, h) = body.split_once('x').ok_or(BAD)?;
+    let edge = |t: &str| {
+        if t.is_empty() || t.len() > 6 || !t.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(BAD);
+        }
+        t.parse::<u32>().map_err(|_| BAD)
+    };
+    Ok((edge(w)?, edge(h)?))
+}
+
 /// Parses a request body.
 ///
 /// # Errors
@@ -722,5 +739,25 @@ mod tests {
             parse(&"r\n".repeat(MAX_LINES + 1)),
             Err("too many input lines")
         );
+    }
+
+    #[test]
+    fn a_resize_body_is_digits_x_digits() {
+        assert_eq!(parse_resize("1280x720"), Ok((1280, 720)));
+        for bad in [
+            "",
+            "1280",
+            "x720",
+            "1280x",
+            "1280x720\n",
+            "-1x5",
+            "1e3x5",
+            " 1x2",
+            "0x1x2",
+            "1234567x1",
+            "ax1",
+        ] {
+            assert!(parse_resize(bad).is_err(), "{bad:?}");
+        }
     }
 }

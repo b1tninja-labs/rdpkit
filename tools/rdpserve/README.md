@@ -70,6 +70,7 @@ Channels (audio tone, drive listing and one file read; contents are never printe
 | `--size WxH`, `--depth 16\|24`, `--fps N` | desktop size (default 1024x768), Bitmap Update depth, frames a second (default 10) |
 | `--frames N`, `--once` | stop after N frames; serve one connection |
 | `--no-egfx`, `--egfx-codec uncompressed\|clear`, `--egfx-version V` | the graphics pipeline |
+| `--disp` | Display Control on `drdynvc`: a valid monitor layout resizes the desktop (Bitmap Updates; use with `--no-egfx`, as the graphics pipeline gets no `ResetGraphics`). Lab aid for testing a client's resize; unverified against a Windows client |
 | `--no-clipboard`, `--audio-tone`, `--share`, `--share-read PATH` | channels |
 | `--freeze-at N`, `--screen-png FILE` | stop the picture at frame N and save it |
 | `--computer-name NAME`, `--trace`, `--quiet` | NTLM computer name; header-only PDU trace; silence |

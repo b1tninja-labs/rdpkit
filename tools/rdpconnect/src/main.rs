@@ -55,6 +55,7 @@ fn start_viewer(
         return Ok(None);
     }
     let hub = rdpconnect::view::Hub::new(view.view_only, opts.channels.view_clipboard);
+    hub.set_resize_offered(view.resize);
     let server = rdpconnect::view::Server::start(view.port, std::sync::Arc::clone(&hub))
         .map_err(|e| format!("--view: {}", e.kind()))?;
     println!(
