@@ -8,6 +8,7 @@
 //! WebAuthn implementation is the caller's business. See `docs/notes/webauthn.md`.
 
 use alloc::vec::Vec;
+use core::fmt;
 
 use crate::webauthn::{Authenticator, Command, Reply};
 
@@ -19,10 +20,22 @@ pub trait HostWebAuthn {
 }
 
 /// An [`Authenticator`] that forwards every command to a [`HostWebAuthn`].
-#[derive(Debug)]
+///
+/// `Debug` shows the length of the retained request, never its bytes, and does not print the host.
 pub struct ForwardAuthenticator<H> {
     host: H,
     last_request: Option<Vec<u8>>,
+}
+
+impl<H> fmt::Debug for ForwardAuthenticator<H> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ForwardAuthenticator")
+            .field(
+                "last_request_len",
+                &self.last_request.as_ref().map(Vec::len),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 impl<H: HostWebAuthn> ForwardAuthenticator<H> {
