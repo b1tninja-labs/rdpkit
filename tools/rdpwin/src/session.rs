@@ -40,6 +40,8 @@ pub struct Remote {
     pub pointer: Option<Vec<u8>>,
     /// Text the server copied, not yet taken.
     pub clip: Option<String>,
+    /// Why the last size asked for was not sent to the server (`--resize`), until one is.
+    pub resize_refusal: Option<String>,
     /// Set once, when the connection thread is done.
     pub ended: Option<Ended>,
 }
@@ -76,6 +78,15 @@ fn connect(host: &str, opts: &Options) -> Result<TcpStream, String> {
 }
 
 impl Session {
+    /// A session with no connection behind it, for the window's tests.
+    #[cfg(test)]
+    pub(crate) fn idle(hub: Arc<Hub>) -> Self {
+        Self {
+            hub,
+            remote: Arc::default(),
+        }
+    }
+
     /// The shared state.
     pub fn remote(&self) -> MutexGuard<'_, Remote> {
         lock(&self.remote)
@@ -91,6 +102,8 @@ impl Session {
         notify: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
         let hub = Hub::new(view_only, opts.channels.view_clipboard);
+        // As `rdpconnect --resize`: offered exactly when the Display Control endpoint is.
+        hub.set_resize_offered(opts.channels.disp);
         opts.view = Some(Arc::clone(&hub));
         let remote = Arc::new(Mutex::new(Remote::default()));
 
@@ -132,15 +145,19 @@ fn pump(hub: &Hub, remote: &Mutex<Remote>, notify: &(dyn Fn() + Send + Sync)) {
     let mut seen = Seen::default();
     loop {
         let message = hub.frame(seen, WAIT);
+        // Not part of the frame message, so it is seen at the latest one `WAIT` later.
+        let refusal = hub.resize_refusal();
         let mut r = lock(remote);
         let Some(head) = r.picture.apply(&message) else {
             return;
         };
-        let news = head.frame != seen.frame
+        let news = r.resize_refusal != refusal
+            || head.frame != seen.frame
             || head.state != seen.state
             || head.pointer != seen.pointer
             || head.clip != seen.clip;
         r.active = head.state == Connection::Active as u8;
+        r.resize_refusal = refusal;
         if head.pointer != seen.pointer {
             r.pointer = Some(hub.pointer());
         }
@@ -204,5 +221,29 @@ mod tests {
         let why = ended.error.unwrap();
         assert!(why.starts_with("connect:"), "{why}");
         assert!(!why.contains("password"));
+    }
+
+    #[test]
+    fn a_refused_resize_wakes_the_window_when_nothing_else_changes() {
+        let hub = Hub::new(false, false);
+        let remote = Arc::new(Mutex::new(Remote::default()));
+        let (tx, rx) = mpsc::channel();
+        let thread = {
+            let (hub, remote) = (Arc::clone(&hub), Arc::clone(&remote));
+            thread::spawn(move || {
+                pump(&hub, &remote, &move || {
+                    let _ = tx.send(());
+                });
+            })
+        };
+        // Whatever the first look reports has passed once nothing arrives for longer than two looks.
+        while rx.recv_timeout(WAIT * 3).is_ok() {}
+
+        hub.set_resize_refusal(Some("8192x8192".to_owned()));
+        rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert_eq!(lock(&remote).resize_refusal.as_deref(), Some("8192x8192"));
+
+        hub.set_connection(Connection::Ended);
+        thread.join().unwrap();
     }
 }

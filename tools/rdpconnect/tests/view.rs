@@ -155,6 +155,7 @@ fn view_only_refuses_input_and_clipboard_but_can_disconnect() {
 #[test]
 fn a_resize_post_reaches_the_hub_and_each_refusal_leaves_it_empty() {
     let (s, hub) = server(false);
+    hub.set_resize_offered(true);
     let at = format!("/{}/resize", s.token());
     let ok = request(&s, "POST", &at, None, None, "1281x720");
     assert_eq!((ok.status, ok.body.len()), (204, 0), "{}", ok.head);
@@ -205,6 +206,15 @@ fn a_resize_post_reaches_the_hub_and_each_refusal_leaves_it_empty() {
 #[test]
 fn view_only_refuses_a_resize_with_403() {
     let (s, hub) = server(true);
+    hub.set_resize_offered(true);
+    let at = format!("/{}/resize", s.token());
+    assert_eq!(request(&s, "POST", &at, None, None, "1280x720").status, 403);
+    assert_eq!(hub.take_resize(), None);
+}
+
+#[test]
+fn a_run_without_resize_refuses_a_resize_with_403() {
+    let (s, hub) = server(false);
     let at = format!("/{}/resize", s.token());
     assert_eq!(request(&s, "POST", &at, None, None, "1280x720").status, 403);
     assert_eq!(hub.take_resize(), None);

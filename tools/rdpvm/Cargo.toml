@@ -16,8 +16,8 @@ publish = false
 rdpkit = { version = "0.2.0", path = "../.." }
 # Its TLS channel, certificate pin, generator and licensing client.
 rdpconnect = { version = "0.1.0", path = "../rdpconnect" }
-tlskit = { version = "0.2.0", path = "../../../tlskit" }
-tlskit-io = { version = "0.2.0", path = "../../../tlskit/tlskit-io" }
+tlskit = { version = "0.3.0", path = "../../../tlskit" }
+tlskit-io = { version = "0.3.0", path = "../../../tlskit/tlskit-io" }
 
 [lints.rust]
 # `deny`, not `forbid`: `src/sspi/secur32.rs` is the one module that allows it; its siblings forbid it.

@@ -22,6 +22,8 @@ usage: rdpwin [options]
   --size WxH                requested desktop size, 200x200 to 8192x8192 (default 1280x800)
   --clipboard               share clipboard text with the server, both ways (off by default)
   --view-only               send no keyboard, mouse or clipboard
+  --resize                  resize the remote desktop to the window through Display Control (off by default;
+                            not with --view-only)
   --profile NAME            fill host, user, domain, pinned certificate, size and clipboard from a saved profile;
                             an option given here wins over the profile (a password is never stored)
   --list-profiles           print the saved profiles (name, host, user) and exit
@@ -59,6 +61,8 @@ pub struct Args {
     pub clipboard: bool,
     /// `--view-only`.
     pub view_only: bool,
+    /// `--resize`.
+    pub resize: bool,
     /// `--profile`.
     pub profile: Option<String>,
     /// `--list-profiles`.
@@ -143,6 +147,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, Str
         height: 800,
         clipboard: false,
         view_only: false,
+        resize: false,
         profile: None,
         list_profiles: false,
         profiles_file: None,
@@ -177,6 +182,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, Str
             }
             "--clipboard" => out.clipboard = true,
             "--view-only" => out.view_only = true,
+            "--resize" => out.resize = true,
             "--profile" => out.profile = Some(value("--profile")?),
             "--list-profiles" => out.list_profiles = true,
             "--profiles-file" => out.profiles_file = Some(PathBuf::from(value("--profiles-file")?)),
@@ -185,6 +191,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, Str
     }
     if insecure && !pins.is_empty() {
         return Err("--insecure-trust-any and --trust-fingerprint exclude each other".into());
+    }
+    if out.resize && out.view_only {
+        return Err("--resize and --view-only exclude each other".into());
     }
     if insecure {
         out.trust = TrustPolicy::InsecureAny;
@@ -281,6 +290,19 @@ mod tests {
             assert!(p(&["--size", bad]).is_err(), "{bad}");
         }
         assert!(p(&["--help"]).unwrap().is_none());
+    }
+
+    #[test]
+    fn resize_is_off_by_default_and_excludes_view_only() {
+        assert!(!p(&[]).unwrap().unwrap().resize);
+        assert!(p(&["--resize"]).unwrap().unwrap().resize);
+        assert!(p(&["--resize", "--view-only"]).is_err());
+        assert!(p(&["--view-only", "--resize"]).is_err());
+        // A profile has no resize key and leaves the switch as given.
+        let mut a = p(&["--resize"]).unwrap().unwrap();
+        a.apply(&profile());
+        assert!(a.resize);
+        assert!(USAGE.contains("--resize"));
     }
 
     #[test]

@@ -1,11 +1,12 @@
 //! The Display Control server end (MS-RDPEDISP), a lab aid for testing a client's resize.
 //!
 //! [`DispServer`] is a `DvcServerHandler` that `rdpkit::dvc_server::DvcServerManager` hosts on `drdynvc` next to the
-//! graphics pipeline. When the channel opens it sends the capabilities PDU (2.2.2.1, server to client; the client stores it, 3.2.5.1); each Monitor
-//! Layout it receives is decoded by the library (which refuses an odd or out-of-range size and a monitor that is
-//! primary but not at the origin), checked against the capabilities it sent ([`CapsPdu::check_layout`]) and the
-//! geometry rules ([`MonitorLayoutPdu::check_geometry`]), and, if all of that holds, left for the connection handler to
-//! apply (`conn.rs`: a Deactivate All and a Demand Active whose Bitmap capability set carries the new size).
+//! graphics pipeline. When the channel opens it sends the capabilities PDU (2.2.2.1, server to client; the client
+//! stores it, 3.2.5.1); each Monitor Layout it receives is decoded by the library (which refuses an odd or out-of-range
+//! size and a monitor that is primary but not at the origin), checked against the capabilities it sent
+//! ([`CapsPdu::check_layout`]) and the geometry rules ([`MonitorLayoutPdu::check_geometry`]), and, if all of that
+//! holds, left for the connection handler to apply (`conn.rs`: a Deactivate All and a Demand Active whose Bitmap
+//! capability set carries the new size).
 //!
 //! The picture rendered here is a pattern, so the handler holds no pixels; it holds counts and one pending size and
 //! logs sizes only.

@@ -5,6 +5,10 @@
 - `--resize` (with `--view`): the page resizes the remote desktop to its window through Display Control, debounced by 300 ms
   (`POST /resize`; `Hub::request_resize` and `Hub::take_resize` for another front end; `script::monitor_layout_bytes`).
   Off by default because it offers `drdynvc`; refused with `--view-only`. Checked against `rdpserve --disp` only.
+  Without it `Hub::request_resize` refuses and `POST /resize` is answered 403.
+  A layout refused locally against the server's limits is kept for a front end to show (`Hub::resize_refusal`).
+- A script's `resize` waits for the server's Display Control capabilities, not only for the channel (MS-RDPEDISP 1.3), and
+  a reopened channel forgets the capabilities of the earlier one.
 
 - `--vmconnect VM-GUID` (with `--enhanced`): the Hyper-V VM console form (pre-connection PDU, then TLS and CredSSP before
   X.224), default port 2179. Checked against the loopback test server only.

@@ -95,7 +95,8 @@ Disconnect, the server leaving, or Ctrl+C (`--hold-s` does not apply).
 
 - `--view-only` takes no keyboard, mouse or clipboard from the page (Disconnect still works).
 - `--resize` lets the page resize the remote desktop to its window. It offers the Display Control endpoint on
-  `drdynvc`, which changes what the server sees, so it is off by default, and it is refused with `--view-only`. The page
+  `drdynvc`, which changes what the server sees, so it is off by default, and it is refused with `--view-only`;
+  without it `POST /resize` is answered 403. The page
   sends its size (`POST /resize`, same token and `Origin` checks as the other requests; the width is rounded down to even
   and both edges are clamped to 200..=8192); the tool waits for 300 ms without a new size, then sends one monitor layout
   once the channel is open and the server's limits are known (a request made earlier is held, with no time limit). Only
@@ -119,8 +120,8 @@ same machine that can read loopback traffic. Do not forward the port to another 
 
 **Limits.** Keys are sent as US-keyboard-position scancodes, so the server's layout decides the character; the browser
 and the operating system keep some combinations for themselves (Ctrl+W, Alt+Tab, the Windows key on some systems); no
-IME or touch input; the browser resizes the remote desktop only with `--resize` (see above; no DPI scaling, one monitor); no sound; pointer images larger than the browser's
-cursor limit show as the default arrow.
+IME or touch input; the browser resizes the remote desktop only with `--resize` (see above; no DPI scaling, one
+monitor); no sound; pointer images larger than the browser's cursor limit show as the default arrow.
 
 ## Flags
 
@@ -162,6 +163,7 @@ With no channel flag the run requests no static channel.
 `move`, `click`, `down`, `up`, `xclick`, `wheel`, `hwheel`, `sync`, `resize WxH`, `screenshot NAME`, `pause NAME`,
 `shutdown`, `disconnect` and `close`. Lines starting with `#` are comments, times are milliseconds. Input PDUs are spaced
 5 ms apart by default, because a Windows Server 2025 lost and repeated input sent in a burst (`pace MS` changes it).
+`resize` waits up to 15 seconds for the Display Control channel and the server's capabilities, then is skipped.
 
     pace 5
     wait 1000

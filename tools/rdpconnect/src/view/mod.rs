@@ -58,7 +58,7 @@ pub enum Connection {
 /// Why a request that would act on the session was not taken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refused {
-    /// The viewer is view only, or the clipboard is not hosted.
+    /// The viewer is view only, the clipboard is not hosted, or resize is not offered.
     NotAllowed,
     /// Too much is waiting already; try again.
     Busy,
@@ -79,6 +79,7 @@ struct Inner {
     last_request: Instant,
     end_delivered: bool,
     resize: Option<(u32, u32)>,
+    resize_refusal: Option<String>,
 }
 
 /// The meeting point of the connection and the web server. It holds pixels, pointer images, clipboard text and pending
@@ -134,6 +135,7 @@ impl Hub {
                 last_request: Instant::now(),
                 end_delivered: false,
                 resize: None,
+                resize_refusal: None,
             }),
             changed: Condvar::new(),
             view_only,
@@ -237,9 +239,10 @@ impl Hub {
     /// pending until the connection side takes it with [`Self::take_resize`].
     ///
     /// # Errors
-    /// [`Refused::NotAllowed`] for a view-only viewer; nothing is kept then.
+    /// [`Refused::NotAllowed`] for a view-only viewer or a run that does not offer resize
+    /// ([`Self::set_resize_offered`]); nothing is kept then.
     pub fn request_resize(&self, width: u32, height: u32) -> Result<(), Refused> {
-        if self.view_only {
+        if self.view_only || !self.resize_offered() {
             return Err(Refused::NotAllowed);
         }
         let w = (width & !1).clamp(RESIZE_MIN, RESIZE_MAX);
@@ -329,6 +332,17 @@ impl Hub {
     #[must_use]
     pub fn take_resize(&self) -> Option<(u32, u32)> {
         self.lock().resize.take()
+    }
+
+    /// Records what became of the last layout that was due: `Some` says why it was not sent, `None` that it was.
+    pub fn set_resize_refusal(&self, refusal: Option<String>) {
+        self.lock().resize_refusal = refusal;
+    }
+
+    /// Why the last layout that was due was not sent, when it was not. For a front end that shows it.
+    #[must_use]
+    pub fn resize_refusal(&self) -> Option<String> {
+        self.lock().resize_refusal.clone()
     }
 
     /// Whether the person asked to disconnect.
@@ -560,7 +574,9 @@ mod tests {
     #[test]
     fn a_resize_request_is_clamped_evened_and_the_last_one_wins() {
         let hub = Hub::new(false, false);
-        assert_eq!(hub.take_resize(), None);
+        assert_eq!(hub.request_resize(800, 600), Err(Refused::NotAllowed));
+        assert_eq!(hub.take_resize(), None, "not offered, nothing kept");
+        hub.set_resize_offered(true);
         hub.request_resize(10, 10).unwrap();
         assert_eq!(hub.take_resize(), Some((RESIZE_MIN, RESIZE_MIN)));
         hub.request_resize(20_000, 9000).unwrap();
@@ -583,6 +599,7 @@ mod tests {
     #[test]
     fn a_view_only_viewer_takes_no_resize() {
         let hub = Hub::new(true, false);
+        hub.set_resize_offered(true);
         assert_eq!(hub.request_resize(800, 600), Err(Refused::NotAllowed));
         assert_eq!(hub.take_resize(), None);
     }
@@ -599,6 +616,7 @@ mod tests {
     fn the_bridge_debounces_what_the_hub_holds() {
         let hub = Hub::new(false, false);
         let mut bridge = Bridge::new(Arc::clone(&hub));
+        hub.set_resize_offered(true);
         hub.request_resize(1280, 720).unwrap();
         assert_eq!(bridge.due_resize(0, false, 0), None);
         assert_eq!(bridge.due_resize(10_000, true, 1), Some((1280, 720)));
