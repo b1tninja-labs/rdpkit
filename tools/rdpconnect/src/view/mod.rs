@@ -79,6 +79,7 @@ struct Inner {
     last_request: Instant,
     end_delivered: bool,
     resize: Option<(u32, u32)>,
+    resize_refusal: Option<String>,
 }
 
 /// The meeting point of the connection and the web server. It holds pixels, pointer images, clipboard text and pending
@@ -134,6 +135,7 @@ impl Hub {
                 last_request: Instant::now(),
                 end_delivered: false,
                 resize: None,
+                resize_refusal: None,
             }),
             changed: Condvar::new(),
             view_only,
@@ -330,6 +332,17 @@ impl Hub {
     #[must_use]
     pub fn take_resize(&self) -> Option<(u32, u32)> {
         self.lock().resize.take()
+    }
+
+    /// Records what became of the last layout that was due: `Some` says why it was not sent, `None` that it was.
+    pub fn set_resize_refusal(&self, refusal: Option<String>) {
+        self.lock().resize_refusal = refusal;
+    }
+
+    /// Why the last layout that was due was not sent, when it was not. For a front end that shows it.
+    #[must_use]
+    pub fn resize_refusal(&self) -> Option<String> {
+        self.lock().resize_refusal.clone()
     }
 
     /// Whether the person asked to disconnect.

@@ -163,6 +163,7 @@ With no channel flag the run requests no static channel.
 `move`, `click`, `down`, `up`, `xclick`, `wheel`, `hwheel`, `sync`, `resize WxH`, `screenshot NAME`, `pause NAME`,
 `shutdown`, `disconnect` and `close`. Lines starting with `#` are comments, times are milliseconds. Input PDUs are spaced
 5 ms apart by default, because a Windows Server 2025 lost and repeated input sent in a burst (`pace MS` changes it).
+`resize` waits up to 15 seconds for the Display Control channel and the server's capabilities, then is skipped.
 
     pace 5
     wait 1000

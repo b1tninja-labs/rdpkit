@@ -349,6 +349,8 @@ impl DvcHandler for DispHandler {
     fn open(&mut self, channel_id: u32, _priority: u8) -> bool {
         let mut s = self.0.borrow_mut();
         s.channel = Some(channel_id);
+        // The server sends its capabilities again on a new channel (MS-RDPEDISP 1.3).
+        s.caps = None;
         s.opened += 1;
         true
     }
@@ -397,7 +399,7 @@ pub struct Runner {
     last_how: &'static str,
     /// The pause in progress and when it began.
     pausing: Option<(String, u64)>,
-    /// Waiting for the Display Control channel since this time.
+    /// Waiting for the Display Control channel and the server's capabilities since this time.
     disp_wait_since: Option<u64>,
 }
 
@@ -405,7 +407,7 @@ pub struct Runner {
 /// unpaced burst and kept all of it at 5 ms (`docs/notes/live-input.md`).
 pub const DEFAULT_PACE_MS: u64 = 5;
 
-/// Longest wait for the Display Control channel to open before a `resize` is given up.
+/// Longest wait for the Display Control channel and the server's capabilities before a `resize` is given up.
 const DISP_WAIT_MS: u64 = 15_000;
 
 enum Ev {
@@ -613,16 +615,22 @@ impl Runner {
                 }
                 return Progress::Running;
             }
-            // A resize waits for the channel; every other step runs at once.
+            // A resize waits for the channel and then for the server's capabilities, which come first (MS-RDPEDISP
+            // 1.3); every other step runs at once.
             if let Step::Resize(w, h) = step {
-                let open = disp.and_then(|d| d.borrow().channel);
-                let Some(ch) = open else {
+                let (open, caps) = disp.map_or((None, false), |d| {
+                    let s = d.borrow();
+                    (s.channel, s.caps.is_some())
+                });
+                let Some(ch) = open.filter(|_| caps) else {
                     let since = *self.disp_wait_since.get_or_insert(now);
                     if now.saturating_sub(since) > DISP_WAIT_MS {
-                        self.note(
-                            now,
-                            "resize: the Display Control channel never opened; step skipped",
-                        );
+                        let why = if open.is_none() {
+                            "resize: the Display Control channel never opened; step skipped"
+                        } else {
+                            "resize: no Display Control capabilities from the server; step skipped"
+                        };
+                        self.note(now, why);
                         self.disp_wait_since = None;
                         self.next += 1;
                         continue;
@@ -1099,6 +1107,49 @@ mod tests {
         assert_eq!(m.width % 2, 0);
         // Without the server's limits the layout is still built.
         assert!(monitor_layout_bytes(None, 1280, 720).is_ok());
+    }
+
+    #[test]
+    fn a_resize_step_waits_for_the_capabilities_of_the_open_channel() {
+        let opts = crate::Options::new(crate::Credentials::new("", "u", "not-a-real-password"));
+        let mut session = Session::new(crate::driver::config(&opts)).unwrap();
+        let screen = Screen::new();
+        let disp = DispShared::default();
+        let mut handler = DispHandler(disp.clone());
+        let caps = DispPdu::Caps(disp::CapsPdu {
+            max_num_monitors: 1,
+            max_monitor_area_factor_a: 1920,
+            max_monitor_area_factor_b: 1080,
+        })
+        .encode()
+        .unwrap();
+        let mut r = Runner::new(vec![Step::Resize(800, 600)], Path::new("."));
+        assert!(handler.open(3, 0));
+        let p = r.advance(&mut session, 0, &screen, Some(&disp));
+        assert_eq!(p, Progress::Running, "open, no capabilities yet");
+        assert_eq!(disp.borrow().outgoing.len(), 0);
+        let _ = handler.message(3, &caps);
+        let p = r.advance(&mut session, 10, &screen, Some(&disp));
+        assert_eq!(p, Progress::Done);
+        assert_eq!(disp.borrow().outgoing.len(), 1);
+
+        // A reopened channel has sent no capabilities yet, and a server that never sends them ends the step.
+        handler.closed(3);
+        assert!(handler.open(4, 0));
+        disp.borrow_mut().outgoing.clear();
+        let mut r = Runner::new(vec![Step::Resize(800, 600)], Path::new("."));
+        let p = r.advance(&mut session, 100, &screen, Some(&disp));
+        assert_eq!(p, Progress::Running);
+        let p = r.advance(&mut session, 101 + DISP_WAIT_MS, &screen, Some(&disp));
+        assert_eq!(p, Progress::Done);
+        assert_eq!(disp.borrow().outgoing.len(), 0);
+        assert!(
+            r.log
+                .iter()
+                .any(|l| l.contains("no Display Control capabilities")),
+            "{:?}",
+            r.log
+        );
     }
 
     #[test]

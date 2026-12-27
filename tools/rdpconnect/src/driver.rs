@@ -767,9 +767,15 @@ fn serve_viewer(
             let note = match crate::script::monitor_layout_bytes(caps.as_ref(), w, h) {
                 Ok(bytes) => {
                     disp.borrow_mut().outgoing.push(bytes);
+                    viewer.hub().set_resize_refusal(None);
                     "layout queued".to_string()
                 }
-                Err(e) => e,
+                Err(e) => {
+                    viewer
+                        .hub()
+                        .set_resize_refusal(Some(format!("resize {w}x{h} {e}")));
+                    e
+                }
             };
             out.events.push(format!("t={now} resize {w}x{h}: {note}"));
         }
