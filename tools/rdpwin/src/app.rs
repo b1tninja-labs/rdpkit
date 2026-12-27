@@ -104,6 +104,16 @@ fn resize_request(resize: bool, kind: usize, client: (i32, i32)) -> Option<(u32,
     Some((edge(client.0)?, edge(client.1)?))
 }
 
+/// The title's state while the desktop is live.
+fn live_status(view_only: bool, refusal: Option<&str>) -> String {
+    let state = if view_only {
+        "connected (view only)"
+    } else {
+        "connected"
+    };
+    refusal.map_or_else(|| state.to_string(), |why| format!("{state}; {why}"))
+}
+
 /// The options of every attempt of this window.
 fn session_options(
     args: &Args,
@@ -233,6 +243,10 @@ struct App {
     clipboard: bool,
     /// `--resize`: the remote desktop follows the window.
     resize: bool,
+    /// The last size asked of a session; the next attempt is asked again.
+    wanted: Cell<Option<(u32, u32)>>,
+    /// The refused resize now shown in the title.
+    refusal: RefCell<Option<String>>,
     session: RefCell<Option<Session>>,
     pointer: RefCell<Pointer>,
     /// The desktop is live: input is sent.
@@ -248,6 +262,33 @@ struct App {
 }
 
 impl App {
+    /// A window's state before its first attempt: no pin, no profile.
+    fn new(host: String, options: Options, args: &Args) -> Self {
+        let desktop = (i32::from(options.width), i32::from(options.height));
+        Self {
+            host,
+            pin: Cell::new(None),
+            pending: Cell::new(None),
+            store: None,
+            profile_name: None,
+            fallback: None,
+            view_only: args.view_only,
+            clipboard: options.channels.view_clipboard,
+            options: RefCell::new(options),
+            resize: args.resize,
+            wanted: Cell::new(None),
+            refusal: RefCell::new(None),
+            session: RefCell::new(None),
+            pointer: RefCell::default(),
+            active: Cell::new(false),
+            desktop: Cell::new(desktop),
+            buttons: Cell::new(0),
+            own_clip: Cell::new(0),
+            closing: Cell::new(false),
+            failed: Cell::new(false),
+        }
+    }
+
     fn title(&self, window: Window, state: &str) {
         ffi::set_title(window, &format!("{} - {state} - rdpwin", self.host));
     }
@@ -260,6 +301,11 @@ impl App {
             self.view_only,
             notify,
         );
+        // The certificate question ends one attempt and makes another: a size asked of the first is not lost.
+        if let Some((w, h)) = self.wanted.get() {
+            let _ = session.hub.request_resize(w, h);
+        }
+        *self.refusal.borrow_mut() = None;
         *self.session.borrow_mut() = Some(session);
         self.title(window, "connecting");
     }
@@ -290,7 +336,9 @@ impl App {
         let Some((w, h)) = resize_request(self.resize, kind, ffi::client_size(window)) else {
             return;
         };
+        // Before the first attempt nothing is kept: the desktop starts at `--size`.
         if let Some(s) = self.session.borrow().as_ref() {
+            self.wanted.set(Some((w, h)));
             // Refused only when this run does not offer resize, and then nothing asks.
             let _ = s.hub.request_resize(w, h);
         }
@@ -353,7 +401,7 @@ impl App {
     /// Takes what the other threads left.
     fn news(&self, window: Window) {
         // Take everything under the borrow, act after it: some of the calls below send messages back to us.
-        let (active, desktop, pointer, clip, ended) = {
+        let (active, desktop, pointer, clip, refusal, ended) = {
             let session = self.session.borrow();
             let Some(s) = session.as_ref() else {
                 return;
@@ -364,7 +412,15 @@ impl App {
                 i32::try_from(r.picture.height).unwrap_or(0),
             );
             let ended = r.ended.clone();
-            (r.active, desktop, r.pointer.take(), r.clip.take(), ended)
+            let refusal = r.resize_refusal.clone();
+            (
+                r.active,
+                desktop,
+                r.pointer.take(),
+                r.clip.take(),
+                refusal,
+                ended,
+            )
         };
         self.desktop.set(desktop);
         if let Some(message) = pointer {
@@ -382,18 +438,22 @@ impl App {
         }
         if active && ended.is_none() && !self.active.replace(true) {
             eprintln!("rdpwin: connected, desktop {}x{}", desktop.0, desktop.1);
-            self.title(
-                window,
-                if self.view_only {
-                    "connected (view only)"
-                } else {
-                    "connected"
-                },
-            );
+            self.title(window, &live_status(self.view_only, None));
             if ffi::has_focus(window) {
                 self.sync_toggles();
             }
             self.on_active(window);
+        }
+        if self.active.get()
+            && !self.closing.get()
+            && ended.is_none()
+            && refusal != *self.refusal.borrow()
+        {
+            if let Some(why) = &refusal {
+                eprintln!("rdpwin: {why}");
+            }
+            self.title(window, &live_status(self.view_only, refusal.as_deref()));
+            *self.refusal.borrow_mut() = refusal;
         }
         ffi::invalidate(window);
         if let Some(ended) = ended {
@@ -696,26 +756,12 @@ pub fn run(args: &Args, target: Target) -> Result<ExitCode, String> {
     );
     let clipboard = options.channels.view_clipboard;
 
-    let app = Rc::new(App {
-        host: target.host,
-        pin: Cell::new(pin),
-        pending: Cell::new(None),
-        store,
-        profile_name: target.profile_name,
-        fallback,
-        options: RefCell::new(options),
-        view_only: args.view_only,
-        clipboard,
-        resize: args.resize,
-        session: RefCell::new(None),
-        pointer: RefCell::default(),
-        active: Cell::new(false),
-        desktop: Cell::new((i32::from(width), i32::from(height))),
-        buttons: Cell::new(0),
-        own_clip: Cell::new(0),
-        closing: Cell::new(false),
-        failed: Cell::new(false),
-    });
+    let mut app = App::new(target.host, options, args);
+    app.pin.set(pin);
+    app.store = store;
+    app.profile_name = target.profile_name;
+    app.fallback = fallback;
+    let app = Rc::new(app);
     ffi::register_class(CLASS, false);
     let menu = ffi::menu(
         "&Session",
@@ -973,6 +1019,119 @@ mod tests {
         }
     }
 
+    #[test]
+    fn without_resize_the_display_control_channel_is_not_offered() {
+        let offered = |given: &[&str]| {
+            let args = arguments(given);
+            let credentials = Credentials::new("", "u", "not-a-real-password");
+            session_options(&args, credentials, (800, 600), None, false)
+                .channels
+                .disp
+        };
+        assert!(!offered(&[]));
+        assert!(!offered(&["--view-only"]));
+        assert!(offered(&["--resize"]));
+    }
+
+    fn arguments(given: &[&str]) -> Args {
+        crate::args::parse(given.iter().map(ToString::to_string))
+            .unwrap()
+            .unwrap()
+    }
+
+    /// A window of the session's handler that is never shown.
+    fn hidden_window(host: &str, given: &[&str]) -> (Rc<App>, Window) {
+        let args = arguments(given);
+        let credentials = Credentials::new("", "u", "not-a-real-password");
+        let options = session_options(&args, credentials, (800, 600), None, false);
+        let app = Rc::new(App::new(host.to_string(), options, &args));
+        ffi::register_class("rdpwin.test.session", false);
+        let handler: Rc<dyn ffi::Handler> = Rc::clone(&app) as _;
+        let window = ffi::create_window(
+            "rdpwin.test.session",
+            "t",
+            ffi::WS_OVERLAPPEDWINDOW,
+            None,
+            handler,
+        )
+        .unwrap();
+        (app, window)
+    }
+
+    /// Sizes the window, which sends it `WM_SIZE`, and gives what the Hub should then hold.
+    fn size(window: Window, client: (i32, i32)) -> (u32, u32) {
+        ffi::size_client(window, client);
+        let (w, h) = ffi::client_size(window);
+        assert!(w > 0 && h > 0);
+        (u32::try_from(w).unwrap() & !1, u32::try_from(h).unwrap())
+    }
+
+    fn asked(app: &App) -> Option<(u32, u32)> {
+        app.session.borrow().as_ref().unwrap().hub.take_resize()
+    }
+
+    #[test]
+    fn a_wm_size_reaches_the_hub_only_with_resize() {
+        for given in [&["--resize"][..], &[]] {
+            let (app, window) = hidden_window("h", given);
+            let hub = rdpconnect::view::Hub::new(false, false);
+            // Offered in both runs, so that the window's own switch is what is tested.
+            hub.set_resize_offered(true);
+            *app.session.borrow_mut() = Some(Session::idle(hub));
+            let want = size(window, (501, 401));
+            assert_eq!(
+                asked(&app),
+                (!given.is_empty()).then_some(want),
+                "{given:?}"
+            );
+            ffi::destroy(window);
+        }
+    }
+
+    #[test]
+    fn a_size_asked_of_one_attempt_is_asked_of_the_next() {
+        // A port that was just free: both attempts fail to connect and never take the request.
+        let host = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().to_string()
+        };
+        let (app, window) = hidden_window(&host, &["--resize"]);
+        // Sized before the first attempt: the desktop starts at `--size`.
+        let _ = size(window, (640, 480));
+        app.start(window);
+        assert_eq!(asked(&app), None);
+        let want = size(window, (501, 401));
+        assert_eq!(asked(&app), Some(want));
+        // What `App::trust` does after a yes.
+        app.start(window);
+        assert_eq!(asked(&app), Some(want));
+        ffi::destroy(window);
+    }
+
+    #[test]
+    fn a_refused_resize_is_shown_in_the_title_until_one_is_sent() {
+        let (app, window) = hidden_window("h", &["--resize"]);
+        let hub = rdpconnect::view::Hub::new(false, false);
+        *app.session.borrow_mut() = Some(Session::idle(hub));
+        let show = |refusal: Option<&str>| {
+            {
+                let session = app.session.borrow();
+                let mut r = session.as_ref().unwrap().remote();
+                r.active = true;
+                r.resize_refusal = refusal.map(String::from);
+            }
+            app.news(window);
+            ffi::text(window)
+        };
+        assert_eq!(show(None), "h - connected - rdpwin");
+        assert_eq!(
+            show(Some("resize 8192x8192 refused")),
+            "h - connected; resize 8192x8192 refused - rdpwin"
+        );
+        assert_eq!(show(None), "h - connected - rdpwin");
+        ffi::destroy(window);
+    }
+
     /// Waits until `done` holds for what the window would read.
     fn until(s: &Session, what: &str, done: impl Fn(&crate::session::Remote) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(120);
@@ -989,8 +1148,7 @@ mod tests {
         }
     }
 
-    /// The window's own options and requests against `rdpserve --disp` in this process. No window is made: `WM_SIZE`
-    /// itself is not exercised here.
+    /// The window's own options and requests against `rdpserve --disp` in this process. No window is made here.
     #[test]
     fn with_resize_the_lab_server_takes_the_window_size_and_the_picture_follows() {
         let generated = cert::generate(
@@ -1035,6 +1193,17 @@ mod tests {
         let area = scale::fit(client, desktop);
         assert_eq!(scale::to_desktop(area, desktop, (799, 599)), (799, 599));
         assert_eq!(scale::to_desktop(area, desktop, (800, 300)), (799, 300));
+        // Over the lab server's area of 4096 by 4096: refused here, and the window is told why.
+        s.hub.request_resize(8192, 8192).unwrap();
+        until(&s, "the refusal", |r| {
+            r.resize_refusal.as_deref().is_some_and(|why| {
+                why.starts_with("resize 8192x8192 refused locally against the server limits")
+            })
+        });
+        s.hub.request_resize(640, 480).unwrap();
+        until(&s, "a sent size clears it", |r| {
+            r.resize_refusal.is_none() && (r.picture.width, r.picture.height) == (640, 480)
+        });
         s.hub.request_disconnect();
         let deadline = Instant::now() + Duration::from_secs(60);
         while s.remote().ended.is_none() {
@@ -1044,7 +1213,7 @@ mod tests {
         let report = server.join().unwrap();
         assert_eq!(
             (report.disp_layouts, report.disp_rejected, report.resizes),
-            (1, 0, 1)
+            (2, 0, 2)
         );
     }
 

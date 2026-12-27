@@ -108,7 +108,11 @@ verified** here and nothing above relies on it.
   both edges are clamped to 200..=8192, and one layout is sent after 300 ms without a new size, once the channel is open
   and the server's limits are known. A minimised window asks for nothing. Nothing is asked until Windows reports a
   size change after the connection has started (restoring a minimised window is one), so the desktop starts at `--size`
-  even if the window had to be made smaller to fit the screen. A server that does not serve the channel leaves the picture scaled as before. There is no resize key in a profile.
+  even if the window had to be made smaller to fit the screen. A size asked for before you answer the certificate question
+  is asked again of the connection that follows. A size over the server's Display Control limits is not sent: the title
+  shows `connected; resize WxH refused locally against the server limits: ...` (the same line goes to standard error),
+  the picture stays scaled as before, and the next size that is sent clears it. A server that does not serve the channel
+  leaves the picture scaled as before. There is no resize key in a profile.
 - Keys go by the keyboard's own scancode and extended bit, so the server's layout applies. Alt combinations, F10 and
   Alt+F4 go to the server. Keys and buttons still held are released when the window loses the focus.
 - Combinations Windows keeps for itself (Alt+Tab, the Windows key's shortcuts, Ctrl+Alt+Del) act locally; there is no
@@ -153,8 +157,10 @@ Profiles, run on 2026-12-25 on Windows 11 (the window was not driven):
 `--resize`, run on 2026-12-27 on Windows 11 against `tools/rdpserve --disp --no-egfx` on 127.0.0.1:
 
 - `cargo test`: the switch (off by default, refused with `--view-only`), when a window size is asked for, the mouse
-  mapping before and after the desktop follows, and a loopback run with the window's own options and no window (one
-  layout, one resize, the picture at 800x600 for a client area of 801x600);
+  mapping before and after the desktop follows, and a loopback run with the window's own options and no window (the
+  picture at 800x600 for a client area of 801x600, then 8192x8192 refused against the server's limits, then 640x480:
+  two layouts, two resizes); with a window that is never shown, that `WM_SIZE` reaches the Hub only with `--resize`, that
+  a second attempt is asked for the same size, and that the title shows a refusal until a size is sent;
 - the program itself, once, with `--insecure-trust-any`: the window was resized from another process with
   `SetWindowPos`; the server accepted one layout of the new client area (1478x964) and reported itself active again.
   Minimising and restoring afterwards sent no second layout. The same steps without `--resize` sent none, and both runs

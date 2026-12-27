@@ -40,6 +40,8 @@ pub struct Remote {
     pub pointer: Option<Vec<u8>>,
     /// Text the server copied, not yet taken.
     pub clip: Option<String>,
+    /// Why the last size asked for was not sent to the server (`--resize`), until one is.
+    pub resize_refusal: Option<String>,
     /// Set once, when the connection thread is done.
     pub ended: Option<Ended>,
 }
@@ -76,6 +78,15 @@ fn connect(host: &str, opts: &Options) -> Result<TcpStream, String> {
 }
 
 impl Session {
+    /// A session with no connection behind it, for the window's tests.
+    #[cfg(test)]
+    pub(crate) fn idle(hub: Arc<Hub>) -> Self {
+        Self {
+            hub,
+            remote: Arc::default(),
+        }
+    }
+
     /// The shared state.
     pub fn remote(&self) -> MutexGuard<'_, Remote> {
         lock(&self.remote)
@@ -134,15 +145,19 @@ fn pump(hub: &Hub, remote: &Mutex<Remote>, notify: &(dyn Fn() + Send + Sync)) {
     let mut seen = Seen::default();
     loop {
         let message = hub.frame(seen, WAIT);
+        // Not part of the frame message, so it is seen at the latest one `WAIT` later.
+        let refusal = hub.resize_refusal();
         let mut r = lock(remote);
         let Some(head) = r.picture.apply(&message) else {
             return;
         };
-        let news = head.frame != seen.frame
+        let news = r.resize_refusal != refusal
+            || head.frame != seen.frame
             || head.state != seen.state
             || head.pointer != seen.pointer
             || head.clip != seen.clip;
         r.active = head.state == Connection::Active as u8;
+        r.resize_refusal = refusal;
         if head.pointer != seen.pointer {
             r.pointer = Some(hub.pointer());
         }
