@@ -17,6 +17,8 @@ type WndProc = unsafe extern "system" fn(Handle, u32, usize, isize) -> isize;
 // Messages.
 pub const WM_DESTROY: u32 = 0x0002;
 pub const WM_SIZE: u32 = 0x0005;
+/// `wParam` of `WM_SIZE` for a window that was minimised.
+pub const SIZE_MINIMIZED: usize = 1;
 pub const WM_SETFOCUS: u32 = 0x0007;
 pub const WM_KILLFOCUS: u32 = 0x0008;
 pub const WM_PAINT: u32 = 0x000F;

@@ -19,6 +19,9 @@ rdpconnect = { version = "0.1.0", path = "../rdpconnect" }
 [dev-dependencies]
 # Only to name the dirty rectangle in a test.
 rdpkit = { version = "0.2.0", path = "../.." }
+# The lab server and its entropy source, first-party and by path, for the loopback resize test.
+rdpserve = { path = "../rdpserve" }
+tlskit-io = { version = "0.2.0", path = "../../../tlskit/tlskit-io" }
 
 [lints.rust]
 # `deny`, not `forbid`: `src/ffi.rs` is the one module that allows it; `src/main.rs` forbids it in every other one.

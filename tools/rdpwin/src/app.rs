@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use rdpconnect::trust::Refusal;
 use rdpconnect::view::input::Command;
-use rdpconnect::{Fingerprint, Options, TrustPolicy};
+use rdpconnect::{Credentials, Fingerprint, Options, TrustPolicy};
 
 use crate::args::Args;
 use crate::connect::Target;
@@ -91,6 +91,35 @@ fn initial_policy(given: &TrustPolicy, pin: Option<Fingerprint>) -> TrustPolicy 
         (TrustPolicy::Refuse, Some(fp)) => TrustPolicy::Pin(vec![fp]),
         _ => given.clone(),
     }
+}
+
+/// What a `WM_SIZE` of `kind` (its `wParam`) with this client area asks the server for: nothing without `--resize`, for
+/// a minimised window or for an empty area. Rounding and limits are the Hub's (`Hub::request_resize`), and so is the
+/// wait for the size to settle.
+fn resize_request(resize: bool, kind: usize, client: (i32, i32)) -> Option<(u32, u32)> {
+    if !resize || kind == ffi::SIZE_MINIMIZED {
+        return None;
+    }
+    let edge = |v: i32| u32::try_from(v).ok().filter(|v| *v > 0);
+    Some((edge(client.0)?, edge(client.1)?))
+}
+
+/// The options of every attempt of this window.
+fn session_options(
+    args: &Args,
+    credentials: Credentials,
+    size: (u16, u16),
+    pin: Option<Fingerprint>,
+    clipboard: bool,
+) -> Options {
+    let mut options = Options::new(credentials);
+    (options.width, options.height) = size;
+    options.trust = initial_policy(&args.trust, pin);
+    options.connect_timeout = Duration::from_secs(30);
+    options.channels.view_clipboard = clipboard && !args.view_only;
+    // `--resize` offers the Display Control endpoint; `Session::start` then lets the Hub take sizes.
+    options.channels.disp = args.resize;
+    options
 }
 
 /// Two lines of sixteen octets.
@@ -202,6 +231,8 @@ struct App {
     options: RefCell<Options>,
     view_only: bool,
     clipboard: bool,
+    /// `--resize`: the remote desktop follows the window.
+    resize: bool,
     session: RefCell<Option<Session>>,
     pointer: RefCell<Pointer>,
     /// The desktop is live: input is sent.
@@ -252,6 +283,17 @@ impl App {
     fn release_all(&self) {
         self.buttons.set(0);
         self.push(vec![Command::ReleaseAll]);
+    }
+
+    /// The window changed size. A size arriving while connecting is held by the Hub until the channel is open.
+    fn resized(&self, window: Window, kind: usize) {
+        let Some((w, h)) = resize_request(self.resize, kind, ffi::client_size(window)) else {
+            return;
+        };
+        if let Some(s) = self.session.borrow().as_ref() {
+            // Refused only when this run does not offer resize, and then nothing asks.
+            let _ = s.hub.request_resize(w, h);
+        }
     }
 
     fn area(&self, window: Window) -> scale::Area {
@@ -539,7 +581,10 @@ impl ffi::Handler for App {
             ffi::WM_PAINT => self.paint(window),
             // Painted whole in WM_PAINT; erasing first would flicker.
             ffi::WM_ERASEBKGND => return Some(1),
-            ffi::WM_SIZE => ffi::invalidate(window),
+            ffi::WM_SIZE => {
+                self.resized(window, wparam);
+                ffi::invalidate(window);
+            }
             ffi::WM_MOUSEMOVE => {
                 let (x, y) = self.at(window, scale::point_of(lparam));
                 self.push(vec![Command::Move(x, y)]);
@@ -642,12 +687,13 @@ pub fn run(args: &Args, target: Target) -> Result<ExitCode, String> {
         }
     }
     let (width, height) = (target.width, target.height);
-    let mut options = Options::new(target.credentials);
-    options.width = width;
-    options.height = height;
-    options.trust = initial_policy(&args.trust, pin);
-    options.connect_timeout = Duration::from_secs(30);
-    options.channels.view_clipboard = target.clipboard && !args.view_only;
+    let options = session_options(
+        args,
+        target.credentials,
+        (width, height),
+        pin,
+        target.clipboard,
+    );
     let clipboard = options.channels.view_clipboard;
 
     let app = Rc::new(App {
@@ -660,6 +706,7 @@ pub fn run(args: &Args, target: Target) -> Result<ExitCode, String> {
         options: RefCell::new(options),
         view_only: args.view_only,
         clipboard,
+        resize: args.resize,
         session: RefCell::new(None),
         pointer: RefCell::default(),
         active: Cell::new(false),
@@ -702,7 +749,13 @@ pub fn run(args: &Args, target: Target) -> Result<ExitCode, String> {
 
 #[cfg(test)]
 mod tests {
-    use rdpconnect::Credentials;
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::Instant;
+
+    use rdpserve::cert::{self, GenerateParams};
+    use rdpserve::{Account, Log, Security, ServeOptions, serve_connection};
+    use tlskit_io::random::OsRandom;
 
     use super::*;
 
@@ -906,6 +959,93 @@ mod tests {
         assert!(write_pin(Some(&file), "a", "h", fp(1), Some(p)).is_err());
         assert_eq!(std::fs::read(&file).unwrap(), b"garbage");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_size_is_asked_for_only_with_resize_and_a_visible_area() {
+        assert_eq!(resize_request(true, 0, (801, 600)), Some((801, 600)));
+        // Maximised is a size like any other.
+        assert_eq!(resize_request(true, 2, (1920, 1017)), Some((1920, 1017)));
+        assert_eq!(resize_request(false, 0, (801, 600)), None);
+        assert_eq!(resize_request(true, ffi::SIZE_MINIMIZED, (801, 600)), None);
+        for empty in [(0, 0), (0, 600), (800, 0), (-1, 600)] {
+            assert_eq!(resize_request(true, 0, empty), None, "{empty:?}");
+        }
+    }
+
+    /// Waits until `done` holds for what the window would read.
+    fn until(s: &Session, what: &str, done: impl Fn(&crate::session::Remote) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            {
+                let r = s.remote();
+                if done(&r) {
+                    return;
+                }
+                assert!(r.ended.is_none(), "{what}: ended: {:?}", r.ended);
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The window's own options and requests against `rdpserve --disp` in this process. No window is made: `WM_SIZE`
+    /// itself is not exercised here.
+    #[test]
+    fn with_resize_the_lab_server_takes_the_window_size_and_the_picture_follows() {
+        let generated = cert::generate(
+            &GenerateParams::now("rdpwin resize test", vec![]),
+            &mut OsRandom,
+        )
+        .unwrap();
+        let fingerprint = Fingerprint(generated.identity.fingerprint());
+        let password = "rdpwin-test-password-not-real";
+        let mut serve = ServeOptions::new(Security::Tls {
+            identity: generated.identity,
+            versions: rdpserve::tlsserver::Versions::default(),
+            account: Some(Account::new("lab-user", "LAB", password)),
+        });
+        (serve.width, serve.height) = (320, 240);
+        serve.egfx = false;
+        serve.disp = true;
+        serve.connect_timeout = Duration::from_secs(60);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            serve_connection(stream, &serve, &Log::capturing())
+        });
+
+        let args = crate::args::parse(["--resize".to_string()])
+            .unwrap()
+            .unwrap();
+        let credentials = Credentials::new("LAB", "lab-user", password);
+        let options = session_options(&args, credentials, (320, 240), Some(fingerprint), false);
+        let s = Session::start(addr, options, args.view_only, Arc::new(|| {}));
+        until(&s, "the desktop", |r| r.active && r.picture.width == 320);
+        assert!(s.hub.resize_offered());
+        let client = (801, 600);
+        let (w, h) = resize_request(args.resize, 0, client).unwrap();
+        s.hub.request_resize(w, h).unwrap();
+        until(&s, "the new size", |r| {
+            (r.picture.width, r.picture.height) == (800, 600)
+        });
+        // The mouse maps into the new desktop: one bar pixel on the right of an odd-width window.
+        let desktop = (800, 600);
+        let area = scale::fit(client, desktop);
+        assert_eq!(scale::to_desktop(area, desktop, (799, 599)), (799, 599));
+        assert_eq!(scale::to_desktop(area, desktop, (800, 300)), (799, 300));
+        s.hub.request_disconnect();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while s.remote().ended.is_none() {
+            assert!(Instant::now() < deadline, "no end");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let report = server.join().unwrap();
+        assert_eq!(
+            (report.disp_layouts, report.disp_rejected, report.resizes),
+            (1, 0, 1)
+        );
     }
 
     /// Needs two `rdpserve --generate-cert` servers on this machine and test credentials; see the README. Run with

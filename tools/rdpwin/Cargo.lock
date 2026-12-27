@@ -3,10 +3,21 @@
 version = 4
 
 [[package]]
+name = "berkit"
+version = "0.1.0"
+
+[[package]]
 name = "cryptokit"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "205376fa61e9ffa0d7efa4720f45e0613192733aff098e3afe26f741f631819e"
+
+[[package]]
+name = "pemkit"
+version = "0.1.1"
+dependencies = [
+ "berkit",
+]
 
 [[package]]
 name = "rdpconnect"
@@ -22,11 +33,25 @@ name = "rdpkit"
 version = "0.2.0"
 
 [[package]]
+name = "rdpserve"
+version = "0.1.0"
+dependencies = [
+ "pemkit",
+ "rdpkit",
+ "tlskit",
+ "tlskit-io",
+ "tlskit-pki",
+ "x509kit",
+]
+
+[[package]]
 name = "rdpwin"
 version = "0.1.0"
 dependencies = [
  "rdpconnect",
  "rdpkit",
+ "rdpserve",
+ "tlskit-io",
 ]
 
 [[package]]
@@ -34,6 +59,7 @@ name = "tlskit"
 version = "0.2.0"
 dependencies = [
  "cryptokit",
+ "x509kit",
 ]
 
 [[package]]
@@ -41,4 +67,20 @@ name = "tlskit-io"
 version = "0.2.0"
 dependencies = [
  "tlskit",
+]
+
+[[package]]
+name = "tlskit-pki"
+version = "0.2.0"
+dependencies = [
+ "pemkit",
+ "tlskit",
+ "x509kit",
+]
+
+[[package]]
+name = "x509kit"
+version = "0.1.1"
+dependencies = [
+ "berkit",
 ]

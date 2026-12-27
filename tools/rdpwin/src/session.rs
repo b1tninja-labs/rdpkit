@@ -91,6 +91,8 @@ impl Session {
         notify: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
         let hub = Hub::new(view_only, opts.channels.view_clipboard);
+        // As `rdpconnect --resize`: offered exactly when the Display Control endpoint is.
+        hub.set_resize_offered(opts.channels.disp);
         opts.view = Some(Arc::clone(&hub));
         let remote = Arc::new(Mutex::new(Remote::default()));
 

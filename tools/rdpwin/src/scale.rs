@@ -134,6 +134,26 @@ mod tests {
     }
 
     #[test]
+    fn the_mouse_maps_after_the_window_and_the_desktop_change_size() {
+        // The window grew; until the server answers, the old desktop is scaled into it.
+        let client = (1001, 601);
+        let old = (800, 600);
+        let a = fit(client, old);
+        assert_eq!(a, area(100, 0, 801, 601));
+        assert_eq!(to_desktop(a, old, (100, 0)), (0, 0));
+        assert_eq!(to_desktop(a, old, (900, 600)), (799, 599));
+        // The desktop followed (the width rounded down to even): pixel for pixel, clamped on the spare column.
+        let new = (1000, 601);
+        let a = fit(client, new);
+        assert_eq!(a, area(0, 0, 1000, 601));
+        for at in [(0, 0), (517, 333), (999, 600)] {
+            let want = (u16::try_from(at.0).unwrap(), u16::try_from(at.1).unwrap());
+            assert_eq!(to_desktop(a, new, at), want);
+        }
+        assert_eq!(to_desktop(a, new, (1000, 600)), (999, 600));
+    }
+
+    #[test]
     fn bars_cover_what_the_picture_does_not() {
         assert!(bars((800, 600), area(0, 0, 800, 600)).is_empty());
         for client in [(1000, 600), (400, 500), (777, 333)] {
