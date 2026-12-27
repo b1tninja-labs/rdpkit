@@ -9,10 +9,12 @@ MS-RDPEDISP (display control virtual channel extension) read through `openspecs_
 | 2.2.2.1 | read | Caps PDU: header, `MaxNumMonitors`, `MaxMonitorAreaFactorA`, `MaxMonitorAreaFactorB` (all u32); area limit is the product of the three. 20 bytes. |
 | 2.2.2.2 | read | Layout PDU: header, `MonitorLayoutSize` (MUST be 40), `NumMonitors`, then the monitors. Whole layout every time. Area MUST NOT exceed the caps limit. |
 | 2.2.2.2.1 | read | Ten u32 fields, `Left`/`Top` signed. Width 200..=8192 and not odd; height 200..=8192. Physical size, orientation, scale factors: "MUST be ignored" when out of range. Primary flag 0x1; primary is (0, 0). |
-| 3.1.5.1, 3.1.5.2 | read | Server applies a layout (SHOULD) only if fields valid, no overlap, each monitor adjacent to another (a single point counts). |
-| 3.2.1.1, 3.2.1.2, 3.2.5.1, 3.2.5.2 | read | Client stores the three caps fields; layout area must not exceed their product. |
+| 1.3 | read | The messages are strictly sequential: after the channel is opened the server sends its capabilities, to which the client must adhere in the layout it sends. |
+| 3.1.5.1 | read | The capabilities PDU is populated as 2.2.2.1 describes; no further rule. |
+| 3.1.5.2 | read | Server applies a layout (SHOULD) only if fields valid, no overlap, each monitor adjacent to another (a single point counts). |
+| 3.2.1.1, 3.2.1.2, 3.2.1.3, 3.2.5.1, 3.2.5.2 | read | Client stores the three caps fields; layout area must not exceed their product. |
 | 1.7, 3.1.3, 4, 5.1 | read | Each is "None". Section 4 has no examples, so there are no specification vectors. |
-| 1.x other, 3.1.1, 3.1.2, 3.1.4, 3.1.6, 3.1.7, 3.2.1.3, 3.2.2-3.2.4, 3.2.6, 3.2.7, 5.2, 6, 7, 8 | not read | Not needed for the layouts (3.2.1.3 mirrors 3.2.1.2; 6 holds only product notes). |
+| 1.x other, 3.1.1, 3.1.2, 3.1.4, 3.1.6, 3.1.7, 3.2.2-3.2.4, 3.2.6, 3.2.7, 5.2, 6, 7, 8 | not read | Not needed for the layouts (6 holds only product notes). |
 
 ## Decisions
 
@@ -31,13 +33,11 @@ MS-RDPEDISP (display control virtual channel extension) read through `openspecs_
 - Whether the layout "area" in 2.2.2.2 and 3.2.5.2 is the sum of monitor areas or a bounding box: the sum is used.
 - Whether `Flags` bits other than 0x1 must be zero: carried as received.
 - Whether the `Height` rule has an even-value requirement: only `Width` says "not odd".
-- Whether the PDU order is constrained (caps before layout): 3.x read gives no sequencing rule beyond the two PDUs.
 
 ## Inconsistencies in the specification
 
 1. `Width` must be even; `Height` has no such rule although the field descriptions are otherwise parallel.
 2. The `MAY`-less "MUST be ignored" fields use "percent" for scale factors without stating the unit of the stored value; the code treats 100 as 100 percent.
-3. 3.2.1.3 was not read; 3.2.1.2 and the caps layout imply the symmetric text.
 
 ## Suggested ROADMAP rows
 
