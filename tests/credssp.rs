@@ -10,10 +10,10 @@
 use rdpkit::Error;
 use rdpkit::credssp::{
     AuthInputs, AuthenticateMessage, AvPair, ChallengeMessage, CredSsp, CredSspConfig, Credentials,
-    NegotiateMessage, NtlmClient, NtlmSession, Role, SecretKey, TsCredentials, TsPasswordCreds,
-    TsRequest, Version, av, channel_bindings_hash, client_binding_hash, compute_mic,
-    compute_ntlmv2_response, crypto, encode_av_pairs, flag, gss_channel_bindings, ntowf_v2,
-    parse_av_pairs, public_key_plus_one, seal_key, server_binding_hash, sign_key,
+    NegotiateMessage, NtlmClient, NtlmPolicy, NtlmSession, Role, SecretKey, TsCredentials,
+    TsPasswordCreds, TsRequest, Version, av, channel_bindings_hash, client_binding_hash,
+    compute_mic, compute_ntlmv2_response, crypto, encode_av_pairs, flag, gss_channel_bindings,
+    ntowf_v2, parse_av_pairs, public_key_plus_one, seal_key, server_binding_hash, sign_key,
     subject_public_key, try_public_key_plus_one,
 };
 use rdpkit::spnego::{
@@ -1852,4 +1852,103 @@ fn c2_a_missing_name_is_not_hidden_by_other_pairs() {
     client
         .authenticate(&ok, &auth_inputs_default_flags())
         .unwrap();
+}
+
+/// The MS-NLMP 4.2.4.3 challenge with `extra` appended to its `TargetInfo`, and that list.
+fn challenge_adding(extra: &[(u16, &[u8])]) -> (Vec<u8>, Vec<u8>) {
+    let mut ch = ChallengeMessage::decode(&spec_challenge()).unwrap();
+    let mut pairs = parse_av_pairs(&ch.target_info).unwrap();
+    pairs.extend(extra.iter().map(|&(id, value)| AvPair {
+        id,
+        value: value.to_vec(),
+    }));
+    ch.target_info = encode_av_pairs(&pairs).unwrap();
+    (ch.encode().unwrap(), ch.target_info)
+}
+
+/// The `AV_PAIR` list an `NtlmClient` with `policy` signs for `challenge`: what follows the proof
+/// (16 octets) and the fixed part of `NTLMv2_CLIENT_CHALLENGE` (28 octets).
+fn signed_av_list(challenge: &[u8], policy: NtlmPolicy, with_mic: bool) -> Vec<u8> {
+    let mut client = NtlmClient::new(spec_credentials(), "W", None).with_policy(policy);
+    client.negotiate().unwrap();
+    let mut inputs = auth_inputs_default_flags();
+    inputs.with_mic = with_mic;
+    let out = client.authenticate(challenge, &inputs).unwrap();
+    let auth = AuthenticateMessage::decode(&out.message).unwrap();
+    auth.nt_response[44..].to_vec()
+}
+
+fn values_of(list: &[u8], id: u16) -> Vec<Vec<u8>> {
+    let pairs = parse_av_pairs(list).unwrap();
+    pairs
+        .into_iter()
+        .filter(|a| a.id == id)
+        .map(|a| a.value)
+        .collect()
+}
+
+/// A relay must not choose the channel bindings or target name the client signs.
+#[test]
+fn server_supplied_channel_bindings_and_target_name_are_dropped() {
+    let (challenge, _) = challenge_adding(&[
+        (av::CHANNEL_BINDINGS, &[7; 16]),
+        (av::TARGET_NAME, b"h\0"),
+        (av::CHANNEL_BINDINGS, &[8; 16]),
+        (av::TARGET_NAME, b"i\0"),
+    ]);
+    let none: Vec<Vec<u8>> = Vec::new();
+
+    let list = signed_av_list(&challenge, NtlmPolicy::default(), false);
+    assert_eq!(values_of(&list, av::CHANNEL_BINDINGS), none);
+    assert_eq!(values_of(&list, av::TARGET_NAME), none);
+
+    let bindings_only = NtlmPolicy {
+        channel_bindings: Some(b"bindings".to_vec()),
+        ..NtlmPolicy::default()
+    };
+    let list = signed_av_list(&challenge, bindings_only, false);
+    let own = vec![crypto::md5(b"bindings").to_vec()];
+    assert_eq!(values_of(&list, av::CHANNEL_BINDINGS), own);
+    assert_eq!(values_of(&list, av::TARGET_NAME), none);
+
+    let name_only = NtlmPolicy {
+        target_name: Some("t".into()),
+        ..NtlmPolicy::default()
+    };
+    let list = signed_av_list(&challenge, name_only, false);
+    assert_eq!(values_of(&list, av::CHANNEL_BINDINGS), none);
+    assert_eq!(values_of(&list, av::TARGET_NAME), [b"t\0".to_vec()]);
+}
+
+/// Bits 0x2 and 0x4 of `MsvAvFlags` are the client's statements, and one pair states them.
+#[test]
+fn server_supplied_av_flags_are_cleared_and_sent_once() {
+    let flags = |values: &[u32], policy: NtlmPolicy, with_mic| {
+        let bytes: Vec<[u8; 4]> = values.iter().map(|v| v.to_le_bytes()).collect();
+        let extra: Vec<(u16, &[u8])> = bytes.iter().map(|b| (av::FLAGS, &b[..])).collect();
+        let (challenge, _) = challenge_adding(&extra);
+        values_of(&signed_av_list(&challenge, policy, with_mic), av::FLAGS)
+    };
+    let one = |v: u32| vec![v.to_le_bytes().to_vec()];
+    let unverified = NtlmPolicy {
+        target_name: Some("t".into()),
+        unverified_target_name: true,
+        ..NtlmPolicy::default()
+    };
+
+    assert_eq!(flags(&[7], NtlmPolicy::default(), false), one(1));
+    assert_eq!(flags(&[0, 6], NtlmPolicy::default(), false), one(0));
+    assert_eq!(flags(&[1, 1], NtlmPolicy::default(), false), one(1));
+    assert_eq!(flags(&[5, 6], NtlmPolicy::default(), true), one(3));
+    assert_eq!(flags(&[3, 6], unverified, false), one(5));
+}
+
+#[test]
+fn a_target_info_with_nothing_to_drop_or_add_is_echoed_byte_for_byte() {
+    let (challenge, mut want) = challenge_adding(&[(av::FLAGS, &[1, 0, 0, 0])]);
+    want.extend_from_slice(&[0; 4]);
+    assert_eq!(
+        signed_av_list(&challenge, NtlmPolicy::default(), false),
+        want
+    );
 }
