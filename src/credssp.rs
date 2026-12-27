@@ -2117,15 +2117,11 @@ impl NtlmClient {
         Ok(())
     }
 
-    /// The `AV_PAIR` list the client echoes in `NTLMv2_CLIENT_CHALLENGE`: the server's, plus
-    /// `MsvAvFlags` bits, `MsvAvChannelBindings` and `MsvAvTargetName` as the policy asks.
+    /// The `AV_PAIR` list the client echoes in `NTLMv2_CLIENT_CHALLENGE`: the server's without
+    /// any `MsvAvChannelBindings` or `MsvAvTargetName` and with at most one `MsvAvFlags`, plus
+    /// `MsvAvFlags` bits, `MsvAvChannelBindings` and `MsvAvTargetName` as the policy asks. A list
+    /// with nothing to drop or add is returned byte for byte.
     fn client_target_info(&self, target_info: &[u8], with_mic: bool) -> Result<Vec<u8>, Error> {
-        fn set(pairs: &mut Vec<AvPair>, id: u16, value: Vec<u8>) {
-            match pairs.iter_mut().find(|p| p.id == id) {
-                Some(p) => p.value = value,
-                None => pairs.push(AvPair { id, value }),
-            }
-        }
         let p = &self.policy;
         let send_cb = p.channel_bindings.is_some() || p.send_binding_pairs;
         let send_tn = p.target_name.is_some() || p.send_binding_pairs;
@@ -2133,29 +2129,59 @@ impl NtlmClient {
         if p.target_name.is_some() && p.unverified_target_name {
             bits |= AV_FLAG_UNVERIFIED_TARGET_NAME;
         }
-        if bits == 0 && !send_cb && !send_tn {
+        let mut pairs = parse_av_pairs(target_info)?;
+        // MS-NLMP 3.1.5.1.2 has the client add these two pairs and these two `MsvAvFlags` bits, and
+        // says nothing about copies from the server. Dropping the server's is this crate's choice:
+        // echoed under the NTLMv2 proof, they let a relay choose what the client appears to claim,
+        // and so pass Extended Protection with the real server's values.
+        let client_only = |id| id == av::CHANNEL_BINDINGS || id == av::TARGET_NAME;
+        let client_bits = AV_FLAG_MIC_PROVIDED | AV_FLAG_UNVERIFIED_TARGET_NAME;
+        let claimed = pairs.iter().any(|a| {
+            a.id == av::FLAGS
+                && a.value
+                    .first()
+                    .is_none_or(|b| u32::from(*b) & client_bits != 0)
+        });
+        let repeated = pairs.iter().filter(|a| a.id == av::FLAGS).count() > 1;
+        let rewrite_flags = bits != 0 || claimed || repeated;
+        let supplied = pairs.iter().any(|a| client_only(a.id));
+        if !rewrite_flags && !supplied && !send_cb && !send_tn {
             return Ok(target_info.to_vec());
         }
-        let mut pairs = parse_av_pairs(target_info)?;
-        if bits != 0 {
-            let cur = match pairs.iter().find(|a| a.id == av::FLAGS) {
-                Some(a) => u32::from_le_bytes(
-                    a.value
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| Error::Invalid("MsvAvFlags length"))?,
-                ),
-                None => 0,
-            };
-            set(&mut pairs, av::FLAGS, (cur | bits).to_le_bytes().to_vec());
+        pairs.retain(|a| !client_only(a.id));
+        if rewrite_flags {
+            // One copy only, where the first one stood: another would carry the server's bits.
+            let mut seen = false;
+            pairs.retain(|a| a.id != av::FLAGS || !core::mem::replace(&mut seen, true));
+            match pairs.iter_mut().find(|a| a.id == av::FLAGS) {
+                Some(a) => {
+                    let cur = u32::from_le_bytes(
+                        a.value
+                            .as_slice()
+                            .try_into()
+                            .map_err(|_| Error::Invalid("MsvAvFlags length"))?,
+                    );
+                    a.value = ((cur & !client_bits) | bits).to_le_bytes().to_vec();
+                }
+                None => pairs.push(AvPair {
+                    id: av::FLAGS,
+                    value: bits.to_le_bytes().to_vec(),
+                }),
+            }
         }
         if send_cb {
             let hash = p.channel_bindings.as_deref().map_or([0u8; 16], crypto::md5);
-            set(&mut pairs, av::CHANNEL_BINDINGS, hash.to_vec());
+            pairs.push(AvPair {
+                id: av::CHANNEL_BINDINGS,
+                value: hash.to_vec(),
+            });
         }
         if send_tn {
             let name = p.target_name.as_deref().map(utf16le).unwrap_or_default();
-            set(&mut pairs, av::TARGET_NAME, name);
+            pairs.push(AvPair {
+                id: av::TARGET_NAME,
+                value: name,
+            });
         }
         encode_av_pairs(&pairs)
     }
