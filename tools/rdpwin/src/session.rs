@@ -222,4 +222,28 @@ mod tests {
         assert!(why.starts_with("connect:"), "{why}");
         assert!(!why.contains("password"));
     }
+
+    #[test]
+    fn a_refused_resize_wakes_the_window_when_nothing_else_changes() {
+        let hub = Hub::new(false, false);
+        let remote = Arc::new(Mutex::new(Remote::default()));
+        let (tx, rx) = mpsc::channel();
+        let thread = {
+            let (hub, remote) = (Arc::clone(&hub), Arc::clone(&remote));
+            thread::spawn(move || {
+                pump(&hub, &remote, &move || {
+                    let _ = tx.send(());
+                });
+            })
+        };
+        // Whatever the first look reports has passed once nothing arrives for longer than two looks.
+        while rx.recv_timeout(WAIT * 3).is_ok() {}
+
+        hub.set_resize_refusal(Some("8192x8192".to_owned()));
+        rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert_eq!(lock(&remote).resize_refusal.as_deref(), Some("8192x8192"));
+
+        hub.set_connection(Connection::Ended);
+        thread.join().unwrap();
+    }
 }

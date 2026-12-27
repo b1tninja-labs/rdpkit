@@ -111,7 +111,7 @@ verified** here and nothing above relies on it.
   even if the window had to be made smaller to fit the screen. A size asked for before you answer the certificate question
   is asked again of the connection that follows. A size over the server's Display Control limits is not sent: the title
   shows `connected; resize WxH refused locally against the server limits: ...` (the same line goes to standard error),
-  the picture stays scaled as before, and the next size that is sent clears it. A server that does not serve the channel
+  at the latest half a second after the refusal, the picture stays scaled as before, and the next size that is sent clears it. A server that does not serve the channel
   leaves the picture scaled as before. There is no resize key in a profile.
 - Keys go by the keyboard's own scancode and extended bit, so the server's layout applies. Alt combinations, F10 and
   Alt+F4 go to the server. Keys and buttons still held are released when the window loses the focus.
