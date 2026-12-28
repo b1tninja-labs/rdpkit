@@ -56,7 +56,9 @@ The connect window has a **Profile** picker above the Server row (the first entr
 a profile fills server, user name, domain, the clipboard checkbox and the desktop size, and puts the cursor in the
 password box. **The password is never filled in and never saved**: there is no password field in the profile type, in the
 file, or in any option. Tick **Save as profile**, give it a name and connect to write the profile (server, user, domain,
-size, clipboard; a name that exists is replaced after you confirm). Command line:
+size, clipboard). Saving the picked profile again for its own server replaces it without a question. Replacing any other
+profile of that name, or saving under a name whose profile is for a different server, asks first (default No; No leaves
+the window open and nothing is written). Command line:
 
     rdpwin --list-profiles                 # name, server and user, tab separated
     rdpwin --profile lab                   # fills the connect window; with RDP_PASSWORD set it connects at once
@@ -65,6 +67,13 @@ size, clipboard; a name that exists is replaced after you confirm). Command line
 
 `--clipboard` can only turn sharing on (a profile that has it on keeps it). A trust option on the command line
 (`--trust-fingerprint`, `--insecure-trust-any`) wins over the profile's pin.
+
+`--profile X --host OTHER`, where OTHER is not the server of X, still takes from X the **user name, domain and
+clipboard setting** (and the desktop size, unless `--size` is given). X's **pin is dropped**, so OTHER's certificate is
+asked about as on first use unless a trust option is given, and the connection is not tied to X: no pin is written to it.
+With the password variable set this connects at once, with X's user and domain (`RDP_USER` and `RDP_DOMAIN` instead
+when `RDP_USER` is set), and the sign-in happens after the certificate is accepted. Without it the connect window opens,
+filled from X, with **New** in the picker.
 
 **The file** is `%APPDATA%\rdpwin\profiles.txt` (`%USERPROFILE%\.rdpwin\profiles.txt` when `APPDATA` is not set). It is
 plain text, at most 64 KiB, and may be edited by hand:
@@ -95,7 +104,8 @@ If the server presents a different one, the window says the certificate **change
 fingerprint, and offers a separate question, default No, to replace the pin; nothing is replaced unless you answer Yes,
 and (as for first use) the new fingerprint is written only after the desktop is live. A failed save is reported and the
 connection goes on. Changing the server name of a profile in the window drops its pin for that connection; writing the same server another
-way (capitals, or the default port spelled out) does not.
+way (capitals, or the default port spelled out) does not. Ticking **Save as profile** under the old name then asks
+before the profile and its pin are replaced.
 
 This is application policy, so there is no specification to cite. How `mstsc` treats saved certificates is **not
 verified** here and nothing above relies on it.
@@ -174,6 +184,12 @@ The pin and save paths, run on 2026-12-27 on Windows 11 (no window was shown):
   is live; a profile too long for the 64 KiB file is reported and the file is unchanged; the connect window, never shown,
   keeps the pin for the same server written another way and drops it for another;
 - the ignored loopback test above passed against two `rdpserve --generate-cert` servers.
+
+Replacing a profile, run on 2026-12-28 on Windows 11 (no window was shown):
+
+- `cargo test`: the connect window, never shown and with its question answered by the test, asks before the picked
+  profile is replaced by one for another server, and No connects nothing; saving it again for its own server, or under a
+  new name, asks nothing. The question box itself was not seen.
 
 Not verified:
 
