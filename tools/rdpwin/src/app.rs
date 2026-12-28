@@ -1300,6 +1300,18 @@ mod tests {
     }
 
     #[test]
+    fn saving_as_the_connection_starts_keeps_the_pin() {
+        let dir = scratch("start-pin");
+        let file = dir.join("profiles.txt");
+        let (dialogs, said) = dialogs(false);
+        // The profile as made from the target carries no pin of its own here: the argument is what is written.
+        save_on_connect(Some(&file), saved("h", None), Some(fp(1)), &dialogs);
+        assert_eq!(profiles::load(&file).unwrap(), [saved("h", Some(fp(1)))]);
+        assert!(said.borrow().is_empty(), "{said:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_profile_too_long_for_the_file_is_said_and_the_file_is_left_as_it_was() {
         let dir = scratch("long");
         let file = dir.join("profiles.txt");
