@@ -548,7 +548,8 @@ mod tests {
         assert!(may_pin(&p, "HOST-A"));
         assert!(!may_pin(&p, "host-b"));
         assert!(!may_pin(&p, "host-a:3390"));
-        assert!(same_host("[::1]:3389", "[::1]:3389"));
+        assert!(same_host("[::1]", "[::1]:3389"));
+        assert!(!same_host("[::1]", "[::1]:3390"));
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use rdpconnect::{Fingerprint, TrustPolicy};
+use rdpconnect::{Credentials, Fingerprint, TrustPolicy};
 
 use crate::profiles::{self, Profile};
 
@@ -112,18 +112,35 @@ impl Args {
     }
 }
 
-/// Runs `f` on the password text and wipes the password on every path, whatever `f` returns.
-pub fn with_secret<T>(secret: String, f: impl FnOnce(&str) -> T) -> T {
-    with_secret_bytes(secret, f).0
-}
-
-/// [`with_secret`], also handing back the wiped buffer so a test can see it is all zero.
-fn with_secret_bytes<T>(secret: String, f: impl FnOnce(&str) -> T) -> (T, Vec<u8>) {
-    let out = f(&secret);
-    let mut bytes = secret.into_bytes();
+/// Overwrites a secret with zeros where it lies (the same buffer, the same length). Best effort: see
+/// [`Credentials`]'s own wiping.
+pub fn wipe(secret: &mut String) {
+    let mut bytes = std::mem::take(secret).into_bytes();
     bytes.fill(0);
     std::hint::black_box(&bytes);
-    (out, bytes)
+    // Zeros are UTF-8, so the buffer goes back and a test can see it.
+    *secret = String::from_utf8(bytes).unwrap_or_default();
+}
+
+/// `named` (the account of `RDP_USER`) when there is one; otherwise the user and domain of the profile in use with
+/// `password`. `password` is wiped before this returns, whichever it was.
+///
+/// # Errors
+/// The error of `named`, when there is no profile user or no password either.
+pub fn account_or_profile(
+    args: &Args,
+    named: Result<Credentials, String>,
+    password: &mut String,
+) -> Result<Credentials, String> {
+    let account = named.or_else(|e| {
+        if args.user.is_empty() || password.is_empty() {
+            Err(e)
+        } else {
+            Ok(Credentials::new(&args.domain, &args.user, password))
+        }
+    });
+    wipe(password);
+    account
 }
 
 fn size(s: &str) -> Result<(u16, u16), String> {
@@ -251,12 +268,30 @@ mod tests {
 
     #[test]
     fn the_password_is_wiped_on_every_path() {
-        let (kept, bytes) = with_secret_bytes("hunter2".to_string(), |s| Some(s.len()));
-        assert_eq!(kept, Some(7));
-        assert_eq!(bytes, vec![0; 7]);
-        let (none, bytes) = with_secret_bytes("hunter2".to_string(), |_| None::<()>);
-        assert!(none.is_none());
-        assert_eq!(bytes, vec![0; 7]);
+        let mut a = p(&[]).unwrap().unwrap();
+        a.apply(&profile());
+        let named = || Ok(Credentials::new("", "bob", "other"));
+        let unset = || Err("RDP_USER is not set".to_string());
+        let run = |args: &Args, given: Result<Credentials, String>, text: &str| {
+            let mut password = text.to_string();
+            let out = account_or_profile(args, given, &mut password);
+            assert_eq!(password.as_bytes(), vec![0; text.len()], "not wiped");
+            out
+        };
+        // RDP_USER wins; the profile's account is the fallback.
+        assert_eq!(run(&a, named(), "hunter2").unwrap().user(), "bob");
+        let got = run(&a, unset(), "hunter2").unwrap();
+        assert_eq!(
+            (got.user(), got.domain(), got.expose_password()),
+            ("alice", "LAB", "hunter2")
+        );
+        // No password, or no profile user: the first error stands.
+        assert_eq!(run(&a, unset(), "").unwrap_err(), "RDP_USER is not set");
+        a.user.clear();
+        assert_eq!(
+            run(&a, unset(), "hunter2").unwrap_err(),
+            "RDP_USER is not set"
+        );
     }
 
     #[test]

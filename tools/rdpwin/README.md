@@ -94,7 +94,8 @@ only **after the desktop is live**, not when you click Yes. From then on the pro
 If the server presents a different one, the window says the certificate **changed**, shows the saved and the new
 fingerprint, and offers a separate question, default No, to replace the pin; nothing is replaced unless you answer Yes,
 and (as for first use) the new fingerprint is written only after the desktop is live. A failed save is reported and the
-connection goes on. Changing the server name of a profile in the window drops its pin for that connection.
+connection goes on. Changing the server name of a profile in the window drops its pin for that connection; writing the same server another
+way (capitals, or the default port spelled out) does not.
 
 This is application policy, so there is no specification to cite. How `mstsc` treats saved certificates is **not
 verified** here and nothing above relies on it.
@@ -166,6 +167,14 @@ Profiles, run on 2026-12-25 on Windows 11 (the window was not driven):
   Minimising and restoring afterwards sent no second layout. The same steps without `--resize` sent none, and both runs
   ended without an error when the window was closed. The picture and the mouse were not looked at in that run.
 
+The pin and save paths, run on 2026-12-27 on Windows 11 (no window was shown):
+
+- `cargo test`, with the session window's message boxes replaced by the test: a changed certificate is asked about, No
+  writes nothing and makes no second attempt, Yes connects with the new certificate and writes it only when the desktop
+  is live; a profile too long for the 64 KiB file is reported and the file is unchanged; the connect window, never shown,
+  keeps the pin for the same server written another way and drops it for another;
+- the ignored loopback test above passed against two `rdpserve --generate-cert` servers.
+
 Not verified:
 
 - `--resize` with the graphics pipeline (`rdpserve --disp` does not apply a layout then), against any Windows server,
@@ -173,8 +182,8 @@ Not verified:
 - the connect window's profile picker, its focus order, the Save as profile checkbox and the message boxes (the
   certificate question and the certificate-changed question use a Yes/No box whose buttons cannot be relabelled): the
   code compiles and is lint-clean, but no window was opened or driven;
-- a pin saved from a real window session (the save is unit-tested and the loopback test reaches the desktop with a
-  saved pin, but the path through `App::on_active` itself ran only in the compiler);
+- a pin saved from a real window session (the path through `App::on_active` ran only in tests, with no connection
+  behind the window);
 - how `mstsc` treats saved certificates;
 - any Windows RDP server (so also: real scancode handling there, Num Lock, Pause, Print Screen, AltGr, IME input);
 - a real keyboard and mouse (posted messages only), and the horizontal wheel on the wire;

@@ -102,20 +102,10 @@ fn real_main() -> Result<ExitCode, String> {
 /// user and domain of the profile in use with the password variable.
 #[cfg(windows)]
 fn credentials_from_env(args: &args::Args) -> Result<rdpconnect::Credentials, String> {
-    use rdpconnect::Credentials;
-
-    Credentials::from_env(&args.password_env).or_else(|e| {
-        let password = std::env::var(&args.password_env).unwrap_or_default();
-        // The helper wipes the password on the early return as on the other path.
-        args::with_secret(password, |p| {
-            if args.user.is_empty() || p.is_empty() {
-                None
-            } else {
-                Some(Credentials::new(&args.domain, &args.user, p))
-            }
-        })
-        .ok_or(e)
-    })
+    let named = rdpconnect::Credentials::from_env(&args.password_env);
+    // The helper wipes this copy of the password on every path.
+    let mut password = std::env::var(&args.password_env).unwrap_or_default();
+    args::account_or_profile(args, named, &mut password)
 }
 
 /// The target of a command-line start: the profile in use, its pin and its size, and the account as given.
@@ -141,4 +131,44 @@ fn target(
 fn main() -> ExitCode {
     eprintln!("rdpwin is a Win32 application; on other systems use rdpconnect --view");
     ExitCode::from(2)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    /// Set only in the child process of the test below, so it is also the password variable.
+    const PASSWORD: &str = "RDPWIN_TEST_PROFILE_PASSWORD";
+
+    /// Without `RDP_USER`, the account is the profile's with the password variable. The environment is read for real, so
+    /// the test runs itself again with one of its own rather than changing this process's.
+    #[test]
+    fn the_profile_account_is_used_when_rdp_user_is_not_set() {
+        if std::env::var_os(PASSWORD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::the_profile_account_is_used_when_rdp_user_is_not_set",
+                ])
+                .env_remove("RDP_USER")
+                .env_remove("RDP_DOMAIN")
+                .env(PASSWORD, "hunter2")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{text}");
+            assert!(text.contains("1 passed"), "the child ran nothing: {text}");
+            return;
+        }
+        let mut args = args::parse(["--password-env", PASSWORD].map(String::from))
+            .unwrap()
+            .unwrap();
+        args.user = "alice".into();
+        args.domain = "LAB".into();
+        let got = credentials_from_env(&args).unwrap();
+        assert_eq!(
+            (got.user(), got.domain(), got.expose_password()),
+            ("alice", "LAB", "hunter2")
+        );
+    }
 }

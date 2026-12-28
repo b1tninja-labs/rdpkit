@@ -162,31 +162,85 @@ fn write_profile(store: Option<&Path>, profile: Profile) -> Result<(), String> {
     profiles::save(path, &list).map_err(|e| e.to_string())
 }
 
+/// What [`write_pin`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pinned {
+    /// The pin is in the file.
+    Saved,
+    /// The profile of that name is for another server: nothing was written.
+    OtherServer,
+    /// The file has no profile of that name (and none was to be made): nothing was written.
+    NoProfile,
+}
+
 /// Sets the pin of the saved profile `name` when it is the profile of `host`; when there is no such profile, writes
-/// `fallback` with the pin. `Ok(false)` means the profile is for another server and nothing was written.
+/// `fallback` with the pin.
 fn write_pin(
     store: Option<&Path>,
     name: &str,
     host: &str,
     fp: Fingerprint,
     fallback: Option<Profile>,
-) -> Result<bool, String> {
+) -> Result<Pinned, String> {
     let path = store
         .ok_or("there is no place for the profiles file (APPDATA and USERPROFILE are not set)")?;
     let mut list = profiles::load(path).map_err(|e| e.to_string())?;
     if let Some(p) = list.iter_mut().find(|p| p.name.eq_ignore_ascii_case(name)) {
         if !profiles::may_pin(p, host) {
-            return Ok(false);
+            return Ok(Pinned::OtherServer);
         }
         p.fingerprint = Some(fp);
     } else if let Some(mut p) = fallback {
         p.fingerprint = Some(fp);
         profiles::upsert(&mut list, p);
     } else {
-        return Ok(true);
+        return Ok(Pinned::NoProfile);
     }
     profiles::save(path, &list).map_err(|e| e.to_string())?;
-    Ok(true)
+    Ok(Pinned::Saved)
+}
+
+/// Asks Yes or No: the owner, the title, the text.
+type Ask = dyn Fn(Window, &str, &str) -> bool;
+/// Says something: the owner, the text, the `MB_ICON*`.
+type Tell = dyn Fn(Option<Window>, &str, u32);
+
+/// The message boxes of the session window, apart from it so that a test can answer them without showing one.
+struct Dialogs {
+    /// A warning with Yes and No, No the default: the owner, the title, the text.
+    ask: Box<Ask>,
+    /// A message to read: the owner, the text, the `MB_ICON*`.
+    tell: Box<Tell>,
+}
+
+impl Default for Dialogs {
+    fn default() -> Self {
+        Self {
+            ask: Box::new(ffi::ask_yes_no),
+            tell: Box::new(|owner, text, icon| ffi::message_box(owner, "rdpwin", text, icon)),
+        }
+    }
+}
+
+/// "Save as profile": writes the profile as the connection starts, with the pin it already had. A failure is said and
+/// the connection goes on.
+fn save_on_connect(
+    store: Option<&Path>,
+    profile: Profile,
+    pin: Option<Fingerprint>,
+    dialogs: &Dialogs,
+) {
+    let saved = Profile {
+        fingerprint: pin,
+        ..profile
+    };
+    if let Err(e) = write_profile(store, saved) {
+        (dialogs.tell)(
+            None,
+            &format!("The profile could not be saved; the connection goes on.\n\n{e}"),
+            ffi::MB_ICONWARNING,
+        );
+    }
 }
 
 #[derive(Default)]
@@ -259,6 +313,7 @@ struct App {
     own_clip: Cell<u32>,
     closing: Cell<bool>,
     failed: Cell<bool>,
+    dialogs: Dialogs,
 }
 
 impl App {
@@ -286,6 +341,7 @@ impl App {
             own_clip: Cell::new(0),
             closing: Cell::new(false),
             failed: Cell::new(false),
+            dialogs: Dialogs::default(),
         }
     }
 
@@ -475,32 +531,25 @@ impl App {
             // Trusted for this session only: there is no profile to hold it.
             return;
         };
-        match write_pin(
+        let not_saved = match write_pin(
             self.store.as_deref(),
             name,
             &self.host,
             fp,
             self.fallback.clone(),
         ) {
-            Ok(true) => {
+            Ok(Pinned::Saved) => {
                 self.pin.set(Some(fp));
                 eprintln!("rdpwin: certificate pinned in the profile");
+                return;
             }
-            Ok(false) => ffi::message_box(
-                Some(window),
-                "rdpwin",
-                "The certificate was not saved: the profile is for a different server. Tick Save as profile to keep this server.",
-                ffi::MB_ICONWARNING,
+            Ok(Pinned::OtherServer) => "The certificate was not saved: the profile is for a different server. Tick Save as profile to keep this server.".to_string(),
+            Ok(Pinned::NoProfile) => "The certificate was not saved: the profile is no longer in the file. Tick Save as profile to keep this server.".to_string(),
+            Err(e) => format!(
+                "The certificate could not be saved to the profile; the connection goes on.\n\n{e}"
             ),
-            Err(e) => ffi::message_box(
-                Some(window),
-                "rdpwin",
-                &format!(
-                    "The certificate could not be saved to the profile; the connection goes on.\n\n{e}"
-                ),
-                ffi::MB_ICONWARNING,
-            ),
-        }
+        };
+        (self.dialogs.tell)(Some(window), &not_saved, ffi::MB_ICONWARNING);
     }
 
     /// Asks what `decision` asks, and acts on the answer. True when the end was handled here.
@@ -547,7 +596,7 @@ impl App {
                 )
             }
         };
-        let yes = ffi::ask_yes_no(window, title, &question);
+        let yes = (self.dialogs.ask)(window, title, &question);
         if let Decision::Connect(fp) = decide(self.pin.get(), self.pending.get(), ended, Some(yes))
         {
             self.options.borrow_mut().trust = TrustPolicy::Pin(vec![fp]);
@@ -601,7 +650,7 @@ impl App {
                 text.push_str("\n\nThe server's certificate (SHA-256):\n");
                 text.push_str(&fp.colon_hex());
             }
-            ffi::message_box(Some(window), "rdpwin", &text, ffi::MB_ICONERROR);
+            (self.dialogs.tell)(Some(window), &text, ffi::MB_ICONERROR);
         }
     }
 
@@ -733,18 +782,12 @@ pub fn run(args: &Args, target: Target) -> Result<ExitCode, String> {
         .map(|n| base_profile(&target, n));
     let store = args.store();
     if let Some(profile) = fallback.clone() {
-        let saved = Profile {
-            fingerprint: target.fingerprint,
-            ..profile
-        };
-        if let Err(e) = write_profile(store.as_deref(), saved) {
-            ffi::message_box(
-                None,
-                "rdpwin",
-                &format!("The profile could not be saved; the connection goes on.\n\n{e}"),
-                ffi::MB_ICONWARNING,
-            );
-        }
+        save_on_connect(
+            store.as_deref(),
+            profile,
+            target.fingerprint,
+            &Dialogs::default(),
+        );
     }
     let (width, height) = (target.width, target.height);
     let options = session_options(
@@ -938,7 +981,10 @@ mod tests {
             save_profile: true,
         };
         write_profile(Some(&file), base_profile(&target, "lab")).unwrap();
-        assert!(write_pin(Some(&file), "lab", "192.0.2.5", fp(3), None).unwrap());
+        assert_eq!(
+            write_pin(Some(&file), "lab", "192.0.2.5", fp(3), None),
+            Ok(Pinned::Saved)
+        );
         let bytes = std::fs::read(&file).unwrap();
         let text = String::from_utf8(bytes.clone()).unwrap();
         assert!(!bytes.windows(CANARY.len()).any(|w| w == CANARY.as_bytes()));
@@ -955,7 +1001,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rdpwin-app2-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let file = dir.join("profiles.txt");
-        write_pin(Some(&file), "ghost", "h", fp(1), None).unwrap();
+        assert_eq!(
+            write_pin(Some(&file), "ghost", "h", fp(1), None),
+            Ok(Pinned::NoProfile)
+        );
         assert!(!file.exists());
         write_pin(None, "ghost", "h", fp(1), None).unwrap_err();
     }
@@ -977,9 +1026,15 @@ mod tests {
         };
         write_profile(Some(&file), lab).unwrap();
         let before = std::fs::read(&file).unwrap();
-        assert!(!write_pin(Some(&file), "lab", "host-b:3389", fp(9), None).unwrap());
+        assert_eq!(
+            write_pin(Some(&file), "lab", "host-b:3389", fp(9), None),
+            Ok(Pinned::OtherServer)
+        );
         assert_eq!(std::fs::read(&file).unwrap(), before);
-        assert!(write_pin(Some(&file), "lab", "HOST-A:3389", fp(9), None).unwrap());
+        assert_eq!(
+            write_pin(Some(&file), "lab", "HOST-A:3389", fp(9), None),
+            Ok(Pinned::Saved)
+        );
         assert_eq!(profiles::load(&file).unwrap()[0].fingerprint, Some(fp(9)));
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1041,10 +1096,20 @@ mod tests {
 
     /// A window of the session's handler that is never shown.
     fn hidden_window(host: &str, given: &[&str]) -> (Rc<App>, Window) {
+        hidden_window_with(host, given, |_| {})
+    }
+
+    fn hidden_window_with(
+        host: &str,
+        given: &[&str],
+        set: impl FnOnce(&mut App),
+    ) -> (Rc<App>, Window) {
         let args = arguments(given);
         let credentials = Credentials::new("", "u", "not-a-real-password");
         let options = session_options(&args, credentials, (800, 600), None, false);
-        let app = Rc::new(App::new(host.to_string(), options, &args));
+        let mut app = App::new(host.to_string(), options, &args);
+        set(&mut app);
+        let app = Rc::new(app);
         ffi::register_class("rdpwin.test.session", false);
         let handler: Rc<dyn ffi::Handler> = Rc::clone(&app) as _;
         let window = ffi::create_window(
@@ -1129,6 +1194,182 @@ mod tests {
             "h - connected; resize 8192x8192 refused - rdpwin"
         );
         assert_eq!(show(None), "h - connected - rdpwin");
+        ffi::destroy(window);
+    }
+
+    /// What the dialogs of a test window were asked and told, in order.
+    type Said = Rc<RefCell<Vec<String>>>;
+
+    /// Dialogs that show nothing: every question is answered `yes`.
+    fn dialogs(yes: bool) -> (Dialogs, Said) {
+        let said = Said::default();
+        let (asked, told) = (Rc::clone(&said), Rc::clone(&said));
+        let dialogs = Dialogs {
+            ask: Box::new(move |_, title, text| {
+                asked.borrow_mut().push(format!("ASK {title}\n{text}"));
+                yes
+            }),
+            tell: Box::new(move |_, text, _| told.borrow_mut().push(format!("TELL {text}"))),
+        };
+        (dialogs, said)
+    }
+
+    /// A directory of this test's own, not there yet.
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rdpwin-app-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn saved(host: &str, pin: Option<Fingerprint>) -> Profile {
+        Profile {
+            name: "lab".into(),
+            host: host.into(),
+            user: "alice".into(),
+            domain: String::new(),
+            fingerprint: pin,
+            width: 800,
+            height: 600,
+            clipboard: false,
+        }
+    }
+
+    /// The window as it is when the desktop of an attempt goes live.
+    fn go_live(app: &App, window: Window) {
+        let session = Session::idle(rdpconnect::view::Hub::new(false, false));
+        session.remote().active = true;
+        *app.session.borrow_mut() = Some(session);
+        app.news(window);
+    }
+
+    /// A certificate other than the pinned one, from the end of the attempt to the pin in the file.
+    #[test]
+    fn a_changed_certificate_is_replaced_only_after_yes_and_a_live_desktop() {
+        for yes in [false, true] {
+            // A port that was just free: the second attempt fails to connect.
+            let host = {
+                let l = TcpListener::bind("127.0.0.1:0").unwrap();
+                l.local_addr().unwrap().to_string()
+            };
+            let dir = scratch(&format!("changed-{yes}"));
+            let file = dir.join("profiles.txt");
+            write_profile(Some(&file), saved(&host, Some(fp(1)))).unwrap();
+            let before = std::fs::read(&file).unwrap();
+            let (dialogs, said) = dialogs(yes);
+            let (app, window) = hidden_window_with(&host, &[], |app| {
+                app.dialogs = dialogs;
+                app.store = Some(file.clone());
+                app.profile_name = Some("lab".into());
+                app.pin.set(Some(fp(1)));
+            });
+            let session = Session::idle(rdpconnect::view::Hub::new(false, false));
+            session.remote().ended = Some(ended(
+                false,
+                Some(fp(2)),
+                Some(Refusal::FingerprintMismatch),
+            ));
+            *app.session.borrow_mut() = Some(session);
+            app.news(window);
+
+            assert_eq!(said.borrow().len(), 1, "{said:?}");
+            let question = said.borrow()[0].clone();
+            assert!(question.starts_with("ASK rdpwin - CERTIFICATE CHANGED\n"));
+            let (old, new) = (two_lines(fp(1)), two_lines(fp(2)));
+            assert!(question.find(&old).unwrap() < question.find(&new).unwrap());
+            // Nothing is written on the answer alone.
+            assert_eq!(std::fs::read(&file).unwrap(), before);
+            if yes {
+                assert_eq!(app.options.borrow().trust, TrustPolicy::Pin(vec![fp(2)]));
+                assert_eq!(app.pending.get(), Some(fp(2)));
+                assert!(!app.failed.get());
+                assert!(ffi::text(window).contains("connecting"));
+                go_live(&app, window);
+                assert_eq!(profiles::load(&file).unwrap(), [saved(&host, Some(fp(2)))]);
+                assert_eq!(app.pin.get(), Some(fp(2)));
+                assert_eq!(said.borrow().len(), 1, "{said:?}");
+            } else {
+                assert_eq!(app.pending.get(), None);
+                assert!(app.failed.get());
+                assert!(ffi::text(window).contains("certificate changed - refused"));
+                // No second attempt was made.
+                assert_eq!(app.options.borrow().trust, TrustPolicy::Refuse);
+            }
+            ffi::destroy(window);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn saving_as_the_connection_starts_keeps_the_pin() {
+        let dir = scratch("start-pin");
+        let file = dir.join("profiles.txt");
+        let (dialogs, said) = dialogs(false);
+        // The profile as made from the target carries no pin of its own here: the argument is what is written.
+        save_on_connect(Some(&file), saved("h", None), Some(fp(1)), &dialogs);
+        assert_eq!(profiles::load(&file).unwrap(), [saved("h", Some(fp(1)))]);
+        assert!(said.borrow().is_empty(), "{said:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_profile_too_long_for_the_file_is_said_and_the_file_is_left_as_it_was() {
+        let dir = scratch("long");
+        let file = dir.join("profiles.txt");
+        write_profile(Some(&file), saved("h", Some(fp(1)))).unwrap();
+        let before = std::fs::read(&file).unwrap();
+        let long = Profile {
+            name: "big".into(),
+            user: "u".repeat(profiles::MAX_FILE),
+            ..saved("h", None)
+        };
+        // As the connection starts.
+        let (dialogs_at_start, said) = dialogs(false);
+        save_on_connect(Some(&file), long.clone(), None, &dialogs_at_start);
+        assert_eq!(said.borrow().len(), 1);
+        let text = said.borrow()[0].clone();
+        assert!(text.contains("could not be saved") && text.contains("larger than 64 KiB"));
+        assert!(!text.contains("uuuu"), "the value is not repeated");
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        // And when the desktop is live and the accepted certificate is to be written.
+        let (dialogs_later, said) = dialogs(false);
+        let (app, window) = hidden_window_with("h", &[], |app| {
+            app.dialogs = dialogs_later;
+            app.store = Some(file.clone());
+            app.profile_name = Some("big".into());
+            app.fallback = Some(long);
+            app.pending.set(Some(fp(2)));
+        });
+        go_live(&app, window);
+        assert_eq!(said.borrow().len(), 1);
+        assert!(said.borrow()[0].contains("larger than 64 KiB"));
+        assert_eq!(app.pin.get(), None, "not taken as saved");
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["profiles.txt"]);
+        ffi::destroy(window);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_pin_that_was_not_written_is_not_reported_as_saved() {
+        let dir = scratch("gone");
+        let file = dir.join("profiles.txt");
+        let (dialogs, said) = dialogs(false);
+        let (app, window) = hidden_window_with("h", &[], |app| {
+            app.dialogs = dialogs;
+            app.store = Some(file.clone());
+            app.profile_name = Some("lab".into());
+            app.pending.set(Some(fp(2)));
+        });
+        // The profile was removed from the file after it was picked.
+        go_live(&app, window);
+        assert_eq!(said.borrow().len(), 1);
+        assert!(said.borrow()[0].contains("no longer in the file"));
+        assert_eq!(app.pin.get(), None);
+        assert!(!file.exists());
         ffi::destroy(window);
     }
 
