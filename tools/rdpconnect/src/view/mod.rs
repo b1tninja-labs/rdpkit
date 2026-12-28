@@ -27,7 +27,7 @@ use rdpkit::session::Session;
 
 pub use http::Server;
 
-use crate::resize::Debounce;
+use crate::resize::{Debounce, clamp_size};
 use crate::script::DEFAULT_PACE_MS;
 
 /// The most commands waiting for the connection thread.
@@ -40,10 +40,7 @@ const PUBLISH_MS: u64 = 20;
 const ABANDONED: Duration = Duration::from_secs(15);
 /// The codes of the refused-resize notice in the frame flags run from 1 to this (five bits; 0 is no notice).
 const NOTICES: u8 = 31;
-/// The smallest and largest desktop edge a resize request is clamped to (MS-RDPEDISP 2.2.2.2.1: 200 to 8192).
-pub const RESIZE_MIN: u32 = 200;
-/// See [`RESIZE_MIN`].
-pub const RESIZE_MAX: u32 = 8192;
+pub use crate::resize::{RESIZE_MAX, RESIZE_MIN};
 
 /// The connection as the page shows it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -269,11 +266,10 @@ impl Hub {
         if self.view_only || !self.resize_offered() {
             return Err(Refused::NotAllowed);
         }
-        let w = (width & !1).clamp(RESIZE_MIN, RESIZE_MAX);
-        let h = height.clamp(RESIZE_MIN, RESIZE_MAX);
+        let size = clamp_size(width, height);
         let mut g = self.lock();
         g.last_request = Instant::now();
-        g.resize = Some((w, h));
+        g.resize = Some(size);
         Ok(())
     }
 

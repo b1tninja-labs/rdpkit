@@ -9,6 +9,7 @@ use std::fmt::Write as _;
 
 use wasihost_client::{Client as Bridge, Event};
 
+use crate::input;
 use crate::rdp::{Clock, Credentials, Phase, Pool, Rdp};
 use crate::trust::Fingerprint;
 
@@ -21,6 +22,7 @@ enum Wanted {
         credentials: Credentials,
         width: u16,
         height: u16,
+        resize: bool,
     },
 }
 
@@ -154,7 +156,15 @@ impl App {
                 credentials,
                 width,
                 height,
-            }) => Rdp::sign_in(self.pool.clone(), pin, credentials, width, height),
+                resize,
+            }) => Rdp::sign_in(self.pool.clone(), pin, credentials, width, height).and_then(
+                |mut rdp| {
+                    if resize {
+                        rdp.offer_resize()?;
+                    }
+                    Ok(rdp)
+                },
+            ),
             None => return,
         };
         match started {
@@ -232,11 +242,21 @@ impl App {
         self.open(target, Wanted::Probe);
     }
 
-    /// Signs in. `request` is seven NUL-separated fields: target, accepted fingerprint, width, height, domain, user,
-    /// password (which may itself hold anything).
+    /// Signs in. `request` is eight NUL-separated fields: target, accepted fingerprint, width, height, `1` to let the
+    /// desktop be resized afterwards or `0` not to, domain, user, password (which may itself hold anything).
     pub fn connect(&mut self, request: &str) {
-        let fields: Vec<&str> = request.splitn(7, '\0').collect();
-        let [target, accepted, width, height, domain, user, password] = fields[..] else {
+        let fields: Vec<&str> = request.splitn(8, '\0').collect();
+        let [
+            target,
+            accepted,
+            width,
+            height,
+            resize @ ("0" | "1"),
+            domain,
+            user,
+            password,
+        ] = fields[..]
+        else {
             self.error = "malformed request".into();
             return;
         };
@@ -260,6 +280,7 @@ impl App {
             credentials: Credentials::new(domain, user, password),
             width,
             height,
+            resize: resize == "1",
         };
         self.open(target, wanted);
     }
@@ -275,6 +296,17 @@ impl App {
             Err(e) => Err(e.to_string()),
         };
         self.after(r);
+    }
+
+    /// The page's window size, `WIDTHxHEIGHT`. It does nothing unless the sign-in asked for resizing.
+    pub fn resize(&mut self, size: &str) {
+        let clock = self.clock;
+        let Some(rdp) = self.link.as_mut().and_then(|l| l.rdp.as_mut()) else {
+            return;
+        };
+        if let Ok((width, height)) = input::parse_resize(size) {
+            rdp.request_resize(width, height, clock);
+        }
     }
 
     /// Leaves.
@@ -326,11 +358,21 @@ impl App {
         if let Some((target, fp)) = &self.probed {
             let _ = writeln!(s, "probed={target}\nfingerprint={}", fp.colon_hex());
         }
+        let refusal = self
+            .link
+            .as_ref()
+            .and_then(|l| l.rdp.as_ref())
+            .and_then(Rdp::resize_refusal);
+        let notice = if self.notice.is_empty() {
+            refusal.unwrap_or("")
+        } else {
+            self.notice
+        };
         let _ = writeln!(
             s,
             "error={}\nnotice={}",
             self.error.replace('\n', " "),
-            self.notice
+            notice.replace('\n', " ")
         );
         s
     }
@@ -365,7 +407,7 @@ mod tests {
     }
 
     fn request(target: &str, fp: &str, size: &str) -> String {
-        [target, fp, size, size, "D", "user", "pw\0with nul"].join("\0")
+        [target, fp, size, size, "0", "D", "user", "pw\0with nul"].join("\0")
     }
 
     #[test]

@@ -28,13 +28,9 @@
 //! Steps run only while the session is active, so a Deactivate All pauses the script until the new Demand Active has
 //! been answered. The log holds step names, counts, codes and sizes; it never holds the text typed.
 
-use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 
-use rdpkit::disp::{self, DispPdu, MONITOR_PRIMARY, Monitor, MonitorLayoutPdu};
-use rdpkit::dvc_manager::DvcHandler;
 use rdpkit::input::{
     FastPathEvent, InputEvent, InputPduData, KBDFLAGS_EXTENDED, KBDFLAGS_RELEASE, KeyboardEvent,
     PTRFLAGS_BUTTON1, PTRFLAGS_BUTTON2, PTRFLAGS_BUTTON3, PTRFLAGS_DOWN, PTRFLAGS_HWHEEL,
@@ -45,6 +41,8 @@ use rdpkit::input::{
 use rdpkit::screen::Screen;
 use rdpkit::session::{Event, Session};
 use rdpkit::update::PointerUpdate;
+
+pub use crate::dispchan::{DispHandler, DispShared, DispState, monitor_layout_bytes};
 
 /// Which encoding carries the input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -322,51 +320,6 @@ pub fn ascii_scancode(c: char) -> Option<(u8, bool)> {
         ';' => (0x27, false),
         _ => return None,
     })
-}
-
-/// What the Display Control channel has seen, shared between the handler the channel manager owns and the script.
-#[derive(Debug, Default)]
-pub struct DispState {
-    /// The dynamic channel id while the channel is open.
-    pub channel: Option<u32>,
-    /// The server's capabilities PDU.
-    pub caps: Option<disp::CapsPdu>,
-    /// Messages waiting to be sent on the channel.
-    pub outgoing: Vec<Vec<u8>>,
-    /// Messages received.
-    pub received: u32,
-    /// Times the channel was opened.
-    pub opened: u32,
-}
-
-/// The shared handle.
-pub type DispShared = Rc<RefCell<DispState>>;
-
-/// The Display Control endpoint of the dynamic channel manager.
-pub struct DispHandler(pub DispShared);
-
-impl DvcHandler for DispHandler {
-    fn open(&mut self, channel_id: u32, _priority: u8) -> bool {
-        let mut s = self.0.borrow_mut();
-        s.channel = Some(channel_id);
-        // The server sends its capabilities again on a new channel (MS-RDPEDISP 1.3).
-        s.caps = None;
-        s.opened += 1;
-        true
-    }
-
-    fn message(&mut self, _channel_id: u32, data: &[u8]) -> Vec<Vec<u8>> {
-        let mut s = self.0.borrow_mut();
-        s.received += 1;
-        if let Ok(DispPdu::Caps(c)) = DispPdu::decode(data) {
-            s.caps = Some(c);
-        }
-        Vec::new()
-    }
-
-    fn closed(&mut self, _channel_id: u32) {
-        self.0.borrow_mut().channel = None;
-    }
 }
 
 /// How the driver should go on after a call to [`Runner::advance`].
@@ -842,41 +795,6 @@ impl Runner {
     }
 }
 
-/// The Display Control Monitor Layout PDU for one primary monitor of `w` by `h` at 0,0 with scale factors 100/100,
-/// checked against the server's `caps` when they are known.
-///
-/// # Errors
-/// The text a script step logs: the layout refused locally against the server limits, or not encodable (a width or
-/// height outside 200..=8192, an odd width).
-pub fn monitor_layout_bytes(
-    caps: Option<&disp::CapsPdu>,
-    w: u32,
-    h: u32,
-) -> Result<Vec<u8>, String> {
-    let layout = MonitorLayoutPdu {
-        monitors: vec![Monitor {
-            flags: MONITOR_PRIMARY,
-            left: 0,
-            top: 0,
-            width: w,
-            height: h,
-            physical_width: 0,
-            physical_height: 0,
-            orientation: 0,
-            desktop_scale_factor: 100,
-            device_scale_factor: 100,
-        }],
-    };
-    if let Some(c) = caps {
-        if let Err(e) = c.check_layout(&layout) {
-            return Err(format!("refused locally against the server limits: {e}"));
-        }
-    }
-    DispPdu::MonitorLayout(layout)
-        .encode()
-        .map_err(|e| format!("not encodable: {e}"))
-}
-
 /// One line for an event worth writing down: lifecycle and pointer events, with codes and sizes and never contents.
 #[must_use]
 pub fn describe(ev: &Event) -> Option<String> {
@@ -994,6 +912,9 @@ fn dvc_kind(p: &rdpkit::dvc::DvcPdu) -> String {
 
 #[cfg(test)]
 mod tests {
+    use rdpkit::disp::{self, DispPdu};
+    use rdpkit::dvc_manager::DvcHandler;
+
     use super::*;
 
     #[test]

@@ -27,9 +27,10 @@ fingerprint of that probe, and the second connection accepts only that certifica
 
 ## Shared with `rdpconnect`
 
-`rdpconnect/src/view/input.rs` (the key mapping and input state) and `rdpconnect/src/trust.rs` (the pin
-authenticator) are compiled into the module by `#[path]`, so there is one copy and their tests run here too. The rest
-of `rdpconnect`'s driver is blocking `std` code; `client/src/rdp.rs` is its sans-I/O counterpart.
+`rdpconnect/src/view/input.rs` (the key mapping and input state), `rdpconnect/src/trust.rs` (the pin
+authenticator), `rdpconnect/src/dispchan.rs` (the Display Control endpoint and layout) and `rdpconnect/src/resize.rs`
+(the size rules and the debounce) are compiled into the module by `#[path]`, so there is one copy, and the tests inside those files run
+here too (`dispchan.rs` has none: its endpoint and layout are tested by `rdpconnect`'s `script.rs`). The rest of `rdpconnect`'s driver is blocking `std` code; `client/src/rdp.rs` is its sans-I/O counterpart.
 
 ## What later capabilities would give the RDP client
 

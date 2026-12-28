@@ -9,6 +9,21 @@
 /// Milliseconds of quiet after the last request before a layout is sent.
 pub const QUIET_MS: u64 = 300;
 
+/// The smallest and largest desktop edge a resize request is clamped to (MS-RDPEDISP 2.2.2.2.1: 200 to 8192).
+pub const RESIZE_MIN: u32 = 200;
+/// See [`RESIZE_MIN`].
+pub const RESIZE_MAX: u32 = 8192;
+
+/// A window size as a desktop size the layout may carry: the width made even, then both edges clamped to
+/// [`RESIZE_MIN`]..=[`RESIZE_MAX`].
+#[must_use]
+pub fn clamp_size(width: u32, height: u32) -> (u32, u32) {
+    (
+        (width & !1).clamp(RESIZE_MIN, RESIZE_MAX),
+        height.clamp(RESIZE_MIN, RESIZE_MAX),
+    )
+}
+
 /// See the module documentation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Debounce {

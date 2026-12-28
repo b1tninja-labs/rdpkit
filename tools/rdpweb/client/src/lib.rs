@@ -8,11 +8,21 @@
 //! * [`app`]: the connection over a `wasihost` channel and what the page asks of it;
 //! * `ffi`: the exports, the only place the `unsafe_code` lint is lifted.
 //!
-//! The key mapping and the certificate check are not copies: they are the source files of `tools/rdpconnect`.
+//! The key mapping, the certificate check, the Display Control endpoint and the resize rules are not copies: they are
+//! the source files of `tools/rdpconnect`.
 
 pub mod app;
 mod ffi;
 pub mod rdp;
+
+// The Display Control endpoint, the layout a resize sends and the debounce before it.
+#[path = "../../../rdpconnect/src/dispchan.rs"]
+#[allow(dead_code, rustdoc::broken_intra_doc_links)]
+mod dispchan;
+
+#[path = "../../../rdpconnect/src/resize.rs"]
+#[allow(dead_code, rustdoc::broken_intra_doc_links)]
+mod resize;
 
 #[path = "../../../rdpconnect/src/view/input.rs"]
 #[allow(dead_code, rustdoc::broken_intra_doc_links)]

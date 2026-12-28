@@ -155,6 +155,12 @@ pub extern "C" fn rdp_input(len: u32) {
 
 // SAFETY: unique symbol, see above.
 #[unsafe(no_mangle)]
+pub extern "C" fn rdp_resize(len: u32) {
+    with(|m| m.text(len, App::resize));
+}
+
+// SAFETY: unique symbol, see above.
+#[unsafe(no_mangle)]
 pub extern "C" fn rdp_disconnect() {
     with(|m| m.app.disconnect());
 }

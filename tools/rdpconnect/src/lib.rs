@@ -28,6 +28,7 @@
 pub mod channels;
 pub mod cli;
 pub mod devices;
+pub mod dispchan;
 pub mod driver;
 pub mod gateway;
 pub mod gfx;
