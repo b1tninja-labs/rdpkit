@@ -12,7 +12,7 @@ let phase = "starting";
 let lastStatus = "";
 let stopped = "";
 let probed = "";
-let follow = false, asked = "";
+let follow = false, asked = "", notice = "";
 
 function showError(text) {
   $("error").textContent = text;
@@ -20,6 +20,13 @@ function showError(text) {
 }
 
 // ---- status and picture ----
+
+// The state line is one line, cut short when long (style.css says why); its tooltip has all of it.
+function showState(size) {
+  const text = phase + size + (notice ? " - " + notice : "");
+  $("state").textContent = text;
+  $("state").title = text;
+}
 
 function status(text) {
   if (text === lastStatus) return;
@@ -50,8 +57,8 @@ function status(text) {
   $("main").hidden = !session;
   $("cad").disabled = !session;
   $("disconnect").disabled = ["starting", "ready", "probed"].includes(phase);
-  $("state").textContent = phase + (session ? ` ${canvas.width}x${canvas.height}` : "") +
-    (values.notice ? " - " + values.notice : "");
+  notice = values.notice || "";
+  showState(session ? ` ${canvas.width}x${canvas.height}` : "");
   showError(values.error || "");
   if (session && was !== "active") canvas.focus();
 }
@@ -76,7 +83,7 @@ function frame(bytes) {
   if (canvas.width !== width || canvas.height !== height) {
     canvas.width = width;
     canvas.height = height;
-    $("state").textContent = `${phase} ${width}x${height}`;
+    showState(` ${width}x${height}`);
   }
   const x = v.getUint16(4, true), y = v.getUint16(6, true);
   const w = v.getUint16(8, true), h = v.getUint16(10, true);
@@ -225,6 +232,7 @@ wasihost.start({
     if (why) {
       stopped = why;
       $("state").textContent = "stopped";
+      $("state").title = why;
       showError(why);
       for (const id of ["probe", "connect", "cad", "disconnect"]) $(id).disabled = true;
     }

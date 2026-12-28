@@ -1,7 +1,9 @@
 html, body { height: 100%; margin: 0; }
 body { display: flex; flex-direction: column; background: #202225; color: #e6e6e6; font: 14px system-ui, sans-serif; }
 header { display: flex; gap: 8px; align-items: center; padding: 6px 10px; background: #2c2f33; flex-wrap: wrap; }
-#state { margin-right: auto; }
+/* One line whose width does not depend on its text: a notice that wrapped the header would shrink <main>, which asks
+   the server for a new size, which clears the notice, which grows <main> again, without end. */
+#state { flex: 1 1 12em; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 button, input, select { font: inherit; }
 button { padding: 2px 10px; }
 input[type="number"] { width: 6em; }
