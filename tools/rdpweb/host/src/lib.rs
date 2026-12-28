@@ -75,6 +75,20 @@ mod tests {
         parse(args.iter().map(|s| (*s).to_string()))
     }
 
+    // A browser found this: a header that grows with its notice resizes the desktop for ever (style.css).
+    #[test]
+    fn the_state_line_cannot_change_the_height_of_the_header() {
+        let rule = STYLE.lines().find(|l| l.starts_with("#state ")).unwrap();
+        for needed in [
+            "flex: 1 1 12em;",
+            "min-width: 0;",
+            "overflow: hidden;",
+            "white-space: nowrap;",
+        ] {
+            assert!(rule.contains(needed), "{needed}");
+        }
+    }
+
     #[test]
     fn a_target_is_required_and_must_name_a_port() {
         assert!(run(&[]).is_err());

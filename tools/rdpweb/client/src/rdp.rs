@@ -52,6 +52,9 @@ const PER_PDU: usize = 16;
 const PACE_MS: u64 = 5;
 /// The most input events waiting.
 const MAX_QUEUED: usize = 4096;
+/// How long a live desktop waits for the server's Display Control capabilities before the page is told.
+const DISP_WAIT_MS: u64 = 10_000;
+const NO_DISP: &str = "the server has not offered Display Control, so the desktop keeps its size";
 
 /// Random octets handed in by the page. A draw that the pool cannot cover fails; nothing is invented.
 #[derive(Clone, Default)]
@@ -194,6 +197,10 @@ struct Resize {
     debounce: Debounce,
     /// Why the last layout was not sent.
     refusal: Option<String>,
+    /// When the desktop was first seen live.
+    live_since: Option<u64>,
+    /// [`DISP_WAIT_MS`] have passed since and there is still no channel with capabilities.
+    unoffered: bool,
 }
 
 /// One connection.
@@ -436,6 +443,8 @@ impl Rdp {
             disp,
             debounce: Debounce::default(),
             refusal: None,
+            live_since: None,
+            unoffered: false,
         });
         Ok(())
     }
@@ -449,10 +458,11 @@ impl Rdp {
         }
     }
 
-    /// Why the last resize was not sent, if it was not.
+    /// Why the last resize was not sent, or why none can be, if so.
     #[must_use]
     pub fn resize_refusal(&self) -> Option<&str> {
-        self.resize.as_ref()?.refusal.as_deref()
+        let r = self.resize.as_ref()?;
+        r.refusal.as_deref().or(r.unoffered.then_some(NO_DISP))
     }
 
     /// The octets to send to the server.
@@ -815,6 +825,8 @@ impl Rdp {
         };
         // The server's capabilities come first (MS-RDPEDISP 1.3).
         let ready = channel.filter(|_| caps.is_some());
+        let since = *r.live_since.get_or_insert(now_ms);
+        r.unoffered = ready.is_none() && now_ms.saturating_sub(since) >= DISP_WAIT_MS;
         let Some((width, height)) = r.debounce.poll(now_ms, ready.is_some(), opened) else {
             return Ok(());
         };
@@ -1044,6 +1056,27 @@ mod tests {
         });
         rdp.send_resize(1001).unwrap();
         assert!(!rdp.resize.as_ref().unwrap().debounce.pending());
+    }
+
+    #[test]
+    fn a_server_without_display_control_is_reported_after_a_wait() {
+        let mut rdp = Rdp::probe(filled()).unwrap();
+        rdp.offer_resize().unwrap();
+        rdp.send_resize(1000).unwrap();
+        rdp.send_resize(1000 + DISP_WAIT_MS - 1).unwrap();
+        assert_eq!(rdp.resize_refusal(), None);
+        rdp.send_resize(1000 + DISP_WAIT_MS).unwrap();
+        assert_eq!(rdp.resize_refusal(), Some(NO_DISP));
+        // A channel that opens late takes the notice away.
+        let disp = Rc::clone(&rdp.resize.as_ref().unwrap().disp);
+        disp.borrow_mut().channel = Some(7);
+        disp.borrow_mut().caps = Some(rdpkit::disp::CapsPdu {
+            max_num_monitors: 1,
+            max_monitor_area_factor_a: 4096,
+            max_monitor_area_factor_b: 4096,
+        });
+        rdp.send_resize(1001 + DISP_WAIT_MS).unwrap();
+        assert_eq!(rdp.resize_refusal(), None);
     }
 
     /// Moves octets between the session of `rdp` and `server`, without TLS, until neither has any.
