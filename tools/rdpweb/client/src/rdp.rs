@@ -1084,8 +1084,9 @@ mod tests {
         rdp.settle().unwrap();
         assert_eq!(rdp.session.state(), State::Active);
 
-        // Shift goes down while the desktop is live, and is sent.
-        rdp.input("k d ShiftLeft").unwrap();
+        // Two keys and a button go down while the desktop is live, and are sent.
+        rdp.input("k d ShiftLeft\nk d ControlLeft\nb d 0 5 5")
+            .unwrap();
         rdp.tick(Clock::default()).unwrap();
         assert!(rdp.queue.is_empty());
         exchange(&mut rdp, &mut server);
@@ -1098,25 +1099,39 @@ mod tests {
             rdp.drain_events(0);
             states.push(rdp.session.state());
             assert_eq!(rdp.phase(), Phase::Active);
-            // `cad` releases what is held first, so it must be dropped whole for Shift to stay held.
+            // `cad` releases what is held first, so it must be dropped whole for the keys and button to stay held.
             rdp.input(typed).unwrap();
             assert!(rdp.queue.is_empty(), "{:?}", rdp.session.state());
         }
         assert_eq!(states, [State::AwaitDemandActive, State::Finalizing]);
+        rdp.input("b u 0 5 5").unwrap();
+        let button = rdp.queue.len();
+        assert!(button > 0, "the release of a button the server holds");
         rdp.input("k u ShiftLeft").unwrap();
-        assert_eq!(rdp.queue.len(), 1, "the release of a key the server holds");
+        assert_eq!(
+            rdp.queue.len(),
+            button + 1,
+            "the release of a key the server holds"
+        );
+        rdp.input("r").unwrap();
+        assert_eq!(
+            rdp.queue.len(),
+            button + 2,
+            "release-all lets go of the other key"
+        );
+        let releases = rdp.queue.len();
         rdp.tick(Clock {
             now_ms: 1000,
             unix_ms: 0,
         })
         .unwrap();
-        assert_eq!(rdp.queue.len(), 1, "not sent while deactivated");
+        assert_eq!(rdp.queue.len(), releases, "not sent while deactivated");
 
         exchange(&mut rdp, &mut server);
         rdp.settle().unwrap();
         assert_eq!(rdp.session.state(), State::Active);
         rdp.input("k d KeyA").unwrap();
-        assert_eq!(rdp.queue.len(), 2, "input is taken again");
+        assert_eq!(rdp.queue.len(), releases + 1, "input is taken again");
     }
 
     #[test]
