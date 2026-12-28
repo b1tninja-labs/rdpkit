@@ -141,6 +141,11 @@ impl Browser {
 
 /// `rdpserve` on loopback, serving connections one after another and reporting each.
 fn server() -> (String, Fingerprint, mpsc::Receiver<(Report, Vec<String>)>) {
+    server_with(false)
+}
+
+/// [`server`], with Display Control when `disp` says so.
+fn server_with(disp: bool) -> (String, Fingerprint, mpsc::Receiver<(Report, Vec<String>)>) {
     let generated =
         cert::generate(&GenerateParams::now("rdpweb test", vec![]), &mut OsRandom).unwrap();
     let fingerprint = Fingerprint(generated.identity.fingerprint());
@@ -153,6 +158,7 @@ fn server() -> (String, Fingerprint, mpsc::Receiver<(Report, Vec<String>)>) {
     serve.height = H;
     serve.fps = 30;
     serve.freeze_at = Some(FROZEN);
+    serve.disp = disp;
     serve.connect_timeout = Duration::from_secs(40);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
@@ -177,12 +183,17 @@ fn contains(haystack: &[u8], text: &str) -> bool {
 }
 
 fn sign_in(browser: &mut Browser, target: &str, password: &str) {
+    sign_in_with(browser, target, password, false);
+}
+
+fn sign_in_with(browser: &mut Browser, target: &str, password: &str, resize: bool) {
     let fingerprint = browser.value("fingerprint");
     let request = [
         target,
         &fingerprint,
         &W.to_string(),
         &H.to_string(),
+        if resize { "1" } else { "0" },
         DOMAIN,
         USER,
         password,
@@ -288,4 +299,95 @@ fn a_certificate_that_changed_after_the_probe_is_refused() {
     );
     let (report, _) = reports.recv_timeout(Duration::from_secs(60)).unwrap();
     assert!(!report.active);
+}
+
+/// A browser signed in to a server that offers Display Control, with the desktop drawn.
+fn signed_in(
+    token: u8,
+    resize: bool,
+) -> (
+    wasihost::Running,
+    Browser,
+    mpsc::Receiver<(Report, Vec<String>)>,
+) {
+    let (target, _, reports) = server_with(true);
+    let running = rdpweb_host::host([token; 16], vec![target.clone()], Vec::new())
+        .start(0)
+        .unwrap();
+    let mut browser = Browser::open(running.addr(), running.token());
+    browser.until("the offers", |b| b.value("target") == target);
+    browser.app.probe(&target);
+    browser.until("the fingerprint", |b| b.value("phase") == "probed");
+    let _ = reports.recv_timeout(Duration::from_secs(60)).unwrap();
+    sign_in_with(&mut browser, &target, PASSWORD, resize);
+    browser.until("the desktop", |b| b.canvas.len() == size(W, H));
+    (running, browser, reports)
+}
+
+fn size(width: u16, height: u16) -> usize {
+    usize::from(width) * usize::from(height) * 4
+}
+
+#[test]
+fn a_window_size_resizes_the_desktop_once_and_the_session_stays_live() {
+    let (_running, mut browser, reports) = signed_in(7, true);
+    // The channel is open and the server's capabilities are in: a request is now held only by the debounce.
+    let open = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < open {
+        browser.turn();
+    }
+    // A drag: only the last size is sent. The width is made even.
+    for width in [360, 380, 401] {
+        browser.app.resize(&format!("{width}x300"));
+        for _ in 0..4 {
+            browser.turn();
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while browser.canvas.len() != size(400, 300) {
+        assert!(Instant::now() < deadline, "{}", browser.app.status());
+        browser.turn();
+        // The deactivation in between must not take the page back to the form, and input then must not end it.
+        assert_eq!(browser.value("phase"), "active", "{}", browser.app.status());
+        browser.app.input("m 10 10\nk d KeyA\nk u KeyA");
+    }
+    for _ in 0..100 {
+        browser.turn();
+    }
+    assert_eq!(browser.value("phase"), "active");
+    assert_eq!(browser.value("error"), "");
+    assert_eq!(browser.value("notice"), "");
+    browser.app.disconnect();
+    for _ in 0..20 {
+        browser.turn();
+    }
+    let (report, log) = reports.recv_timeout(Duration::from_secs(60)).unwrap();
+    assert_eq!(
+        (report.disp_layouts, report.disp_rejected, report.resizes),
+        (1, 0, 1),
+        "{log:?}"
+    );
+}
+
+#[test]
+fn without_opting_in_there_is_no_display_control() {
+    let (_running, mut browser, reports) = signed_in(8, false);
+    browser.app.resize("400x300");
+    // Well past the quiet time.
+    let until = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < until {
+        browser.turn();
+    }
+    assert_eq!(browser.canvas.len(), size(W, H));
+    browser.app.disconnect();
+    for _ in 0..20 {
+        browser.turn();
+    }
+    let (report, log) = reports.recv_timeout(Duration::from_secs(60)).unwrap();
+    assert_eq!((report.disp_layouts, report.resizes), (0, 0), "{log:?}");
+    assert!(
+        !log.iter()
+            .any(|l| l.contains("display control: channel open")),
+        "{log:?}"
+    );
 }

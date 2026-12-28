@@ -16,9 +16,11 @@ use std::fmt;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use rdpkit::channel_host::{ChannelHost, DvcChannel};
 use rdpkit::credssp::{
     AuthInputs, CredSsp, CredSspConfig, Credentials as NtlmCredentials, NtlmPolicy,
 };
+use rdpkit::dvc_manager::{DvcLimits, DvcManager};
 use rdpkit::gcc::{
     ClientBlock, ClientCoreData, ClientCoreOptional, ClientSecurityData, ConferenceCreateRequest,
 };
@@ -34,7 +36,9 @@ use tlskit::tls::{
     SessionStoreHandle, SharedSessionStore,
 };
 
+use crate::dispchan::{DispHandler, DispShared, monitor_layout_bytes};
 use crate::input;
+use crate::resize::{Debounce, clamp_size};
 use crate::trust::{Fingerprint, Observed, PinAuthenticator, TrustPolicy};
 
 const PROTOCOL_SSL: u32 = 1;
@@ -183,7 +187,17 @@ pub enum Phase {
     Ended,
 }
 
+/// The Display Control channel on `drdynvc`, there only when resizing was asked for.
+struct Resize {
+    host: ChannelHost,
+    disp: DispShared,
+    debounce: Debounce,
+    /// Why the last layout was not sent.
+    refusal: Option<String>,
+}
+
 /// One connection.
+#[allow(clippy::struct_excessive_bools)] // independent facts, not one state
 pub struct Rdp {
     session: Session,
     pool: Pool,
@@ -205,6 +219,9 @@ pub struct Rdp {
     server_input_flags: u16,
     ended: bool,
     licensing: bool,
+    resize: Option<Resize>,
+    /// The desktop has been live: a Deactivation-Reactivation is then still [`Phase::Active`].
+    activated: bool,
 }
 
 impl fmt::Debug for Rdp {
@@ -355,6 +372,8 @@ impl Rdp {
             server_input_flags: 0,
             ended: false,
             licensing: false,
+            resize: None,
+            activated: false,
         };
         me.flush()?;
         Ok(me)
@@ -393,6 +412,49 @@ impl Rdp {
         Ok(me)
     }
 
+    /// Lets the desktop be resized after the connection ([`Rdp::request_resize`]): `drdynvc` is requested and the
+    /// Display Control endpoint registered on it. Call before the first octets from the server are taken in.
+    ///
+    /// # Errors
+    /// A description with no secret in it.
+    pub fn offer_resize(&mut self) -> Result<(), String> {
+        let fail = |e: &dyn fmt::Display| format!("display control: {e}");
+        let disp = DispShared::default();
+        let mut manager = DvcManager::new(DvcLimits::default());
+        manager
+            .register(
+                rdpkit::disp::CHANNEL_NAME.as_bytes(),
+                Box::new(DispHandler(Rc::clone(&disp))),
+            )
+            .map_err(|e| fail(&e))?;
+        let mut host = ChannelHost::new();
+        host.attach(DvcChannel::NAME, Box::new(DvcChannel::new(manager)))
+            .map_err(|e| fail(&e))?;
+        host.configure(&mut self.session).map_err(|e| fail(&e))?;
+        self.resize = Some(Resize {
+            host,
+            disp,
+            debounce: Debounce::default(),
+            refusal: None,
+        });
+        Ok(())
+    }
+
+    /// Asks for a desktop of `width` by `height`, brought within what a layout may carry. Nothing happens unless
+    /// [`Rdp::offer_resize`] was called. The latest request is sent by [`Rdp::tick`] once it has been quiet for
+    /// 300 ms, the desktop is live and the server has sent its Display Control capabilities.
+    pub fn request_resize(&mut self, width: u32, height: u32, clock: Clock) {
+        if let Some(r) = self.resize.as_mut() {
+            r.debounce.request(clock.now_ms, clamp_size(width, height));
+        }
+    }
+
+    /// Why the last resize was not sent, if it was not.
+    #[must_use]
+    pub fn resize_refusal(&self) -> Option<&str> {
+        self.resize.as_ref()?.refusal.as_deref()
+    }
+
     /// The octets to send to the server.
     #[must_use]
     pub fn take_output(&mut self) -> Vec<u8> {
@@ -414,7 +476,13 @@ impl Rdp {
             Phase::Authenticating
         } else if !self.upgraded {
             Phase::Securing
-        } else if self.session.state() == State::Active {
+        } else if self.session.state() == State::Active
+            || (self.activated
+                && matches!(
+                    self.session.state(),
+                    State::AwaitDemandActive | State::Finalizing
+                ))
+        {
             Phase::Active
         } else {
             Phase::Connecting
@@ -461,7 +529,7 @@ impl Rdp {
         if self.upgraded && !self.plain.is_empty() {
             let plain = std::mem::take(&mut self.plain);
             let fed = self.session.feed(&plain);
-            self.drain_events();
+            self.drain_events(clock.now_ms);
             fed.map_err(|e| format!("session: {e}"))?;
         }
         self.settle()
@@ -470,7 +538,7 @@ impl Rdp {
     /// The clear-text part: the X.224 Connection Confirm.
     fn negotiate(&mut self, bytes: &[u8], clock: Clock) -> Result<(), String> {
         let fed = self.session.feed(bytes);
-        self.drain_events();
+        self.drain_events(clock.now_ms);
         fed.map_err(|e| format!("negotiation: {e}"))?;
         // Looked at before anything more is written.
         if self
@@ -652,6 +720,10 @@ impl Rdp {
         }
         match self.session.state() {
             State::Failed => Err("the session failed".into()),
+            State::Active => {
+                self.activated = true;
+                Ok(())
+            }
             State::Disconnected => {
                 self.ended = true;
                 Ok(())
@@ -660,7 +732,7 @@ impl Rdp {
         }
     }
 
-    fn drain_events(&mut self) {
+    fn drain_events(&mut self, now_ms: u64) {
         while let Some(event) = self.session.poll_event() {
             match &event {
                 Event::ConnectionConfirmed { selected_protocol } => {
@@ -675,6 +747,12 @@ impl Rdp {
                 }
                 Event::License(_) => self.licensing = true,
                 _ => {}
+            }
+            // A channel message the driver refuses is not the end of the session either.
+            if let Some(r) = self.resize.as_mut() {
+                if let Err(e) = r.host.handle_event(&mut self.session, now_ms, &event) {
+                    r.refusal = Some(format!("display control: {e}"));
+                }
             }
             // An update the screen cannot draw is not the end of the session.
             let _ = self.screen.on_event(&event);
@@ -714,13 +792,48 @@ impl Rdp {
         Ok(())
     }
 
-    /// Sends the next PDU of input when one is due.
+    /// Sends the layout of a resize that is due.
+    fn send_resize(&mut self, now_ms: u64) -> Result<(), String> {
+        let Some(r) = self.resize.as_mut() else {
+            return Ok(());
+        };
+        let (channel, caps, opened) = {
+            let d = r.disp.borrow();
+            (d.channel, d.caps, d.opened)
+        };
+        // The server's capabilities come first (MS-RDPEDISP 1.3).
+        let ready = channel.filter(|_| caps.is_some());
+        let Some((width, height)) = r.debounce.poll(now_ms, ready.is_some(), opened) else {
+            return Ok(());
+        };
+        let Some(channel) = ready else {
+            return Ok(());
+        };
+        let sent = monitor_layout_bytes(caps.as_ref(), width, height).and_then(|bytes| {
+            let dvc = r
+                .host
+                .endpoint_mut::<DvcChannel>(DvcChannel::NAME)
+                .ok_or("no drdynvc")?;
+            dvc.queue_message(channel, &bytes)
+                .map_err(|e| e.to_string())?;
+            r.host.pump(&mut self.session).map_err(|e| e.to_string())
+        });
+        r.refusal = sent.err().map(|e| format!("resize {width}x{height} {e}"));
+        self.flush()
+    }
+
+    /// Sends the next PDU of input, and the layout of a resize, when due. Both wait while the server has the session
+    /// deactivated.
     ///
     /// # Errors
     /// Why the connection is over.
     pub fn tick(&mut self, clock: Clock) -> Result<(), String> {
         self.session.set_time_ms(clock.now_ms);
-        if self.phase() != Phase::Active || self.queue.is_empty() || clock.now_ms < self.next_send {
+        if self.ended || self.session.state() != State::Active {
+            return Ok(());
+        }
+        self.send_resize(clock.now_ms)?;
+        if self.queue.is_empty() || clock.now_ms < self.next_send {
             return Ok(());
         }
         let n = self.queue.len().min(PER_PDU);

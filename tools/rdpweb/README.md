@@ -47,6 +47,17 @@ cd D:\code\rdpkit\tools\rdpweb
 cargo run --release -p rdpweb-host -- --target 127.0.0.1:33931
 ```
 
+## Resizing
+
+Off unless "remote desktop follows the window" is ticked at sign-in; the sign-in's width and height are then only the
+first size. It uses Display Control (MS-RDPEDISP) on `drdynvc`: the page sends the size of the picture area in CSS
+pixels, and the module applies the rules of `rdpconnect --resize` (width made even, both edges 200 to 8192, one layout
+once the size has been quiet for 300 ms, none before the server's capabilities, one monitor at 100 % scale, checked
+against the server's limits). The server then deactivates and reactivates the session; input waits meanwhile. A server
+that never opens the channel leaves the size as it was, with no message; a layout over the server's limits is reported
+beside the state and not sent. To try it, add `--disp` to the `rdpserve` command above. There is no view-only mode
+here, so no case where resizing is refused for one.
+
 ## Credentials
 
 The password is typed into a password field, copied into wasm memory and the field emptied. It is not stored (no
@@ -56,8 +67,8 @@ overwritten. A browser's own password manager may offer to save what is typed; d
 
 ## What it does not do
 
-No channels (clipboard, drive, audio, printer, smart card), no graphics pipeline (the server sends Bitmap Updates), no
-RDP-UDP, no resizing after the connection, no automatic reconnection, no Kerberos, no licensing exchange (a server
+No clipboard, drive, audio, printer or smart card channels, no graphics pipeline (the server sends Bitmap Updates), no
+RDP-UDP, no multiple monitors, no automatic reconnection, no Kerberos, no licensing exchange (a server
 that asks for one is reported on the page), no Standard RDP Security (refused). The desktop size is 200 to 4096 each
 way. Scancodes are the US PC set 1 table of the viewer; the server's keyboard layout decides the characters.
 
@@ -79,6 +90,10 @@ Verified on 2026-12-06, on one Windows 11 machine:
   server's, sign-in over TLS 1.3 and CredSSP, the moving test desktop at 800x600, keys, a click, the wheel and
   Ctrl+Alt+Del counted by the server, disconnect, nothing in browser storage;
 * `cargo +1.85 check --all-targets` on the host target.
+
+Verified on 2026-12-27, natively only, against `rdpserve --disp`'s library on loopback: a burst of window sizes gives
+one layout and one resize, the page stays on the session across the reactivation, and without the opt-in no Display
+Control channel is opened. Resizing has not been run in a browser or against a Windows server.
 
 The browser run was before the host moved to `wasihost` and its script and exports were renamed; no browser has run it
 since.

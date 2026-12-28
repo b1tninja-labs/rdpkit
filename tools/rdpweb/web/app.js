@@ -12,6 +12,7 @@ let phase = "starting";
 let lastStatus = "";
 let stopped = "";
 let probed = "";
+let follow = false, asked = "";
 
 function showError(text) {
   $("error").textContent = text;
@@ -44,6 +45,7 @@ function status(text) {
   $("probe").disabled = busy;
   $("accept").hidden = !(phase === "probed" && probed === select.value);
   $("fingerprint").textContent = values.fingerprint || "";
+  if (!session) asked = "";
   $("setup").hidden = session;
   $("main").hidden = !session;
   $("cad").disabled = !session;
@@ -100,6 +102,18 @@ function give(name, text) {
     bytes.fill(0);
   });
 }
+
+// ---- resize: the remote desktop follows the window, when asked for at sign-in ----
+
+// The module clamps the size, waits for it to be quiet and for the server. offsetWidth counts any scrollbars, so an
+// old, larger picture does not shrink the request. Unhiding <main> is itself a size change, which sends the first one.
+new ResizeObserver(() => {
+  const m = $("main");
+  const text = `${m.offsetWidth}x${m.offsetHeight}`;
+  if (!follow || phase !== "active" || !m.offsetWidth || !m.offsetHeight || text === asked) return;
+  asked = text;
+  give("rdp_resize", text);
+}).observe($("main"));
 
 // ---- input ----
 
@@ -187,8 +201,10 @@ $("target").addEventListener("change", () => { $("accept").hidden = probed !== $
 $("connect").addEventListener("click", () => {
   const password = $("password").value;
   $("password").value = "";
+  follow = $("follow").checked;
+  asked = "";
   give("rdp_connect", [
-    $("target").value, $("fingerprint").textContent, $("width").value, $("height").value,
+    $("target").value, $("fingerprint").textContent, $("width").value, $("height").value, follow ? "1" : "0",
     $("domain").value, $("user").value, password,
   ].join("\0"));
 });
