@@ -57,10 +57,11 @@ fn lock(remote: &Mutex<Remote>) -> MutexGuard<'_, Remote> {
     remote.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// `host` with the default port when it names none. A bare IPv6 address needs `[..]:port`.
+/// `host` with the default port when it names none. A bare IPv6 address needs brackets.
 #[must_use]
 pub fn target(host: &str) -> String {
-    if host.contains(':') {
+    let bare_brackets = host.starts_with('[') && host.ends_with(']');
+    if host.contains(':') && !bare_brackets {
         host.to_string()
     } else {
         format!("{host}:3389")
@@ -194,6 +195,7 @@ mod tests {
         assert_eq!(target("host"), "host:3389");
         assert_eq!(target("127.0.0.1:33900"), "127.0.0.1:33900");
         assert_eq!(target("[::1]:3389"), "[::1]:3389");
+        assert_eq!(target("[::1]"), "[::1]:3389");
     }
 
     #[test]

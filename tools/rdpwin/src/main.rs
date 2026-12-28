@@ -102,20 +102,10 @@ fn real_main() -> Result<ExitCode, String> {
 /// user and domain of the profile in use with the password variable.
 #[cfg(windows)]
 fn credentials_from_env(args: &args::Args) -> Result<rdpconnect::Credentials, String> {
-    use rdpconnect::Credentials;
-
-    Credentials::from_env(&args.password_env).or_else(|e| {
-        let password = std::env::var(&args.password_env).unwrap_or_default();
-        // The helper wipes the password on the early return as on the other path.
-        args::with_secret(password, |p| {
-            if args.user.is_empty() || p.is_empty() {
-                None
-            } else {
-                Some(Credentials::new(&args.domain, &args.user, p))
-            }
-        })
-        .ok_or(e)
-    })
+    let named = rdpconnect::Credentials::from_env(&args.password_env);
+    // The helper wipes this copy of the password on every path.
+    let mut password = std::env::var(&args.password_env).unwrap_or_default();
+    args::account_or_profile(args, named, &mut password)
 }
 
 /// The target of a command-line start: the profile in use, its pin and its size, and the account as given.

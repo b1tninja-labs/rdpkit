@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use rdpconnect::{Credentials, Fingerprint};
 
-use crate::args::Args;
+use crate::args::{self, Args};
 use crate::ffi::{self, Window};
 use crate::profiles::{self, Profile};
 
@@ -62,12 +62,6 @@ struct Form {
     size: Cell<(u16, u16)>,
     /// What "New" goes back to.
     default_size: (u16, u16),
-}
-
-fn wipe(secret: String) {
-    let mut bytes = secret.into_bytes();
-    bytes.fill(0);
-    std::hint::black_box(&bytes);
 }
 
 impl Form {
@@ -137,9 +131,10 @@ impl Form {
         } else {
             (chosen.map(|p| p.name.clone()), false)
         };
-        // A pin belongs to the server it was taken from: another host name starts without one.
+        // A pin belongs to the server it was taken from: another server starts without one. The same server written
+        // another way (the default port spelled out) keeps it, so a changed certificate is still reported as changed.
         let fingerprint = chosen
-            .filter(|p| p.host.eq_ignore_ascii_case(&host))
+            .filter(|p| profiles::may_pin(p, &host))
             .and_then(|_| self.pin.get());
         let (width, height) = self.size.get();
         let mut password = ffi::take_secret(c.password);
@@ -156,7 +151,7 @@ impl Form {
             return;
         }
         let credentials = Credentials::new(ffi::text(c.domain).trim(), &user, &password);
-        wipe(password);
+        args::wipe(&mut password);
         *self.result.borrow_mut() = Some(Target {
             host,
             credentials,
@@ -335,4 +330,62 @@ pub fn ask(args: &Args) -> Result<Option<Target>, String> {
     ffi::focus(first);
     ffi::message_loop(Some(window));
     Ok(form.result.borrow_mut().take())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Submits a connect window that is never shown, with the profile "lab" (host `h`, pinned) picked and `typed` in
+    /// the server box.
+    fn submitted(typed: &str) -> Target {
+        let pin = Fingerprint([4; 32]);
+        let form = Rc::new(Form {
+            password_env: "RDPWIN_TEST_UNSET".into(),
+            controls: Cell::default(),
+            result: RefCell::new(None),
+            profiles: vec![Profile {
+                name: "lab".into(),
+                host: "h".into(),
+                user: "alice".into(),
+                domain: String::new(),
+                fingerprint: Some(pin),
+                width: 800,
+                height: 600,
+                clipboard: false,
+            }],
+            chosen: Cell::new(Some(0)),
+            pin: Cell::new(Some(pin)),
+            size: Cell::new((800, 600)),
+            default_size: (800, 600),
+        });
+        ffi::register_class("rdpwin.test.connect", true);
+        let handler: Rc<dyn ffi::Handler> = Rc::clone(&form) as _;
+        let window = ffi::create_window("rdpwin.test.connect", "t", ffi::WS_DIALOG, None, handler)
+            .expect("a window");
+        let edit = |text: &str, style| ffi::child(window, "EDIT", text, style, (0, 0, 100, 20), 0);
+        form.controls.set(Controls {
+            host: edit(typed, ffi::ES_AUTOHSCROLL),
+            user: edit("alice", ffi::ES_AUTOHSCROLL),
+            password: edit("not-a-real-password", ffi::ES_PASSWORD),
+            ..Controls::default()
+        });
+        form.submit(window);
+        let target = form.result.borrow_mut().take();
+        target.expect("submitted")
+    }
+
+    #[test]
+    fn the_pin_stays_with_its_server_however_it_is_written_and_goes_with_no_other() {
+        for same in ["h", "H", "h:3389"] {
+            assert_eq!(
+                submitted(same).fingerprint,
+                Some(Fingerprint([4; 32])),
+                "{same}"
+            );
+        }
+        for other in ["g", "h:3390", "h.example"] {
+            assert_eq!(submitted(other).fingerprint, None, "{other}");
+        }
+    }
 }
