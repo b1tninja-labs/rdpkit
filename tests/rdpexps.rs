@@ -260,7 +260,6 @@ fn the_synthesised_parts_of_the_cut_dumps() {
     assert_eq!(
         &b[..24],
         hex("00000000 00000000 06010000 4e000000 2c02060000000000 481f0000")
-            .as_slice()
             .get(..24)
             .unwrap()
     );
