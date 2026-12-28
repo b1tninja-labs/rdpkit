@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use rdpconnect::{Credentials, Fingerprint};
 
+use crate::app::Dialogs;
 use crate::args::{self, Args};
 use crate::ffi::{self, Window};
 use crate::profiles::{self, Profile};
@@ -62,6 +63,8 @@ struct Form {
     size: Cell<(u16, u16)>,
     /// What "New" goes back to.
     default_size: (u16, u16),
+    /// The question before a profile is replaced.
+    dialogs: Dialogs,
 }
 
 impl Form {
@@ -116,15 +119,9 @@ impl Form {
                 );
                 return;
             }
-            let other = profiles::find(&self.profiles, &name)
-                .is_some_and(|p| chosen.is_none_or(|c| !c.name.eq_ignore_ascii_case(&p.name)));
-            if other
-                && !ffi::ask_yes_no(
-                    window,
-                    "rdpwin - save profile",
-                    "A profile with this name already exists. Replace it? (Its pinned certificate is dropped.)",
-                )
-            {
+            let question =
+                profiles::find(&self.profiles, &name).and_then(|p| replacing(p, chosen, &host));
+            if question.is_some_and(|q| !(self.dialogs.ask)(window, "rdpwin - save profile", &q)) {
                 return;
             }
             (Some(name), true)
@@ -164,6 +161,29 @@ impl Form {
         });
         ffi::destroy(window);
     }
+}
+
+/// What to ask before saving replaces `old`: it is for another server than `host`, or it is not the profile picked.
+/// `None` when the picked profile is saved again for its own server.
+fn replacing(old: &Profile, picked: Option<&Profile>, host: &str) -> Option<String> {
+    if !profiles::may_pin(old, host) {
+        let pin = if old.fingerprint.is_some() {
+            " Its pinned certificate is dropped."
+        } else {
+            ""
+        };
+        return Some(format!(
+            "The profile \"{}\" is for another server ({}). Replace it with one for {host}?{pin}",
+            old.name, old.host
+        ));
+    }
+    if picked.is_some_and(|p| p.name.eq_ignore_ascii_case(&old.name)) {
+        return None;
+    }
+    Some(
+        "A profile with this name already exists. Replace it? (Its pinned certificate is dropped.)"
+            .to_string(),
+    )
 }
 
 impl ffi::Handler for Form {
@@ -215,6 +235,7 @@ pub fn ask(args: &Args) -> Result<Option<Target>, String> {
         size: Cell::new((args.width, args.height)),
         default_size: (args.width, args.height),
         profiles,
+        dialogs: Dialogs::default(),
     });
     let handler: Rc<dyn ffi::Handler> = Rc::clone(&form) as _;
     let window = ffi::create_window(CLASS, "rdpwin - connect", ffi::WS_DIALOG, None, handler)
@@ -336,56 +357,202 @@ pub fn ask(args: &Args) -> Result<Option<Target>, String> {
 mod tests {
     use super::*;
 
-    /// Submits a connect window that is never shown, with the profile "lab" (host `h`, pinned) picked and `typed` in
-    /// the server box.
-    fn submitted(typed: &str) -> Target {
-        let pin = Fingerprint([4; 32]);
-        let form = Rc::new(Form {
-            password_env: "RDPWIN_TEST_UNSET".into(),
-            controls: Cell::default(),
-            result: RefCell::new(None),
-            profiles: vec![Profile {
+    /// One submit of a connect window that is never shown.
+    struct Submit {
+        /// Typed in the server box.
+        host: &'static str,
+        /// "Save as profile" ticked, under this name.
+        save_as: Option<&'static str>,
+        /// The profile "lab" is picked; else "New".
+        picked: bool,
+        /// The pin of "lab".
+        pin: Option<Fingerprint>,
+        /// The answer to any question.
+        yes: bool,
+        /// A second profile, "spare", for the same server.
+        spare: bool,
+    }
+
+    const PIN: Option<Fingerprint> = Some(Fingerprint([4; 32]));
+
+    impl Default for Submit {
+        fn default() -> Self {
+            Self {
+                host: "h",
+                save_as: None,
+                picked: true,
+                pin: PIN,
+                yes: false,
+                spare: false,
+            }
+        }
+    }
+
+    impl Submit {
+        /// What it connects to (`None`: the window stays), and what was asked. The profile is "lab", host `h`.
+        fn run(&self) -> (Option<Target>, Vec<String>) {
+            let asked = Rc::new(RefCell::new(Vec::new()));
+            let (heard, yes) = (Rc::clone(&asked), self.yes);
+            let mut profiles = vec![Profile {
                 name: "lab".into(),
                 host: "h".into(),
                 user: "alice".into(),
                 domain: String::new(),
-                fingerprint: Some(pin),
+                fingerprint: self.pin,
                 width: 800,
                 height: 600,
                 clipboard: false,
-            }],
-            chosen: Cell::new(Some(0)),
-            pin: Cell::new(Some(pin)),
-            size: Cell::new((800, 600)),
-            default_size: (800, 600),
-        });
-        ffi::register_class("rdpwin.test.connect", true);
-        let handler: Rc<dyn ffi::Handler> = Rc::clone(&form) as _;
-        let window = ffi::create_window("rdpwin.test.connect", "t", ffi::WS_DIALOG, None, handler)
-            .expect("a window");
-        let edit = |text: &str, style| ffi::child(window, "EDIT", text, style, (0, 0, 100, 20), 0);
-        form.controls.set(Controls {
-            host: edit(typed, ffi::ES_AUTOHSCROLL),
-            user: edit("alice", ffi::ES_AUTOHSCROLL),
-            password: edit("not-a-real-password", ffi::ES_PASSWORD),
-            ..Controls::default()
-        });
-        form.submit(window);
-        let target = form.result.borrow_mut().take();
-        target.expect("submitted")
+            }];
+            if self.spare {
+                profiles.push(Profile {
+                    name: "spare".into(),
+                    ..profiles[0].clone()
+                });
+            }
+            let form = Rc::new(Form {
+                password_env: "RDPWIN_TEST_UNSET".into(),
+                controls: Cell::default(),
+                result: RefCell::new(None),
+                profiles,
+                chosen: Cell::new(self.picked.then_some(0)),
+                pin: Cell::new(self.pin.filter(|_| self.picked)),
+                size: Cell::new((800, 600)),
+                default_size: (800, 600),
+                dialogs: Dialogs {
+                    ask: Box::new(move |_, title, text| {
+                        heard.borrow_mut().push(format!("{title}\n{text}"));
+                        yes
+                    }),
+                    tell: Box::new(|_, text, _| panic!("told: {text}")),
+                },
+            });
+            ffi::register_class("rdpwin.test.connect", true);
+            let handler: Rc<dyn ffi::Handler> = Rc::clone(&form) as _;
+            let window =
+                ffi::create_window("rdpwin.test.connect", "t", ffi::WS_DIALOG, None, handler)
+                    .expect("a window");
+            let child = |class: &str, text: &str, style| {
+                ffi::child(window, class, text, style, (0, 0, 100, 20), 0)
+            };
+            let edit = |text: &str, style| child("EDIT", text, style);
+            let save = child("BUTTON", "Save as profile", ffi::BS_AUTOCHECKBOX);
+            ffi::set_checked(save, self.save_as.is_some());
+            form.controls.set(Controls {
+                host: edit(self.host, ffi::ES_AUTOHSCROLL),
+                user: edit("alice", ffi::ES_AUTOHSCROLL),
+                password: edit("not-a-real-password", ffi::ES_PASSWORD),
+                save,
+                save_name: edit(self.save_as.unwrap_or(""), ffi::ES_AUTOHSCROLL),
+                ..Controls::default()
+            });
+            form.submit(window);
+            let target = form.result.borrow_mut().take();
+            if target.is_none() {
+                ffi::destroy(window);
+            }
+            let asked = asked.borrow().clone();
+            (target, asked)
+        }
     }
 
     #[test]
     fn the_pin_stays_with_its_server_however_it_is_written_and_goes_with_no_other() {
+        let submitted = |host| {
+            let how = Submit {
+                host,
+                ..Submit::default()
+            };
+            let (target, asked) = how.run();
+            assert_eq!(asked, Vec::<String>::new(), "nothing is saved: {host}");
+            target.expect("submitted")
+        };
         for same in ["h", "H", "h:3389"] {
-            assert_eq!(
-                submitted(same).fingerprint,
-                Some(Fingerprint([4; 32])),
-                "{same}"
-            );
+            assert_eq!(submitted(same).fingerprint, PIN, "{same}");
         }
         for other in ["g", "h:3390", "h.example"] {
             assert_eq!(submitted(other).fingerprint, None, "{other}");
+        }
+    }
+
+    #[test]
+    fn saving_the_picked_profile_for_another_server_asks_first_and_no_connects_nothing() {
+        for name in ["lab", "LAB"] {
+            for yes in [false, true] {
+                let how = Submit {
+                    host: "g",
+                    save_as: Some(name),
+                    yes,
+                    ..Submit::default()
+                };
+                let (target, asked) = how.run();
+                assert_eq!(
+                    asked,
+                    [
+                        "rdpwin - save profile\nThe profile \"lab\" is for another server (h). Replace it with one for g? \
+                      Its pinned certificate is dropped."
+                    ]
+                );
+                assert_eq!(target.is_some(), yes);
+                if let Some(t) = target {
+                    assert!(t.save_profile);
+                    assert_eq!(t.profile_name.as_deref(), Some(name));
+                    assert_eq!((t.host.as_str(), t.fingerprint), ("g", None));
+                }
+            }
+        }
+        // With no pin to lose it still asks, and does not speak of one.
+        let how = Submit {
+            host: "g",
+            save_as: Some("lab"),
+            pin: None,
+            ..Submit::default()
+        };
+        let (target, asked) = how.run();
+        assert!(target.is_none());
+        assert_eq!(asked.len(), 1);
+        assert!(!asked[0].contains("pinned"), "{asked:?}");
+    }
+
+    #[test]
+    fn saving_one_profile_over_another_for_the_same_server_asks() {
+        let how = Submit {
+            save_as: Some("spare"),
+            spare: true,
+            ..Submit::default()
+        };
+        let (target, asked) = how.run();
+        assert!(target.is_none());
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].contains("already exists"), "{asked:?}");
+    }
+
+    #[test]
+    fn saving_over_another_profile_asks_and_saving_again_or_a_new_name_does_not() {
+        // The same server, but "lab" was not the one picked.
+        let how = Submit {
+            save_as: Some("lab"),
+            picked: false,
+            ..Submit::default()
+        };
+        let (target, asked) = how.run();
+        assert!(target.is_none());
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].contains("already exists"), "{asked:?}");
+        for (host, name, picked, pin) in [
+            ("h", "lab", true, PIN),
+            ("h:3389", "lab", true, PIN),
+            ("g", "other", true, None),
+            ("g", "other", false, None),
+        ] {
+            let how = Submit {
+                host,
+                save_as: Some(name),
+                picked,
+                ..Submit::default()
+            };
+            let (target, asked) = how.run();
+            assert_eq!(asked, Vec::<String>::new(), "{host} {name}");
+            assert_eq!(target.expect("submitted").fingerprint, pin, "{host} {name}");
         }
     }
 }

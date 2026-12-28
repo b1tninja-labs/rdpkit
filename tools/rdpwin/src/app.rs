@@ -201,16 +201,16 @@ fn write_pin(
 }
 
 /// Asks Yes or No: the owner, the title, the text.
-type Ask = dyn Fn(Window, &str, &str) -> bool;
+pub(crate) type Ask = dyn Fn(Window, &str, &str) -> bool;
 /// Says something: the owner, the text, the `MB_ICON*`.
-type Tell = dyn Fn(Option<Window>, &str, u32);
+pub(crate) type Tell = dyn Fn(Option<Window>, &str, u32);
 
-/// The message boxes of the session window, apart from it so that a test can answer them without showing one.
-struct Dialogs {
+/// The message boxes of the windows, apart from them so that a test can answer them without showing one.
+pub(crate) struct Dialogs {
     /// A warning with Yes and No, No the default: the owner, the title, the text.
-    ask: Box<Ask>,
+    pub(crate) ask: Box<Ask>,
     /// A message to read: the owner, the text, the `MB_ICON*`.
-    tell: Box<Tell>,
+    pub(crate) tell: Box<Tell>,
 }
 
 impl Default for Dialogs {
