@@ -764,7 +764,9 @@ impl Rdp {
         Some((u16::try_from(w).ok()?, u16::try_from(h).ok()?))
     }
 
-    /// Takes the page's input lines (`input::parse`).
+    /// Takes the page's input lines (`input::parse`). While the server has the session deactivated what is typed or
+    /// pointed is dropped, not kept for later (its coordinates are the old desktop's); a release is still kept, because
+    /// the server holds that key or button from before.
     ///
     /// # Errors
     /// A fixed message when a line is malformed (never the line: it says what was typed).
@@ -773,8 +775,18 @@ impl Rdp {
         let Some(size) = self.desktop().filter(|_| self.phase() == Phase::Active) else {
             return Ok(());
         };
+        let live = self.session.state() == State::Active;
         let mut events = Vec::new();
         for c in commands {
+            let release = matches!(
+                c,
+                input::Command::ReleaseAll
+                    | input::Command::Key { down: false, .. }
+                    | input::Command::Button { down: false, .. }
+            );
+            if !live && !release {
+                continue;
+            }
             self.held
                 .apply(c, size, self.server_input_flags, &mut events);
         }
@@ -822,8 +834,8 @@ impl Rdp {
         self.flush()
     }
 
-    /// Sends the next PDU of input, and the layout of a resize, when due. Both wait while the server has the session
-    /// deactivated.
+    /// Sends the next PDU of input, and the layout of a resize, when due. Neither is sent while the server has the
+    /// session deactivated.
     ///
     /// # Errors
     /// Why the connection is over.
@@ -934,6 +946,7 @@ impl Rdp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rdpkit::server_session::{ServerConfig, ServerSession};
 
     fn filled() -> Pool {
         let pool = Pool::default();
@@ -1011,6 +1024,99 @@ mod tests {
         let _ = rdp.take_output();
         assert!(rdp.receive(&confirm(2), Clock::default()).is_err());
         assert_eq!(rdp.take_output(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn a_layout_waits_for_the_server_capabilities() {
+        let mut rdp = Rdp::probe(filled()).unwrap();
+        rdp.offer_resize().unwrap();
+        // The channel is open, the capabilities PDU has not arrived.
+        let disp = Rc::clone(&rdp.resize.as_ref().unwrap().disp);
+        disp.borrow_mut().channel = Some(7);
+        rdp.request_resize(800, 600, Clock::default());
+        rdp.send_resize(1000).unwrap();
+        assert!(rdp.resize.as_ref().unwrap().debounce.pending());
+        assert_eq!(rdp.resize_refusal(), None);
+        disp.borrow_mut().caps = Some(rdpkit::disp::CapsPdu {
+            max_num_monitors: 1,
+            max_monitor_area_factor_a: 4096,
+            max_monitor_area_factor_b: 4096,
+        });
+        rdp.send_resize(1001).unwrap();
+        assert!(!rdp.resize.as_ref().unwrap().debounce.pending());
+    }
+
+    /// Moves octets between the session of `rdp` and `server`, without TLS, until neither has any.
+    fn exchange(rdp: &mut Rdp, server: &mut ServerSession) {
+        loop {
+            let mut moved = false;
+            while let Some(p) = rdp.session.poll_transmit() {
+                moved = true;
+                server.feed(&p).unwrap();
+            }
+            while let Some(p) = server.poll_transmit() {
+                moved = true;
+                rdp.session.feed(&p).unwrap();
+                rdp.drain_events(0);
+            }
+            if !moved {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn input_while_deactivated_is_dropped_and_a_release_is_kept() {
+        let credentials = Credentials::new("", "u", "p");
+        let mut rdp = Rdp::sign_in(filled(), Fingerprint([1; 32]), credentials, 800, 600).unwrap();
+        let mut server = ServerSession::new(ServerConfig {
+            enhanced_protocols: PROTOCOL_SSL,
+            ..ServerConfig::default()
+        })
+        .unwrap();
+        // `new` moved the Connection Request to the output.
+        server.feed(&rdp.take_output()).unwrap();
+        exchange(&mut rdp, &mut server);
+        rdp.session.security_upgrade_done().unwrap();
+        server.security_upgrade_done().unwrap();
+        rdp.upgraded = true;
+        exchange(&mut rdp, &mut server);
+        rdp.settle().unwrap();
+        assert_eq!(rdp.session.state(), State::Active);
+
+        // Shift goes down while the desktop is live, and is sent.
+        rdp.input("k d ShiftLeft").unwrap();
+        rdp.tick(Clock::default()).unwrap();
+        assert!(rdp.queue.is_empty());
+        exchange(&mut rdp, &mut server);
+
+        server.resize_desktop(640, 480, None).unwrap();
+        let typed = "k d KeyA\nk u KeyA\nm 5 5\nb d 0 5 5\nw v 120 5 5\ns 0\ncad";
+        let mut states = Vec::new();
+        while let Some(p) = server.poll_transmit() {
+            rdp.session.feed(&p).unwrap();
+            rdp.drain_events(0);
+            states.push(rdp.session.state());
+            assert_eq!(rdp.phase(), Phase::Active);
+            // `cad` releases what is held first, so it must be dropped whole for Shift to stay held.
+            rdp.input(typed).unwrap();
+            assert!(rdp.queue.is_empty(), "{:?}", rdp.session.state());
+        }
+        assert_eq!(states, [State::AwaitDemandActive, State::Finalizing]);
+        rdp.input("k u ShiftLeft").unwrap();
+        assert_eq!(rdp.queue.len(), 1, "the release of a key the server holds");
+        rdp.tick(Clock {
+            now_ms: 1000,
+            unix_ms: 0,
+        })
+        .unwrap();
+        assert_eq!(rdp.queue.len(), 1, "not sent while deactivated");
+
+        exchange(&mut rdp, &mut server);
+        rdp.settle().unwrap();
+        assert_eq!(rdp.session.state(), State::Active);
+        rdp.input("k d KeyA").unwrap();
+        assert_eq!(rdp.queue.len(), 2, "input is taken again");
     }
 
     #[test]
