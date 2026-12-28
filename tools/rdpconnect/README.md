@@ -99,7 +99,8 @@ Disconnect, the server leaving, or Ctrl+C (`--hold-s` does not apply).
   without it `POST /resize` is answered 403. The page
   sends its size (`POST /resize`, same token and `Origin` checks as the other requests; the width is rounded down to even
   and both edges are clamped to 200..=8192); the tool waits for 300 ms without a new size, then sends one monitor layout
-  once the channel is open and the server's limits are known (a request made earlier is held, with no time limit). Only
+  once the channel is open and the server's limits are known (a request made earlier is held, with no time limit). A size
+  over the server's limits is not sent: the page says why, over the picture, until a later size is sent. Only
   the Bitmap Update path was exercised: with the graphics pipeline active, whether the picture follows a resize is
   not verified (this tool reads `ResetGraphics`, and `rdpserve --disp` does not send it). Not verified: whether a server
   accepts a layout equal to the current size (the tool sends the first one it is asked for), and any Windows server

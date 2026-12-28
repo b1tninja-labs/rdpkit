@@ -94,6 +94,7 @@ fn a_missing_or_wrong_token_and_a_foreign_host_or_origin_are_refused_on_every_re
         ("GET", "frame"),
         ("GET", "pointer"),
         ("GET", "clipboard"),
+        ("GET", "refusal"),
         ("POST", "input"),
         ("POST", "clipboard"),
         ("POST", "resize"),
@@ -234,6 +235,55 @@ fn the_page_offers_resize_only_when_the_run_does_and_posts_it_debounced() {
     let text = String::from_utf8(page.body).unwrap();
     assert!(text.contains("\"resize\", { method: \"POST\""));
     assert!(text.contains("ResizeObserver") && text.contains("setTimeout(askSize"));
+}
+
+#[test]
+fn a_refused_resize_reaches_the_page_and_clears() {
+    let (s, hub) = server(false);
+    let at = |r: &str| format!("/{}/{r}", s.token());
+    let get = |r: &str| request(&s, "GET", &at(r), None, None, "");
+    let frame = |note: u8| get(&format!("frame?since=0&ptr=0&clip=0&state=0&note={note}")).body;
+    assert_eq!(get("refusal").body, b"");
+    assert_eq!(
+        request(&s, "POST", &at("refusal"), None, None, "").status,
+        405
+    );
+
+    // A page showing nothing is waiting: a refusal is news to it, well before the long poll ends.
+    let waiting = |note: u8, refusal: Option<&str>| {
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                let t = std::time::Instant::now();
+                (frame(note)[13] >> 3, t.elapsed())
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            hub.set_resize_refusal(refusal.map(String::from));
+            waiter.join().unwrap()
+        })
+    };
+    let (code, took) = waiting(0, Some("resize 8192x8192 <b>refused</b>"));
+    assert_ne!(code, 0);
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    let text = get("refusal");
+    assert_eq!(text.body, b"resize 8192x8192 <b>refused</b>");
+    assert!(
+        text.head
+            .contains("Content-Type: text/plain; charset=utf-8")
+    );
+    assert!(text.head.contains("X-Content-Type-Options: nosniff"));
+
+    // A later size that goes out clears it, and that is news as well.
+    let (cleared, took) = waiting(code, None);
+    assert_eq!(cleared, 0);
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert_eq!(get("refusal").body, b"");
+
+    // The page draws the words as text, over the picture, and says what it shows.
+    let page = String::from_utf8(get("").body).unwrap();
+    assert!(page.contains("$(\"refusal\").textContent = why"));
+    assert!(page.contains("#refusal { position: fixed"));
+    assert!(page.contains("&note=${note}"));
+    assert!(!page.contains("innerHTML"));
 }
 
 #[test]

@@ -6,7 +6,9 @@
   (`POST /resize`; `Hub::request_resize` and `Hub::take_resize` for another front end; `script::monitor_layout_bytes`).
   Off by default because it offers `drdynvc`; refused with `--view-only`. Checked against `rdpserve --disp` only.
   Without it `Hub::request_resize` refuses and `POST /resize` is answered 403.
-  A layout refused locally against the server's limits is kept for a front end to show (`Hub::resize_refusal`).
+  A layout refused locally against the server's limits is kept for a front end to show (`Hub::resize_refusal`), and
+  the viewer page shows it over the picture until a later size is sent (`GET /refusal`, a code in bits 3 to 7 of the
+  frame flags, `Hub::frame_noting`).
 - A script's `resize` waits for the server's Display Control capabilities, not only for the channel (MS-RDPEDISP 1.3), and
   a reopened channel forgets the capabilities of the earlier one.
 
