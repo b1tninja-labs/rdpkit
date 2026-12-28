@@ -369,6 +369,8 @@ mod tests {
         pin: Option<Fingerprint>,
         /// The answer to any question.
         yes: bool,
+        /// A second profile, "spare", for the same server.
+        spare: bool,
     }
 
     const PIN: Option<Fingerprint> = Some(Fingerprint([4; 32]));
@@ -381,29 +383,37 @@ mod tests {
                 picked: true,
                 pin: PIN,
                 yes: false,
+                spare: false,
             }
         }
     }
 
     impl Submit {
-        /// What it connects to (`None`: the window stays), and what was asked. The one profile is "lab", host `h`.
+        /// What it connects to (`None`: the window stays), and what was asked. The profile is "lab", host `h`.
         fn run(&self) -> (Option<Target>, Vec<String>) {
             let asked = Rc::new(RefCell::new(Vec::new()));
             let (heard, yes) = (Rc::clone(&asked), self.yes);
+            let mut profiles = vec![Profile {
+                name: "lab".into(),
+                host: "h".into(),
+                user: "alice".into(),
+                domain: String::new(),
+                fingerprint: self.pin,
+                width: 800,
+                height: 600,
+                clipboard: false,
+            }];
+            if self.spare {
+                profiles.push(Profile {
+                    name: "spare".into(),
+                    ..profiles[0].clone()
+                });
+            }
             let form = Rc::new(Form {
                 password_env: "RDPWIN_TEST_UNSET".into(),
                 controls: Cell::default(),
                 result: RefCell::new(None),
-                profiles: vec![Profile {
-                    name: "lab".into(),
-                    host: "h".into(),
-                    user: "alice".into(),
-                    domain: String::new(),
-                    fingerprint: self.pin,
-                    width: 800,
-                    height: 600,
-                    clipboard: false,
-                }],
+                profiles,
                 chosen: Cell::new(self.picked.then_some(0)),
                 pin: Cell::new(self.pin.filter(|_| self.picked)),
                 size: Cell::new((800, 600)),
@@ -501,6 +511,19 @@ mod tests {
         assert!(target.is_none());
         assert_eq!(asked.len(), 1);
         assert!(!asked[0].contains("pinned"), "{asked:?}");
+    }
+
+    #[test]
+    fn saving_one_profile_over_another_for_the_same_server_asks() {
+        let how = Submit {
+            save_as: Some("spare"),
+            spare: true,
+            ..Submit::default()
+        };
+        let (target, asked) = how.run();
+        assert!(target.is_none());
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].contains("already exists"), "{asked:?}");
     }
 
     #[test]
