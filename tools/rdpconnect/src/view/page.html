@@ -19,6 +19,9 @@
   main.fit { overflow: hidden; }
   main.fit canvas { max-width: 100%; max-height: 100%; }
   canvas:focus { box-shadow: 0 0 0 2px #5b9dd9; }
+  /* Over the picture, not in the layout: taking room from main would ask for another size. */
+  #refusal { position: fixed; left: 8px; bottom: 8px; max-width: calc(100% - 36px); padding: 4px 10px;
+    background: #5c3a12; color: #fff; border-radius: 4px; pointer-events: none; }
 </style>
 </head>
 <body>
@@ -34,13 +37,14 @@
   <button id="clipsend" type="button">Send to remote</button>
 </div>
 <main id="main" class="fit"><canvas id="screen" width="640" height="480" tabindex="0"></canvas></main>
+<div id="refusal" role="alert" hidden></div>
 <script nonce="__NONCE__">
 "use strict";
 const $ = (id) => document.getElementById(id);
 const canvas = $("screen");
 const g = canvas.getContext("2d", { alpha: false });
 const NAMES = ["connecting", "connected", "disconnected"];
-let seq = 0, ptr = 0, clip = 0, state = 0, viewOnly = false, over = false, canResize = false, watching = false;
+let seq = 0, ptr = 0, clip = 0, state = 0, viewOnly = false, over = false, canResize = false, watching = false, note = 0;
 
 function show(text) { $("state").textContent = text; }
 
@@ -69,7 +73,7 @@ async function pointer() {
 }
 
 async function frame() {
-  const r = await fetch(`frame?since=${seq}&ptr=${ptr}&clip=${clip}&state=${state}`);
+  const r = await fetch(`frame?since=${seq}&ptr=${ptr}&clip=${clip}&state=${state}&note=${note}`);
   if (!r.ok) throw new Error("refused");
   const buf = await r.arrayBuffer();
   const v = new DataView(buf);
@@ -99,6 +103,13 @@ async function frame() {
   const newPtr = v.getUint32(16, true), newClip = v.getUint32(20, true);
   if (newPtr !== ptr) { ptr = newPtr; await pointer(); }
   if (newClip !== clip) { clip = newClip; $("cliptext").value = await (await fetch("clipboard")).text(); }
+  const newNote = v.getUint8(13) >> 3;
+  if (newNote !== note) {
+    const why = newNote ? await (await fetch("refusal")).text() : "";
+    $("refusal").textContent = why;
+    $("refusal").hidden = !why;
+    note = newNote;
+  }
 }
 
 async function watch() {

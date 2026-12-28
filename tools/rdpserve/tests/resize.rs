@@ -267,6 +267,30 @@ fn posts_from_the_page_resize_twice_and_an_identical_size_is_not_sent_again() {
 }
 
 #[test]
+fn a_layout_over_the_server_limit_is_shown_to_the_page_until_a_later_one_goes() {
+    let r = rig(true);
+    let mut page = Page::of(&r.view);
+    let first = expected(W, H);
+    page.until("the first picture", |p| p.canvas == first);
+    assert_eq!(page.flags >> 3, 0);
+    // One monitor of 4096 by 4096 is what `rdpserve --disp` offers; this is four times that.
+    assert_eq!(page.http("POST", "resize", "8192x8192").0, 204);
+    page.until("the refusal", |p| p.flags >> 3 != 0);
+    let (status, why) = page.http("GET", "refusal", "");
+    let why = String::from_utf8(why).unwrap();
+    assert_eq!(status, 200);
+    assert!(
+        why.starts_with("resize 8192x8192 refused locally against the server limits"),
+        "{why}"
+    );
+    assert_eq!(page.http("POST", "resize", "800x600").0, 204);
+    page.until("800x600", |p| p.size == (800, 600) && p.flags >> 3 == 0);
+    assert_eq!(page.http("GET", "refusal", "").1, b"");
+    let (report, log, _) = finish(r, &mut page);
+    assert_eq!((layouts(&log), report.disp_rejected), (1, 0), "{log:?}");
+}
+
+#[test]
 fn a_request_with_no_display_control_on_the_server_changes_nothing() {
     // The server does not open the channel: the request is held, the picture stays, nothing breaks.
     let r = rig(false);

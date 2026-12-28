@@ -38,6 +38,8 @@ const PER_PDU: usize = 16;
 const PUBLISH_MS: u64 = 20;
 /// With keys or buttons held and no request from any page for this long, they are released.
 const ABANDONED: Duration = Duration::from_secs(15);
+/// The codes of the refused-resize notice in the frame flags run from 1 to this (five bits; 0 is no notice).
+const NOTICES: u8 = 31;
 /// The smallest and largest desktop edge a resize request is clamped to (MS-RDPEDISP 2.2.2.2.1: 200 to 8192).
 pub const RESIZE_MIN: u32 = 200;
 /// See [`RESIZE_MIN`].
@@ -80,6 +82,18 @@ struct Inner {
     end_delivered: bool,
     resize: Option<(u32, u32)>,
     resize_refusal: Option<String>,
+    /// Counts the refusals, 1 to [`NOTICES`] and round again.
+    refusals: u8,
+}
+
+impl Inner {
+    fn notice(&self) -> u8 {
+        if self.resize_refusal.is_some() {
+            self.refusals
+        } else {
+            0
+        }
+    }
 }
 
 /// The meeting point of the connection and the web server. It holds pixels, pointer images, clipboard text and pending
@@ -136,6 +150,7 @@ impl Hub {
                 end_delivered: false,
                 resize: None,
                 resize_refusal: None,
+                refusals: 0,
             }),
             changed: Condvar::new(),
             view_only,
@@ -160,6 +175,13 @@ impl Hub {
     /// The frame message for a page that has seen `seen`, waiting up to `wait` for something new.
     #[must_use]
     pub fn frame(&self, seen: Seen, wait: Duration) -> Vec<u8> {
+        self.frame_noting(seen, None, wait)
+    }
+
+    /// [`Self::frame`] for a page that also follows the refused-resize notice: with `notice` the code the page last
+    /// showed (bits 3 to 7 of the flags; 0 for none), a different one is news too.
+    #[must_use]
+    pub fn frame_noting(&self, seen: Seen, notice: Option<u8>, wait: Duration) -> Vec<u8> {
         let deadline = Instant::now() + wait;
         let mut g = self.lock();
         g.last_request = Instant::now();
@@ -167,6 +189,7 @@ impl Hub {
             && g.pointer_seq == seen.pointer
             && g.clip_seq == seen.clip
             && g.connection as u8 == seen.state
+            && notice.is_none_or(|n| n == g.notice())
             && !g.closing
         {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -183,7 +206,8 @@ impl Hub {
             state: g.connection as u8,
             flags: u8::from(self.view_only)
                 | (u8::from(self.clipboard) << 1)
-                | (u8::from(self.resize_offered()) << 2),
+                | (u8::from(self.resize_offered()) << 2)
+                | (g.notice() << 3),
             pointer_seq: g.pointer_seq,
             clip_seq: g.clip_seq,
         };
@@ -336,10 +360,20 @@ impl Hub {
 
     /// Records what became of the last layout that was due: `Some` says why it was not sent, `None` that it was.
     pub fn set_resize_refusal(&self, refusal: Option<String>) {
-        self.lock().resize_refusal = refusal;
+        let mut g = self.lock();
+        let before = g.notice();
+        if refusal.is_some() && refusal != g.resize_refusal {
+            g.refusals = g.refusals % NOTICES + 1;
+        }
+        g.resize_refusal = refusal;
+        if g.notice() != before {
+            drop(g);
+            self.changed.notify_all();
+        }
     }
 
     /// Why the last layout that was due was not sent, when it was not. For a front end that shows it.
+    /// The page is told by the frame flags and fetches the text (`GET /refusal`).
     #[must_use]
     pub fn resize_refusal(&self) -> Option<String> {
         self.lock().resize_refusal.clone()
@@ -610,6 +644,27 @@ mod tests {
         assert_eq!(hub.frame(Seen::default(), Duration::ZERO)[13] & 4, 0);
         hub.set_resize_offered(true);
         assert_eq!(hub.frame(Seen::default(), Duration::ZERO)[13] & 4, 4);
+    }
+
+    #[test]
+    fn the_refusal_code_changes_with_the_refusal_and_never_reads_as_none_while_there_is_one() {
+        let hub = Hub::new(false, false);
+        let code = || hub.frame(Seen::default(), Duration::ZERO)[13] >> 3;
+        assert_eq!(code(), 0);
+        hub.set_resize_refusal(Some("a".into()));
+        assert_eq!(code(), 1);
+        hub.set_resize_refusal(Some("a".into()));
+        assert_eq!(code(), 1, "the same words are not news");
+        hub.set_resize_refusal(Some("b".into()));
+        assert_eq!(code(), 2);
+        hub.set_resize_refusal(None);
+        assert_eq!(code(), 0);
+        hub.set_resize_refusal(Some("b".into()));
+        assert_eq!(code(), 3, "refused again after a layout went out");
+        for i in 0..100 {
+            hub.set_resize_refusal(Some(i.to_string()));
+            assert!((1..=NOTICES).contains(&code()), "{i}");
+        }
     }
 
     #[test]

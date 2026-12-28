@@ -163,6 +163,14 @@ fn seen_of(query: &str) -> Seen {
     s
 }
 
+/// The refused-resize code the page says it shows (`note=`), when it says.
+fn note_of(query: &str) -> Option<u8> {
+    query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("note="))
+        .and_then(|v| v.parse().ok())
+}
+
 struct Reply {
     status: u16,
     kind: &'static str,
@@ -262,7 +270,14 @@ fn route(hub: &Hub, head: &Head, resource: &str, body: Vec<u8>) -> Reply {
     const BINARY: &str = "application/octet-stream";
     match (head.post, resource) {
         (false, "") => page(),
-        (false, "frame") => Reply::data(BINARY, hub.frame(seen_of(&head.query), LONG_POLL)),
+        (false, "frame") => Reply::data(
+            BINARY,
+            hub.frame_noting(seen_of(&head.query), note_of(&head.query), LONG_POLL),
+        ),
+        (false, "refusal") => Reply::data(
+            "text/plain; charset=utf-8",
+            hub.resize_refusal().unwrap_or_default().into_bytes(),
+        ),
         (false, "pointer") => Reply::data(BINARY, hub.pointer()),
         (false, "clipboard") => Reply::data(
             "text/plain; charset=utf-8",
@@ -290,7 +305,9 @@ fn route(hub: &Hub, head: &Head, resource: &str, body: Vec<u8>) -> Reply {
             hub.request_disconnect();
             Reply::status(204)
         }
-        (_, "" | "frame" | "pointer" | "input" | "resize" | "disconnect") => Reply::status(405),
+        (_, "" | "frame" | "pointer" | "refusal" | "input" | "resize" | "disconnect") => {
+            Reply::status(405)
+        }
         _ => Reply::status(404),
     }
 }
