@@ -388,6 +388,7 @@ pub fn config(opts: &Options) -> Config {
 }
 
 /// What a run produced.
+#[allow(clippy::struct_excessive_bools)] // independent facts about one run
 pub struct Outcome {
     /// The redacted trace of the session's own PDUs (the TLS records and the `CredSSP` messages are not in it).
     pub trace: Trace,
@@ -401,6 +402,12 @@ pub struct Outcome {
     pub closed_by_peer: bool,
     /// Why the run stopped early, in words that hold no credential and no address. `None` for a clean end.
     pub error: Option<String>,
+    /// The run ended because the connection was lost, which another attempt may get past: a socket failure, a close
+    /// without `close_notify`, or running out of time before the active state. Never set when the server said why
+    /// (a Set Error Info code, a Disconnect Provider Ultimatum, a TLS alert or `close_notify`), for a refused
+    /// certificate, for a `CredSSP` failure, for a protocol error, or for a session that was not [`State::Active`]
+    /// when it had been (a sign-out starts with Deactivate All).
+    pub link_lost: bool,
     /// Screen events that the screen refused.
     pub screen_errors: u64,
     /// Whether the server sent a licensing PDU that the session leaves to the caller.
@@ -437,6 +444,10 @@ pub struct Outcome {
     pub multitransport: Vec<String>,
     /// `--multitransport`: one summary line per transport.
     pub multitransport_summary: Vec<String>,
+    /// The socket failed or closed with no word from the server; `link_lost` is judged from this at the end.
+    io_failed: bool,
+    /// A Set Error Info with a code arrived.
+    server_gave_reason: bool,
     /// Request ids of the Initiate Multitransport Requests not yet taken up by the transport driver.
     mt_requests: Vec<u32>,
     /// `inputFlags` of the server's Input capability set, for the input the viewer sends.
@@ -478,6 +489,17 @@ impl Link {
                 .map_err(|e| format!("write failed: {}", e.kind())),
             Self::Tls(c) => c.send(bytes),
             Self::Gone => Err("no connection".into()),
+        }
+    }
+
+    /// After a failed read or a close: whether the server gave no notice of it at the TLS layer.
+    fn silent(&self) -> bool {
+        match self {
+            Self::Tls(c) => {
+                let alerts = c.alerts();
+                !c.peer_said_goodbye() && alerts.received.is_none() && alerts.sent.is_none()
+            }
+            Self::Plain(_) | Self::Gone => true,
         }
     }
 
@@ -578,6 +600,10 @@ fn upgrade(
             .collect();
     }
     if let Err(e) = r {
+        out.io_failed = out.observed.refusal.is_none()
+            && out.tls_alerts.received.is_none()
+            && out.tls_alerts.sent.is_none()
+            && !chan.peer_said_goodbye();
         // A refused certificate is the interesting case: say why, with the fingerprint left to the caller.
         return Err(match out.observed.refusal {
             Some(why) => format!("the server certificate was refused: {why}"),
@@ -664,6 +690,31 @@ fn flush(
     Ok(())
 }
 
+/// A write failed: whether the link was lost, or the server had ended the session and its reason was still unread.
+/// What is left to read goes to the session, so that an Ultimatum or a Set Error Info is seen.
+fn lost_on_write(session: &mut Session, link: &mut Link, buf: &mut [u8]) -> bool {
+    for _ in 0..64 {
+        match link.read(buf) {
+            Ok(Read1::Data(bytes)) => {
+                if session.feed(&bytes).is_err() {
+                    return false;
+                }
+            }
+            Ok(Read1::Closed) | Err(_) => return link.silent(),
+            Ok(Read1::Idle) => return true,
+        }
+    }
+    true
+}
+
+/// [`Outcome::link_lost`] from how the loop ended.
+fn link_lost(io_failed: bool, server_gave_reason: bool, reached_active: bool, last: State) -> bool {
+    io_failed
+        && !server_gave_reason
+        && last != State::Disconnected
+        && (!reached_active || last == State::Active)
+}
+
 fn drain_events(
     session: &mut Session,
     out: &mut Outcome,
@@ -704,6 +755,9 @@ fn drain_events(
                     out.license.log.push(format!("send refused: {e}"));
                 }
             }
+        }
+        if matches!(&ev, Event::ErrorInfo(e) if !e.is_none()) {
+            out.server_gave_reason = true;
         }
         if let Event::SessionInfo(info) = &ev {
             crate::reconnect::note_session_info(info, &mut out.cookie, &mut out.session_id);
@@ -826,6 +880,9 @@ fn connect_and_hold(
         reached_active: false,
         closed_by_peer: false,
         error: None,
+        link_lost: false,
+        io_failed: false,
+        server_gave_reason: false,
         screen_errors: 0,
         license_pdu_seen: false,
         license: crate::licclient::LicenseClient::default(),
@@ -923,6 +980,7 @@ fn connect_and_hold(
             );
             // What the transports made the session want to say (an Initiate Multitransport Response).
             if let Err(e) = flush(&mut session, &mut link, &mut out, now_ms) {
+                out.io_failed = lost_on_write(&mut session, &mut link, &mut buf);
                 out.error = Some(e);
                 break;
             }
@@ -936,6 +994,7 @@ fn connect_and_hold(
             break;
         }
         if let Err(e) = flush(&mut session, &mut link, &mut out, now_ms) {
+            out.io_failed = lost_on_write(&mut session, &mut link, &mut buf);
             out.error = Some(e);
             break;
         }
@@ -1002,9 +1061,12 @@ fn connect_and_hold(
             break;
         }
         if let Some(v) = viewer.as_mut() {
-            let served = serve_viewer(v, &mut session, &mut out, &mut channels, now_ms())
-                .and_then(|()| flush(&mut session, &mut link, &mut out, now_ms));
-            if let Err(e) = served {
+            if let Err(e) = serve_viewer(v, &mut session, &mut out, &mut channels, now_ms()) {
+                out.error = Some(e);
+                break;
+            }
+            if let Err(e) = flush(&mut session, &mut link, &mut out, now_ms) {
+                out.io_failed = lost_on_write(&mut session, &mut link, &mut buf);
                 out.error = Some(e);
                 break;
             }
@@ -1143,6 +1205,7 @@ fn connect_and_hold(
         };
         if over {
             if active_at.is_none() {
+                out.io_failed = true;
                 out.error = Some("timed out before the session was active".into());
             }
             break;
@@ -1152,6 +1215,7 @@ fn connect_and_hold(
                 out.events
                     .push(format!("t={} link closed by the peer", now_ms()));
                 out.closed_by_peer = true;
+                out.io_failed = link.silent();
                 if !out.reached_active {
                     out.error = Some("the server closed the connection".into());
                 }
@@ -1171,6 +1235,7 @@ fn connect_and_hold(
             Err(e) => {
                 out.events.push(format!("t={} link error: {e}", now_ms()));
                 out.closed_by_peer = true;
+                out.io_failed = link.silent();
                 if !out.reached_active {
                     out.error = Some(e);
                 }
@@ -1192,6 +1257,12 @@ fn connect_and_hold(
         v.publish(&mut out.screen, now_ms(), true);
     }
     out.final_state = session.state();
+    out.link_lost = link_lost(
+        out.io_failed,
+        out.server_gave_reason,
+        out.reached_active,
+        out.final_state,
+    );
     if let Some(st) = out.update_stats.as_mut() {
         st.set_bulk(session.bulk_stats());
         let sets = config(opts).capabilities;
@@ -1229,6 +1300,19 @@ pub fn monotonic_ms() -> impl FnMut() -> u64 {
 mod tests {
     use super::*;
     use rdpkit::channel_host::RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL as GFX;
+
+    #[test]
+    fn a_link_is_lost_only_when_the_server_said_nothing() {
+        let active = State::Active;
+        assert!(link_lost(true, false, true, active));
+        assert!(link_lost(true, false, false, State::AwaitConnectionConfirm));
+        // No socket failure; a reason from the server; an Ultimatum.
+        assert!(!link_lost(false, false, true, active));
+        assert!(!link_lost(true, true, true, active));
+        assert!(!link_lost(true, false, false, State::Disconnected));
+        // Live once and then deactivated, as a sign-out begins.
+        assert!(!link_lost(true, false, true, State::AwaitDemandActive));
+    }
 
     fn core(early: u16) -> ClientCoreData {
         core_gfx(early, &GfxOptions::default())

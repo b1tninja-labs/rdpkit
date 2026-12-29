@@ -273,6 +273,7 @@ unsafe extern "system" {
     fn AppendMenuW(menu: Handle, flags: u32, id: usize, text: *const u16) -> i32;
     fn MessageBoxW(w: Handle, text: *const u16, caption: *const u16, kind: u32) -> i32;
     fn SetTimer(w: Handle, id: usize, ms: u32, callback: *const c_void) -> usize;
+    fn KillTimer(w: Handle, id: usize) -> i32;
     fn GetDpiForWindow(w: Handle) -> u32;
     fn SetProcessDpiAwarenessContext(context: isize) -> i32;
     fn OpenClipboard(w: Handle) -> i32;
@@ -662,6 +663,29 @@ pub fn message_loop(dialog: Option<Window>) {
     }
 }
 
+/// Dispatches what is waiting and returns, for a test that drives a window it never shows.
+#[cfg(test)]
+pub fn pump() {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn PeekMessageW(msg: *mut Msg, w: Handle, min: u32, max: u32, remove: u32) -> i32;
+    }
+    let mut msg = Msg {
+        hwnd: ptr::null_mut(),
+        message: 0,
+        wparam: 0,
+        lparam: 0,
+        time: 0,
+        pt: Point::default(),
+    };
+    // SAFETY: `msg` is a valid MSG for the system to fill and then to dispatch; 1 is PM_REMOVE.
+    unsafe {
+        while PeekMessageW(&raw mut msg, ptr::null_mut(), 0, 0, 1) != 0 {
+            DispatchMessageW(&raw const msg);
+        }
+    }
+}
+
 /// Wakes a window's thread with [`WM_APP_NEWS`]. May be called from any thread.
 pub fn post_news(window: Window) {
     // SAFETY: posts a message that carries no pointer.
@@ -671,6 +695,11 @@ pub fn post_news(window: Window) {
 pub fn set_timer(window: Window, id: usize, ms: u32) {
     // SAFETY: a timer that posts WM_TIMER; no callback.
     unsafe { SetTimer(window.raw(), id, ms, ptr::null()) };
+}
+
+pub fn kill_timer(window: Window, id: usize) {
+    // SAFETY: stops a timer of this window; an unknown one fails.
+    unsafe { KillTimer(window.raw(), id) };
 }
 
 pub fn set_title(window: Window, text: &str) {

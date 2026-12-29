@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rdpconnect::trust::Refusal;
 use rdpconnect::view::input::Command;
@@ -25,6 +25,14 @@ const DISCONNECT: u16 = 102;
 /// Closing waits this long for the connection to say goodbye.
 const CLOSE_TIMER: usize = 1;
 const CLOSE_MS: u32 = 3000;
+/// `--reconnect`: the wait before the next attempt.
+const RETRY_TIMER: usize = 2;
+/// `--reconnect`: the attempts for one loss. The waits are 1, 2, 4, 8 and 16 times [`RETRY_MS`].
+const RETRIES: u32 = 5;
+const RETRY_MS: u32 = 1000;
+/// A session that stayed live this long starts the count again; a shorter one goes on with it, so that a server which
+/// accepts and drops at once is not retried for ever.
+const STABLE: Duration = Duration::from_secs(60);
 
 /// What to ask the person, when the certificate is not one that was already trusted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -282,6 +290,7 @@ impl Pointer {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)] // one switch per option
 struct App {
     host: String,
     /// The profile's saved fingerprint; changes only after a save.
@@ -314,6 +323,23 @@ struct App {
     closing: Cell<bool>,
     failed: Cell<bool>,
     dialogs: Dialogs,
+    /// `--reconnect`.
+    reconnect: bool,
+    /// Attempts used since a session last stayed live for `stable`.
+    attempts: Cell<u32>,
+    /// Between a loss and the next live desktop (or giving up): nothing is asked of the person.
+    recovering: Cell<bool>,
+    /// The retry timer is running.
+    waiting: Cell<bool>,
+    /// The person asked to disconnect: no further attempt.
+    left: Cell<bool>,
+    /// The end of the current session has been handled; what its threads still say is old.
+    done: Cell<bool>,
+    live_since: Cell<Option<Instant>>,
+    /// The first wait; [`RETRY_MS`] outside tests.
+    retry_ms: u32,
+    /// [`STABLE`] outside tests.
+    stable: Duration,
 }
 
 impl App {
@@ -342,6 +368,15 @@ impl App {
             closing: Cell::new(false),
             failed: Cell::new(false),
             dialogs: Dialogs::default(),
+            reconnect: args.reconnect,
+            attempts: Cell::new(0),
+            recovering: Cell::new(false),
+            waiting: Cell::new(false),
+            left: Cell::new(false),
+            done: Cell::new(false),
+            live_since: Cell::new(None),
+            retry_ms: RETRY_MS,
+            stable: STABLE,
         }
     }
 
@@ -363,7 +398,19 @@ impl App {
         }
         *self.refusal.borrow_mut() = None;
         *self.session.borrow_mut() = Some(session);
-        self.title(window, "connecting");
+        self.done.set(false);
+        self.live_since.set(None);
+        if self.recovering.get() {
+            self.title(
+                window,
+                &format!(
+                    "reconnecting (attempt {} of {RETRIES})",
+                    self.attempts.get()
+                ),
+            );
+        } else {
+            self.title(window, "connecting");
+        }
     }
 
     fn push(&self, commands: Vec<Command>) {
@@ -456,6 +503,10 @@ impl App {
 
     /// Takes what the other threads left.
     fn news(&self, window: Window) {
+        // The other thread of an ended session may still report the desktop live.
+        if self.done.get() {
+            return;
+        }
         // Take everything under the borrow, act after it: some of the calls below send messages back to us.
         let (active, desktop, pointer, clip, refusal, ended) = {
             let session = self.session.borrow();
@@ -493,6 +544,8 @@ impl App {
             }
         }
         if active && ended.is_none() && !self.active.replace(true) {
+            self.recovering.set(false);
+            self.live_since.set(Some(Instant::now()));
             eprintln!("rdpwin: connected, desktop {}x{}", desktop.0, desktop.1);
             self.title(window, &live_status(self.view_only, None));
             if ffi::has_focus(window) {
@@ -620,6 +673,7 @@ impl App {
                 return;
             }
         }
+        self.done.set(true);
         self.active.set(false);
         self.buttons.set(0);
         ffi::release_mouse(window);
@@ -629,6 +683,15 @@ impl App {
                 ended.error.as_deref().unwrap_or("disconnected")
             );
             ffi::destroy(window);
+            return;
+        }
+        if self.left.get() && self.attempts.get() > 0 {
+            self.title(window, "disconnected");
+            return;
+        }
+        let lost = ended.reached_active && ended.link_lost;
+        if self.reconnect && !self.left.get() && (self.recovering.get() || lost) {
+            self.lost(window, &ended);
             return;
         }
         let decision = decide(self.pin.get(), self.pending.get(), &ended, None);
@@ -654,8 +717,85 @@ impl App {
         }
     }
 
+    /// `--reconnect`: a live session was lost, or an attempt after that ended. Waits for the next attempt or stops.
+    /// Nothing is asked here: a certificate other than the lost session's ends it.
+    fn lost(&self, window: Window, ended: &Ended) {
+        let why = ended.error.as_deref().unwrap_or("the connection was lost");
+        eprintln!("rdpwin: ended: {why}");
+        if ended.reached_active {
+            // What the next attempts are held to, whatever the first was: the certificate of the session just lost.
+            let Some(fp) = ended.fingerprint else {
+                self.stop(window, &format!("disconnected: {why}"));
+                return;
+            };
+            let mut options = self.options.borrow_mut();
+            options.trust = TrustPolicy::Pin(vec![fp]);
+            if ended.cookie.is_some() {
+                options.reconnect.cookie = ended.cookie;
+            }
+            if self
+                .live_since
+                .get()
+                .is_some_and(|t| t.elapsed() >= self.stable)
+            {
+                self.attempts.set(0);
+            }
+        }
+        if ended.refusal == Some(Refusal::FingerprintMismatch) {
+            self.failed.set(true);
+            self.stop(window, "reconnect stopped: the certificate changed");
+            let now = ended.fingerprint.map_or_else(String::new, two_lines);
+            (self.dialogs.tell)(
+                Some(window),
+                &format!(
+                    "Reconnecting stopped: the server now presents a different certificate (SHA-256):\n\n{now}\n\n\
+                     No credential was sent to it."
+                ),
+                ffi::MB_ICONWARNING,
+            );
+        } else if !ended.link_lost {
+            // The server said why, or refused the sign-in: trying again would not be asked for.
+            self.stop(window, &format!("reconnect stopped: {why}"));
+        } else if self.attempts.get() >= RETRIES {
+            self.stop(
+                window,
+                &format!("disconnected: gave up after {RETRIES} attempts: {why}"),
+            );
+        } else {
+            let attempt = self.attempts.get() + 1;
+            self.attempts.set(attempt);
+            self.recovering.set(true);
+            self.waiting.set(true);
+            let wait = self.retry_ms << (attempt - 1);
+            self.title(
+                window,
+                &format!(
+                    "connection lost, retrying in {} s (attempt {attempt} of {RETRIES})",
+                    wait.div_ceil(1000)
+                ),
+            );
+            ffi::set_timer(window, RETRY_TIMER, wait);
+        }
+    }
+
+    fn stop(&self, window: Window, state: &str) {
+        eprintln!("rdpwin: {state}");
+        self.recovering.set(false);
+        self.title(window, state);
+    }
+
+    fn retry(&self, window: Window) {
+        ffi::kill_timer(window, RETRY_TIMER);
+        if self.waiting.replace(false) && !self.closing.get() {
+            self.start(window);
+        }
+    }
+
     /// Asks the connection to leave. True while there is one to wait for.
     fn disconnect(&self) -> bool {
+        self.left.set(true);
+        self.recovering.set(false);
+        self.waiting.set(false);
         let session = self.session.borrow();
         let Some(s) = session.as_ref() else {
             return false;
@@ -742,6 +882,10 @@ impl ffi::Handler for App {
             ffi::WM_COMMAND => match u16::try_from(wparam & 0xFFFF).unwrap_or(0) {
                 CTRL_ALT_DEL => self.push(vec![Command::CtrlAltDel]),
                 DISCONNECT => {
+                    // Between attempts there is nothing to tell the server.
+                    if self.waiting.get() {
+                        self.title(window, "disconnected");
+                    }
                     self.disconnect();
                 }
                 _ => return None,
@@ -756,6 +900,7 @@ impl ffi::Handler for App {
                     ffi::destroy(window);
                 }
             }
+            ffi::WM_TIMER if wparam == RETRY_TIMER => self.retry(window),
             ffi::WM_TIMER => ffi::destroy(window),
             ffi::WM_DESTROY => ffi::quit(),
             _ => return None,
@@ -838,10 +983,14 @@ pub fn run(args: &Args, target: Target) -> Result<ExitCode, String> {
 
 #[cfg(test)]
 mod tests {
-    use std::net::TcpListener;
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
     use std::time::Instant;
 
+    use rdpkit::update::ArcScPrivatePacket;
     use rdpserve::cert::{self, GenerateParams};
     use rdpserve::{Account, Log, Security, ServeOptions, serve_connection};
     use tlskit_io::random::OsRandom;
@@ -860,6 +1009,7 @@ mod tests {
             fingerprint: seen,
             reached_active: reached,
             refusal,
+            ..Ended::default()
         }
     }
 
@@ -1554,5 +1704,422 @@ mod tests {
         p.fingerprint = Some(fp1);
         assert_eq!(profiles::load(&file).unwrap(), vec![p]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // `--reconnect`: windows that are never shown, against `rdpserve` in this process behind a relay that can be cut.
+
+    const ACCOUNT: (&str, &str) = ("u", "not-a-real-password");
+
+    /// An `rdpserve` on loopback that serves every connection; 0 `frames` means until the client leaves.
+    fn lab(frames: u32) -> (String, Fingerprint) {
+        let generated = cert::generate(
+            &GenerateParams::now("rdpwin reconnect test", vec![]),
+            &mut OsRandom,
+        )
+        .unwrap();
+        let fingerprint = Fingerprint(generated.identity.fingerprint());
+        let mut serve = ServeOptions::new(Security::Tls {
+            identity: generated.identity,
+            versions: rdpserve::tlsserver::Versions::default(),
+            account: Some(Account::new(ACCOUNT.0, "", ACCOUNT.1)),
+        });
+        (serve.width, serve.height) = (320, 240);
+        serve.egfx = false;
+        serve.frames = frames;
+        serve.connect_timeout = Duration::from_secs(60);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let serve = Arc::new(serve);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (stream, serve) = (stream.unwrap(), Arc::clone(&serve));
+                thread::spawn(move || serve_connection(stream, &serve, &Log::capturing()));
+            }
+        });
+        (addr, fingerprint)
+    }
+
+    /// What the relay does with the next connection.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Relay {
+        /// Both ways until cut.
+        Pass,
+        /// Closed at once.
+        Drop,
+        /// The Connection Request and its answer, then closed: the loss falls in the TLS handshake.
+        DropAfterConfirm,
+    }
+
+    #[derive(Clone)]
+    struct Proxy {
+        addr: String,
+        upstream: Arc<Mutex<String>>,
+        mode: Arc<Mutex<Relay>>,
+        open: Arc<Mutex<Vec<TcpStream>>>,
+        accepted: Arc<AtomicUsize>,
+    }
+
+    impl Proxy {
+        fn start(upstream: String) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let proxy = Self {
+                addr: listener.local_addr().unwrap().to_string(),
+                upstream: Arc::new(Mutex::new(upstream)),
+                mode: Arc::new(Mutex::new(Relay::Pass)),
+                open: Arc::default(),
+                accepted: Arc::default(),
+            };
+            let p = proxy.clone();
+            thread::spawn(move || {
+                for client in listener.incoming() {
+                    p.relay(client.unwrap());
+                }
+            });
+            proxy
+        }
+
+        fn relay(&self, mut client: TcpStream) {
+            self.accepted.fetch_add(1, Ordering::SeqCst);
+            let mode = *self.mode.lock().unwrap();
+            if mode == Relay::Drop {
+                return;
+            }
+            let mut server = TcpStream::connect(self.upstream.lock().unwrap().as_str()).unwrap();
+            if mode == Relay::DropAfterConfirm {
+                let mut buf = [0; 4096];
+                let n = client.read(&mut buf).unwrap();
+                server.write_all(&buf[..n]).unwrap();
+                let n = server.read(&mut buf).unwrap();
+                client.write_all(&buf[..n]).unwrap();
+                return;
+            }
+            let mut open = self.open.lock().unwrap();
+            for (from, to) in [(&client, &server), (&server, &client)] {
+                let mut from = from.try_clone().unwrap();
+                let mut to = to.try_clone().unwrap();
+                thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut to);
+                    let _ = to.shutdown(Shutdown::Write);
+                });
+            }
+            open.push(client);
+            open.push(server);
+        }
+
+        /// The network goes: every open connection is closed with no word from either end.
+        fn cut(&self) {
+            for s in self.open.lock().unwrap().drain(..) {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+        }
+
+        fn accepted(&self) -> usize {
+            self.accepted.load(Ordering::SeqCst)
+        }
+    }
+
+    /// Runs the window's messages, timers included, until `done`.
+    fn pump_until(window: Window, what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            ffi::pump();
+            if done() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}; the title is {:?}",
+                ffi::text(window)
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Runs the messages for long enough that an attempt, had one been made, would have reached the relay.
+    fn linger() {
+        let until = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < until {
+            ffi::pump();
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    struct Live {
+        proxy: Proxy,
+        app: Rc<App>,
+        window: Window,
+        said: Said,
+    }
+
+    impl Live {
+        /// A window connected through a relay, with any certificate accepted on the first attempt, so that only the
+        /// retry's own pin can refuse one.
+        fn connect(upstream: String, given: &[&str], set: impl FnOnce(&mut App)) -> Self {
+            let proxy = Proxy::start(upstream);
+            let (dialogs, said) = dialogs(false);
+            let mut given = given.to_vec();
+            given.push("--insecure-trust-any");
+            let (app, window) = hidden_window_with(&proxy.addr, &given, |app| {
+                app.dialogs = dialogs;
+                app.retry_ms = 20;
+                set(app);
+            });
+            app.start(window);
+            let live = Self {
+                proxy,
+                app,
+                window,
+                said,
+            };
+            live.until_connected();
+            live
+        }
+
+        fn until_connected(&self) {
+            pump_until(self.window, "the desktop", || self.app.active.get());
+        }
+
+        fn until_title(&self, part: &str) {
+            pump_until(self.window, part, || ffi::text(self.window).contains(part));
+        }
+
+        /// Cuts the link and waits until the window has seen it.
+        fn cut(&self) {
+            self.proxy.cut();
+            pump_until(self.window, "the loss", || !self.app.active.get());
+        }
+
+        fn end(self) {
+            self.proxy.cut();
+            ffi::destroy(self.window);
+        }
+    }
+
+    #[test]
+    fn a_lost_link_is_reconnected_with_the_certificate_of_the_lost_session() {
+        let (server, fingerprint) = lab(0);
+        let live = Live::connect(server, &["--reconnect"], |_| {});
+        assert_eq!(live.app.options.borrow().trust, TrustPolicy::InsecureAny);
+        live.cut();
+        assert!(
+            ffi::text(live.window).contains("retrying in"),
+            "{}",
+            ffi::text(live.window)
+        );
+        live.until_connected();
+        assert!(ffi::text(live.window).contains(" - connected - "));
+        assert_eq!(live.proxy.accepted(), 2);
+        assert_eq!(
+            live.app.options.borrow().trust,
+            TrustPolicy::Pin(vec![fingerprint])
+        );
+        assert!(live.said.borrow().is_empty(), "{:?}", live.said);
+        live.end();
+    }
+
+    #[test]
+    fn without_the_switch_a_lost_link_is_not_reconnected() {
+        let (server, _) = lab(0);
+        let live = Live::connect(server, &[], |_| {});
+        live.cut();
+        linger();
+        assert_eq!(live.proxy.accepted(), 1);
+        assert!(ffi::text(live.window).contains(" - disconnected - "));
+        live.end();
+    }
+
+    #[test]
+    fn a_disconnect_the_server_sent_is_not_retried() {
+        // `rdpserve` sends the Disconnect Provider Ultimatum after its last frame.
+        let (server, _) = lab(20);
+        let live = Live::connect(server, &["--reconnect"], |_| {});
+        pump_until(live.window, "the server's end", || !live.app.active.get());
+        linger();
+        assert_eq!(live.proxy.accepted(), 1);
+        assert!(
+            ffi::text(live.window).contains(" - disconnected - "),
+            "{}",
+            ffi::text(live.window)
+        );
+        live.end();
+    }
+
+    #[test]
+    fn a_certificate_change_stops_the_retries_without_a_question() {
+        let (server, first) = lab(0);
+        let (other, _) = lab(0);
+        let live = Live::connect(server, &["--reconnect"], |_| {});
+        *live.proxy.upstream.lock().unwrap() = other;
+        live.cut();
+        live.until_title("the certificate changed");
+        linger();
+        assert_eq!(live.proxy.accepted(), 2);
+        assert!(live.app.failed.get());
+        assert_eq!(
+            live.app.options.borrow().trust,
+            TrustPolicy::Pin(vec![first])
+        );
+        let said = live.said.borrow().clone();
+        assert!(said.len() == 1 && said[0].starts_with("TELL "), "{said:?}");
+        live.end();
+    }
+
+    #[test]
+    fn a_refused_sign_in_is_not_tried_again() {
+        let (server, _) = lab(0);
+        let live = Live::connect(server, &["--reconnect"], |_| {});
+        live.app.options.borrow_mut().credentials =
+            Credentials::new("", ACCOUNT.0, "another-password-not-real");
+        live.cut();
+        live.until_title("reconnect stopped");
+        linger();
+        assert_eq!(live.proxy.accepted(), 2);
+        assert!(live.said.borrow().is_empty(), "{:?}", live.said);
+        live.end();
+    }
+
+    #[test]
+    fn five_failed_attempts_and_no_more_wherever_the_link_fails() {
+        let (server, _) = lab(0);
+        for mode in [Relay::Drop, Relay::DropAfterConfirm] {
+            let live = Live::connect(server.clone(), &["--reconnect"], |app| app.retry_ms = 5);
+            *live.proxy.mode.lock().unwrap() = mode;
+            live.cut();
+            live.until_title("gave up after 5 attempts");
+            linger();
+            assert_eq!(live.proxy.accepted(), 6);
+            live.end();
+        }
+    }
+
+    /// A server that accepts and drops at once must not be retried for ever.
+    #[test]
+    fn the_count_starts_again_only_after_a_session_that_lasted() {
+        let (server, _) = lab(0);
+        for (stable, after_two) in [(Duration::from_secs(3600), 2), (Duration::ZERO, 1)] {
+            let live = Live::connect(server.clone(), &["--reconnect"], |app| app.stable = stable);
+            for _ in 0..2 {
+                live.cut();
+                live.until_connected();
+            }
+            assert_eq!(live.app.attempts.get(), after_two, "{stable:?}");
+            live.end();
+        }
+    }
+
+    #[test]
+    fn closing_the_window_or_disconnecting_ends_the_retries() {
+        let (server, _) = lab(0);
+        for menu in [false, true] {
+            let live = Live::connect(server.clone(), &["--reconnect"], |app| app.retry_ms = 500);
+            live.cut();
+            assert!(live.app.waiting.get());
+            let handler: &dyn ffi::Handler = live.app.as_ref();
+            if menu {
+                handler.message(live.window, ffi::WM_COMMAND, usize::from(DISCONNECT), 0);
+                assert!(ffi::text(live.window).contains(" - disconnected - "));
+            } else {
+                handler.message(live.window, ffi::WM_CLOSE, 0, 0);
+                assert!(ffi::text(live.window).is_empty(), "destroyed");
+            }
+            linger();
+            // A timer message already on its way changes nothing either.
+            handler.message(live.window, ffi::WM_TIMER, RETRY_TIMER, 0);
+            linger();
+            assert_eq!(live.proxy.accepted(), 1, "menu: {menu}");
+            live.end();
+        }
+    }
+
+    #[test]
+    fn a_disconnect_during_an_attempt_is_the_last_of_them() {
+        let (server, _) = lab(0);
+        let live = Live::connect(server, &["--reconnect"], |_| {});
+        live.cut();
+        // The timer has fired and the attempt is on its way.
+        pump_until(live.window, "the attempt", || !live.app.waiting.get());
+        let handler: &dyn ffi::Handler = live.app.as_ref();
+        handler.message(live.window, ffi::WM_COMMAND, usize::from(DISCONNECT), 0);
+        live.until_title(" - disconnected - ");
+        linger();
+        assert!(live.proxy.accepted() <= 2);
+        assert!(
+            ffi::text(live.window).contains(" - disconnected - "),
+            "{}",
+            ffi::text(live.window)
+        );
+        live.end();
+    }
+
+    #[test]
+    fn a_retry_keeps_the_cookie_and_the_first_certificate_and_ignores_late_news() {
+        let (dialogs, said) = dialogs(false);
+        let (app, window) = hidden_window_with("h", &["--reconnect"], |app| {
+            app.dialogs = dialogs;
+            app.retry_ms = 60_000;
+        });
+        let end = |e: Ended| {
+            let session = Session::idle(rdpconnect::view::Hub::new(false, false));
+            session.remote().ended = Some(e);
+            *app.session.borrow_mut() = Some(session);
+            app.done.set(false);
+            app.news(window);
+        };
+        let mut lost = ended(true, Some(fp(1)), None);
+        lost.link_lost = true;
+        lost.cookie = Some(ArcScPrivatePacket {
+            version: 1,
+            logon_id: 7,
+            arc_random_bits: [9; 16],
+        });
+        end(lost);
+        assert!(app.waiting.get());
+        assert_eq!(app.options.borrow().trust, TrustPolicy::Pin(vec![fp(1)]));
+        assert_eq!(
+            app.options.borrow().reconnect.cookie.map(|c| c.logon_id),
+            Some(7)
+        );
+        // The other thread of the ended session still says the desktop is live.
+        let title = ffi::text(window);
+        app.session.borrow().as_ref().unwrap().remote().active = true;
+        app.news(window);
+        assert!(!app.active.get() && app.recovering.get());
+        assert_eq!(ffi::text(window), title);
+        // An attempt that saw another certificate neither adopts it nor asks.
+        end(ended(
+            false,
+            Some(fp(2)),
+            Some(Refusal::FingerprintMismatch),
+        ));
+        assert_eq!(app.options.borrow().trust, TrustPolicy::Pin(vec![fp(1)]));
+        assert!(!app.recovering.get());
+        assert_eq!(said.borrow().len(), 1);
+        assert!(said.borrow()[0].starts_with("TELL "), "{said:?}");
+        ffi::destroy(window);
+    }
+
+    #[test]
+    fn a_loss_that_crosses_the_persons_disconnect_is_not_retried() {
+        let (dialogs, said) = dialogs(false);
+        let (app, window) = hidden_window_with("h", &["--reconnect"], |app| {
+            app.dialogs = dialogs;
+            app.retry_ms = 60_000;
+        });
+        *app.session.borrow_mut() = Some(Session::idle(rdpconnect::view::Hub::new(false, false)));
+        app.disconnect();
+        let mut lost = ended(true, Some(fp(1)), None);
+        lost.link_lost = true;
+        app.session.borrow().as_ref().unwrap().remote().ended = Some(lost.clone());
+        app.news(window);
+        assert!(!app.waiting.get() && !app.recovering.get());
+        // And an attempt the person gave up on ends quietly, however it ended.
+        app.attempts.set(1);
+        lost.reached_active = false;
+        app.done.set(false);
+        app.session.borrow().as_ref().unwrap().remote().ended = Some(lost);
+        app.news(window);
+        assert_eq!(ffi::text(window), "h - disconnected - rdpwin");
+        assert!(said.borrow().is_empty(), "{said:?}");
+        ffi::destroy(window);
     }
 }

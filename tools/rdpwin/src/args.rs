@@ -22,6 +22,8 @@ usage: rdpwin [options]
   --size WxH                requested desktop size, 200x200 to 8192x8192 (default 1280x800)
   --clipboard               share clipboard text with the server, both ways (off by default)
   --view-only               send no keyboard, mouse or clipboard
+  --reconnect               when a live session is lost to a network error, try again up to 5 times with the same
+                            certificate (off by default)
   --resize                  resize the remote desktop to the window through Display Control (off by default;
                             not with --view-only)
   --profile NAME            fill host, user, domain, pinned certificate, size and clipboard from a saved profile;
@@ -63,6 +65,8 @@ pub struct Args {
     pub view_only: bool,
     /// `--resize`.
     pub resize: bool,
+    /// `--reconnect`.
+    pub reconnect: bool,
     /// `--profile`.
     pub profile: Option<String>,
     /// `--list-profiles`.
@@ -165,6 +169,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, Str
         clipboard: false,
         view_only: false,
         resize: false,
+        reconnect: false,
         profile: None,
         list_profiles: false,
         profiles_file: None,
@@ -200,6 +205,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, Str
             "--clipboard" => out.clipboard = true,
             "--view-only" => out.view_only = true,
             "--resize" => out.resize = true,
+            "--reconnect" => out.reconnect = true,
             "--profile" => out.profile = Some(value("--profile")?),
             "--list-profiles" => out.list_profiles = true,
             "--profiles-file" => out.profiles_file = Some(PathBuf::from(value("--profiles-file")?)),
@@ -338,6 +344,13 @@ mod tests {
         a.apply(&profile());
         assert!(a.resize);
         assert!(USAGE.contains("--resize"));
+    }
+
+    #[test]
+    fn reconnect_is_off_by_default() {
+        assert!(!p(&[]).unwrap().unwrap().reconnect);
+        assert!(p(&["--reconnect"]).unwrap().unwrap().reconnect);
+        assert!(USAGE.contains("--reconnect"));
     }
 
     #[test]

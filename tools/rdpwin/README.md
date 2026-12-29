@@ -5,8 +5,8 @@ A native Windows window for a **lab RDP session**. The connection, TLS, CredSSP 
 clipboard text. No third-party crate and no GUI library; the Win32 declarations are written out in `src/ffi.rs`.
 
 **Use it only against servers you own or are authorised to test.** It has the limits of `rdpconnect` (classic bitmap
-output; no audio, drives, printers, graphics pipeline or reconnect from this window; resize only with `--resize`, see
-"In the window"). It is not published (`publish = false`).
+output; no audio, drives, printers or graphics pipeline; resize only with `--resize`, see "In the window"; reconnect only
+with `--reconnect`, see "Reconnect"). It is not published (`publish = false`).
 
 ## Run
 
@@ -133,6 +133,35 @@ verified** here and nothing above relies on it.
 - `--clipboard` (or the checkbox) shares text both ways. Off by default: with it on, what you copy on this machine
   while connected is offered to the server.
 
+## Reconnect
+
+`--reconnect` (off by default; command line only) tries again when a **live** session is **lost to the network**: the
+socket fails, or closes with no word from the server. Up to five attempts, after 1, 2, 4, 8 and 16 seconds, each with
+the usual 30 second limits; the title says `connection lost, retrying in N s`, then `reconnecting`, and `connected` again.
+The count starts again only after a session that stayed live for a minute. **Session > Disconnect** and closing the
+window end it.
+
+Nothing is retried after your own disconnect or close, or when the server said why it ended (a sign-out, another
+connection taking the session, a shutdown: Set Error Info, the Disconnect Provider Ultimatum, a TLS alert or
+`close_notify`), or when the link went while the desktop was not live (a sign-out begins that way, and so does a resize,
+so a loss in the middle of one is not retried either). An attempt stops the whole thing when it is refused: a certificate
+other than the lost session's, a `CredSSP` (sign-in) failure, or any protocol error. A link lost during `CredSSP` also
+stops it, because it cannot be told from a refused sign-in.
+
+**Certificate.** Every attempt is pinned to the certificate of the session that was lost, whatever the first connection
+was allowed (`--insecure-trust-any` and several `--trust-fingerprint` included). No attempt asks anything; a different
+certificate ends the retries with a notice.
+
+**Sign-in.** Each attempt signs in again with the same account. The password is held no longer than without the switch:
+the window already keeps it from Connect until it closes (the certificate question connects a second time), and each
+attempt's copy is overwritten when the attempt ends. If the server sent an auto-reconnect cookie (MS-RDPBCGR 5.5), the
+attempt presents it too. It is kept in memory only. It does not replace the password here: `CredSSP` still needs it, and
+in the one live run of the cookie (`docs/notes/live-reconnect.md`, with `rdpconnect`) a wrong cookie under NLA left the
+session at its logon screen, so a server that no longer accepts ours may do the same.
+
+A link that dies without the socket noticing (a cable pulled, an idle session) is not detected, so nothing is retried
+until Windows reports the socket as failed.
+
 ## Code
 
 `src/ffi.rs` is the only module with `unsafe` (the crate lint denies it and `src/main.rs` forbids it on every other
@@ -191,8 +220,21 @@ Replacing a profile, run on 2026-12-28 on Windows 11 (no window was shown):
   profile is replaced by one for another server, and No connects nothing; saving it again for its own server, or under a
   new name, asks nothing. The question box itself was not seen.
 
+`--reconnect`, run on 2026-12-29 on Windows 11 (no window was shown):
+
+- `cargo test`: windows that are never shown against `tools/rdpserve` in the test process, through a relay on 127.0.0.1
+  that cuts the connection: a lost session comes back, pinned to its certificate; a second certificate, a wrong password
+  and the server's own Disconnect Provider Ultimatum end it; five failed attempts (closed at once, and closed after the
+  Connection Confirm) and no sixth; a session that did not last does not reset the count; Disconnect and closing the
+  window stop a waiting retry, and Disconnect stops one under way. The cookie reaching the next attempt's options is
+  tested with a made-up cookie.
+
 Not verified:
 
+- `--reconnect` against any Windows server, over a real network fault, or with the program itself (only its window code
+  ran); the cookie on the wire from this window (`rdpserve` sends none); a server's Set Error Info or `close_notify`
+  without an Ultimatum, and a loss first seen by a failed write (only the rule that judges them is unit tested, and for
+  `close_notify` not even that);
 - `--resize` with the graphics pipeline (`rdpserve --disp` does not apply a layout then), against any Windows server,
   with a window dragged or maximised by hand, or with a change of DPI;
 - the connect window's profile picker, its focus order, the Save as profile checkbox and the message boxes (the

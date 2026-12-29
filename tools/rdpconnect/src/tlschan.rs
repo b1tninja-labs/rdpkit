@@ -60,6 +60,8 @@ pub struct TlsChannel<S: Read + Write> {
     plain: Vec<u8>,
     established: bool,
     ended: bool,
+    /// The peer's `close_notify` arrived.
+    notified: bool,
     scratch: Vec<u8>,
     alerts: TlsAlerts,
     wire: Option<WireLog>,
@@ -100,6 +102,7 @@ impl<S: Read + Write> TlsChannel<S> {
             plain: Vec::new(),
             established: false,
             ended: false,
+            notified: false,
             scratch: vec![0u8; 16 * 1024],
             alerts: TlsAlerts::default(),
             wire: None,
@@ -128,7 +131,8 @@ impl<S: Read + Write> TlsChannel<S> {
             match ev {
                 Event::HandshakeComplete => self.established = true,
                 Event::ApplicationData(d) => self.plain.extend_from_slice(&d),
-                Event::PeerClosed | Event::TruncatedClose => self.ended = true,
+                Event::PeerClosed => (self.ended, self.notified) = (true, true),
+                Event::TruncatedClose => self.ended = true,
                 // This tool never allows TLS 1.0 or 1.1 (RFC 8996), so the engine does not report it; refuse if it does.
                 Event::LegacyProtocol(_) => {
                     return Err(
@@ -274,6 +278,12 @@ impl<S: Read + Write> TlsChannel<S> {
     #[must_use]
     pub fn plain(&self) -> &[u8] {
         &self.plain
+    }
+
+    /// Whether the peer closed TLS in order (`close_notify`): a choice of the server's, not a lost link.
+    #[must_use]
+    pub fn peer_said_goodbye(&self) -> bool {
+        self.notified
     }
 
     /// Takes the first `n` decrypted octets.

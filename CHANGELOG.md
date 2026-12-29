@@ -7,6 +7,7 @@ in the repository; every live run was against one Windows Server 2025 build (261
 
 ## Unreleased
 
+- `rdpwin`: `--reconnect` (off by default) retries a live session lost to the network, at most five times with backoff, pinned to that session's certificate and without asking anything; a server's own disconnect, a refused sign-in, another certificate, Disconnect and closing the window end it. `rdpconnect::Outcome` has a new field, `link_lost`, and `TlsChannel::peer_said_goodbye` is new. Run against `rdpserve` on loopback only.
 - Security: `NtlmClient` (and so `CredSsp` and `rpce_auth`) no longer echoes a server's `MsvAvChannelBindings` or `MsvAvTargetName` under the NTLMv2 proof, clears the server's `MsvAvFlags` bits 0x2 and 0x4, and sends one `MsvAvFlags` pair at most. A relay could use these to pass Extended Protection. A `TargetInfo` with nothing to drop or add is still echoed byte for byte; a malformed one is now refused even when the policy adds nothing.
 
 - `rdpvm`: a loopback test now follows a Wave2 PDU through `Console::take_audio` to the Wave Confirm the server receives, on both transports, and checks its `cConfirmedBlockNo` and `wTimeStamp`.
