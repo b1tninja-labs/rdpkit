@@ -1298,12 +1298,57 @@ fn verification_trailer_is_sent_only_when_something_is_left_unprotected() {
 
 #[test]
 fn verification_trailer_needs_a_fragment_that_holds_it() {
-    let mut c = signed_client(AUTHN_LEVEL_PKT_INTEGRITY, true, 0, 128, 0);
-    assert!(matches!(
-        c.call(1, b"x", CallKind::Normal),
-        Err(Error::Invalid(_))
-    ));
-    assert_eq!(c.calls_in_flight(), 0);
+    // The fixed part of a protected request takes 55 octets of a fragment (common header 16, request
+    // 8, sec_trailer 8, Signer's token 8, padding up to 15) and the trailer of all three commands is
+    // 80 (signature 8, bitmask 8, pcontext 44, header2 20). The trailer and four more octets are
+    // needed, so 139 is the smallest fragment that serves.
+    for (max, stub_len) in [(128, 1), (138, 0), (138, 1), (138, 200)] {
+        let mut c = signed_client(AUTHN_LEVEL_PKT_INTEGRITY, true, 0, max, 0);
+        let got = c.call(1, &vec![0x22; stub_len], CallKind::Normal);
+        assert!(
+            matches!(
+                got,
+                Err(Error::Invalid(
+                    "fragment too small for the verification trailer"
+                ))
+            ),
+            "{max} {stub_len}: {got:?}"
+        );
+        assert_eq!(c.calls_in_flight(), 0);
+    }
+    for len in 0..200 {
+        let mut c = signed_client(AUTHN_LEVEL_PKT_INTEGRITY, true, 0, 139, 0);
+        let (_, wire) = c.call(1, &vec![0x22; len], CallKind::Normal).unwrap();
+        assert!(split(&wire).iter().all(|f| f.len() <= 139), "{len}");
+    }
+}
+
+/// A stub that fits a fragment when the trailer does not is split, and the fragment before the last
+/// takes a multiple of four octets of it, leaving one to four.
+#[test]
+fn verification_trailer_holds_back_one_to_four_stub_octets() {
+    // At 139 octets a fragment carries 84 of stub data and trailer; the trailer is 80.
+    for (len, first) in [
+        (5, 4),
+        (6, 4),
+        (7, 4),
+        (8, 4),
+        (9, 8),
+        (10, 8),
+        (83, 80),
+        (84, 80),
+    ] {
+        let mut c = signed_client(AUTHN_LEVEL_PKT_INTEGRITY, true, 0, 139, 0);
+        let (_, wire) = c.call(1, &vec![0x22; len], CallKind::Normal).unwrap();
+        let parts = split(&wire);
+        assert_eq!(parts.len(), 2, "{len}");
+        let (hint, stub) = request_stub(&parts[0]);
+        assert_eq!(stub.len(), first, "{len}");
+        let (last_hint, last) = request_stub(&parts[1]);
+        assert_eq!(last.len(), (len - first).next_multiple_of(4) + 80, "{len}");
+        assert_eq!(hint as usize, len.next_multiple_of(4) + 80, "{len}");
+        assert_eq!(last_hint as usize, last.len(), "{len}");
+    }
 }
 
 /// MS-RPCE 2.2.2.13: any order, an unknown command is skipped unless it must be processed, one of

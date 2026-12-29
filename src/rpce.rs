@@ -1697,8 +1697,13 @@ impl Client {
                 chunk
             } else {
                 // The stub fits but the trailer does not: hold one to four octets back.
-                (rest.len() - 1) & !3
+                rest.len().saturating_sub(1) & !3
             };
+            // A pass that is not the last takes some of the stub, whatever the fragment size, so
+            // the loop ends.
+            if n == 0 && !last {
+                return Err(Error::Invalid("fragment too small for the request"));
+            }
             let mut flags = 0;
             if first {
                 flags |= PFC_FIRST_FRAG;
