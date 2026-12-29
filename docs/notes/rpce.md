@@ -47,11 +47,12 @@ What MS-RPCE does fix, and the code checks against it:
 | --- | --- | --- |
 | MS-RPCE outline | read | The document's pages |
 | MS-RPCE 2.2.1.1.2, 2.2.1.1.3, 2.2.1.1.5, 2.2.1.1.7, 2.2.1.1.8 | read | As above; `version_t` is two octets |
-| MS-RPCE 2.2.2.1 to 2.2.2.11, 2.2.2.14, 2.2.2.15 | read | As above; 2.2.2.12 (token contents), 2.2.2.13 (verification trailer) not read |
+| MS-RPCE 2.2.2.1 to 2.2.2.11, 2.2.2.14, 2.2.2.15 | read | As above; 2.2.2.12 (token contents) not read here; 2.2.2.13 is below |
 | MS-RPCE 2.2.4.12 | read | The NDR syntax version |
 | MS-RPCE 3.3.1.5.3, 3.3.1.5.7, 3.3.2.5.1, 3.3.2.5.2, 3.3.3.5.1, 4.2 | read | Feature negotiation, association groups, fault handling, response matching by `call_id`, the NTLM packet sequence (symbolic, no octets) |
 | MS-RPCE 2.2.5 (NDR64), 2.2.6, 2.2.7 (type serialization), 2.3 and chapter 3.2 (connectionless) | not read here | NDR64 and connectionless RPC are out of scope; type serialization is read for `scard` |
 | MS-RPCE 2.2.2.12, 2.2.2.13, 3.3.1.5.2.1, 3.3.1.5.2.2 | read 2026-12-13 | Which GSS call makes which PDU's token; the legs; an empty token may end an even-legged exchange; the capability and protection tables per level; header signing |
+| MS-RPCE 2.2.2.13, 2.2.2.13.1 to 2.2.2.13.4, 3.3.1.5.2.2, 5.1.1, product notes 38 to 43; MS-TSGU 3.6.5 | read 2026-12-29 | The verification trailer: signature, command header and the three commands, alignment, the server's search, the two TS Gateway methods that pass none. The two figures of 2.2.2.13 were not seen |
 | MS-NLMP 3.1.1.2, 3.4.2, 3.4.3, 3.4.6, 3.4.6.1, 3.4.7 to 3.4.9, 4.2.4.4 | read 2026-12-13 | `GSS_WrapEx` over several buffers: only the confidential ones are encrypted, NTLMv2 signs all of them; the sealing vector |
 | MS-KILE 3.2.1, 3.2.5.2, 3.4.5.1, 3.4.5.4, 3.4.5.4.1, 3.4.5.6, 3.4.5.7, 4.3, 4.5 | read 2026-12-13 | DCE style (bare AP messages, a third leg), AES `GSS_WrapEx` (`EC` 16, `RRC` 28, rotation by their sum), `MessageBlockSize` |
 | RFC 4757 7.1; RFC 4121 4.2.4; RFC 4120 3.2.4 | read 2026-12-13 | `GSS_C_DCE_STYLE` 0x1000; the Wrap token; the AP-REP's `ctime`, `cusec` and sequence number |
@@ -89,7 +90,8 @@ What MS-RPCE does fix, and the code checks against it:
 - `ClientConfig::require_header_signing` fails the bind, before the next leg is made, when the bind_ack has no
   `PFC_SUPPORT_HEADER_SIGN`. It is off by default: 3.3.1.5.2.2 defines the protection of a connection without header signing
   as a MUST, and no text read lets a client refuse it. It is the safer setting all the same: the compensating control of
-  2.2.2.13 and 5.1.1, the verification trailer, is not built. A caller should set it unless its server is known to lack
+  2.2.2.13 and 5.1.1, the verification trailer (below), protects only as far as the server checks it, and covers neither the
+  flags, the lengths nor the `sec_trailer`. A caller should set it unless its server is known to lack
   header signing; turning it on by default is an owner decision, best taken once a Windows peer has been seen to set the
   flag. It needs a provider at integrity or privacy.
 - A bind_ack or alter_context_resp whose `sec_trailer` names another `auth_type` or `auth_context_id` than the provider's
@@ -166,8 +168,39 @@ SPNEGO (`auth_type` 9) is not built, so `RPC_C_AUTHN_GSS_NEGOTIATE` needs a prov
 
 ## Not built
 
-Security context multiplexing, keeping the connection after an orphaned PDU, `co_cancel`, callbacks, the verification trailer
-(2.2.2.13), the timers (3.3.2.2), the server side, connectionless RPC and NDR64.
+Security context multiplexing, keeping the connection after an orphaned PDU, `co_cancel`, callbacks, the timers (3.3.2.2), the server side, connectionless RPC and NDR64.
+
+## The verification trailer (2026-12-29)
+
+Stated: the signature `8a e3 13 71 02 f4 36 71`; a header of `command` and `length` (`u16` each, little-endian); bitmask 1
+(length 4, bit 0 `CLIENT_SUPPORT_HEADER_SIGNING`), pcontext 2 (length 0x28, two syntax identifiers), header2 3 (length
+0x10); 0x4000 on the last command; 0x8000 for a command a server must know or refuse the request with status 5; at most one
+of each, in any order; only in a request, only in the last fragment, after the stub and inside the PDU body, the signature
+four-aligned in the PDU; a server searches for the signature from the end of the stub.
+
+What the client does (`VerificationTrailer`, `Client::call`):
+
+- It appends the trailer at packet integrity or privacy when header signing was not agreed, which is when the server left the
+  flag clear or `Auth::supports_header_signing` is false (the bind then leaves the flag clear). Not at connect or packet level:
+  3.3.1.5.2.2 protects no body there, so a trailer would be as open as the header.
+- It sends all three commands on every such request. Windows sends the bitmask on the first request of a connection, pcontext
+  on the first request using a context, and header2 whenever the provider lacks header signing but never with SPNEGO, NTLM,
+  Kerberos or Netlogon (product notes 41 to 43). The text allows each in any trailer. Whether a Windows server accepts
+  header2 with NTLM or Kerberos is **unverified**.
+- The bitmask is left out, not sent as zero, when the provider lacks header signing. No command has the must-process bit.
+- The trailer is never split: a fragment too small for it and four more octets is an error before anything is sent, and when
+  the stub would fit a fragment but the trailer would not, one to four stub octets are held for one more fragment.
+  `alloc_hint` counts the trailer and its padding (a chosen reading of 2.2.2.6's stub length).
+- `call_without_verification_trailer` is for `TsProxySetupReceivePipe` and `TsProxySendToServer`, which MS-TSGU 3.6.5 says
+  pass none; `tsgu_rpc` uses it for those two. A caller with another pipe method decides for itself (product note 38).
+
+The server's side is offered as pure functions, since the crate has no RPC server: `VerificationTrailer::find` searches every
+octet offset from the stub end (after reassembly, the signature's alignment is relative to the last fragment, not to the whole
+stub), and `verify` compares the commands present with `RequestFacts`. Which commands must be present is the server's policy;
+none is required here. Octets after the last command are not read.
+
+Not verified against any peer. The tests use the crate's own octets, typed from the field tables; the specification gives no
+example of a trailer.
 
 ## Against a real peer (2026-12-06)
 

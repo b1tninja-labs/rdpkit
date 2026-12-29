@@ -3,7 +3,7 @@
 //! that binds one presentation context and matches responses to requests by call id.
 //!
 //! **What was read.** MS-RPCE 2.2.1.1.2, 2.2.1.1.3, 2.2.1.1.5, 2.2.1.1.7, 2.2.1.1.8, 2.2.2.1 to
-//! 2.2.2.11 to 2.2.2.15, 2.2.4.12, 3.3.1.5.2.1, 3.3.1.5.2.2, 3.3.1.5.3, 3.3.1.5.7, 3.3.2.5.1,
+//! 2.2.2.11 to 2.2.2.15 (with 2.2.2.13.1 to 2.2.2.13.4), 2.2.4.12, 5.1.1, 3.3.1.5.2.1, 3.3.1.5.2.2, 3.3.1.5.3, 3.3.1.5.7, 3.3.2.5.1,
 //! 3.3.2.5.2, 3.3.3.5.1 and the examples 4.1 and 4.2 were read through `openspecs_read`. **What the store does not hold:**
 //! DCE 1.1 RPC (C706) chapter 12, where the common header and the bodies of bind, bind_ack, request
 //! and response are defined, and chapter 14 (NDR). MS-RPCE defers to it for those layouts, and no
@@ -111,6 +111,24 @@ pub const FEATURE_KEEP_CONNECTION_ON_ORPHAN: u8 = 0x02;
 
 /// The largest fragment `frag_length` can describe.
 pub const MAX_FRAGMENT: usize = 0xFFFF;
+
+/// The octets that start a verification trailer (MS-RPCE 2.2.2.13.1).
+pub const VERIFICATION_TRAILER_SIGNATURE: [u8; 8] =
+    [0x8a, 0xe3, 0x13, 0x71, 0x02, 0xf4, 0x36, 0x71];
+/// The command type of `rpc_sec_vt_bitmask` (MS-RPCE 2.2.2.13).
+pub const SEC_VT_COMMAND_BITMASK_1: u16 = 0x0001;
+/// The command type of `rpc_sec_vt_pcontext`.
+pub const SEC_VT_COMMAND_PCONTEXT: u16 = 0x0002;
+/// The command type of `rpc_sec_vt_header2`.
+pub const SEC_VT_COMMAND_HEADER2: u16 = 0x0003;
+/// Set on the last command of a verification trailer.
+pub const SEC_VT_COMMAND_END: u16 = 0x4000;
+/// A server that does not know a command with this bit refuses the request.
+pub const SEC_VT_MUST_PROCESS_COMMAND: u16 = 0x8000;
+/// The one `rpc_sec_vt_bitmask` bit: the client supports header signing (MS-RPCE 2.2.2.13.2).
+pub const CLIENT_SUPPORT_HEADER_SIGNING: u32 = 0x0000_0001;
+/// The bits of a command word that hold the command type.
+const SEC_VT_COMMAND_TYPE: u16 = 0x3FFF;
 
 /// The `bind_nak` signature that announces extended error information (MS-RPCE 2.2.1.1.2),
 /// `90740320-fad0-11d3-82d7-009027b130ab`.
@@ -919,6 +937,230 @@ impl Pdu {
     }
 }
 
+/// The request header fields an `rpc_sec_vt_header2` repeats (MS-RPCE 2.2.2.13.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerificationHeader2 {
+    /// `PTYPE` of the request PDU.
+    pub ptype: u8,
+    /// `packed_drep` of the request PDU.
+    pub drep: [u8; 4],
+    /// `call_id`.
+    pub call_id: u32,
+    /// `p_cont_id`.
+    pub context_id: u16,
+    /// `opnum`.
+    pub opnum: u16,
+}
+
+/// What a server knows about a request without trusting its verification trailer: the fields of
+/// the PDU header and what was negotiated on the connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestFacts {
+    /// `packed_drep` of the request PDU.
+    pub drep: [u8; 4],
+    /// `call_id` of the request PDU.
+    pub call_id: u32,
+    /// `p_cont_id` of the request PDU.
+    pub context_id: u16,
+    /// `opnum` of the request PDU.
+    pub opnum: u16,
+    /// The abstract syntax negotiated for `context_id`.
+    pub interface: SyntaxId,
+    /// The transfer syntax negotiated for `context_id`.
+    pub transfer_syntax: SyntaxId,
+    /// Whether the bind PDU had `PFC_SUPPORT_HEADER_SIGN`.
+    pub bind_header_signing: bool,
+}
+
+/// The verification trailer (MS-RPCE 2.2.2.13): it follows the stub data of the last request PDU,
+/// inside the protected PDU body, and repeats what a provider without header signing leaves
+/// unprotected. Every command is optional, but a trailer holds at least one.
+///
+/// The little-endian layout is the only one spoken, as in the rest of this module.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VerificationTrailer {
+    /// The `bits` of an `rpc_sec_vt_bitmask`.
+    pub bitmask: Option<u32>,
+    /// `InterfaceId` and `TransferSyntax` of an `rpc_sec_vt_pcontext`.
+    pub pcontext: Option<(SyntaxId, SyntaxId)>,
+    /// An `rpc_sec_vt_header2`.
+    pub header2: Option<VerificationHeader2>,
+}
+
+impl VerificationTrailer {
+    /// The signature and the commands (bitmask, pcontext, header2), `SEC_VT_COMMAND_END` on the
+    /// last. The padding that aligns the signature to four octets is the caller's.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] without a command.
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        let mut commands: Vec<(u16, Vec<u8>)> = Vec::new();
+        if let Some(bits) = self.bitmask {
+            commands.push((SEC_VT_COMMAND_BITMASK_1, bits.to_le_bytes().to_vec()));
+        }
+        if let Some((interface, transfer)) = &self.pcontext {
+            let mut v = Vec::new();
+            put_syntax(&mut v, interface);
+            put_syntax(&mut v, transfer);
+            commands.push((SEC_VT_COMMAND_PCONTEXT, v));
+        }
+        if let Some(h) = &self.header2 {
+            // PTYPE, Reserved1 and Reserved2 (both zero), then the rest.
+            let mut v = vec![h.ptype, 0, 0, 0];
+            v.extend_from_slice(&h.drep);
+            v.extend_from_slice(&h.call_id.to_le_bytes());
+            v.extend_from_slice(&h.context_id.to_le_bytes());
+            v.extend_from_slice(&h.opnum.to_le_bytes());
+            commands.push((SEC_VT_COMMAND_HEADER2, v));
+        }
+        let end = commands
+            .len()
+            .checked_sub(1)
+            .ok_or(Error::Invalid("verification trailer without a command"))?;
+        let mut out = VERIFICATION_TRAILER_SIGNATURE.to_vec();
+        for (i, (mut command, value)) in commands.into_iter().enumerate() {
+            if i == end {
+                command |= SEC_VT_COMMAND_END;
+            }
+            let length = u16::try_from(value.len())
+                .map_err(|_| Error::TooLong("verification trailer command"))?;
+            out.extend_from_slice(&command.to_le_bytes());
+            out.extend_from_slice(&length.to_le_bytes());
+            out.extend_from_slice(&value);
+        }
+        Ok(out)
+    }
+
+    /// Read a trailer whose signature starts `buf`, up to the command with `SEC_VT_COMMAND_END`;
+    /// octets after that command are not looked at. An unknown command is skipped unless it has
+    /// `SEC_VT_MUST_PROCESS_COMMAND`.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] for another signature, a length that is not a multiple of four or not
+    /// that of its fixed-size command, or a command given twice; [`Error::Truncated`] when the
+    /// octets end before the last command; [`Error::Unsupported`] for an unknown command that must
+    /// be processed (a server answers it with status 5, MS-RPCE 2.2.2.13).
+    pub fn decode(buf: &[u8]) -> Result<Self, Error> {
+        let mut r = crate::ndr::Reader::new(buf);
+        if r.take(VERIFICATION_TRAILER_SIGNATURE.len())? != VERIFICATION_TRAILER_SIGNATURE {
+            return Err(Error::Invalid("verification trailer signature"));
+        }
+        let mut out = Self::default();
+        loop {
+            let command = r.u16()?;
+            let length = usize::from(r.u16()?);
+            if length % 4 != 0 {
+                return Err(Error::Invalid("verification trailer command length"));
+            }
+            let value = r.take(length)?;
+            let kind = command & SEC_VT_COMMAND_TYPE;
+            let fixed = match kind {
+                SEC_VT_COMMAND_BITMASK_1 => Some((4, out.bitmask.is_some())),
+                SEC_VT_COMMAND_PCONTEXT => Some((0x28, out.pcontext.is_some())),
+                SEC_VT_COMMAND_HEADER2 => Some((0x10, out.header2.is_some())),
+                _ if command & SEC_VT_MUST_PROCESS_COMMAND != 0 => {
+                    return Err(Error::Unsupported(
+                        "verification trailer command that must be processed",
+                    ));
+                }
+                _ => None,
+            };
+            if let Some((want, seen)) = fixed {
+                if length != want {
+                    return Err(Error::Invalid("verification trailer command length"));
+                }
+                if seen {
+                    return Err(Error::Invalid("verification trailer command given twice"));
+                }
+                let mut v = crate::ndr::Reader::new(value);
+                match kind {
+                    SEC_VT_COMMAND_BITMASK_1 => out.bitmask = Some(v.u32()?),
+                    SEC_VT_COMMAND_PCONTEXT => {
+                        out.pcontext = Some((read_syntax(&mut v)?, read_syntax(&mut v)?));
+                    }
+                    _ => {
+                        let ptype = v.take(4)?[0];
+                        let mut drep = [0; 4];
+                        drep.copy_from_slice(v.take(4)?);
+                        out.header2 = Some(VerificationHeader2 {
+                            ptype,
+                            drep,
+                            call_id: v.u32()?,
+                            context_id: v.u16()?,
+                            opnum: v.u16()?,
+                        });
+                    }
+                }
+            }
+            if command & SEC_VT_COMMAND_END != 0 {
+                return Ok(out);
+            }
+        }
+    }
+
+    /// Search a request's stub data for a trailer, from `stub_end`, the end of what the stub's
+    /// decoder consumed, as MS-RPCE 2.2.2.13 asks of a server: the signature may follow stub
+    /// padding. `stub` is the protected stub data, reassembled and, at packet privacy, decrypted.
+    /// The offset of the signature and the trailer, or `None` when there is no signature.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] for a `stub_end` past the data; those of [`VerificationTrailer::decode`]
+    /// for what follows the first signature.
+    pub fn find(stub: &[u8], stub_end: usize) -> Result<Option<(usize, Self)>, Error> {
+        let tail = stub
+            .get(stub_end..)
+            .ok_or(Error::Invalid("stub end past the stub data"))?;
+        let n = VERIFICATION_TRAILER_SIGNATURE.len();
+        match tail
+            .windows(n)
+            .position(|w| w == VERIFICATION_TRAILER_SIGNATURE)
+        {
+            Some(at) => Ok(Some((stub_end + at, Self::decode(&tail[at..])?))),
+            None => Ok(None),
+        }
+    }
+
+    /// Compare every command present with the request it arrived in. A missing command is not an
+    /// error: which ones a server insists on is its own policy.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] naming the command that disagrees.
+    pub fn verify(&self, request: &RequestFacts) -> Result<(), Error> {
+        if self
+            .bitmask
+            .is_some_and(|b| b & CLIENT_SUPPORT_HEADER_SIGNING != 0)
+            && !request.bind_header_signing
+        {
+            return Err(Error::Invalid(
+                "verification trailer says the bind offered header signing",
+            ));
+        }
+        if self
+            .pcontext
+            .is_some_and(|p| p != (request.interface, request.transfer_syntax))
+        {
+            return Err(Error::Invalid("verification trailer presentation context"));
+        }
+        let header = VerificationHeader2 {
+            ptype: PTYPE_REQUEST,
+            drep: request.drep,
+            call_id: request.call_id,
+            context_id: request.context_id,
+            opnum: request.opnum,
+        };
+        if self.header2.is_some_and(|h| h != header) {
+            return Err(Error::Invalid("verification trailer request header"));
+        }
+        Ok(())
+    }
+}
+
+/// The zero octets that put a verification trailer on a four-octet boundary after `stub_len`
+/// octets. The fixed part of a request is a multiple of four long.
+const fn trailer_padding(stub_len: usize) -> usize {
+    (4 - stub_len % 4) % 4
+}
+
 /// How the client's security provider takes part. The module frames `sec_trailer`s and tokens; the
 /// provider (NTLM, Kerberos, SPNEGO, Schannel...) produces and checks the tokens. All methods have
 /// the caller's secrets behind them; nothing here stores or prints them.
@@ -940,6 +1182,12 @@ pub trait Auth {
     /// # Errors
     /// The provider's failure.
     fn step(&mut self, server_token: &[u8]) -> Result<AuthStep, Error>;
+    /// Whether the provider can sign the PDU header and `sec_trailer` without changing them. A
+    /// provider that returns `false` makes the bind leave `PFC_SUPPORT_HEADER_SIGN` clear (MS-RPCE
+    /// 3.3.1.5.2.2), and requests at integrity or privacy carry a [`VerificationTrailer`].
+    fn supports_header_signing(&self) -> bool {
+        true
+    }
     /// Whether the server agreed to header signing (`PFC_SUPPORT_HEADER_SIGN` on its
     /// bind_ack, MS-RPCE 3.3.1.5.2.2). Called once, before the first [`Auth::step`]. A provider
     /// for which the flag changes what is signed overrides this.
@@ -1023,8 +1271,9 @@ pub struct ClientConfig {
     /// (MS-RPCE 3.3.1.5.2.2). Without header signing a provider such as
     /// [`crate::rpce_auth::KerberosAuth`] protects only the stub data, and the flag that agrees it
     /// travels in the clear, so whoever can change the bind_ack can remove the protection of the
-    /// header and the `sec_trailer`. `false` by default, as the specification defines the
-    /// fallback; only for [`AUTHN_LEVEL_PKT_INTEGRITY`] and [`AUTHN_LEVEL_PKT_PRIVACY`].
+    /// header and the `sec_trailer`. The [`VerificationTrailer`] the client then sends repeats
+    /// the request's identifying fields, but helps only against a server that checks it. `false`
+    /// by default, as the specification defines the fallback; only for [`AUTHN_LEVEL_PKT_INTEGRITY`] and [`AUTHN_LEVEL_PKT_PRIVACY`].
     pub require_header_signing: bool,
 }
 
@@ -1185,6 +1434,7 @@ pub struct Client {
     buf: Vec<u8>,
     features_offered: u8,
     features: u8,
+    header_signing: bool,
 }
 
 impl fmt::Debug for Client {
@@ -1202,7 +1452,7 @@ impl Client {
     /// # Errors
     /// [`Error::Invalid`] for fragment sizes under 128 octets, no call slots, a provider that
     /// asks for level 0 or 1, or [`ClientConfig::require_header_signing`] without a provider at
-    /// packet integrity or privacy.
+    /// packet integrity or privacy that supports it.
     pub fn new(cfg: ClientConfig, auth: Option<Box<dyn Auth>>) -> Result<Self, Error> {
         if cfg.max_xmit_frag < 128 || cfg.max_recv_frag < 128 || cfg.max_calls == 0 {
             return Err(Error::Invalid("RPC client limits"));
@@ -1218,10 +1468,17 @@ impl Client {
         if cfg.require_header_signing && !protecting {
             return Err(Error::Invalid("header signing without PDU protection"));
         }
+        if cfg.require_header_signing && auth.as_ref().is_some_and(|a| !a.supports_header_signing())
+        {
+            return Err(Error::Invalid(
+                "header signing with a provider that lacks it",
+            ));
+        }
         Ok(Self {
             send_frag: usize::from(cfg.max_xmit_frag),
             features_offered: cfg.bind_time_features,
             features: 0,
+            header_signing: false,
             cfg,
             auth,
             state: BindState::Idle,
@@ -1292,10 +1549,14 @@ impl Client {
             return Err(Error::Invalid("RPC client already started"));
         }
         let (token, flags) = match self.auth.as_mut() {
-            Some(a) => (
-                Some(a.initiate()?),
-                PFC_FIRST_FRAG | PFC_LAST_FRAG | PFC_SUPPORT_HEADER_SIGN,
-            ),
+            Some(a) => {
+                let sign = if a.supports_header_signing() {
+                    PFC_SUPPORT_HEADER_SIGN
+                } else {
+                    0
+                };
+                (Some(a.initiate()?), PFC_FIRST_FRAG | PFC_LAST_FRAG | sign)
+            }
             None => (None, PFC_FIRST_FRAG | PFC_LAST_FRAG),
         };
         let auth = match token {
@@ -1322,14 +1583,69 @@ impl Client {
     /// Start a call: the request PDUs (one per fragment) for `stub`, and the call id its
     /// responses will carry.
     ///
+    /// At packet integrity or privacy without header signing, the last PDU carries a
+    /// [`VerificationTrailer`] after the stub data (MS-RPCE 2.2.2.13).
+    ///
     /// # Errors
-    /// [`Error::Invalid`] when not bound or too many calls are in flight; [`Error::TooLong`] for a
-    /// stub over the bound; the provider's failure.
+    /// [`Error::Invalid`] when not bound, too many calls are in flight or a fragment cannot hold
+    /// the trailer; [`Error::TooLong`] for a stub over the bound; the provider's failure.
     pub fn call(
         &mut self,
         opnum: u16,
         stub: &[u8],
         kind: CallKind,
+    ) -> Result<(u32, Vec<u8>), Error> {
+        self.request(opnum, stub, kind, true)
+    }
+
+    /// [`Client::call`] for a method whose definition forbids the verification trailer, as
+    /// MS-TSGU 3.6.5 does for `TsProxySetupReceivePipe` and `TsProxySendToServer`. Without header
+    /// signing such a call's header is unprotected.
+    ///
+    /// # Errors
+    /// As [`Client::call`].
+    pub fn call_without_verification_trailer(
+        &mut self,
+        opnum: u16,
+        stub: &[u8],
+        kind: CallKind,
+    ) -> Result<(u32, Vec<u8>), Error> {
+        self.request(opnum, stub, kind, false)
+    }
+
+    /// The trailer of the next request, when the connection needs one: a level that protects the
+    /// PDU body (nothing else would protect the trailer) and no header signing.
+    fn verification_trailer(&self, call_id: u32, opnum: u16) -> Result<Option<Vec<u8>>, Error> {
+        let Some(a) = &self.auth else {
+            return Ok(None);
+        };
+        if self.header_signing || a.level() < AUTHN_LEVEL_PKT_INTEGRITY {
+            return Ok(None);
+        }
+        VerificationTrailer {
+            // The bit tells a server that the bind had the flag (2.2.2.13.2).
+            bitmask: a
+                .supports_header_signing()
+                .then_some(CLIENT_SUPPORT_HEADER_SIGNING),
+            pcontext: Some((self.cfg.interface, NDR_SYNTAX)),
+            header2: Some(VerificationHeader2 {
+                ptype: PTYPE_REQUEST,
+                drep: DREP_LITTLE_ENDIAN,
+                call_id,
+                context_id: self.cfg.context_id,
+                opnum,
+            }),
+        }
+        .encode()
+        .map(Some)
+    }
+
+    fn request(
+        &mut self,
+        opnum: u16,
+        stub: &[u8],
+        kind: CallKind,
+        verify: bool,
     ) -> Result<(u32, Vec<u8>), Error> {
         if self.state != BindState::Bound {
             return Err(Error::Invalid("RPC call before the bind completed"));
@@ -1355,12 +1671,34 @@ impl Client {
         if chunk == 0 {
             return Err(Error::Invalid("fragment too small for the request"));
         }
+        let trailer = if verify {
+            self.verification_trailer(call_id, opnum)?
+        } else {
+            None
+        };
+        let trailer = trailer.as_deref();
+        // The trailer stays whole in the last PDU, with room for up to four octets of the stub and
+        // its padding.
+        if trailer.is_some_and(|t| chunk < t.len() + 4) {
+            return Err(Error::Invalid(
+                "fragment too small for the verification trailer",
+            ));
+        }
+        // What the trailer adds behind `len` octets of stub.
+        let added = |len: usize| trailer.map_or(0, |t| trailer_padding(len) + t.len());
         let mut out = Vec::new();
         let mut rest = stub;
         let mut first = true;
         loop {
-            let n = rest.len().min(chunk);
-            let last = n == rest.len();
+            let last = rest.len() + added(rest.len()) <= chunk;
+            let n = if last {
+                rest.len()
+            } else if rest.len() > chunk {
+                chunk
+            } else {
+                // The stub fits but the trailer does not: hold one to four octets back.
+                (rest.len() - 1) & !3
+            };
             let mut flags = 0;
             if first {
                 flags |= PFC_FIRST_FRAG;
@@ -1368,7 +1706,13 @@ impl Client {
             if last {
                 flags |= PFC_LAST_FRAG;
             }
-            let alloc_hint = u32::try_from(rest.len()).map_err(|_| Error::TooLong("stub data"))?;
+            let alloc_hint = u32::try_from(rest.len() + added(rest.len()))
+                .map_err(|_| Error::TooLong("stub data"))?;
+            let mut part = rest[..n].to_vec();
+            if let Some(t) = trailer.filter(|_| last) {
+                part.resize(n + trailer_padding(n), 0);
+                part.extend_from_slice(t);
+            }
             let auth = if protect {
                 self.auth_trailer(vec![0; token_len])
             } else {
@@ -1382,19 +1726,13 @@ impl Client {
                     context_id: self.cfg.context_id,
                     opnum,
                     object: None,
-                    stub: rest[..n].to_vec(),
+                    stub: part,
                 },
                 auth,
             };
             let mut bytes = pdu.encode()?;
             if protect {
-                let lay =
-                    Pdu::auth_layout(&bytes)?.ok_or(Error::Invalid("authentication layout"))?;
-                let a = self.auth.as_mut().ok_or(Error::Invalid("authentication"))?;
-                let (head, tail) = bytes.split_at_mut(lay.fixed_end);
-                let (body, tail) = tail.split_at_mut(lay.trailer_off - lay.fixed_end);
-                let (trailer, token) = tail.split_at_mut(8);
-                a.protect(head, body, trailer, token)?;
+                self.protect_request(&mut bytes)?;
             }
             out.extend_from_slice(&bytes);
             rest = &rest[n..];
@@ -1412,6 +1750,16 @@ impl Client {
             },
         );
         Ok((call_id, out))
+    }
+
+    /// Have the provider sign (and seal) one encoded request PDU in place.
+    fn protect_request(&mut self, bytes: &mut [u8]) -> Result<(), Error> {
+        let lay = Pdu::auth_layout(bytes)?.ok_or(Error::Invalid("authentication layout"))?;
+        let a = self.auth.as_mut().ok_or(Error::Invalid("authentication"))?;
+        let (head, tail) = bytes.split_at_mut(lay.fixed_end);
+        let (body, tail) = tail.split_at_mut(lay.trailer_off - lay.fixed_end);
+        let (trailer, token) = tail.split_at_mut(8);
+        a.protect(head, body, trailer, token)
     }
 
     /// Feed octets from the transport; whole fragments are processed and a partial one is held.
@@ -1537,13 +1885,15 @@ impl Client {
         if auth.is_some_and(|t| t.auth_type != a.auth_type() || t.context_id != a.context_id()) {
             return Err(Error::Invalid("bind_ack security context"));
         }
-        // 3.3.1.5.2.2: header signing is agreed by the first answer.
+        // 3.3.1.5.2.2: header signing is agreed by the first answer, and needs both sides.
         if first_leg {
-            let header_signing = flags & PFC_SUPPORT_HEADER_SIGN != 0;
+            let header_signing =
+                a.supports_header_signing() && flags & PFC_SUPPORT_HEADER_SIGN != 0;
             if self.cfg.require_header_signing && !header_signing {
                 return Err(Error::Invalid("server did not agree to header signing"));
             }
             a.header_signing(header_signing);
+            self.header_signing = header_signing;
         }
         Ok(())
     }
