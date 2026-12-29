@@ -3,6 +3,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  # The tools build against the sibling repositories' current main (see the `tools` job), which moves without a push
+  # here; this finds a break within a week.
+  schedule:
+    - cron: '23 6 * * 1'
 permissions:
   contents: read
 jobs:
@@ -25,3 +29,71 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.85
       - run: cargo +1.85 test
+  # The tools under tools/ are standalone packages that the root package never builds. They name sibling repositories by
+  # path (`../../../tlskit`), so this repository is checked out into `rdpkit/` and the siblings beside it. The siblings
+  # are public and follow their main, not a pinned commit: that is what a checkout beside this one builds against, and a
+  # sibling version that leaves a tool's requirement behind is what these jobs are here to notice. The price is that a
+  # run can fail for a change made elsewhere. No `--locked`: a sibling's compatible version bump changes the tool's
+  # lock file, which is not a failure.
+  tools:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { tool: labrun, os: ubuntu-latest }
+          # labrun has code for systems that are not Unix, which only a Windows run compiles.
+          - { tool: labrun, os: windows-latest }
+          - { tool: rdpconnect, os: ubuntu-latest }
+          - { tool: rdpserve, os: ubuntu-latest }
+          - { tool: rdpweb, os: ubuntu-latest }
+          # rdpvm, rdpvm-ffi and rdpwin compile to almost nothing off Windows.
+          - { tool: rdpvm, os: windows-latest }
+          - { tool: rdpvm-ffi, os: windows-latest }
+          - { tool: rdpwin, os: windows-latest }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: rdpkit/tools/${{ matrix.tool }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: rdpkit
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/tlskit
+          path: tlskit
+          persist-credentials: false
+      # tlskit's `pki` feature and tlskit-pki take x509kit and pemkit by path, and both of those take berkit.
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/pemkit
+          path: pemkit
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/x509kit
+          path: x509kit
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/berkit
+          path: berkit
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        if: matrix.tool == 'rdpweb'
+        with:
+          repository: b1tninja-labs/wasihost
+          path: wasihost
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: ${{ matrix.tool == 'rdpweb' && 'wasm32-unknown-unknown' || '' }}
+      # Not `--all`: that would also check the formatting of the path dependencies.
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - name: Build the WebAssembly module
+        if: matrix.tool == 'rdpweb'
+        run: cargo build --release --target wasm32-unknown-unknown -p rdpweb-client

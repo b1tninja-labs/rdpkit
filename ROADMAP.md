@@ -532,7 +532,7 @@ A section number appears in an Anchor only after it was read; a document name wi
   On 2026-12-13 the route through the management service reached the active state on one host: TLS directly after the
   pre-connection PDU is what `vmms.exe` wanted, and `tools/rdpvm` signed in as the current user with no password (`docs/notes/live-rdpvm.md`). The owner approved a Windows host crate with
   `unsafe` (`tools/rdpvm`) and a native DLL over it (`tools/rdpvm-ffi`); `rdpkit` keeps `unsafe` forbidden, and CI builds
-  neither.
+  both on Windows (the `tools` job).
   Audio playback from the console works in enhanced mode on the one host tried, once a user is signed in to the guest
   (PCM; before that the server offers no formats). Basic mode offered no audio channel (`docs/notes/live-rdpvm.md`).
 - **D5, patents.** Each Microsoft Open Specifications document carries a patent notice; whether a given one is covered
