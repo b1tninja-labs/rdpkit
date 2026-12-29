@@ -8,8 +8,10 @@
 //! Nothing here prints or stores a credential: [`Options`] has a redacting `Debug`, the trace stores no payload
 //! octet (`docs/notes/trace.md`), and the output files are the trace renderings, the screen and a summary.
 
+#[cfg(not(unix))]
 use std::collections::hash_map::RandomState;
 use std::fmt::Write as _;
+#[cfg(not(unix))]
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
