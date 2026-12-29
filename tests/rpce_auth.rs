@@ -30,7 +30,7 @@ use rdpkit::rpce::{
     AUTHN_LEVEL_PKT_PRIVACY, AUTHN_WINNT, Auth, AuthStep, AuthTrailer, BindAckBody, BindState,
     Body, CallKind, Client, ClientConfig, ContextResult, Event, FEATURE_KEEP_CONNECTION_ON_ORPHAN,
     NDR_SYNTAX, PFC_FIRST_FRAG, PFC_LAST_FRAG, PFC_SUPPORT_HEADER_SIGN, PTYPE_ALTER_CONTEXT,
-    PTYPE_AUTH3, Pdu, RESULT_ACCEPTANCE, RESULT_NEGOTIATE_ACK, SyntaxId, Uuid,
+    PTYPE_AUTH3, Pdu, RESULT_ACCEPTANCE, RESULT_NEGOTIATE_ACK, SyntaxId, Uuid, VerificationTrailer,
 };
 use rdpkit::rpce_auth::{KerberosAuth, NtlmAuth, RandomSource};
 use rdpkit::tsgu_rpc::TS_PROXY_INTERFACE;
@@ -294,8 +294,10 @@ fn exchange(client: &mut Client, server: &mut Server, privacy: bool) {
             let lay = Pdu::auth_layout(&one).unwrap().unwrap();
             // The sealed segment is a whole number of AES blocks.
             assert_eq!((lay.trailer_off - lay.fixed_end) % 16, 0);
+            // The last fragment may hold fewer than 32 octets of the stub.
+            let head = (stub.len() - got.len()).min(32);
             let clear_on_the_wire =
-                one[lay.fixed_end..lay.fixed_end + 32] == stub[got.len()..][..32];
+                one[lay.fixed_end..lay.fixed_end + head] == stub[got.len()..][..head];
             assert_eq!(clear_on_the_wire, !privacy);
             let Body::Request { stub, .. } = server.open(&mut one).unwrap().body else {
                 panic!("not a request")
@@ -305,6 +307,16 @@ fn exchange(client: &mut Client, server: &mut Server, privacy: bool) {
             fragments += 1;
         }
         assert!(fragments > 1);
+        // Without header signing the verification trailer follows the stub (MS-RPCE 2.2.2.13).
+        if matches!(server.context, ServerContext::Kerberos(_, false)) {
+            let (at, trailer) = VerificationTrailer::find(&got, stub.len())
+                .unwrap()
+                .expect("a verification trailer");
+            // Aligned within its own PDU, so up to three octets past the stub.
+            assert!((stub.len()..stub.len() + 4).contains(&at));
+            assert_eq!(trailer.header2.map(|h| (h.call_id, h.opnum)), Some((id, 1)));
+            got.truncate(stub.len());
+        }
         assert_eq!(got, stub);
 
         let answer: Vec<u8> = stub.iter().rev().copied().collect();

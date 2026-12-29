@@ -7,6 +7,7 @@ in the repository; every live run was against one Windows Server 2025 build (261
 
 ## Unreleased
 
+- `rpce`: at packet integrity or privacy without header signing, the last fragment of a request now carries the verification trailer of MS-RPCE 2.2.2.13 (`VerificationTrailer`, with `find` and `verify` for a server). This changes the octets on the wire against such a server, and a fragment size too small for the trailer is now an error. `Auth::supports_header_signing` and `Client::call_without_verification_trailer` are new; `tsgu_rpc` uses the latter for the receive pipe and send-to-server calls. Not run against a Windows peer.
 - Security: `NtlmClient` (and so `CredSsp` and `rpce_auth`) no longer echoes a server's `MsvAvChannelBindings` or `MsvAvTargetName` under the NTLMv2 proof, clears the server's `MsvAvFlags` bits 0x2 and 0x4, and sends one `MsvAvFlags` pair at most. A relay could use these to pass Extended Protection. A `TargetInfo` with nothing to drop or add is still echoed byte for byte; a malformed one is now refused even when the policy adds nothing.
 
 - `rdpvm`: a loopback test now follows a Wave2 PDU through `Console::take_audio` to the Wave Confirm the server receives, on both transports, and checks its `cConfirmedBlockNo` and `wTimeStamp`.
