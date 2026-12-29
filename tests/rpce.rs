@@ -1233,6 +1233,8 @@ fn verification_trailer_goes_whole_in_the_last_fragment() {
                     .unwrap();
                 // The request's fixed part is 24 octets, so this is four-aligned in the PDU.
                 assert_eq!(at % 4, 0, "{len}");
+                // The last fragment keeps some of the stub with the trailer.
+                assert!(at > 0 || len == 0, "{len}");
             }
             all.extend_from_slice(&part);
         }
