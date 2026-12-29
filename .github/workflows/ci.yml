@@ -41,6 +41,8 @@ jobs:
       matrix:
         include:
           - { tool: labrun, os: ubuntu-latest }
+          # labrun has code for systems that are not Unix, which only a Windows run compiles.
+          - { tool: labrun, os: windows-latest }
           - { tool: rdpconnect, os: ubuntu-latest }
           - { tool: rdpserve, os: ubuntu-latest }
           - { tool: rdpweb, os: ubuntu-latest }
