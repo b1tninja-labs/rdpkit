@@ -7,6 +7,8 @@ in the repository; every live run was against one Windows Server 2025 build (261
 
 ## Unreleased
 
+- `scard`: `SmartCardBackend` gains `call_pending` and `call_abandoned`, both defaulted, and `ScardDevice::completion_of` names the request held under a token. `ScardClient::abandon` now tells the backend.
+- `rdpkit-pcsc` (new, in the repository, not published): the system PC/SC readers for smart card redirection, over `pcsckit`.
 - Security: `NtlmClient` (and so `CredSsp` and `rpce_auth`) no longer echoes a server's `MsvAvChannelBindings` or `MsvAvTargetName` under the NTLMv2 proof, clears the server's `MsvAvFlags` bits 0x2 and 0x4, and sends one `MsvAvFlags` pair at most. A relay could use these to pass Extended Protection. A `TargetInfo` with nothing to drop or add is still echoed byte for byte; a malformed one is now refused even when the policy adds nothing.
 
 - `rdpvm`: a loopback test now follows a Wave2 PDU through `Console::take_audio` to the Wave Confirm the server receives, on both transports, and checks its `cConfirmedBlockNo` and `wTimeStamp`.

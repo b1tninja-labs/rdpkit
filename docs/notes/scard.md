@@ -140,6 +140,30 @@ id, the device calls `ScardClient::handle_device_control_deferred(io_control_cod
 The smart card capability set (`CAP_SMARTCARD_TYPE`) is claimed in the capability response when a smart card device is
 attached and the server listed the set. The buffer rule applies to a deferred completion as well.
 
+## The system backend (`tools/rdpkit-pcsc`, 2026-12-29)
+
+`PcscBackend` implements `SmartCardBackend` over `pcsckit`, the portfolio's binding of `WinSCard` and `pcsc-lite`. It is a
+member crate with its own workspace and not a feature of `rdpkit`: an optional path dependency on an unpublished crate would
+stop `cargo publish`, and the library keeps its empty dependency graph. It expects a `pcsckit` checkout beside the `rdpkit`
+one. What it forwards, what it refuses with `SCARD_E_UNSUPPORTED_FEATURE` and what it translates are listed in its crate
+documentation.
+
+- **Blocking calls.** `GetStatusChange` is asked first with a zero timeout; only a timeout then waits, on a thread with a
+  context of its own, in slices of 250 ms so that a cancel that arrives before the thread is waiting is not lost.
+  `BeginTransaction` waits on a thread and is answered at once if it returns within 100 ms. A `Cancel`, a release, a file
+  close or a drop ends the wait; a transaction that is then granted is ended again.
+- **One context per connection, one per wait.** `pcsc-lite` runs the calls on a context one at a time, so a waiting call
+  must not share one. While a `BeginTransaction` waits on a connection, other calls on it answer
+  `SCARD_E_SHARING_VIOLATION` and do not block the caller.
+- **Not forwarded, by choice** (2026-12-29): the calls that change this computer for a remote server, that is reader and
+  reader group administration and `WriteCache`. The read-only calls that only `WinSCard` has are forwarded.
+- **A `BeginTransaction` cannot be interrupted.** Its thread stays until the card is free.
+- **Observed under `pcsc-lite` 2.3.3 with `vpcd` and `fakecard`** (2026-12-29, not stated by a header): a connected card
+  with a protocol reports "negotiable" where the protocol's `SCARD_SPECIFICMODE` is meant; another connection to the card
+  does not wake a status change, removing the card does; `SCardGetAttrib` refuses a buffer longer than 264 octets; the
+  virtual reader serves `TAG_IFD_ATR` (0x0303) and not `SCARD_ATTR_ATR_STRING`.
+- **Not run.** `WinSCard` with a card, any physical reader, and a Windows server using the backend.
+
 ## Not modelled (rows in `ROADMAP.md`, `#[ignore]` stubs)
 
 - A server's retry after `STATUS_BUFFER_TOO_SMALL` for a blocking call: the call was consumed when it was completed, and the
