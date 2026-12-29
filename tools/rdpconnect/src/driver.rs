@@ -1349,6 +1349,8 @@ mod testcert;
 mod tests {
     use super::*;
     use rdpkit::channel_host::RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL as GFX;
+    use rdpkit::server_session::{ServerConfig, ServerSession};
+    use rdpkit::update::ErrorInfo;
 
     #[test]
     fn a_link_is_lost_only_when_the_server_said_nothing() {
@@ -1434,10 +1436,107 @@ mod tests {
         );
     }
 
-    /// A TLS 1.3 server, and the client's link to it with the handshake done and a read timeout of 5 ms.
+    enum Server {
+        V13(Box<tlskit::tls13::Server<Signer>>),
+        V12(Box<tlskit::tls12_server::Server>),
+    }
+
+    impl Server {
+        fn new(version: ProtocolVersion) -> Self {
+            let rng = SharedRng::os();
+            let key = tlskit::p256::SecretKey::from_bytes(&rng.array::<32>().unwrap()).unwrap();
+            let chain = vec![testcert::self_signed(&key, "drain test", &[9; 32])];
+            if version == ProtocolVersion::Tls12 {
+                let credential =
+                    tlskit::tls12_server::Credential::ecdhe(chain, Box::new(Signer(key)));
+                let cfg = tlskit::tls12_server::ServerConfig::new(vec![credential]);
+                let server = tlskit::tls12_server::Server::new(cfg, Box::new(Random12(rng)));
+                return Self::V12(Box::new(server.unwrap()));
+            }
+            let cfg = tlskit::tls13::ServerConfig {
+                certificate_chain: chain,
+                ..tlskit::tls13::ServerConfig::default()
+            };
+            let inputs = tlskit::tls13::ServerInputs {
+                random: rng.array().unwrap(),
+                x25519_secret: Some(rng.array().unwrap()),
+                p256_secret: Some(rng.array().unwrap()),
+                p384_secret: Some(rng.array().unwrap()),
+            };
+            let server = tlskit::tls13::Server::new(cfg, inputs, Signer(key)).unwrap();
+            Self::V13(Box::new(server))
+        }
+
+        /// Takes what the client sent; whether the handshake completed with it.
+        fn handle_input(&mut self, data: &[u8]) -> bool {
+            let mut done = false;
+            match self {
+                Self::V13(s) => {
+                    s.handle_input(data).unwrap();
+                    while let Some(e) = s.poll_event() {
+                        done |= matches!(e, tlskit::tls13::Event::HandshakeComplete);
+                    }
+                }
+                Self::V12(s) => {
+                    s.handle_input(data).unwrap();
+                    while let Some(e) = s.poll_event() {
+                        done |= matches!(e, tlskit::tls12::Event::HandshakeComplete);
+                    }
+                }
+            }
+            done
+        }
+
+        fn send_application_data(&mut self, data: &[u8]) {
+            match self {
+                Self::V13(s) => s.send_application_data(data).unwrap(),
+                Self::V12(s) => s.send_application_data(data).unwrap(),
+            }
+        }
+
+        fn close(&mut self) {
+            match self {
+                Self::V13(s) => s.close(),
+                Self::V12(s) => s.close().unwrap(),
+            }
+        }
+
+        fn take_output(&mut self) -> Vec<u8> {
+            match self {
+                Self::V13(s) => s.take_output(),
+                Self::V12(s) => s.take_output(),
+            }
+        }
+    }
+
+    struct Random12(SharedRng);
+
+    impl tlskit::tls12::Random for Random12 {
+        fn fill(&mut self, out: &mut [u8]) {
+            tlskit::tls::Random::fill(&mut self.0, out).unwrap();
+        }
+    }
+
+    impl tlskit::tls12_server::Signer for Signer {
+        fn kind(&self) -> tlskit::tls12_server::SignerKind {
+            tlskit::tls12_server::SignerKind::Ecdsa
+        }
+        fn schemes(&self) -> &[tlskit::auth::SignatureScheme] {
+            &[tlskit::auth::SignatureScheme::ECDSA_SECP256R1_SHA256]
+        }
+        fn sign(
+            &mut self,
+            _scheme: tlskit::auth::SignatureScheme,
+            content: &[u8],
+        ) -> tlskit::Result<Vec<u8>> {
+            Ok(testcert::der_sign(&self.0, content, &[7; 32]))
+        }
+    }
+
+    /// A TLS server, and the client's link to it with the handshake done and a read timeout of 5 ms.
     struct Peer {
         sock: TcpStream,
-        server: tlskit::tls13::Server<Signer>,
+        server: Server,
     }
 
     struct Signer(tlskit::p256::SecretKey);
@@ -1451,52 +1550,78 @@ mod tests {
         }
     }
 
-    fn tls_link() -> (Link, Peer) {
+    /// A connected pair of loopback sockets, the client's with a read timeout of 5 ms.
+    fn sockets() -> (TcpStream, TcpStream) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (mut sock, _) = listener.accept().unwrap();
-        let rng = SharedRng::os();
-        let key = tlskit::p256::SecretKey::from_bytes(&rng.array::<32>().unwrap()).unwrap();
-        let cfg = tlskit::tls13::ServerConfig {
-            certificate_chain: vec![testcert::self_signed(&key, "drain test", &[9; 32])],
-            ..tlskit::tls13::ServerConfig::default()
-        };
-        let inputs = tlskit::tls13::ServerInputs {
-            random: rng.array().unwrap(),
-            x25519_secret: Some(rng.array().unwrap()),
-            p256_secret: Some(rng.array().unwrap()),
-            p384_secret: Some(rng.array().unwrap()),
-        };
-        let mut server = tlskit::tls13::Server::new(cfg, inputs, Signer(key)).unwrap();
-        let serving = std::thread::spawn(move || {
-            let mut buf = [0; 4096];
-            loop {
-                let n = sock.read(&mut buf).unwrap();
-                assert!(n > 0, "the client left in the handshake");
-                server.handle_input(&buf[..n]).unwrap();
-                sock.write_all(&server.take_output()).unwrap();
-                while let Some(e) = server.poll_event() {
-                    if matches!(e, tlskit::tls13::Event::HandshakeComplete) {
-                        return Peer { sock, server };
-                    }
-                }
-            }
-        });
+        let (sock, _) = listener.accept().unwrap();
         client
             .set_read_timeout(Some(Duration::from_millis(5)))
             .unwrap();
+        (client, sock)
+    }
+
+    /// Serves the handshake on `sock`; `None` when the client leaves in it.
+    fn serve(
+        mut sock: TcpStream,
+        version: ProtocolVersion,
+    ) -> std::thread::JoinHandle<Option<Peer>> {
+        let mut server = Server::new(version);
+        std::thread::spawn(move || {
+            let mut buf = [0; 4096];
+            loop {
+                let n = sock.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    return None;
+                }
+                let done = server.handle_input(&buf[..n]);
+                sock.write_all(&server.take_output()).unwrap();
+                if done {
+                    return Some(Peer { sock, server });
+                }
+            }
+        })
+    }
+
+    fn start_client<S: Read + Write>(stream: S, version: ProtocolVersion) -> TlsChannel<S> {
         let mut opts = options();
         opts.trust = TrustPolicy::InsecureAny;
+        opts.tls12_only = version == ProtocolVersion::Tls12;
         let (auth, _observed) = PinAuthenticator::new(opts.trust.clone());
-        let mut chan = TlsChannel::start(
-            client,
+        TlsChannel::start(
+            stream,
             tls_config(&opts).unwrap(),
             Box::new(SharedRng::os()),
             auth,
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    /// The link, its server, and a second handle on the client's socket with which to break its writes.
+    fn tls_link_of(version: ProtocolVersion) -> (Link, Peer, TcpStream) {
+        let (client, sock) = sockets();
+        let handle = client.try_clone().unwrap();
+        let serving = serve(sock, version);
+        let mut chan = start_client(client, version);
         chan.establish(&mut || false).unwrap();
-        (Link::Tls(Box::new(chan)), serving.join().unwrap())
+        assert_eq!(chan.info().version, Some(version));
+        (
+            Link::Tls(Box::new(chan)),
+            serving.join().unwrap().unwrap(),
+            handle,
+        )
+    }
+
+    fn tls_link() -> (Link, Peer) {
+        let (link, peer, _) = tls_link_of(ProtocolVersion::Tls13);
+        (link, peer)
+    }
+
+    /// Shuts the client's write half, and sees a write fail as one would in a run.
+    fn fail_writes(link: &mut Link, handle: &TcpStream) {
+        handle.shutdown(std::net::Shutdown::Write).unwrap();
+        let e = link.write_all(b"input").unwrap_err();
+        assert!(e.starts_with("write failed"), "{e}");
     }
 
     fn options() -> Options {
@@ -1507,7 +1632,7 @@ mod tests {
     fn record_then_goodbye(peer: &mut Peer) -> Vec<u8> {
         let mut data = vec![0; 16 * 1024];
         data[..4].copy_from_slice(&[3, 0, 0xff, 0xff]);
-        peer.server.send_application_data(&data).unwrap();
+        peer.server.send_application_data(&data);
         peer.server.close();
         peer.server.take_output()
     }
@@ -1584,6 +1709,164 @@ mod tests {
             );
             drop(link);
             drop(sending.join().unwrap());
+        }
+    }
+
+    /// TLS 1.2 answers a `close_notify` at once; with the write side gone the answer fails, and the server's last
+    /// data and its goodbye still count. `apart`: the gap before the `close_notify`, or one write for both.
+    fn tls12_goodbye_after_a_failed_write(apart: Option<Duration>) {
+        let (mut link, mut peer, handle) = tls_link_of(ProtocolVersion::Tls12);
+        fail_writes(&mut link, &handle);
+        let mut data = vec![0; 16 * 1024];
+        data[..4].copy_from_slice(&[3, 0, 0xff, 0xff]);
+        peer.server.send_application_data(&data);
+        let mut wire = peer.server.take_output();
+        peer.server.close();
+        let goodbye = peer.server.take_output();
+        let sending = std::thread::spawn(move || {
+            if let Some(gap) = apart {
+                peer.sock.write_all(&wire).unwrap();
+                std::thread::sleep(gap);
+                peer.sock.write_all(&goodbye).unwrap();
+            } else {
+                wire.extend(goodbye);
+                peer.sock.write_all(&wire).unwrap();
+            }
+            peer
+        });
+        let mut session = new_session(&options()).unwrap();
+        let lost = lost_on_write(&mut session, &mut link, &mut vec![0; 16 * 1024]);
+        let peer = sending.join().unwrap();
+        assert!(!lost);
+        let Link::Tls(chan) = &link else {
+            unreachable!()
+        };
+        assert!(chan.peer_said_goodbye());
+        drop(peer);
+    }
+
+    #[test]
+    fn a_tls12_goodbye_in_one_write_with_the_data_is_seen_after_a_failed_write() {
+        tls12_goodbye_after_a_failed_write(None);
+    }
+
+    #[test]
+    fn a_tls12_goodbye_after_the_data_is_seen_after_a_failed_write() {
+        tls12_goodbye_after_a_failed_write(Some(DRAIN_QUIET / 4));
+    }
+
+    /// A client session and a server session, in memory, at the active state.
+    fn active_sessions() -> (Session, ServerSession) {
+        let mut opts = options();
+        opts.protocols = PROTOCOL_SSL;
+        let mut client = new_session(&opts).unwrap();
+        let mut server = ServerSession::new(ServerConfig::default()).unwrap();
+        let mut upgraded = false;
+        loop {
+            let mut moved = false;
+            while let Some(p) = client.poll_transmit() {
+                moved = true;
+                server.feed(&p).unwrap();
+            }
+            while let Some(p) = server.poll_transmit() {
+                moved = true;
+                client.feed(&p).unwrap();
+            }
+            if !moved {
+                if upgraded {
+                    break;
+                }
+                client.security_upgrade_done().unwrap();
+                server.security_upgrade_done().unwrap();
+                upgraded = true;
+            }
+        }
+        assert_eq!(client.state(), State::Active);
+        while client.poll_event().is_some() {}
+        (client, server)
+    }
+
+    /// The client session after the server's last words, `say`, were read behind a failed write.
+    fn told_after_a_failed_write(say: fn(&mut ServerSession)) -> Session {
+        let (mut session, mut server) = active_sessions();
+        let (mut link, mut peer, handle) = tls_link_of(ProtocolVersion::Tls12);
+        fail_writes(&mut link, &handle);
+        say(&mut server);
+        while let Some(p) = server.poll_transmit() {
+            peer.server.send_application_data(&p);
+        }
+        peer.server.close();
+        peer.sock.write_all(&peer.server.take_output()).unwrap();
+        assert!(!lost_on_write(
+            &mut session,
+            &mut link,
+            &mut vec![0; 16 * 1024]
+        ));
+        session
+    }
+
+    #[test]
+    fn an_error_info_read_after_a_failed_write_reaches_the_session() {
+        const CODE: ErrorInfo = ErrorInfo(0x0000_0001);
+        let mut session = told_after_a_failed_write(|s| {
+            s.send_error_info(CODE).unwrap();
+        });
+        let mut got = None;
+        while let Some(e) = session.poll_event() {
+            if let Event::ErrorInfo(info) = e {
+                got = Some(info);
+            }
+        }
+        assert_eq!(got, Some(CODE));
+    }
+
+    #[test]
+    fn an_ultimatum_read_after_a_failed_write_reaches_the_session() {
+        let session = told_after_a_failed_write(|s| s.disconnect().unwrap());
+        assert_eq!(session.state(), State::Disconnected);
+    }
+
+    /// A stream whose writes fail once `left` have gone through.
+    struct FailingWrites {
+        sock: TcpStream,
+        left: usize,
+    }
+
+    impl Read for FailingWrites {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.sock.read(buf)
+        }
+    }
+
+    impl Write for FailingWrites {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.left = self.left.checked_sub(1).ok_or(io::ErrorKind::BrokenPipe)?;
+            self.sock.write_all(buf)?;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Where the input did not end the connection, the failure to send the answer is still the error.
+    #[test]
+    fn a_handshake_flight_that_cannot_be_written_is_a_write_failure() {
+        for version in [ProtocolVersion::Tls12, ProtocolVersion::Tls13] {
+            let (client, sock) = sockets();
+            let serving = serve(sock, version);
+            let stream = FailingWrites {
+                sock: client,
+                left: 1,
+            };
+            let mut chan = start_client(stream, version);
+            let start = Instant::now();
+            let e = chan
+                .establish(&mut || start.elapsed() > DRAIN_TIME)
+                .unwrap_err();
+            assert!(e.starts_with("write failed"), "{version:?}: {e}");
+            drop(chan);
+            assert!(serving.join().unwrap().is_none());
         }
     }
 }

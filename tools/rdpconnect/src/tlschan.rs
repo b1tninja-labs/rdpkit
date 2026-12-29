@@ -188,8 +188,12 @@ impl<S: Read + Write> TlsChannel<S> {
                 if let Err(e) = r {
                     return Err(self.protocol_failure(e));
                 }
-                wrote?;
                 self.drain_events()?;
+                // Where the input ended the connection, what failed to go out was the answer to the server's
+                // `close_notify` (TLS 1.2 queues one at once): what the server sent counts, not the answer.
+                if !self.ended {
+                    wrote?;
+                }
                 Ok(if self.ended {
                     Step::Ended
                 } else {
