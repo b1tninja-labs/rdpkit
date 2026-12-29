@@ -45,95 +45,24 @@ use rdpkit::mcs::ConnectResponse;
 use rdpkit::preconnect::{PreconnectionPdu, decode_size};
 use rdpkit::session::{EarlyUserAuthorization, McsPdu, State};
 use rdpkit::share::{DataBody, DataPdu, SERVER_CHANNEL_ID};
-use rdpkit::update::PDUTYPE2_UPDATE;
+use rdpkit::update::{
+    ArcScPrivatePacket, LogonInfoExtended, PDUTYPE2_ARC_STATUS, PDUTYPE2_SAVE_SESSION_INFO,
+    PDUTYPE2_UPDATE, SaveSessionInfo,
+};
 use rdpkit::x224::{ConnectionConfirm, ConnectionRequest, NegData};
 use rdpkit::x509::Certificate;
 use tlskit::Alert;
 use tlskit::auth::SignatureScheme;
 use tlskit::hash::Hash;
-use tlskit::sha2::Sha256;
 use tlskit::{ecdsa, p256, tls12, tls12_server, tls13};
 
 const PASSWORD: &str = "rdpconnect-test-password-not-real";
 const USER: &str = "rdpconnect-test-user";
 const DOMAIN: &str = "LABDOM";
 
-// ---------------------------------------------------------------------------------------------------------------
-// DER and the certificate
-// ---------------------------------------------------------------------------------------------------------------
-
-fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
-    let mut v = vec![tag];
-    match content.len() {
-        n if n < 0x80 => v.push(u8::try_from(n).unwrap()),
-        n if n < 0x100 => v.extend([0x81, u8::try_from(n).unwrap()]),
-        n => v.extend([
-            0x82,
-            u8::try_from(n >> 8).unwrap(),
-            u8::try_from(n & 0xff).unwrap(),
-        ]),
-    }
-    v.extend_from_slice(content);
-    v
-}
-
-fn name(cn: &str) -> Vec<u8> {
-    let atv = tlv(
-        0x30,
-        &[tlv(0x06, &[0x55, 0x04, 0x03]), tlv(0x0c, cn.as_bytes())].concat(),
-    );
-    tlv(0x30, &tlv(0x31, &atv))
-}
-
-fn sha256(data: &[u8]) -> [u8; 32] {
-    let mut a = [0u8; 32];
-    a.copy_from_slice(Sha256::digest(data).as_bytes());
-    a
-}
-
-fn der_sign(key: &p256::SecretKey, content: &[u8], nonce: &[u8; 32]) -> Vec<u8> {
-    let sig = ecdsa::p256::sign_with_nonce(key, &sha256(content), nonce).unwrap();
-    ecdsa::p256::encode_der(&sig).unwrap()
-}
-
-/// A self-signed X.509 v3 certificate for `key`, by hand: this crate has no certificate writer.
-fn self_signed(key: &p256::SecretKey, cn: &str, nonce: &[u8; 32]) -> Vec<u8> {
-    let ecdsa_sha256 = tlv(
-        0x30,
-        &tlv(0x06, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]),
-    );
-    let spki_alg = tlv(
-        0x30,
-        &[
-            tlv(0x06, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]),
-            tlv(0x06, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]),
-        ]
-        .concat(),
-    );
-    let mut bits = vec![0u8];
-    bits.extend_from_slice(&key.public_key().to_sec1_uncompressed());
-    let spki = tlv(0x30, &[spki_alg, tlv(0x03, &bits)].concat());
-    let validity = tlv(
-        0x30,
-        &[tlv(0x17, b"260101000000Z"), tlv(0x17, b"360101000000Z")].concat(),
-    );
-    let tbs = tlv(
-        0x30,
-        &[
-            tlv(0xa0, &tlv(0x02, &[2])),
-            tlv(0x02, &[0x01, 0x23]),
-            ecdsa_sha256.clone(),
-            name(cn),
-            validity,
-            name(cn),
-            spki,
-        ]
-        .concat(),
-    );
-    let mut sig_bits = vec![0u8];
-    sig_bits.extend(der_sign(key, &tbs, nonce));
-    tlv(0x30, &[tbs, ecdsa_sha256, tlv(0x03, &sig_bits)].concat())
-}
+#[path = "../src/testcert.rs"]
+mod testcert;
+use testcert::{der_sign, self_signed};
 
 // ---------------------------------------------------------------------------------------------------------------
 // The scripted RDP part (from labrun's loopback and tests/session_flow.rs)
@@ -461,6 +390,8 @@ struct Plan {
     /// The Direct Approach behind a pre-connection PDU (MS-RDPBCGR 5.4.2.2, MS-RDPEPS): read the PDU in the clear,
     /// run TLS and `CredSSP` at once, and only then read the Connection Request, inside TLS.
     direct: bool,
+    /// PDUs sent after the script, in the same write.
+    tail: Vec<u8>,
 }
 
 impl Plan {
@@ -473,6 +404,7 @@ impl Plan {
             alert_to_hello: None,
             alert_in_credssp: false,
             direct: false,
+            tail: Vec::new(),
         }
     }
 }
@@ -754,7 +686,7 @@ fn serve(
     if let Some(result) = plan.early_auth {
         tls.send(&result.encode());
     }
-    tls.send(&rdp_script(requested));
+    tls.send(&[rdp_script(requested), plan.tail.clone()].concat());
     let _ = conn.write_all(&tls.take_output());
 
     // Read until the client goes.
@@ -1321,5 +1253,44 @@ fn vmconnect_sends_the_preconnection_pdu_then_tls_and_credssp_then_x224() {
         let trace = out.trace.render();
         assert!(trace.contains("preconnection"), "{trace}");
         assert!(!trace.contains("8e6b5b27") && !format!("{opts:?}").contains("8e6b5b27"));
+    }
+}
+
+/// MS-RDPBCGR 3.2.5.6.1: an Auto-Reconnect Status PDU discards the cookie; one issued after it is kept.
+#[test]
+fn a_failed_reconnection_discards_the_cookie() {
+    let cookie = |logon_id| ArcScPrivatePacket {
+        version: 1,
+        logon_id,
+        arc_random_bits: [5; 16],
+    };
+    let save = |logon_id| {
+        let info = SaveSessionInfo::Extended(LogonInfoExtended {
+            auto_reconnect: Some(cookie(logon_id)),
+            logon_errors: None,
+        });
+        indication(
+            IO,
+            &data_pdu(PDUTYPE2_SAVE_SESSION_INFO, info.encode().unwrap()),
+        )
+    };
+    let status = indication(IO, &data_pdu(PDUTYPE2_ARC_STATUS, vec![0; 4]));
+    for (tail, refused, held) in [
+        (save(1), false, Some(1)),
+        ([save(1), status.clone()].concat(), true, None),
+        ([status.clone(), save(2)].concat(), true, Some(2)),
+    ] {
+        let mut plan = Plan::new(TlsVersion::V13, 2);
+        plan.tail = tail;
+        let server = spawn_server(plan);
+        let pin = server.cert_fingerprint;
+        let out = go(
+            &server,
+            &options(TrustPolicy::Pin(vec![pin]), HYBRID_PROTOCOLS),
+        );
+        server.handle.join().unwrap();
+        assert_eq!(out.error, None, "{}", out.trace.render());
+        assert_eq!(out.cookie_refused, refused);
+        assert_eq!(out.cookie.map(|c| c.logon_id), held);
     }
 }

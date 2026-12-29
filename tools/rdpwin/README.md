@@ -157,7 +157,12 @@ the window already keeps it from Connect until it closes (the certificate questi
 attempt's copy is overwritten when the attempt ends. If the server sent an auto-reconnect cookie (MS-RDPBCGR 5.5), the
 attempt presents it too. It is kept in memory only. It does not replace the password here: `CredSSP` still needs it, and
 in the one live run of the cookie (`docs/notes/live-reconnect.md`, with `rdpconnect`) a wrong cookie under NLA left the
-session at its logon screen, so a server that no longer accepts ours may do the same.
+session at its logon screen, so a server that no longer accepts ours may do the same. When the server reports that
+automatic reconnection failed (Auto-Reconnect Status, 3.2.5.6.1) the cookie is discarded, and only one issued afterwards
+is presented.
+
+When it is a write that fails, what the server had already sent is read first, so that its reason is seen: until the
+socket closes or fails, or nothing arrives for 200 ms. A server still sending after 5 seconds is not retried.
 
 A link that dies without the socket noticing (a cable pulled, an idle session) is not detected, so nothing is retried
 until Windows reports the socket as failed.
@@ -233,8 +238,9 @@ Not verified:
 
 - `--reconnect` against any Windows server, over a real network fault, or with the program itself (only its window code
   ran); the cookie on the wire from this window (`rdpserve` sends none); a server's Set Error Info or `close_notify`
-  without an Ultimatum, and a loss first seen by a failed write (only the rule that judges them is unit tested, and for
-  `close_notify` not even that);
+  without an Ultimatum, and a loss first seen by a failed write in a whole session (the rule that judges them and the
+  reading after the failed write are unit tested, the latter against a TLS server in the test with `close_notify`; no
+  test sends a Set Error Info that way); an Auto-Reconnect Status from a real server;
 - `--resize` with the graphics pipeline (`rdpserve --disp` does not apply a layout then), against any Windows server,
   with a window dragged or maximised by hand, or with a change of DPI;
 - the connect window's profile picker, its focus order, the Save as profile checkbox and the message boxes (the

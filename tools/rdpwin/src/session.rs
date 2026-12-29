@@ -30,6 +30,8 @@ pub struct Ended {
     pub link_lost: bool,
     /// The server's auto-reconnect cookie, when it sent one. A secret: `Debug` does not print its random.
     pub cookie: Option<ArcScPrivatePacket>,
+    /// The server said automatic reconnection failed: a cookie held from before is no longer to be sent.
+    pub cookie_refused: bool,
     /// Why the certificate was refused, when it was: `NoPolicy` is "nothing was pinned", `FingerprintMismatch` is "a
     /// different certificate than the pin". `None` when it was accepted or never judged.
     pub refusal: Option<Refusal>,
@@ -128,6 +130,7 @@ impl Session {
                             reached_active: out.reached_active,
                             link_lost: out.link_lost,
                             cookie: out.cookie,
+                            cookie_refused: out.cookie_refused,
                             refusal: out.observed.refusal,
                         }
                     }

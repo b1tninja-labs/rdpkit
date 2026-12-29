@@ -722,6 +722,10 @@ impl App {
     fn lost(&self, window: Window, ended: &Ended) {
         let why = ended.error.as_deref().unwrap_or("the connection was lost");
         eprintln!("rdpwin: ended: {why}");
+        // MS-RDPBCGR 3.2.5.6.1: a cookie the server has refused is not presented again.
+        if ended.cookie_refused {
+            self.options.borrow_mut().reconnect.cookie = None;
+        }
         if ended.reached_active {
             // What the next attempts are held to, whatever the first was: the certificate of the session just lost.
             let Some(fp) = ended.fingerprint else {
@@ -2095,6 +2099,68 @@ mod tests {
         assert!(!app.recovering.get());
         assert_eq!(said.borrow().len(), 1);
         assert!(said.borrow()[0].starts_with("TELL "), "{said:?}");
+        ffi::destroy(window);
+    }
+
+    /// MS-RDPBCGR 3.2.5.6.1.
+    #[test]
+    fn a_refused_cookie_is_not_presented_again() {
+        let (app, window) = hidden_window_with("h", &["--reconnect"], |app| app.retry_ms = 60_000);
+        let cookie = |logon_id| ArcScPrivatePacket {
+            version: 1,
+            logon_id,
+            arc_random_bits: [9; 16],
+        };
+        let held = || app.options.borrow().reconnect.cookie.map(|c| c.logon_id);
+        let end = |e: Ended| {
+            let session = Session::idle(rdpconnect::view::Hub::new(false, false));
+            session.remote().ended = Some(e);
+            *app.session.borrow_mut() = Some(session);
+            app.done.set(false);
+            app.news(window);
+        };
+        let mut lost = ended(true, Some(fp(1)), None);
+        lost.link_lost = true;
+        lost.cookie = Some(cookie(7));
+        end(lost.clone());
+        assert_eq!(held(), Some(7));
+        // An attempt that never reached the desktop was told the cookie failed.
+        let mut refused = ended(false, Some(fp(1)), None);
+        refused.link_lost = true;
+        refused.cookie_refused = true;
+        end(refused);
+        assert_eq!(held(), None);
+        // A cookie issued after the refusal is the one to keep.
+        lost.cookie_refused = true;
+        lost.cookie = Some(cookie(8));
+        end(lost);
+        assert_eq!(held(), Some(8));
+        ffi::destroy(window);
+    }
+
+    /// Once a retried desktop is live the recovery is over: what ends it next is an ordinary end.
+    #[test]
+    fn a_live_desktop_ends_the_recovery() {
+        let (app, window) = hidden_window_with("h", &["--reconnect"], |app| app.retry_ms = 60_000);
+        let next = |active: bool, e: Option<Ended>| {
+            let session = Session::idle(rdpconnect::view::Hub::new(false, false));
+            session.remote().active = active;
+            session.remote().ended = e;
+            *app.session.borrow_mut() = Some(session);
+            app.done.set(false);
+            app.news(window);
+        };
+        let mut lost = ended(true, Some(fp(1)), None);
+        lost.link_lost = true;
+        next(false, Some(lost));
+        assert!(app.recovering.get());
+        next(true, None);
+        assert!(app.active.get() && !app.recovering.get());
+        // The server ends it: not "reconnect stopped".
+        let mut over = ended(true, Some(fp(1)), None);
+        over.error = None;
+        next(false, Some(over));
+        assert_eq!(ffi::text(window), "h - disconnected - rdpwin");
         ffi::destroy(window);
     }
 

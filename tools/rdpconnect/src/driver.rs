@@ -8,7 +8,7 @@
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rdpkit::gcc::{
     ClientBlock, ClientCoreData, ClientCoreOptional, ClientSecurityData, ConferenceCreateRequest,
@@ -438,6 +438,9 @@ pub struct Outcome {
     pub update_stats: Option<UpdateStats>,
     /// The auto-reconnect cookie of the last Save Session Info that carried one (a secret: never written out).
     pub cookie: Option<rdpkit::update::ArcScPrivatePacket>,
+    /// The server reported that automatic reconnection failed (Auto-Reconnect Status, MS-RDPBCGR 3.2.5.6.1): any
+    /// cookie held for this session is to be discarded. [`Outcome::cookie`] then holds only one that arrived later.
+    pub cookie_refused: bool,
     /// The session id of the last Logon Info Version 2 (MS-RDPBCGR 2.2.10.1.1.2).
     pub session_id: Option<u32>,
     /// `--multitransport`: the lines of `multitransport.txt` (times, lengths, flags; no cookie, key or payload).
@@ -476,6 +479,9 @@ enum Link {
 
 enum Read1 {
     Data(Vec<u8>),
+    /// TLS octets arrived and completed no application data yet: more of the record is on its way.
+    Progress,
+    /// The read timed out: nothing arrived.
     Idle,
     Closed,
 }
@@ -526,9 +532,13 @@ impl Link {
                 if !plain.is_empty() {
                     return Ok(Read1::Data(plain));
                 }
+                // A `close_notify` in the same read as the last data was reported with the data: say so now, not
+                // only once the socket closes.
                 Ok(match step {
+                    _ if c.has_ended() => Read1::Closed,
                     Step::Ended => Read1::Closed,
-                    Step::Progress | Step::Idle => Read1::Idle,
+                    Step::Progress => Read1::Progress,
+                    Step::Idle => Read1::Idle,
                 })
             }
             Self::Gone => Err("no connection".into()),
@@ -690,21 +700,51 @@ fn flush(
     Ok(())
 }
 
+/// After a failed write: how long nothing may arrive before there is taken to be nothing left to read. Longer than the
+/// socket's own read timeout, which is as short as 5 ms and can fall between two segments of one record.
+const DRAIN_QUIET: Duration = Duration::from_millis(200);
+/// After a failed write: the most reads, and the longest time, spent on what is left.
+const DRAIN_READS: usize = 4096;
+const DRAIN_TIME: Duration = Duration::from_secs(5);
+
 /// A write failed: whether the link was lost, or the server had ended the session and its reason was still unread.
 /// What is left to read goes to the session, so that an Ultimatum or a Set Error Info is seen.
 fn lost_on_write(session: &mut Session, link: &mut Link, buf: &mut [u8]) -> bool {
-    for _ in 0..64 {
+    drain_after_write(session, link, buf, DRAIN_READS, DRAIN_TIME)
+}
+
+/// [`lost_on_write`] within `reads` reads and `time`. Running out of either says "not lost": the server may still have
+/// been saying why, and a session that is not retried is the safe mistake.
+fn drain_after_write(
+    session: &mut Session,
+    link: &mut Link,
+    buf: &mut [u8],
+    reads: usize,
+    time: Duration,
+) -> bool {
+    let start = Instant::now();
+    let mut heard = start;
+    for _ in 0..reads {
+        if start.elapsed() >= time {
+            break;
+        }
         match link.read(buf) {
             Ok(Read1::Data(bytes)) => {
+                heard = Instant::now();
                 if session.feed(&bytes).is_err() {
                     return false;
                 }
             }
+            Ok(Read1::Progress) => heard = Instant::now(),
             Ok(Read1::Closed) | Err(_) => return link.silent(),
-            Ok(Read1::Idle) => return true,
+            Ok(Read1::Idle) => {
+                if heard.elapsed() >= DRAIN_QUIET {
+                    return true;
+                }
+            }
         }
     }
-    true
+    false
 }
 
 /// [`Outcome::link_lost`] from how the loop ended.
@@ -758,6 +798,10 @@ fn drain_events(
         }
         if matches!(&ev, Event::ErrorInfo(e) if !e.is_none()) {
             out.server_gave_reason = true;
+        }
+        if matches!(ev, Event::AutoReconnectStatus(_)) {
+            out.cookie = None;
+            out.cookie_refused = true;
         }
         if let Event::SessionInfo(info) = &ev {
             crate::reconnect::note_session_info(info, &mut out.cookie, &mut out.session_id);
@@ -897,6 +941,7 @@ fn connect_and_hold(
         certificate_form: None,
         ids: Ids::default(),
         cookie: None,
+        cookie_refused: false,
         session_id: None,
         events: Vec::new(),
         update_stats: opts.gfx.stats.then(UpdateStats::default),
@@ -1231,7 +1276,7 @@ fn connect_and_hold(
                     break;
                 }
             }
-            Ok(Read1::Idle) => {}
+            Ok(Read1::Progress | Read1::Idle) => {}
             Err(e) => {
                 out.events.push(format!("t={} link error: {e}", now_ms()));
                 out.closed_by_peer = true;
@@ -1295,6 +1340,10 @@ pub fn monotonic_ms() -> impl FnMut() -> u64 {
     let t0 = std::time::Instant::now();
     move || u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
+
+#[cfg(test)]
+#[path = "testcert.rs"]
+mod testcert;
 
 #[cfg(test)]
 mod tests {
@@ -1383,5 +1432,158 @@ mod tests {
             (c.early_capability_flags, c.connection_type),
             (Some(1), Some(0))
         );
+    }
+
+    /// A TLS 1.3 server, and the client's link to it with the handshake done and a read timeout of 5 ms.
+    struct Peer {
+        sock: TcpStream,
+        server: tlskit::tls13::Server<Signer>,
+    }
+
+    struct Signer(tlskit::p256::SecretKey);
+
+    impl tlskit::tls13::Signer for Signer {
+        fn scheme(&self) -> tlskit::auth::SignatureScheme {
+            tlskit::auth::SignatureScheme::ECDSA_SECP256R1_SHA256
+        }
+        fn sign(&mut self, content: &[u8]) -> tlskit::Result<Vec<u8>> {
+            Ok(testcert::der_sign(&self.0, content, &[7; 32]))
+        }
+    }
+
+    fn tls_link() -> (Link, Peer) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut sock, _) = listener.accept().unwrap();
+        let rng = SharedRng::os();
+        let key = tlskit::p256::SecretKey::from_bytes(&rng.array::<32>().unwrap()).unwrap();
+        let cfg = tlskit::tls13::ServerConfig {
+            certificate_chain: vec![testcert::self_signed(&key, "drain test", &[9; 32])],
+            ..tlskit::tls13::ServerConfig::default()
+        };
+        let inputs = tlskit::tls13::ServerInputs {
+            random: rng.array().unwrap(),
+            x25519_secret: Some(rng.array().unwrap()),
+            p256_secret: Some(rng.array().unwrap()),
+            p384_secret: Some(rng.array().unwrap()),
+        };
+        let mut server = tlskit::tls13::Server::new(cfg, inputs, Signer(key)).unwrap();
+        let serving = std::thread::spawn(move || {
+            let mut buf = [0; 4096];
+            loop {
+                let n = sock.read(&mut buf).unwrap();
+                assert!(n > 0, "the client left in the handshake");
+                server.handle_input(&buf[..n]).unwrap();
+                sock.write_all(&server.take_output()).unwrap();
+                while let Some(e) = server.poll_event() {
+                    if matches!(e, tlskit::tls13::Event::HandshakeComplete) {
+                        return Peer { sock, server };
+                    }
+                }
+            }
+        });
+        client
+            .set_read_timeout(Some(Duration::from_millis(5)))
+            .unwrap();
+        let mut opts = options();
+        opts.trust = TrustPolicy::InsecureAny;
+        let (auth, _observed) = PinAuthenticator::new(opts.trust.clone());
+        let mut chan = TlsChannel::start(
+            client,
+            tls_config(&opts).unwrap(),
+            Box::new(SharedRng::os()),
+            auth,
+        )
+        .unwrap();
+        chan.establish(&mut || false).unwrap();
+        (Link::Tls(Box::new(chan)), serving.join().unwrap())
+    }
+
+    fn options() -> Options {
+        Options::new(Credentials::new("", "u", "not-a-real-password"))
+    }
+
+    /// One full record that leaves a session waiting for more (the start of a long TPKT), then `close_notify`.
+    fn record_then_goodbye(peer: &mut Peer) -> Vec<u8> {
+        let mut data = vec![0; 16 * 1024];
+        data[..4].copy_from_slice(&[3, 0, 0xff, 0xff]);
+        peer.server.send_application_data(&data).unwrap();
+        peer.server.close();
+        peer.server.take_output()
+    }
+
+    /// Whether the link was lost when the server's last words come in `pieces`, `gap` apart.
+    fn lost_with_pieces(pieces: usize, gap: Duration) -> bool {
+        let (mut link, mut peer) = tls_link();
+        let wire = record_then_goodbye(&mut peer);
+        let size = wire.len().div_ceil(pieces);
+        let sending = std::thread::spawn(move || {
+            for piece in wire.chunks(size) {
+                peer.sock.write_all(piece).unwrap();
+                std::thread::sleep(gap);
+            }
+            peer
+        });
+        let mut session = new_session(&options()).unwrap();
+        let lost = lost_on_write(&mut session, &mut link, &mut vec![0; 16 * 1024]);
+        drop(sending.join().unwrap());
+        lost
+    }
+
+    #[test]
+    fn a_goodbye_behind_a_record_that_outlasts_the_read_timeout_is_read() {
+        assert!(!lost_with_pieces(2, Duration::from_millis(40)));
+    }
+
+    /// Octets that complete no record are still news: the quiet time starts again with each.
+    #[test]
+    fn a_goodbye_behind_a_slowly_arriving_record_is_read() {
+        assert!(!lost_with_pieces(8, DRAIN_QUIET / 2));
+    }
+
+    #[test]
+    fn a_link_that_stays_quiet_is_lost() {
+        let (mut link, _peer) = tls_link();
+        let mut session = new_session(&options()).unwrap();
+        let start = Instant::now();
+        assert!(lost_on_write(&mut session, &mut link, &mut [0; 64]));
+        assert!(start.elapsed() >= DRAIN_QUIET && start.elapsed() < DRAIN_TIME);
+    }
+
+    /// A server still talking when a bound is reached may have been about to say why: no retry.
+    #[test]
+    fn running_out_of_reads_or_time_is_not_a_lost_link() {
+        for (reads, time) in [(3, DRAIN_TIME), (usize::MAX, Duration::from_millis(300))] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut sock, _) = listener.accept().unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
+            let sending = std::thread::spawn(move || {
+                // The start of a long TPKT, then an octet now and then for a second.
+                let _ = sock.write_all(&[3, 0, 0xff, 0xff]);
+                for _ in 0..50 {
+                    std::thread::sleep(Duration::from_millis(20));
+                    if sock.write_all(&[0]).is_err() {
+                        break;
+                    }
+                }
+                sock
+            });
+            let mut link = Link::Plain(client);
+            let mut session = new_session(&options()).unwrap();
+            let start = Instant::now();
+            assert!(
+                !drain_after_write(&mut session, &mut link, &mut [0; 64], reads, time),
+                "{reads} {time:?}"
+            );
+            assert!(
+                start.elapsed() < Duration::from_millis(900),
+                "{reads} {time:?}"
+            );
+            drop(link);
+            drop(sending.join().unwrap());
+        }
     }
 }
