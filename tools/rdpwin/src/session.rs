@@ -9,6 +9,7 @@ use std::time::Duration;
 use rdpconnect::trust::Refusal;
 use rdpconnect::view::{Connection, Hub, Seen};
 use rdpconnect::{Fingerprint, Options, SharedRng, monotonic_ms, run};
+use rdpkit::update::ArcScPrivatePacket;
 
 use crate::framebuf::FrameBuf;
 
@@ -24,6 +25,13 @@ pub struct Ended {
     pub fingerprint: Option<Fingerprint>,
     /// Whether the desktop was ever live.
     pub reached_active: bool,
+    /// The connection was lost without a word from the server (`rdpconnect::Outcome::link_lost`, or no TCP
+    /// connection at all).
+    pub link_lost: bool,
+    /// The server's auto-reconnect cookie, when it sent one. A secret: `Debug` does not print its random.
+    pub cookie: Option<ArcScPrivatePacket>,
+    /// The server said automatic reconnection failed: a cookie held from before is no longer to be sent.
+    pub cookie_refused: bool,
     /// Why the certificate was refused, when it was: `NoPolicy` is "nothing was pinned", `FingerprintMismatch` is "a
     /// different certificate than the pin". `None` when it was accepted or never judged.
     pub refusal: Option<Refusal>,
@@ -120,11 +128,15 @@ impl Session {
                             error: out.error,
                             fingerprint: out.observed.leaf(),
                             reached_active: out.reached_active,
+                            link_lost: out.link_lost,
+                            cookie: out.cookie,
+                            cookie_refused: out.cookie_refused,
                             refusal: out.observed.refusal,
                         }
                     }
                     Err(e) => Ended {
                         error: Some(e),
+                        link_lost: true,
                         ..Ended::default()
                     },
                 };
@@ -220,6 +232,7 @@ mod tests {
             }
         };
         assert!(!ended.reached_active && ended.fingerprint.is_none() && ended.refusal.is_none());
+        assert!(ended.link_lost);
         let why = ended.error.unwrap();
         assert!(why.starts_with("connect:"), "{why}");
         assert!(!why.contains("password"));
