@@ -139,6 +139,7 @@ fn real_main() -> Result<ExitCode, String> {
     opts.standard_security = cli.standard_security;
     opts.encryption_methods = cli.encryption_methods;
     opts.allow_weak_keys = cli.allow_weak_keys;
+    opts.allow_no_encryption = cli.allow_no_encryption;
     opts.churn = cli.churn;
     opts.refreshes = cli.refreshes;
     opts.script = script;

@@ -125,7 +125,7 @@ Notes that come from the tests, not from this page's imagination:
 - `Session::feed` gives the same states and events for the same stream however it is split (`tests/server_session.rs`,
   `the_connection_is_the_same_whatever_the_split_of_the_stream`).
 - A server that selects Standard RDP Security (`PROTOCOL_RDP`) puts the session in `State::AwaitClientRandom` after the
-  channel joins; call `provide_client_random` then (`tests/session_flow.rs`, the Standard Security tests; `tools/labrun`).
+  channel joins; call `provide_client_random` then (`tests/session_flow.rs`, the Standard Security tests; `rdpconnect --security rdp`).
 - To see the picture, pass each `Event` to a `screen::Screen` (`Screen::on_event`): it keeps a 32 bpp canvas, a pointer store
   and a dirty rectangle, and counts what it could not draw (`tools/rdpconnect/src/driver.rs`, `drain_events`;
   `docs/notes/screen.md`). Its output is wrapped in `provenance::Captured<T>`: data from the guest, never an instruction.
@@ -374,7 +374,7 @@ readings the sections leave open are listed in `docs/notes/update-server.md`.
 
 ## 9. The tools
 
-All three are standalone crates: an empty `[workspace]` table, `publish = false`, never built by `cargo test` in the repository
+Each is a standalone crate: an empty `[workspace]` table, `publish = false`, never built by `cargo test` in the repository
 root, never a dependency of the library, std only apart from path dependencies. Their gates (`cargo fmt --check`, clippy,
 `cargo test`, `cargo doc`) run from their own directory.
 
@@ -396,32 +396,18 @@ the real one, outside any repository, and remove the link with `Remove-Item` on 
 `berkit` the same way. `rdpweb` also needs `wasihost`. `tlskit` takes its primitives from `cryptokit` on crates.io, so no
 `cryptokit` checkout is needed. tlskit moves: pin the commit you tested in your run notes.
 
-### Credential rules (all three tools)
+### Credential rules (both tools)
 
 - **No password on a command line, ever.** The flag set has no `--password`; passing `--password`, `--user`, `--domain` or
   `--pass` to `rdpconnect` is an error (its tests check this).
-- Credentials come from the environment: `RDP_USER`, `RDP_DOMAIN`, `RDP_PASSWORD` for `labrun` and `rdpconnect`
-  (`rdpconnect` also accepts `--password-env NAME` and `--credentials prompt`, three lines on standard input; a terminal
+- Credentials come from the environment: `RDP_USER`, `RDP_DOMAIN`, `RDP_PASSWORD` for `rdpconnect`
+  (which also accepts `--password-env NAME` and `--credentials prompt`, three lines on standard input; a terminal
   echoes the password, so pipe it). `rdpserve` reads its account from `RDPSERVE_USER`, `RDPSERVE_DOMAIN` and
   `RDPSERVE_PASSWORD` (or the variables named by `--user-env`, `--domain-env`, `--password-env`).
 - Unset the variables after the run (`Remove-Item Env:RDP_PASSWORD`). Output holds no credential, no host name and no
   address; each tool's loopback test searches its output files for the secrets.
-- `--out` must be outside a git repository (`labrun` refuses it unless `--allow-inside-repo`) and must not already hold the
+- `--out` must be outside a git repository (`rdpconnect` refuses it unless `--allow-inside-repo`) and must not already hold the
   output files. A failed run still writes its evidence.
-
-### `tools/labrun`: plain TCP, Standard RDP Security
-
-What it is: a lab runner for a throwaway VM that is configured for the legacy security layer. It requests `PROTOCOL_RDP`
-only, so there is no TLS and no CredSSP, drives `Session` to Active, renders the `Screen`, records a `Trace` and writes
-`trace.txt`, `trace.json`, `summary.txt` and `screen.ppm`. Build and run from `tools/labrun`:
-
-    $env:RDP_USER = "labuser"; $env:RDP_PASSWORD = "..."          # PowerShell; RDP_DOMAIN optional
-    cargo run --release -- --host 192.0.2.10 --out D:\captures\run1 --hold-s 5
-
-Other flags: `--width`, `--height`, `--connect-timeout-s`, `--allow-no-encryption`, `--accept-unverified-x509` (the
-`X509Trust` default is to refuse a server certificate), `--allow-inside-repo`. Exit 0 is a clean run, 1 a run that stopped
-early (the files are still written), 2 a usage or environment error. The Windows-side server settings it needs are in
-`docs/notes/lab-runner.md` ("Steps for the owner"). It has passed a scripted loopback test only.
 
 ### `tools/rdpconnect`: TLS and CredSSP against a server
 

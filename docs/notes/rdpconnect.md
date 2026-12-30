@@ -1,8 +1,9 @@
 # Notes: the connection tool (`tools/rdpconnect`)
 
 Written 2026-12-04, on the owner's direction to build the complete set of native first-party tools with no third-party
-dependency. This is the sibling of `tools/labrun` (`docs/notes/lab-runner.md`) for a server that wants TLS and
-CredSSP, which is every current Windows server. **One real server has been run (2026-12-04, `docs/notes/live-nla.md`):
+dependency. It is for a server that wants TLS and
+CredSSP, which is every current Windows server, and it has also held the plain-TCP runner's work since 2026-12-29
+(`docs/notes/lab-runner.md`). **One real server has been run (2026-12-04, `docs/notes/live-nla.md`):
 Windows Server 2025, to the active state.** Apart from that the loopback tests are the only evidence, and both ends of every
 protocol in them are written in this portfolio.
 
@@ -11,7 +12,7 @@ protocol in them are written in this portfolio.
 `tools/rdpconnect` is its own package (empty `[workspace]`, `publish = false`, not a member of the rdpkit workspace,
 never a dependency of the library, whose dependency graph stays empty). Its two dependencies are path dependencies,
 `rdpkit` and `tlskit` (`D:\code\tlskit`, the portfolio's native sans-I/O TLS 1.2 and 1.3 library). Everything else is
-`std`. `unsafe` is forbidden. The structure copies labrun's (`driver`, `output`, `main`) and does not depend on it.
+`std`. `unsafe` is forbidden. The modules are `driver`, `output` and `main`.
 
 The path it drives:
 
@@ -53,7 +54,7 @@ connection. A failing source fails the connection; nothing falls back to a const
 
 `tools/rdpconnect/tests/loopback.rs`, 14 cases, run from `tools/rdpconnect`. The server side is tlskit's
 `tls13_server::Server` and `tls12_server::Server` test peers with an ECDSA P-256 key and a hand-built self-signed
-certificate, rdpkit's `CredSspServer` with an NTLM account, and a scripted RDP stream (labrun's). Covered: TLS 1.3 and
+certificate, rdpkit's `CredSspServer` with an NTLM account, and a scripted RDP stream. Covered: TLS 1.3 and
 TLS 1.2 each to `State::Active` with CredSSP (the delegated user, domain and password arrive intact), TLS alone,
 HYBRID_EX with an Early User Authorization success and a denial, a pinned fingerprint accepted, a wrong one refused with
 the real one reported and nothing sent after the handshake, the default policy refusing, `--insecure-trust-any`

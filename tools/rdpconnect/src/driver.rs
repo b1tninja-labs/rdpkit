@@ -58,8 +58,8 @@ pub struct Options {
     /// How long to keep reading after `State::Active`, so that the first screens arrive.
     pub hold: Duration,
     /// The `requestedProtocols` of the Connection Request: any of [`PROTOCOL_SSL`], [`PROTOCOL_HYBRID`],
-    /// [`PROTOCOL_HYBRID_EX`]. `PROTOCOL_RDP` (Standard RDP Security) is not offered and a server that selects it is
-    /// refused: that is `labrun`'s job.
+    /// [`PROTOCOL_HYBRID_EX`]. `PROTOCOL_RDP` (Standard RDP Security) is followed only with
+    /// [`Self::standard_security`]; otherwise a server that selects it is refused.
     pub protocols: u32,
     /// How the server's certificate is judged.
     pub trust: TrustPolicy,
@@ -94,6 +94,9 @@ pub struct Options {
     pub encryption_methods: u32,
     /// Accept a server that selects the 40-bit or 56-bit method (`--allow-weak-keys`); refused by default.
     pub allow_weak_keys: bool,
+    /// Under Standard RDP Security, accept a server that selects encryption level none (`--allow-no-encryption`);
+    /// refused by default.
+    pub allow_no_encryption: bool,
     /// After the active state, send this many fast-path input PDUs (a character typed and erased in the focused
     /// field), each of which makes the server redraw a little: enough traffic to pass the 4,096-packet key update
     /// of Standard RDP Security in both directions (`--churn`). Zero sends nothing.
@@ -147,6 +150,7 @@ impl Options {
             standard_security: false,
             encryption_methods: METHODS_ALL,
             allow_weak_keys: false,
+            allow_no_encryption: false,
             churn: 0,
             refreshes: 0,
             script: None,
@@ -179,7 +183,7 @@ impl std::fmt::Debug for Options {
 }
 
 /// The Connect Initial: the domain parameters, selectors and core and security block values of the MS-RDPBCGR 4.1.3
-/// dump with the desktop size changed and no static channel (copied from `labrun`, which reads them through
+/// dump with the desktop size changed and no static channel (read through
 /// `tests/session_flow.rs`; this tool has no dependency on it).
 ///
 /// # Panics
@@ -645,7 +649,7 @@ fn upgrade(
 fn new_session(opts: &Options) -> Result<Session, rdpkit::Error> {
     let mut session = Session::new(config(opts))?;
     session.set_security_policy(SecurityPolicy {
-        require_encryption: true,
+        require_encryption: !opts.allow_no_encryption,
         allow_weak_keys: opts.allow_weak_keys,
         require_requested_protocol: true,
     })?;
@@ -1034,7 +1038,7 @@ fn connect_and_hold(
         // the clear because the server chose Standard RDP Security.
         if out.selected_protocol == Some(0) && !opts.standard_security {
             out.error = Some(
-                "the server selected Standard RDP Security (no TLS); this tool does not speak it, use labrun".into(),
+                "the server selected Standard RDP Security (no TLS); it is followed only with --security rdp".into(),
             );
             break;
         }

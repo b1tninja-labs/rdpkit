@@ -123,7 +123,7 @@ whole matrix at 2026-12-19, `86e2796`: 410 `[ok]` and 71 `[open]` rows, 481 in a
 
 | What | Where |
 |---|---|
-| Lab runner, plain TCP and Standard RDP Security | `tools/labrun`, [`notes/lab-runner.md`](notes/lab-runner.md) |
+| Lab runs over plain TCP with Standard RDP Security | `rdpconnect --security rdp`, [`notes/lab-runner.md`](notes/lab-runner.md) |
 | Connection tool, TLS and CredSSP | `tools/rdpconnect`, [`notes/rdpconnect.md`](notes/rdpconnect.md) |
 | Lab server on `ServerSession` | `tools/rdpserve`, [`notes/rdpserve.md`](notes/rdpserve.md) |
 | Native Windows window around `rdpconnect`'s session; the client in a browser | `tools/rdpwin` (its `README.md`), `tools/rdpweb` (its `README.md`) |

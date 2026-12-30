@@ -126,7 +126,7 @@ cargo build
 cargo test        # runs the doctests and builds the examples
 ```
 
-The repository also holds lab tools under `tools/` (`rdpconnect`, `rdpserve`, `labrun`, `rdpvm`, `rdpvm-ffi`, `rdpwin`, `rdpweb`). They are separate crates that are not
+The repository also holds lab tools under `tools/` (`rdpconnect`, `rdpserve`, `rdpvm`, `rdpvm-ffi`, `rdpwin`, `rdpweb`). They are separate crates that are not
 published (`publish = false`); `rdpconnect` and `rdpserve` name a TLS library of the same author by path, so they are not part of this package.
 How to use the library and the tools: [`docs/guide.md`](https://github.com/b1tninja-labs/rdpkit/blob/main/docs/guide.md);
 every module with its specification and status:

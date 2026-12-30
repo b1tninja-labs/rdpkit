@@ -46,6 +46,7 @@ options:
   --encryption LIST         with --security rdp, the methods offered: comma list of 40, 56, 128, fips, or one of
                             low (40,56), compat (40,56,128), high (128), all (default all)
   --allow-weak-keys         with --security rdp, accept a server that selects 40-bit or 56-bit keys
+  --allow-no-encryption     with --security rdp, accept a server that selects encryption level none (lab hosts only)
   --churn N                 once active, send N fast-path mouse-move PDUs (client-to-server traffic)
   --refresh N               then send N Refresh Rect PDUs for the whole desktop (server-to-client traffic); the
                             4,096-packet key update of Standard RDP Security needs both
@@ -221,6 +222,8 @@ pub struct Cli {
     pub encryption_methods: u32,
     /// Accept a 40-bit or 56-bit server (`--allow-weak-keys`).
     pub allow_weak_keys: bool,
+    /// `--allow-no-encryption`.
+    pub allow_no_encryption: bool,
     /// Fast-path input PDUs to send once active (`--churn`).
     pub churn: u32,
     /// Refresh Rect PDUs to send once active (`--refresh`).
@@ -357,6 +360,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
         standard_security: false,
         encryption_methods: METHODS_ALL,
         allow_weak_keys: false,
+        allow_no_encryption: false,
         churn: 0,
         refreshes: 0,
         script: None,
@@ -435,6 +439,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
                 cli.refreshes = value("--refresh")?.parse().map_err(|_| "bad --refresh")?;
             }
             "--allow-weak-keys" => cli.allow_weak_keys = true,
+            "--allow-no-encryption" => cli.allow_no_encryption = true,
             "--encryption" => cli.encryption_methods = parse_encryption(&value("--encryption")?)?,
             "--server-name" => cli.server_name = Some(value("--server-name")?),
             "--credssp-version" => {
@@ -792,6 +797,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
         }
         cli.out = out.ok_or_else(|| format!("--out is required\n{USAGE}"))?;
     }
+    if cli.allow_no_encryption && !cli.standard_security {
+        return Err("--allow-no-encryption needs --security rdp".into());
+    }
     if cli.gfx.no_fast_path_output && (cli.gfx.codecs != Codecs::None || cli.gfx.surface_commands) {
         return Err("--no-fast-path-output excludes surface commands and codecs".into());
     }
@@ -1047,6 +1055,11 @@ mod tests {
         assert_eq!(enc("40,fips"), 0x11);
         assert!(p(&["--host", "h", "--out", "o", "--encryption", "des"]).is_err());
         assert!(p(&["--host", "h", "--out", "o", "--security", "plain"]).is_err());
+        assert!(!c.allow_no_encryption);
+        let base = ["--host", "h", "--out", "o", "--allow-no-encryption"];
+        assert!(p(&base).is_err(), "needs --security rdp");
+        let c = p(&[&base[..], &["--security", "rdp"]].concat()).unwrap();
+        assert!(c.allow_no_encryption);
     }
 
     #[test]

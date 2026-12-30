@@ -51,7 +51,7 @@ this table only orients. `docs/notes/<module>.md` says, per module, which sectio
 | Support | `provenance`, `screen`, `trace` | `provenance` marks captured screen data as untrusted; `screen` assembles `Session` events (or an `EgfxClient`'s output) into a 32 bpp canvas with a pointer store and a dirty rectangle, and counts what it did not draw (drawing orders, AVC, Progressive on its own graphics route); `trace` records a redacted structural capture of a `Session` run for lab use |
 
 Open at the top of the ladder (`PLAN.md`): the Hyper-V socket transport, which no official document describes, and a
-committed capture of a real server session (the only octets taken from a server that the tree holds are two RDP 6.0 packets in `tests/live_pixels.rs`). `tools/labrun` (a separate std-only crate, `docs/notes/lab-runner.md`) is the runner for
+committed capture of a real server session (the only octets taken from a server that the tree holds are two RDP 6.0 packets in `tests/live_pixels.rs`). `rdpconnect --security rdp` (`docs/notes/lab-runner.md`) is the runner for
 that capture; it has passed a scripted loopback test only. `tools/rdpconnect` is its TLS and CredSSP sibling for a current Windows server
 (`docs/notes/rdpconnect.md`) and has run against Windows Server 2025 (section above); `tools/rdpserve` is a lab server on `ServerSession` (in progress as of `1400d0b`; its merge status is in `docs/guide.md`) and has run against this repository's own client and, once, the Windows client engine `mstscax.dll` (`docs/notes/live-server.md`).
 What each is, how to build and run it and the credential and trust rules are in `docs/guide.md`, section 9.
@@ -89,8 +89,8 @@ the first round; the findings are behavioural, strictness and test-gap items, ea
 
 ## Tools
 
-Standalone crates under `tools/` (`labrun`, `rdpconnect`, `rdpserve`, `rdpvm`, `rdpvm-ffi`, `rdpwin` and the `rdpweb` workspace; `docs/layout.md`), each with an empty `[workspace]`, `publish = false` and no third-party crate (`rdpconnect` and `rdpserve` name `tlskit` by path). They are not built by
-`cargo test` in this directory. `labrun` (plain TCP, Standard RDP Security) has only `rdpkit`, by path. `rdpconnect` and `rdpserve` (TLS) also
+Standalone crates under `tools/` (`rdpconnect`, `rdpserve`, `rdpvm`, `rdpvm-ffi`, `rdpwin` and the `rdpweb` workspace; `docs/layout.md`), each with an empty `[workspace]`, `publish = false` and no third-party crate (`rdpconnect` and `rdpserve` name `tlskit` by path). They are not built by
+`cargo test` in this directory. `rdpconnect` and `rdpserve` (TLS) also
 name the portfolio's native `tlskit` by **path** (`../../../tlskit`, `D:\code\tlskit` from the main checkout); a checkout at another depth links it with
 a junction outside any repository. Credentials come from the environment, never from an argument. Details: `docs/guide.md`, section 9.
 

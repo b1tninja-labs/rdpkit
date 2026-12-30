@@ -9,8 +9,8 @@
 //! signs nothing with RSA; a real Windows certificate is nearly always RSA, so that leg is covered only by
 //! the key-extraction unit test in `src/trust.rs`.
 //!
-//! The RDP part after `CredSSP` is a script: one write of pre-assembled server PDUs, built the way labrun's loopback
-//! and the library's `tests/session_flow.rs` build theirs (MS-RDPBCGR 4.1.2, 4.1.4 with the security block set to
+//! The RDP part after `CredSSP` is a script: one write of pre-assembled server PDUs, built the way the library's
+//! `tests/session_flow.rs` builds its own (MS-RDPBCGR 4.1.2, 4.1.4 with the security block set to
 //! none, 4.1.7, 4.1.8.x, 4.1.11, 4.1.12 and 4.1.19 to 4.1.22 vectors).
 
 // A test server is a long script, and its names mirror the protocol's.
@@ -65,7 +65,7 @@ mod testcert;
 use testcert::{der_sign, self_signed};
 
 // ---------------------------------------------------------------------------------------------------------------
-// The scripted RDP part (from labrun's loopback and tests/session_flow.rs)
+// The scripted RDP part (as tests/session_flow.rs)
 // ---------------------------------------------------------------------------------------------------------------
 
 fn hex(s: &str) -> Vec<u8> {
@@ -180,7 +180,7 @@ fn connect_response(requested: u32) -> Vec<u8> {
     .unwrap()
 }
 
-/// A Bitmap Update with one 2x1, 16-bit rectangle at the origin (derived, as in labrun's loopback).
+/// A Bitmap Update with one 2x1, 16-bit rectangle at the origin (derived, as in `tests/session_flow.rs`).
 fn bitmap_update() -> Vec<u8> {
     let mut b = Vec::new();
     for w in [1u16, 1, 0, 0, 1, 0, 2, 1, 16, 0x0400, 4] {
@@ -1293,4 +1293,64 @@ fn a_failed_reconnection_discards_the_cookie() {
         assert_eq!(out.cookie_refused, refused);
         assert_eq!(out.cookie.map(|c| c.logon_id), held);
     }
+}
+
+/// A server that answers the Connection Request with `selected` and, without any upgrade, the script.
+fn serve_plain(selected: u32) -> (std::net::SocketAddr, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        // The Connection Request is the first thing the client sends; read it before answering.
+        let _ = conn.read(&mut [0; 4096]).unwrap();
+        let confirm = ConnectionConfirm::with_neg_data(
+            0,
+            0x1234,
+            NegData::Response {
+                flags: 0,
+                selected_protocol: selected,
+            },
+        )
+        .encode()
+        .unwrap();
+        let mut said = confirm;
+        if selected == 0 {
+            said.extend(rdp_script(0));
+        }
+        conn.write_all(&said).unwrap();
+        let _ = conn.read_to_end(&mut Vec::new());
+    });
+    (addr, server)
+}
+
+/// Standard RDP Security over plain TCP (`--security rdp`). Encryption level none, because no server-side key exchange
+/// is held to script: it is taken only with `--allow-no-encryption`.
+#[test]
+fn standard_security_over_plain_tcp_reaches_active_only_as_allowed() {
+    let attempt = |selected: u32, allow_no_encryption: bool| {
+        let (addr, server) = serve_plain(selected);
+        let mut opts = options(TrustPolicy::Refuse, 0);
+        opts.standard_security = true;
+        opts.allow_no_encryption = allow_no_encryption;
+        let stream = TcpStream::connect(addr).unwrap();
+        let mut now = monotonic_ms();
+        let out = run(stream, &opts, &SharedRng::os(), &mut now);
+        server.join().unwrap();
+        out
+    };
+
+    let out = attempt(0, true);
+    assert_eq!(out.error, None, "{}", out.trace.render());
+    assert!(out.reached_active);
+    assert_eq!(out.screen.size(), Some((1280, 1024)));
+
+    let out = attempt(0, false);
+    assert!(
+        !out.reached_active && out.error.is_some(),
+        "level none taken"
+    );
+
+    // A server that answers with TLS was not asked for it.
+    let out = attempt(1, true);
+    assert!(!out.reached_active && out.error.is_some());
 }
