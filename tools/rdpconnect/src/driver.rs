@@ -1512,8 +1512,8 @@ mod tests {
     struct Random12(SharedRng);
 
     impl tlskit::tls12::Random for Random12 {
-        fn fill(&mut self, out: &mut [u8]) {
-            tlskit::tls::Random::fill(&mut self.0, out).unwrap();
+        fn fill(&mut self, out: &mut [u8]) -> Result<(), tlskit::tls::RandomError> {
+            tlskit::tls::Random::fill(&mut self.0, out)
         }
     }
 

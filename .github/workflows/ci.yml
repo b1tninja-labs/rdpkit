@@ -65,6 +65,12 @@ jobs:
           path: tlskit
           persist-credentials: false
       # tlskit's `pki` feature and tlskit-pki take x509kit and pemkit by path, and both of those take berkit.
+      # tlskit-pki also takes certpath, which takes x509kit and berkit.
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/certpath
+          path: certpath
+          persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: b1tninja-labs/pemkit
