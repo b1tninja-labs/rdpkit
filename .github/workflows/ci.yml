@@ -83,6 +83,12 @@ jobs:
           repository: b1tninja-labs/berkit
           path: berkit
           persist-credentials: false
+      # tlskit-pki validates chains with certpath.
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/certpath
+          path: certpath
+          persist-credentials: false
       - uses: actions/checkout@v4
         if: matrix.tool == 'rdpweb'
         with:

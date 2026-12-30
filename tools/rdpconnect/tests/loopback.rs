@@ -265,8 +265,8 @@ impl tls12_server::Signer for Ec12 {
 struct Rng12(SharedRng);
 
 impl tls12::Random for Rng12 {
-    fn fill(&mut self, out: &mut [u8]) {
-        tlskit::tls::Random::fill(&mut self.0, out).expect("test randomness");
+    fn fill(&mut self, out: &mut [u8]) -> Result<(), tlskit::tls::RandomError> {
+        tlskit::tls::Random::fill(&mut self.0, out)
     }
 }
 

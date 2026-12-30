@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use tlskit::auth::SignatureScheme;
 use tlskit::signer::{EcdsaSigner, RsaPkcs1Signer, RsaPssSigner};
-use tlskit::tls::{Event, RandomFailure};
+use tlskit::tls::Event;
 use tlskit::tls12_server::{Credential, Server as Server12, ServerConfig as Config12};
 use tlskit::tls13_server::{
     Server as Server13, ServerConfig as Config13, ServerInputs, Signer as Signer13,
@@ -87,8 +87,8 @@ impl Signer13 for Signer13Any {
 pub enum Engine {
     /// TLS 1.3.
     V13(Box<Server13<Signer13Any>>),
-    /// TLS 1.2, with the handle that says whether the random source ever failed.
-    V12(Box<Server12>, RandomFailure),
+    /// TLS 1.2.
+    V12(Box<Server12>),
 }
 
 impl Engine {
@@ -97,7 +97,7 @@ impl Engine {
     pub fn version_name(&self) -> &'static str {
         match self {
             Self::V13(_) => "TLS 1.3",
-            Self::V12(..) => "TLS 1.2",
+            Self::V12(_) => "TLS 1.2",
         }
     }
 }
@@ -106,45 +106,37 @@ impl StreamEngine for Engine {
     fn handle_input(&mut self, data: &[u8], now_ms: u64) -> tlskit::Result<()> {
         match self {
             Self::V13(s) => StreamEngine::handle_input(&mut **s, data, now_ms),
-            Self::V12(s, failure) => {
-                let r = StreamEngine::handle_input(&mut **s, data, now_ms);
-                // tlskit documents that a failed draw makes the TLS 1.2 engine hand out zeroes from then on:
-                // the connection must end, whatever `r` says.
-                if failure.has_failed() {
-                    return Err(tlskit::Error::Invalid("the random source failed"));
-                }
-                r
-            }
+            Self::V12(s) => StreamEngine::handle_input(&mut **s, data, now_ms),
         }
     }
     fn take_output(&mut self) -> Vec<u8> {
         match self {
             Self::V13(s) => StreamEngine::take_output(&mut **s),
-            Self::V12(s, _) => StreamEngine::take_output(&mut **s),
+            Self::V12(s) => StreamEngine::take_output(&mut **s),
         }
     }
     fn poll_event(&mut self) -> Option<Event> {
         match self {
             Self::V13(s) => StreamEngine::poll_event(&mut **s),
-            Self::V12(s, _) => StreamEngine::poll_event(&mut **s),
+            Self::V12(s) => StreamEngine::poll_event(&mut **s),
         }
     }
     fn send_application_data(&mut self, data: &[u8]) -> tlskit::Result<()> {
         match self {
             Self::V13(s) => StreamEngine::send_application_data(&mut **s, data),
-            Self::V12(s, _) => StreamEngine::send_application_data(&mut **s, data),
+            Self::V12(s) => StreamEngine::send_application_data(&mut **s, data),
         }
     }
     fn close(&mut self) -> tlskit::Result<()> {
         match self {
             Self::V13(s) => StreamEngine::close(&mut **s),
-            Self::V12(s, _) => StreamEngine::close(&mut **s),
+            Self::V12(s) => StreamEngine::close(&mut **s),
         }
     }
     fn is_established(&self) -> bool {
         match self {
             Self::V13(s) => StreamEngine::is_established(&**s),
-            Self::V12(s, _) => StreamEngine::is_established(&**s),
+            Self::V12(s) => StreamEngine::is_established(&**s),
         }
     }
 }
@@ -247,7 +239,7 @@ fn build13(identity: &Identity) -> Result<Server13<Signer13Any>, String> {
     Server13::new(cfg, inputs, signer).map_err(|e| format!("TLS 1.3 server: {e:?}"))
 }
 
-fn build12(identity: &Identity, tls13_capable: bool) -> Result<(Server12, RandomFailure), String> {
+fn build12(identity: &Identity, tls13_capable: bool) -> Result<Server12, String> {
     let signer: Box<dyn tlskit::tls12_server::Signer + Send> = match identity.private_key()? {
         PrivateKey::Rsa(k) => Box::new(RsaPkcs1Signer::new(k)),
         PrivateKey::P256(k) => Box::new(EcdsaSigner::p256(k)),
@@ -257,9 +249,7 @@ fn build12(identity: &Identity, tls13_capable: bool) -> Result<(Server12, Random
     };
     let mut cfg = Config12::new(vec![Credential::ecdhe(identity.chain().to_vec(), signer)]);
     cfg.tls13_capable = tls13_capable;
-    let (rng, failure) = random::fail_closed();
-    let server = Server12::new(cfg, Box::new(rng)).map_err(|e| format!("TLS 1.2 server: {e:?}"))?;
-    Ok((server, failure))
+    Server12::new(cfg, random::boxed()).map_err(|e| format!("TLS 1.2 server: {e:?}"))
 }
 
 /// The client offered no version this server serves: a fatal `protocol_version` alert in a plaintext record.
@@ -321,8 +311,8 @@ pub fn accept(
     let mut engine = if use13 {
         Engine::V13(Box::new(build13(setup.identity)?))
     } else {
-        let (s, failure) = build12(setup.identity, v.tls13)?;
-        Engine::V12(Box::new(s), failure)
+        let s = build12(setup.identity, v.tls13)?;
+        Engine::V12(Box::new(s))
     };
     let clock = MonotonicClock::new();
     let early = engine.handle_input(&hello, clock.now_ms());

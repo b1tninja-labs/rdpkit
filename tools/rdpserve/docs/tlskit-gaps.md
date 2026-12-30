@@ -14,10 +14,9 @@ tool does instead.
 3. **No key or certificate generation for RSA.** `--generate-cert` is P-256 only (the DER is written here, the signature
    is `EcdsaSigner::sign_with`). RSA works only from PEM files; the loopback proves it with tlskit's own RSA test pair.
    Windows' own RDP certificates are RSA; whether a client accepts an ECDSA-only server is untried.
-4. **The TLS 1.2 server draws randomness through `FailClosedRandom`**, so the caller must check the `RandomFailure` handle
-   after each call into the engine (tlskit's note). `Engine::handle_input` does; `take_output` and `send_application_data`
-   do not (the 1.2 server draws only while handling the handshake input, which is the call that is checked). A server API
-   that returned the failure as an error would remove the duty.
+4. **A failed random draw on the TLS 1.2 server.** **Closed** (2026-12-30): tlskit 0.3.0 made `Random` fallible in every
+   engine (`e509269`), so a failed draw is an error from the engine; `FailClosedRandom`, the `RandomFailure` handle and
+   this tool's check of it are gone.
 5. **No TLS 1.0 or 1.1** (by design). MS-RDPBCGR describes `PROTOCOL_SSL` as TLS 1.0, 1.1 or 1.2; a client limited to the
    older versions (an unpatched Windows 7 or Server 2008 R2 client) cannot be served. Recorded because it decides which lab
    clients work.
@@ -27,7 +26,8 @@ tool does instead.
    `../../berkit` relative to tlskit, so a checkout that reaches tlskit through a junction needed a second junction. Cargo
    normalises the path lexically, so the junction must sit next to the one for tlskit. **Changed, not closed:** `tlskit-der`
    is gone; `tlskit-pki` reaches `pemkit` and `x509kit` by `../../pemkit` and `../../x509kit`, and those reach `berkit` by
-   `../berkit`, so a worktree now needs four junctions (tlskit, pemkit, x509kit, berkit); the main checkout needs none.
+   `../berkit`, so a worktree now needs four junctions (tlskit, pemkit, x509kit, berkit); the main checkout needs none. Since
+   2026-12-30 `tlskit-pki` also takes `certpath` by path, which makes five.
 8. **ECDSA signing is deterministic (RFC 6979)** in `EcdsaSigner`; fine, noted because the TLS and certificate signatures
    here need no randomness for it.
 
