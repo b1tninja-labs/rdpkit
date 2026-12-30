@@ -3,12 +3,18 @@ on:
   push:
     branches: [main]
   pull_request:
-  # The tools build against the sibling repositories' current main (see the `tools` job), which moves without a push
-  # here; this finds a break within a week.
+  # Most sibling repositories the tools build against follow their current main (see the `tools` job), which moves
+  # without a push here; this finds a break within a week.
   schedule:
     - cron: '23 6 * * 1'
 permissions:
   contents: read
+env:
+  # The tlskit commit the `tools` job builds against. tlskit's API is not stable and its main moved under this
+  # repository twice on 2026-12-30, so it is pinned. To move it: put the new commit's full hash here, check the same
+  # commit out in a sibling `tlskit`, run `cargo clippy --all-targets -- -D warnings` and `cargo test` in each tool
+  # named in the `tools` matrix, and commit the hash together with whatever code it needs.
+  TLSKIT_REF: db150425884dbbb0c58fb81fd41831612b204bd4
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -31,10 +37,10 @@ jobs:
       - run: cargo +1.85 test
   # The tools under tools/ are standalone packages that the root package never builds. They name sibling repositories by
   # path (`../../../tlskit`), so this repository is checked out into `rdpkit/` and the siblings beside it. The siblings
-  # are public and follow their main, not a pinned commit: that is what a checkout beside this one builds against, and a
-  # sibling version that leaves a tool's requirement behind is what these jobs are here to notice. The price is that a
-  # run can fail for a change made elsewhere. No `--locked`: a sibling's compatible version bump changes the tool's
-  # lock file, which is not a failure.
+  # are public. tlskit is pinned to TLSKIT_REF above; the others follow their main: that is what a checkout beside this
+  # one builds against, and a sibling version that leaves a tool's requirement behind is what these jobs are here to
+  # notice. The price is that a run can fail for a change made elsewhere. No `--locked`: a sibling's compatible version
+  # bump changes the tool's lock file, which is not a failure.
   tools:
     strategy:
       fail-fast: false
@@ -65,6 +71,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: b1tninja-labs/tlskit
+          ref: ${{ env.TLSKIT_REF }}
           path: tlskit
           persist-credentials: false
       # tlskit's `pki` feature and tlskit-pki take x509kit and pemkit by path, and both of those take berkit.

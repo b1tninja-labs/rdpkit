@@ -24,7 +24,6 @@ use rdpkit::tunnel::{TunnelClient, TunnelEvent, TunnelKind};
 use rdpkit::udp::{self, Mode, PROTOCOL_VERSION_3};
 use rdpkit::udp2;
 use tlskit::dtls;
-use tlskit::tls12;
 
 use crate::rng::SharedRng;
 use crate::trust::{Observed, PinAuthenticator, TrustPolicy};
@@ -564,16 +563,11 @@ impl Mt {
                     None => t.udp.max_payload(),
                 };
                 t.dtls_pmtu = pmtu;
-                let cfg = dtls::Config {
-                    tls: tls12::Config {
-                        server_name: self.server_name.clone(),
-                        ..tls12::Config::default()
-                    },
-                    pmtu,
-                    // A fixed size: the RDP-UDP payload is what it is, and the engine's back-off would only shrink it.
-                    min_pmtu: pmtu,
-                    ..dtls::Config::default()
-                };
+                let mut cfg = dtls::Config::default();
+                cfg.tls.server_name.clone_from(&self.server_name);
+                cfg.pmtu = pmtu;
+                // A fixed size: the RDP-UDP payload is what it is, and the engine's back-off would only shrink it.
+                cfg.min_pmtu = pmtu;
                 dtls::Client::new(cfg, Box::new(self.rng.clone()), auth, self.now_ms())
                     .map_err(|e| format!("DTLS start: {e}"))
                     .map(|c| Secure::Dtls(Box::new(c)))
@@ -652,6 +646,8 @@ impl Mt {
                             failed = Some(format!("the server sent the DTLS alert {a:?}"));
                         }
                         dtls::Event::Closed => failed = Some("DTLS closed by the peer".into()),
+                        // A variant a newer `tlskit` adds: nothing this tool acts on.
+                        _ => {}
                     }
                 }
             }

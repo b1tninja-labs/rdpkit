@@ -377,6 +377,7 @@ impl Identity {
                     &sig,
                     ProtocolVersion::Tls12,
                 )
+                .map(|_proof| ())
                 .map_err(|_| bad())
             }
             (PrivateKey::P384(k), PublicKey::Ec { point, .. }) => {
@@ -391,6 +392,7 @@ impl Identity {
                     &sig,
                     ProtocolVersion::Tls12,
                 )
+                .map(|_proof| ())
                 .map_err(|_| bad())
             }
             (PrivateKey::Rsa(k), PublicKey::Rsa { modulus, exponent }) => {
@@ -405,6 +407,7 @@ impl Identity {
                     &sig,
                     ProtocolVersion::Tls12,
                 )
+                .map(|_proof| ())
                 .map_err(|_| bad())
             }
             _ => Err("the private key and the certificate use different kinds of key".into()),
@@ -509,6 +512,7 @@ mod tests {
             .map(|e| match e {
                 tlskit_pki::summary::SanEntry::Dns(d) => d.clone(),
                 tlskit_pki::summary::SanEntry::Ip(i) => i.to_string(),
+                other => panic!("a name of a kind the test did not ask for: {other:?}"),
             })
             .collect();
         assert_eq!(names, ["localhost", "lab.example"]);
