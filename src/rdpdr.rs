@@ -58,7 +58,7 @@ pub use fsctl::{AllocatedRange, FileObjectIdBuffer, FsctlReply, FsctlRequest};
 pub use notify::{FileAction, FileNotifyInformation};
 
 /// The static virtual channel name (2.1).
-pub const CHANNEL_NAME: &str = "RDPDR";
+pub const CHANNEL_NAME: &str = "rdpdr";
 
 /// Wire constants. The names are the specification's own.
 #[allow(missing_docs)]

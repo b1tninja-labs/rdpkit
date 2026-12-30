@@ -1114,7 +1114,7 @@ fn rail_order_type_and_flag_constants_match_2_2_2_1_to_2_2_2_3() {
         client_status, exec_flag, exec_result, handshake_ex, level, order_type, sys_command,
         taskbar_msg, window_level, wmsz,
     };
-    assert_eq!(rdpkit::rail::CHANNEL_NAME, "RAIL");
+    assert_eq!(rdpkit::rail::CHANNEL_NAME, "rail");
     assert_eq!(rdpkit::rail::HEADER_LEN, 4);
     assert_eq!(order_type::EXEC, 0x0001);
     assert_eq!(order_type::ACTIVATE, 0x0002);

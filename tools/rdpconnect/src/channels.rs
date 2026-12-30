@@ -26,7 +26,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use rdpkit::channel_host::{
-    ChannelHost, ClipChannel, DriveChannel, DvcChannel, HostError, RailChannel, SndChannel,
+    CLIPRDR_NAME, ChannelHost, ClipChannel, DriveChannel, DvcChannel, HostError, RailChannel,
+    SndChannel,
 };
 use rdpkit::clip::LongFormatName;
 use rdpkit::clip_session::{self, ClipSession, Policy as ClipPolicy, RemoteFormat, Role};
@@ -365,7 +366,7 @@ pub fn describe_header(channel: &str, m: &[u8]) -> String {
     let hex = |v: Option<u32>| v.map_or("-".to_string(), |v| format!("{v:#x}"));
     let mut s = format!("{channel} len={}", m.len());
     match channel {
-        "CLIPRDR" => {
+        CLIPRDR_NAME => {
             let _ = write!(
                 s,
                 " msgType={} msgFlags={} dataLen={}",
@@ -399,7 +400,7 @@ pub fn describe_header(channel: &str, m: &[u8]) -> String {
                 _ => {}
             }
         }
-        "RDPDR" => {
+        rdpdr::CHANNEL_NAME => {
             let _ = write!(
                 s,
                 " Component={} PacketId={}",
@@ -459,7 +460,7 @@ pub fn describe_header(channel: &str, m: &[u8]) -> String {
                 _ => {}
             }
         }
-        "RDPSND" => {
+        rdpsnd::CHANNEL_NAME => {
             let _ = write!(
                 s,
                 " msgType={} BodySize={}",
@@ -522,8 +523,8 @@ impl TraceLog {
     fn add(&mut self, dir: &str, channel: &str, m: &[u8]) {
         // The kind: the words that name the message type (the identifiers differ every time).
         let kind = match channel {
-            "CLIPRDR" => format!("{dir} {channel} {:?}", m.get(..2)),
-            "RDPDR" => format!(
+            CLIPRDR_NAME => format!("{dir} {channel} {:?}", m.get(..2)),
+            rdpdr::CHANNEL_NAME => format!(
                 "{dir} {channel} {:?} {:?} {:?}",
                 m.get(2..4),
                 m.get(16..24)
@@ -532,7 +533,7 @@ impl TraceLog {
                 m.get(12..16)
                     .filter(|_| m.get(2..4) == Some(&[0x43, 0x49][..]))
             ),
-            "RDPSND" => format!("{dir} {channel} {:?}", m.first()),
+            rdpsnd::CHANNEL_NAME => format!("{dir} {channel} {:?}", m.first()),
             _ => format!("{dir} {channel}"),
         };
         let n = self.kinds.entry(kind).or_insert(0);
@@ -832,13 +833,13 @@ impl Channels {
             let rail_on = opts.rail.is_some();
             let rail_log = Rc::clone(&rail_log);
             host.set_send_tap(move |name, m| {
-                if rail_on && name == "RAIL" {
+                if rail_on && name == rail::CHANNEL_NAME {
                     rail_log.borrow_mut().push(format!("tx RAIL {}", hex_of(m)));
                 }
                 if let Some(log) = &log {
                     log.borrow_mut().add("tx", name, m);
                 }
-                if let (Some(r), "RDPDR") = (&rig, name) {
+                if let (Some(r), rdpdr::CHANNEL_NAME) = (&rig, name) {
                     r.tx(m);
                 }
             });
@@ -912,7 +913,7 @@ impl Channels {
                     if let Some(log) = &self.trace {
                         log.borrow_mut().add("rx", &name, data);
                     }
-                    if let (Some(r), "RDPDR") = (&self.rig, name.as_str()) {
+                    if let (Some(r), rdpdr::CHANNEL_NAME) = (&self.rig, name.as_str()) {
                         r.rx(data);
                     }
                 }
@@ -1113,7 +1114,7 @@ impl Channels {
     fn rail_observe(&mut self, session: &Session, event: &Event) {
         match event {
             Event::ChannelData { channel_id, data } => {
-                if session.static_channel_name(*channel_id).as_deref() == Some("RAIL") {
+                if session.static_channel_name(*channel_id).as_deref() == Some(rail::CHANNEL_NAME) {
                     self.rail_log
                         .borrow_mut()
                         .push(format!("rx RAIL {}", hex_of(data)));
@@ -1636,7 +1637,7 @@ mod tests {
                 smartcard: true,
                 ..none()
             }),
-            ["RDPDR"]
+            ["rdpdr"]
         );
         assert_eq!(
             want(DeviceOptions {
@@ -1645,7 +1646,7 @@ mod tests {
                 parallel: true,
                 ..none()
             }),
-            ["RDPDR"]
+            ["rdpdr"]
         );
         assert_eq!(
             want(DeviceOptions {
@@ -1677,7 +1678,7 @@ mod tests {
                 audio: true,
                 ..ChannelOptions::default()
             }),
-            ["RDPSND"]
+            ["rdpsnd"]
         );
         assert_eq!(
             want(ChannelOptions {
@@ -1691,7 +1692,7 @@ mod tests {
                 clipboard_out: Some(std::env::temp_dir().join("rdpconnect-never-written")),
                 ..ChannelOptions::default()
             }),
-            ["CLIPRDR"]
+            ["cliprdr"]
         );
         let dir = std::env::temp_dir();
         assert_eq!(
@@ -1699,7 +1700,7 @@ mod tests {
                 share_dir: Some(dir),
                 ..ChannelOptions::default()
             }),
-            ["RDPDR"]
+            ["rdpdr"]
         );
         assert_eq!(
             want(ChannelOptions {
@@ -1707,7 +1708,7 @@ mod tests {
                 egfx: true,
                 ..ChannelOptions::default()
             }),
-            ["RDPSND", "drdynvc"]
+            ["rdpsnd", "drdynvc"]
         );
     }
 
@@ -1848,7 +1849,7 @@ mod tests {
             m.extend_from_slice(&le32(v));
             m.extend_from_slice(&vec![0; usize::from(len) - 8]);
         }
-        let d = describe_header("RDPDR", &m);
+        let d = describe_header("rdpdr", &m);
         assert!(
             d.contains("PacketId=0x5350 caps=[1:v2,2:v1,3:v1,4:v2,5:v1]"),
             "{d}"
@@ -1863,7 +1864,7 @@ mod tests {
             m.extend_from_slice(&le32(v));
         }
         m.extend_from_slice(&[0xAB; 20]);
-        let d = describe_header("RDPDR", &m);
+        let d = describe_header("rdpdr", &m);
         assert!(
             d.contains(
                 "DeviceId=0x1 FileId=0x14 CompletionId=0x0 Major=0x3 Minor=0x0 Length=0x10000 Offset=0x0"
@@ -1876,18 +1877,18 @@ mod tests {
         for v in [1u32, 0x14, 0, 5, 0, 35] {
             q.extend_from_slice(&le32(v));
         }
-        assert!(describe_header("RDPDR", &q).contains("Major=0x5 Minor=0x0 FsInformationClass=35"));
+        assert!(describe_header("rdpdr", &q).contains("Major=0x5 Minor=0x0 FsInformationClass=35"));
         // A completion: its status.
         let mut c = b"rDCI".to_vec();
         for v in [1u32, 0, 0xC000_00BB] {
             c.extend_from_slice(&le32(v));
         }
-        assert!(describe_header("RDPDR", &c).contains("IoStatus=0xc00000bb"));
+        assert!(describe_header("rdpdr", &c).contains("IoStatus=0xc00000bb"));
         // Short or unknown input never panics.
         for n in 0..m.len() {
-            let _ = describe_header("RDPDR", &m[..n]);
-            let _ = describe_header("CLIPRDR", &m[..n]);
-            let _ = describe_header("RDPSND", &m[..n]);
+            let _ = describe_header("rdpdr", &m[..n]);
+            let _ = describe_header("cliprdr", &m[..n]);
+            let _ = describe_header("rdpsnd", &m[..n]);
         }
         assert_eq!(describe_header("other", b"abc"), "other len=3");
     }
@@ -1907,11 +1908,11 @@ mod tests {
         body.extend_from_slice(&[0, 0]);
         l.extend_from_slice(&le32(u32::try_from(body.len()).unwrap()));
         l.extend_from_slice(&body);
-        let d = describe_header("CLIPRDR", &l);
+        let d = describe_header("cliprdr", &l);
         assert!(d.ends_with("formats=[13,49156]"), "{d}");
         assert!(!d.contains("Native"));
         let r = [4, 0, 0, 0, 4, 0, 0, 0, 13, 0, 0, 0];
-        assert!(describe_header("CLIPRDR", &r).ends_with("formatId=13"));
+        assert!(describe_header("cliprdr", &r).ends_with("formatId=13"));
         // Server Audio Formats and Version: two formats, version 8.
         let mut f = vec![7, 0, 0, 0];
         f.extend_from_slice(&[0; 12]);
@@ -1920,13 +1921,13 @@ mod tests {
         f.push(0);
         f.extend_from_slice(&le16(8));
         f.push(0);
-        let d = describe_header("RDPSND", &f);
+        let d = describe_header("rdpsnd", &f);
         assert!(d.contains("NumberOfFormats=2 Version=8"), "{d}");
         // Wave2: the format number and the block number.
         let w = [
             0x0D, 0, 0, 0, 0, 0, 1, 0, 9, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4,
         ];
-        assert!(describe_header("RDPSND", &w).contains("wFormatNo=1 cBlockNo=9"));
+        assert!(describe_header("rdpsnd", &w).contains("wFormatNo=1 cBlockNo=9"));
     }
 
     #[test]
@@ -1940,9 +1941,9 @@ mod tests {
             c
         };
         for _ in 0..100 {
-            log.add("tx", "RDPDR", &completion(0));
+            log.add("tx", "rdpdr", &completion(0));
         }
-        log.add("tx", "RDPDR", &completion(0xC000_0022));
+        log.add("tx", "rdpdr", &completion(0xC000_0022));
         assert_eq!(
             log.lines.len(),
             usize::try_from(TRACE_PER_KIND).unwrap() + 1

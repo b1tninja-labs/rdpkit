@@ -18,6 +18,7 @@ Through `openspecs_read` on 2026-12-04 unless noted.
 | MS-RDPBCGR 3.1.5.2.1 | read | Sending: client to server compression is RDP 4.0 bulk compression and "SHOULD" precede encryption; with `VCChunkSize` absent from either set the data is at most 1600; with it in both, at most the server-to-client value; each chunk its own PDU; `FIRST` and `LAST` rules; chunked data MUST carry `SHOW_PROTOCOL` |
 | MS-RDPBCGR 3.1.5.2.2 | read | Receiving: decompress after decryption; a chunk with neither flag and no sequence under way "can be dispatched" whole; with `SHOW_PROTOCOL` the Channel PDU Header "MUST also be dispatched to the endpoint"; chunked data follows 3.1.5.2.2.1 |
 | MS-RDPECLIP 2.1 | read | The channel name is `CLIPRDR` |
+| MS-RDPBCGR 4.1.3 | read 2026-12-29 | The dumped `CS_NET` asks for `rdpdr`, `cliprdr` and `rdpsnd`, in lower case. 2.2.1.3.4.1 states no rule about case |
 | T.125 (02/98) Part 3 `DataPriority` (`pdftotext` on the pinned PDF; `itu_*` does not know T.125) | read | `top` 0, `high` 1, `medium` 2, `low` 3 |
 | MS-RDPERP 3.2.5.1.3, 3.2.5.1.4, 3.2.5.1.5, 2.2.1.1.1, 2.2.1.1.2, 2.1 | read earlier (`docs/notes/rail.md`), not re-read | `INFO_RAIL`, `INFO_HIDEF_RAIL_SUPPORTED`, both capability sets, the icon-cache minimum, the channel name `RAIL` |
 | MS-RDPBCGR 3.1.5.2.2.1, 3.1.8.x (compression), 2.2.1.11.1.1 (Client Info compression flags) | not read here | `channel.rs` cites 3.1.5.2.2.1; no compression is implemented |
@@ -27,7 +28,7 @@ Through `openspecs_read` on 2026-12-04 unless noted.
 - **Requesting.** `Session::set_static_channels(&[(name, options)])` replaces the `CS_NET` block of the caller's Conference
   Create Request (or inserts one after the last core or security block) when the Connect Initial is sent. A name is one to
   seven printable ASCII characters without a space (the specification says "ANSI characters"; the narrower set is this
-  crate's), compared exactly; at most 31; no repeats (not stated; two channels of one name could not be told apart).
+  crate's), sent as given and compared without regard to ASCII case (a chosen reading: a Windows server accepted the upper-case names in the live runs, the specification's own dump uses lower case, and a Weston/FreeRDP server did not find the upper-case ones); at most 31; no repeats (not stated; two channels of one name could not be told apart).
   `CHANNEL_OPTION_COMPRESS` is refused with `Unsupported` because the session cannot compress; `COMPRESS_RDP` is accepted
   (it only applies when RDP compression runs, and none is negotiated). A request to a session whose GCC data does not decode
   is `Invalid`. Without the setter the channels of the caller's Connect Initial are used as before.

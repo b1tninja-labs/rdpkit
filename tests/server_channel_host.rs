@@ -1454,6 +1454,42 @@ fn tunnel_end<'a>(r: &'a mut Rig, name: &[u8]) -> &'a mut TunnelEnd {
 }
 
 #[test]
+fn a_tunnelled_channel_is_created_under_the_name_the_client_requested() {
+    // The server attaches under other spellings than the client's `RDPSND` and `CLIPRDR`.
+    let mut shost = ServerChannelHost::new();
+    shost.attach("rdpsnd", Box::new(snd_server(None))).unwrap();
+    shost.attach("cliprdr", Box::new(Keep::default())).unwrap();
+    shost
+        .attach(
+            "drdynvc",
+            Box::new(DvcServerChannel::new(DvcServerManager::new(
+                DvcServerLimits::default(),
+            ))),
+        )
+        .unwrap();
+    shost.set_server_multitransport(Some(BOTH));
+    let mut r = Rig::new(
+        tunnel_client_host(),
+        shost,
+        ServerConfig {
+            multitransport: Some(BOTH),
+            ..ServerConfig::default()
+        },
+    );
+    r.client.set_multitransport_request(BOTH).unwrap();
+    r.connect();
+    r.run();
+    for n in ["RDPSND", "cliprdr"] {
+        assert!(r.shost.is_started(n), "{n}");
+        assert!(r.shost.is_tunnelled(n), "{n}");
+    }
+    let dvc = r.shost.endpoint::<DvcServerChannel>("drdynvc").unwrap();
+    // MS-RDPEDYC 3.1.5.4.2: the name in the client's Network Data, not the server's spelling.
+    assert_eq!(dvc.manager().channel_name(1), Some(&b"RDPSND"[..]));
+    assert_eq!(dvc.manager().channel_name(2), Some(&b"CLIPRDR"[..]));
+}
+
+#[test]
 fn granted_channels_are_tunnelled_when_both_sides_set_udp_preferred_and_carry_data_both_ways() {
     let mut r = tunnel_rig(Some(BOTH), Some(BOTH));
     assert!(r.client.multitransport_sent());

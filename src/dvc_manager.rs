@@ -473,7 +473,13 @@ impl DvcManager {
         if name.eq_ignore_ascii_case(b"drdynvc") {
             return Err(Error::Invalid("DRDYNVC is not tunnelled"));
         }
-        if name.is_empty() || name.contains(&0) || self.handlers.iter().any(|(n, _, _)| n == name) {
+        if name.is_empty()
+            || name.contains(&0)
+            || self
+                .handlers
+                .iter()
+                .any(|(n, _, _)| n.eq_ignore_ascii_case(name))
+        {
             return Err(Error::Invalid("DVC listener name"));
         }
         self.handlers.push((name.to_vec(), handler, true));
@@ -871,7 +877,10 @@ impl DvcManager {
     }
 
     fn create(&mut self, channel_id: u32, priority: u8, name: &[u8]) -> i32 {
-        let Some(handler) = self.handlers.iter().position(|(n, _, _)| n == name) else {
+        // A tunnelled static channel carries a static name, which is compared without regard to ASCII case.
+        let Some(handler) = self.handlers.iter().position(|(n, _, tunnelled)| {
+            n == name || (*tunnelled && n.eq_ignore_ascii_case(name))
+        }) else {
             return CREATE_STATUS_FAILED;
         };
         let tunnelled = self.handlers[handler].2;

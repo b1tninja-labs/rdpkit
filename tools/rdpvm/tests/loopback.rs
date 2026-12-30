@@ -163,7 +163,7 @@ fn audio_is_negotiated_as_pcm_handed_out_and_confirmed_on_both_transports() {
         assert_eq!(dropped, 0);
         console.disconnect().unwrap();
         let report = server.handle.join().unwrap();
-        assert_eq!(report.channels, ["RDPSND", "RDPDR", "drdynvc"]);
+        assert_eq!(report.channels, ["rdpsnd", "rdpdr", "drdynvc"]);
         assert_eq!(report.accepted.len(), 1);
         assert!(report.accepted[0].is_pcm());
         assert_eq!(report.confirmed, [1, 2, 3], "{dynamic}");

@@ -64,7 +64,7 @@ use core::fmt;
 use crate::Error;
 
 /// The static virtual channel name (MS-RDPERP 2.2.2), the `name` of its `CHANNEL_DEF`.
-pub const CHANNEL_NAME: &str = "RAIL";
+pub const CHANNEL_NAME: &str = "rail";
 /// Octets of `TS_RAIL_PDU_HEADER` (2.2.2.1).
 pub const HEADER_LEN: usize = 4;
 

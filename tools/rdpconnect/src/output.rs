@@ -8,7 +8,9 @@ use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use rdpkit::channel_host::CLIPRDR_NAME;
 use rdpkit::screen::Screen;
+use rdpkit::{rdpdr, rdpsnd};
 use tlskit::tls::ProtocolVersion;
 
 use crate::channels::ChannelReport;
@@ -173,7 +175,7 @@ pub fn channel_lines(c: &ChannelReport) -> String {
     let _ = writeln!(s, "channels: {}", c.requested.join(","));
     for name in &c.requested {
         match name.as_str() {
-            "CLIPRDR" => {
+            CLIPRDR_NAME => {
                 let k = &c.clipboard;
                 let _ = writeln!(
                     s,
@@ -188,7 +190,7 @@ pub fn channel_lines(c: &ChannelReport) -> String {
                     k.served_len
                 );
             }
-            "RDPDR" => {
+            rdpdr::CHANNEL_NAME => {
                 let d = &c.drive;
                 let _ = writeln!(
                     s,
@@ -203,7 +205,7 @@ pub fn channel_lines(c: &ChannelReport) -> String {
                 );
                 s.push_str(&crate::devices::summary(&c.devices));
             }
-            "RDPSND" => {
+            rdpsnd::CHANNEL_NAME => {
                 let a = &c.audio;
                 let _ = writeln!(
                     s,
@@ -212,7 +214,7 @@ pub fn channel_lines(c: &ChannelReport) -> String {
                 );
             }
             "drdynvc" => {
-                if !c.requested.iter().any(|n| n == "RDPDR") {
+                if !c.requested.iter().any(|n| n == rdpdr::CHANNEL_NAME) {
                     s.push_str(&crate::devices::summary(&c.devices));
                 }
                 let g = &c.egfx;
@@ -371,14 +373,14 @@ mod tests {
 "
         );
         let mut c = ChannelReport {
-            requested: vec!["RDPSND".into()],
+            requested: vec!["rdpsnd".into()],
             ..ChannelReport::default()
         };
         c.audio.samples = 3;
         c.audio.bytes = 100;
         let t = channel_lines(&c);
         assert!(
-            t.contains("channels: RDPSND") && t.contains("samples 3 bytes 100"),
+            t.contains("channels: rdpsnd") && t.contains("samples 3 bytes 100"),
             "{t}"
         );
         assert!(

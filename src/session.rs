@@ -822,7 +822,7 @@ const SEND_CHUNK: usize = crate::channel::CHANNEL_CHUNK_LENGTH;
 /// The `ChannelName` of the dynamic virtual channel transport, padded with NULs.
 const DRDYNVC: [u8; 8] = *b"drdynvc\0";
 /// The `ChannelName` of Remote Programs (MS-RDPERP 2.1), padded with NULs.
-const RAIL_NAME: [u8; 8] = *b"RAIL\0\0\0\0";
+const RAIL_NAME: [u8; 8] = *b"rail\0\0\0\0";
 /// Options the session gives the "RAIL" channel it adds for [`Session::set_remote_programs`]:
 /// `CHANNEL_OPTION_INITIALIZED | CHANNEL_OPTION_ENCRYPT_RDP`, both of which the server ignores
 /// (MS-RDPBCGR 2.2.1.3.4.1). No compression, no priority bits. The value is this crate's choice.
@@ -2790,7 +2790,8 @@ impl Session {
     /// [`Self::static_channel_id`] and [`Self::static_channels`] name them.
     ///
     /// A name is one to seven printable ASCII characters without a space, and at most 31 channels
-    /// may be requested (the `channelCount` limit). Names are matched exactly. The `RAIL` channel is
+    /// may be requested (the `channelCount` limit). Names are sent as given and
+    /// compared without regard to ASCII case. The `rail` channel is
     /// added by [`Self::set_remote_programs`] and need not be listed. `CHANNEL_OPTION_COMPRESS` is
     /// refused ([`Error::Unsupported`]): the session does not compress. The priority options
     /// (`CHANNEL_OPTION_PRI_*`) select the MCS `dataPriority` of what [`Self::send_channel`] sends
@@ -2811,7 +2812,7 @@ impl Session {
         let mut defs: Vec<ChannelDef> = Vec::with_capacity(channels.len());
         for (name, options) in channels {
             let def = channel_def(name, *options)?;
-            if defs.iter().any(|d| d.name == def.name) {
+            if defs.iter().any(|d| d.name.eq_ignore_ascii_case(&def.name)) {
                 return Err(Error::Invalid("static channel requested twice"));
             }
             defs.push(def);
@@ -2861,7 +2862,12 @@ impl Session {
     /// Make the channel list final before the Connect Initial is sent: the `RAIL` channel is
     /// appended when [`Self::set_remote_programs`] was called and the list has none.
     fn finalize_channels(&mut self) -> Result<(), Error> {
-        if self.rail.is_some() && !self.channel_defs.iter().any(|c| c.name == RAIL_NAME) {
+        if self.rail.is_some()
+            && !self
+                .channel_defs
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case(&RAIL_NAME))
+        {
             if self.channel_defs.len() >= MAX_STATIC_CHANNELS {
                 return Err(Error::TooLong("static channels"));
             }
@@ -2905,7 +2911,7 @@ impl Session {
         let padded = padded_name(name)?;
         self.static_channels
             .iter()
-            .find(|(_, n)| *n == padded)
+            .find(|(_, n)| n.eq_ignore_ascii_case(&padded))
             .map(|(id, _)| *id)
     }
 
@@ -3343,7 +3349,7 @@ impl Session {
         let id = self
             .static_channels
             .iter()
-            .find(|(_, n)| *n == DRDYNVC)
+            .find(|(_, n)| n.eq_ignore_ascii_case(&DRDYNVC))
             .map(|(id, _)| *id)
             .ok_or(Error::Invalid("no drdynvc channel"))?;
         let bytes = pdu.encode()?;
@@ -4383,7 +4389,7 @@ impl Session {
         let is_dvc = self
             .static_channels
             .iter()
-            .any(|(id, name)| *id == channel_id && *name == DRDYNVC);
+            .any(|(id, name)| *id == channel_id && name.eq_ignore_ascii_case(&DRDYNVC));
         if is_dvc && !self.raw_dvc {
             self.on_dvc(&message)
         } else {

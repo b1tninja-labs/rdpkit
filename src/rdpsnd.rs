@@ -44,7 +44,7 @@ use crate::Error;
 use crate::dvc_manager::{DvcHandler, DvcManager};
 
 /// The static virtual channel name.
-pub const CHANNEL_NAME: &str = "RDPSND";
+pub const CHANNEL_NAME: &str = "rdpsnd";
 /// The dynamic virtual channel name over a reliable transport.
 pub const DVC_NAME: &str = "AUDIO_PLAYBACK_DVC";
 /// The dynamic virtual channel name over an unreliable UDP transport.

@@ -491,12 +491,59 @@ fn nscodec_surface_bits_land_at_the_destination() {
 }
 
 #[test]
+fn unencoded_32_bpp_surface_bits_are_painted_bottom_row_first() {
+    let mut s = screen(8, 8);
+    s.take_dirty();
+    // Three octets of colour and one unused, two pixels a row, the bottom row first.
+    let data = vec![
+        1, 2, 3, 0, 4, 5, 6, 0, // bottom row
+        7, 8, 9, 0, 10, 11, 12, 0, // top row
+    ];
+    s.apply_surface_commands(&[set_bits(3, 1, ex(0, 2, 2, data.clone()))])
+        .unwrap();
+    assert_eq!(px(&s, 3, 1), [7, 8, 9, 255]);
+    assert_eq!(px(&s, 4, 1), [10, 11, 12, 255]);
+    assert_eq!(px(&s, 3, 2), [1, 2, 3, 255]);
+    assert_eq!(px(&s, 4, 2), [4, 5, 6, 255]);
+    assert_eq!(px(&s, 2, 1), [0, 0, 0, 255]);
+    assert_eq!(
+        s.dirty().map(|r| (r.left, r.top, r.right, r.bottom)),
+        Some((3, 1, 5, 3))
+    );
+    assert_eq!(s.unsupported(), []);
+
+    // Clipped at the right and bottom edges: the top left pixel of the bitmap is what fits.
+    let mut s = screen(4, 4);
+    s.apply_surface_commands(&[set_bits(3, 3, ex(0, 2, 2, data))])
+        .unwrap();
+    assert_eq!(px(&s, 3, 3), [7, 8, 9, 255]);
+}
+
+#[test]
+fn unencoded_surface_bits_must_hold_width_times_height_pixels() {
+    let mut s = screen(8, 8);
+    s.take_dirty();
+    for len in [0, 15, 17] {
+        let got = s.apply_surface_commands(&[set_bits(0, 0, ex(0, 2, 2, vec![9; len]))]);
+        assert!(got.is_err(), "{len}");
+    }
+    assert_eq!(s.dirty(), None);
+    // No pixels and no octets: nothing to draw, and not an error.
+    s.apply_surface_commands(&[set_bits(0, 0, ex(0, 0, 2, Vec::new()))])
+        .unwrap();
+    assert_eq!(s.dirty(), None);
+}
+
+#[test]
 fn surface_bits_with_other_codecs_are_counted_not_dropped() {
     let mut s = screen(8, 8);
     // The default ids are NSCodec 1 and RemoteFX 3; a caller that did not advertise RemoteFX says so.
     s.set_surface_codec_ids(Some(1), None);
+    // Unencoded data at a depth other than 32 bpp, whose row stride is not stated.
+    let mut raw16 = ex(0, 2, 2, vec![0; 8]);
+    raw16.bpp = 16;
     s.apply_surface_commands(&[
-        set_bits(0, 0, ex(0, 2, 2, vec![0; 16])),
+        set_bits(0, 0, raw16),
         set_bits(0, 0, ex(9, 2, 2, vec![0; 16])),
         // RemoteFX was not configured, so id 3 is unknown here.
         set_bits(0, 0, ex(3, 2, 2, vec![0; 16])),

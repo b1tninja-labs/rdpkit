@@ -1240,7 +1240,7 @@ impl ServerSession {
     pub fn static_channel_id(&self, name: &str) -> Option<u16> {
         self.static_channels
             .iter()
-            .find(|(_, d)| name_string(d.name) == name)
+            .find(|(_, d)| name_string(d.name).eq_ignore_ascii_case(name))
             .map(|(id, _)| *id)
     }
 

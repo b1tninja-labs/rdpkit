@@ -72,8 +72,9 @@ pub const DEFAULT_CHANNEL_OPTIONS: u32 = 0xC000_0000;
 /// requested with. The value is this crate's choice, made from a live run (`docs/notes/live-channels.md`).
 pub const CLIPRDR_CHANNEL_OPTIONS: u32 = DEFAULT_CHANNEL_OPTIONS | 0x0020_0000;
 
-/// The channel name of the clipboard channel (MS-RDPECLIP 2.1).
-pub const CLIPRDR_NAME: &str = "CLIPRDR";
+/// The channel name of the clipboard channel (MS-RDPECLIP 2.1, which writes it `CLIPRDR`), in the lower case of the
+/// Connect Initial dump of MS-RDPBCGR 4.1.3. Names are compared without regard to ASCII case in this crate.
+pub const CLIPRDR_NAME: &str = "cliprdr";
 /// The channel name of the dynamic virtual channel transport (MS-RDPEDYC).
 pub const DRDYNVC_NAME: &str = "drdynvc";
 
@@ -232,7 +233,7 @@ impl ChannelHost {
         if b.is_empty() || b.len() > 7 || !b.iter().all(|c| (0x21..=0x7E).contains(c)) {
             return Err(HostError::Attach("channel name"));
         }
-        if self.slots.iter().any(|s| s.name == name) {
+        if self.slots.iter().any(|s| s.name.eq_ignore_ascii_case(name)) {
             return Err(HostError::Attach("channel attached twice"));
         }
         if self.slots.len() >= crate::gcc::MAX_STATIC_CHANNELS {
@@ -266,7 +267,11 @@ impl ChannelHost {
         let requests = self.requests();
         let refs: Vec<(&str, u32)> = requests.iter().map(|(n, o)| (n.as_str(), *o)).collect();
         session.set_static_channels(&refs)?;
-        if self.slots.iter().any(|s| s.name == DRDYNVC_NAME) {
+        if self
+            .slots
+            .iter()
+            .any(|s| s.name.eq_ignore_ascii_case(DRDYNVC_NAME))
+        {
             session.set_raw_dvc(true);
         }
         if self.early_capability_flags() & RNS_UD_CS_SUPPORT_NETCHAR_AUTODETECT != 0 {
@@ -297,7 +302,7 @@ impl ChannelHost {
     pub fn endpoint<T: ChannelEndpoint>(&self, name: &str) -> Option<&T> {
         self.slots
             .iter()
-            .find(|s| s.name == name)
+            .find(|s| s.name.eq_ignore_ascii_case(name))
             .and_then(|s| s.endpoint.as_any().downcast_ref::<T>())
     }
 
@@ -305,7 +310,7 @@ impl ChannelHost {
     pub fn endpoint_mut<T: ChannelEndpoint>(&mut self, name: &str) -> Option<&mut T> {
         self.slots
             .iter_mut()
-            .find(|s| s.name == name)
+            .find(|s| s.name.eq_ignore_ascii_case(name))
             .and_then(|s| s.endpoint.as_any_mut().downcast_mut::<T>())
     }
 
@@ -365,7 +370,11 @@ impl ChannelHost {
 
     /// Hand one whole message to the driver of `name`; `false` when none is attached.
     fn deliver(&mut self, name: &str, now_ms: u64, message: &[u8]) -> Result<bool, HostError> {
-        let Some(slot) = self.slots.iter_mut().find(|s| s.name == name) else {
+        let Some(slot) = self
+            .slots
+            .iter_mut()
+            .find(|s| s.name.eq_ignore_ascii_case(name))
+        else {
             return Ok(false);
         };
         let out = slot

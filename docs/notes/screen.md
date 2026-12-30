@@ -113,8 +113,8 @@ paints each tile the decoder applied.
   `CacheOrder` (not a drawing operation, so not in `unrendered_orders`). Frame markers draw nothing and are not counted.
   Consequence: a server that draws with orders produces a stale picture and a non-zero counter.
   The default capabilities advertise no order support, so a default session should not see them.
-- Surface Bits with an unknown `codecID` (`SurfaceBitsUnknownCodec`) or `codecID` 0 (`SurfaceBitsUnencoded`:
-  MS-RDPBCGR 2.2.9.2.1.1 says the data "can be used without decoding" but does not state its row order or stride).
+- Surface Bits with an unknown `codecID` (`SurfaceBitsUnknownCodec`) or `codecID` 0 at a depth other than 32 bpp
+  (`SurfaceBitsUnencoded`: the row stride is not stated). At 32 bpp `codecID` 0 is drawn, see "Unencoded surface bits".
 - EGFX: `CAPROGRESSIVE` in Wire To Surface 1 and, on the own route, a progressive tile with a zero quantisation factor
   (`EgfxProgressive`; Wire To Surface 2 itself is decoded, see above), AVC420/444/444v2 (`EgfxAvc`), planar and alpha
   (`EgfxPlanarOrAlpha`), map to window and scaled output (`EgfxMapWindowOrScaled`), and a command naming a surface or
@@ -341,3 +341,11 @@ The cache capability (`GlyphCache` of MS-RDPBCGR 2.2.7.1.8) is not consulted, so
 stored all the same. Nothing else on this screen's picture of a glyph (anti-aliasing, a font's sub-pixel placement) is
 modelled: the 1 bpp bitmap is all the protocol carries.
 
+## Unencoded surface bits (2026-12-29)
+
+MS-RDPBCGR 2.2.9.2.1.1 says that with `codecID` 0 the data is not encoded and needs no decoding; it states no pixel
+order, row order or stride. Chosen reading, at 32 bpp only: `width x height x 4` octets, B, G, R and one unused octet a
+pixel, the bottom row first, as an uncompressed Bitmap Update is laid out (2.2.9.1.1.3.1.2.2). A length other than that
+is an error. A scratch client with this reading showed a Weston desktop the right way up (the `hypervkit` vGPU run,
+2026-12-29, reported by that session; this code has not been run against it). No Windows server has been seen to send
+`codecID` 0, so the reading is unverified against Windows. Other depths stay counted as `SurfaceBitsUnencoded`.

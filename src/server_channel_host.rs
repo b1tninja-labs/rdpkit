@@ -347,7 +347,7 @@ impl ServerChannelHost {
         if b.is_empty() || b.len() > 7 || !b.iter().all(|c| (0x21..=0x7E).contains(c)) {
             return Err(HostError::Attach("channel name"));
         }
-        if self.slots.iter().any(|s| s.name == name) {
+        if self.slots.iter().any(|s| s.name.eq_ignore_ascii_case(name)) {
             return Err(HostError::Attach("channel attached twice"));
         }
         if self.slots.len() >= crate::gcc::MAX_STATIC_CHANNELS {
@@ -384,7 +384,7 @@ impl ServerChannelHost {
     pub fn endpoint<T: ServerChannelEndpoint>(&self, name: &str) -> Option<&T> {
         self.slots
             .iter()
-            .find(|s| s.name == name)
+            .find(|s| s.name.eq_ignore_ascii_case(name))
             .and_then(|s| s.endpoint.as_any().downcast_ref::<T>())
     }
 
@@ -392,14 +392,16 @@ impl ServerChannelHost {
     pub fn endpoint_mut<T: ServerChannelEndpoint>(&mut self, name: &str) -> Option<&mut T> {
         self.slots
             .iter_mut()
-            .find(|s| s.name == name)
+            .find(|s| s.name.eq_ignore_ascii_case(name))
             .and_then(|s| s.endpoint.as_any_mut().downcast_mut::<T>())
     }
 
     /// Whether the endpoint of `name` was started.
     #[must_use]
     pub fn is_started(&self, name: &str) -> bool {
-        self.slots.iter().any(|s| s.name == name && s.started)
+        self.slots
+            .iter()
+            .any(|s| s.name.eq_ignore_ascii_case(name) && s.started)
     }
 
     /// Whether the session ended (disconnected or failed) and the started drivers were told
@@ -422,7 +424,7 @@ impl ServerChannelHost {
     pub fn is_tunnelled(&self, name: &str) -> bool {
         self.slots
             .iter()
-            .any(|s| s.name == name && s.tunnel.is_some())
+            .any(|s| s.name.eq_ignore_ascii_case(name) && s.tunnel.is_some())
     }
 
     /// Why the dynamic channel of the tunnelled channel `name` was not created, when it was not
@@ -431,7 +433,7 @@ impl ServerChannelHost {
     pub fn tunnel_refused(&self, name: &str) -> Option<TunnelRefusal> {
         self.slots
             .iter()
-            .find(|s| s.name == name)
+            .find(|s| s.name.eq_ignore_ascii_case(name))
             .and_then(|s| s.tunnel.as_ref())
             .and_then(|t| t.borrow().refused)
     }
@@ -547,7 +549,7 @@ impl ServerChannelHost {
             return Ok(());
         }
         let Some(di) = self.slots.iter().position(|s| {
-            s.name == DRDYNVC_NAME
+            s.name.eq_ignore_ascii_case(DRDYNVC_NAME)
                 && session.static_channel_id(&s.name).is_some()
                 && s.endpoint.as_any().is::<DvcServerChannel>()
         }) else {
@@ -565,6 +567,16 @@ impl ServerChannelHost {
             .collect();
         for i in names {
             let name = self.slots[i].name.clone();
+            // MS-RDPEDYC 3.1.5.4.2: the Create Request carries the name the client put in its Network Data.
+            let requested = session
+                .static_channel_id(&name)
+                .and_then(|id| {
+                    session
+                        .static_channels()
+                        .into_iter()
+                        .find(|(_, i)| *i == id)
+                })
+                .map_or_else(|| name.clone(), |(n, _)| n);
             let shared = Rc::new(RefCell::new(TunnelShared::default()));
             let dvc = self.slots[di]
                 .endpoint
@@ -574,7 +586,10 @@ impl ServerChannelHost {
             dvc.manager.enable_static_channel_tunnelling();
             let (_, msgs) = dvc
                 .manager
-                .create_static_channel(name.as_bytes(), Box::new(TunnelHandler(shared.clone())))
+                .create_static_channel(
+                    requested.as_bytes(),
+                    Box::new(TunnelHandler(shared.clone())),
+                )
                 .map_err(|e| HostError::Endpoint {
                     channel: name.clone(),
                     error: endpoint_error("tunnel", &e),
@@ -587,7 +602,11 @@ impl ServerChannelHost {
 
     /// Hand one whole message to the driver of `name`; `false` when none is attached.
     fn deliver(&mut self, name: &str, now_ms: u64, message: &[u8]) -> Result<bool, HostError> {
-        let Some(slot) = self.slots.iter_mut().find(|s| s.name == name) else {
+        let Some(slot) = self
+            .slots
+            .iter_mut()
+            .find(|s| s.name.eq_ignore_ascii_case(name))
+        else {
             return Ok(false);
         };
         if self.ended || slot.tunnel.is_some() {

@@ -192,8 +192,8 @@ traffic both ways:
 use rdpkit::channel_host::{ChannelHost, ClipChannel, DvcChannel, SndChannel};
 
 let mut host = ChannelHost::new();
-host.attach("RDPSND", Box::new(snd_client()))?;     // SndChannel::new(SndClient::new(rdpsnd::Policy { .. })?)
-host.attach("CLIPRDR", Box::new(clip_client()))?;   // ClipChannel::new(ClipSession::new(Role::Client, policy)?)
+host.attach("rdpsnd", Box::new(snd_client()))?;     // SndChannel::new(SndClient::new(rdpsnd::Policy { .. })?)
+host.attach("cliprdr", Box::new(clip_client()))?;   // ClipChannel::new(ClipSession::new(Role::Client, policy)?)
 host.attach("drdynvc", Box::new(dvc_client()))?;    // DvcChannel::new(DvcManager::new(DvcLimits::default()))
 host.configure(&mut session)?;                      // the CS_NET request, and raw `drdynvc` hand-out
 
@@ -205,7 +205,7 @@ while let Some(event) = session.poll_event() {
 host.pump(&mut session)?;      // send what a driver queued locally (a copy, a RAIL execute)
 ```
 
-Reach a driver with `host.endpoint_mut::<ClipChannel>("CLIPRDR")` to act locally and `take_events()` on the adapter to read
+Reach a driver with `host.endpoint_mut::<ClipChannel>("cliprdr")` to act locally and `take_events()` on the adapter to read
 what it saw. Limits, stated by the module: a driver error is returned and the host does nothing else; tunnel traffic of the
 DVC manager is handed back by `DvcChannel::take_tunnel_outbound` for the caller's tunnel; `docs/notes/channel-host.md`.
 
@@ -326,7 +326,7 @@ impl DriveBackend for MyFs {
 let drives = vec![DriveSpec { device_id: 3, name: "Share".into(), read_only: false }];
 let policy = rdpdr::Policy { computer_name: "CLIENT".into(), client_id: 7, ..rdpdr::Policy::default() };
 let session = rdpdr::Session::new(MyFs { /* .. */ }, policy, drives)?;
-host.attach("RDPDR", Box::new(DriveChannel::new(session)))?;
+host.attach("rdpdr", Box::new(DriveChannel::new(session)))?;
 ```
 
 A request that would escape the share, a write to a `read_only` drive and a message over the policy caps are refused before

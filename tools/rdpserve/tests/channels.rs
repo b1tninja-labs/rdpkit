@@ -154,7 +154,7 @@ impl Lab {
         }
         if with_clip {
             let clip = ClipSession::new(Role::Client, Policy::default()).unwrap();
-            host.attach("CLIPRDR", Box::new(ClipChannel::new(clip)))
+            host.attach("cliprdr", Box::new(ClipChannel::new(clip)))
                 .unwrap();
         }
         host.configure(&mut session).unwrap();
@@ -265,7 +265,7 @@ impl Lab {
     /// The clipboard "user": announce nothing by itself, answer requests, fetch what the server announces.
     fn pump_clip(&mut self) {
         let text = self.clip_text.clone();
-        let Some(ch) = self.host.endpoint_mut::<ClipChannel>("CLIPRDR") else {
+        let Some(ch) = self.host.endpoint_mut::<ClipChannel>("cliprdr") else {
             return;
         };
         for ev in ch.take_events() {
@@ -495,7 +495,7 @@ fn clipboard_input_refresh_suppress_and_shutdown_in_one_session() {
     let secret_text = "clipboard text that must never be logged";
     lab.clip_text = utf16(secret_text);
     {
-        let ch = lab.host.endpoint_mut::<ClipChannel>("CLIPRDR").unwrap();
+        let ch = lab.host.endpoint_mut::<ClipChannel>("cliprdr").unwrap();
         let pdu = ch
             .session_mut()
             .local_copy(&[LongFormatName {

@@ -268,7 +268,7 @@ fn play(session: &mut ServerSession, dynamic: bool, message: &[u8]) {
             .send_channel("drdynvc", &pdu.encode().unwrap())
             .unwrap();
     } else {
-        session.send_channel("RDPSND", message).unwrap();
+        session.send_channel("rdpsnd", message).unwrap();
     }
 }
 
@@ -316,7 +316,7 @@ fn channel_message(
     let Mode::Sound { dynamic, blocks } = mode else {
         return;
     };
-    if name == "RDPSND" && !dynamic {
+    if name == "rdpsnd" && !dynamic {
         audio_message(session, report, dynamic, blocks, data);
     } else if name == "drdynvc" && dynamic {
         match DvcPdu::decode(data, DvcSender::Client).unwrap() {

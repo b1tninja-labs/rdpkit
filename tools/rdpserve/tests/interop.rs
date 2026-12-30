@@ -155,7 +155,7 @@ fn every_channel_at_once_clipboard_drive_audio_and_the_graphics_pipeline() {
     assert_eq!(report.error, None, "server: {:?}", report.error);
     assert_eq!(
         out.channels.requested,
-        ["CLIPRDR", "RDPDR", "RDPSND", "drdynvc"]
+        ["cliprdr", "rdpdr", "rdpsnd", "drdynvc"]
     );
     assert!(out.channels.errors.is_empty(), "{:?}", out.channels.errors);
 
@@ -235,7 +235,7 @@ fn a_client_that_enables_audio_gets_no_tone_when_the_server_did_not() {
     );
     let (report, _) = s.finish();
     assert_eq!(out.error, None);
-    assert_eq!(out.channels.requested, ["RDPSND"]);
+    assert_eq!(out.channels.requested, ["rdpsnd"]);
     assert_eq!(out.channels.audio.samples, 0);
     assert!(!out.channels.audio.negotiated);
     assert_eq!(report.audio.samples_sent, 0);
@@ -267,7 +267,7 @@ fn a_drive_nobody_lists_is_never_read_and_a_share_the_server_did_not_enable_is_s
     );
     let (report, _) = s.finish();
     assert_eq!(out.error, None);
-    assert_eq!(out.channels.requested, ["RDPDR"]);
+    assert_eq!(out.channels.requested, ["rdpdr"]);
     assert!(!out.channels.drive.announced);
     assert_eq!(
         out.channels.drive.stats,

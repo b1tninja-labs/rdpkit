@@ -1430,6 +1430,31 @@ fn create_static(m: &mut DvcManager, id: u32) -> Vec<Vec<u8>> {
     .unwrap()
 }
 
+#[test]
+fn a_tunnelled_static_name_matches_in_any_case_and_a_dynamic_name_does_not() {
+    let (mut m, _) = tunnelling(true, DvcLimits::default());
+    let h = || -> Box<dyn DvcHandler> {
+        Box::new(Chunker {
+            chunks: Chunks::default(),
+        })
+    };
+    assert!(m.register_static_channel(b"CLIPRDR", h()).is_err());
+    m.register(b"testdvc", h()).unwrap();
+    let mut create = |id, name: &[u8]| {
+        let out = m
+            .handle(&enc(DvcPdu::CreateRequest {
+                channel_id: id,
+                priority: 0,
+                name: name.to_vec(),
+            }))
+            .unwrap();
+        client_pdu(&out[0])
+    };
+    let answer = |channel_id, status| DvcPdu::CreateResponse { channel_id, status };
+    assert_eq!(create(5, b"CLIPRDR"), answer(5, 0));
+    assert_eq!(create(6, b"TESTDVC"), answer(6, CREATE_STATUS_FAILED));
+}
+
 fn data_first(id: u32, total: u32, data: &[u8]) -> Vec<u8> {
     enc(DvcPdu::DataFirst {
         channel_id: id,

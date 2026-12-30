@@ -932,6 +932,57 @@ fn clip_exchange(
 }
 
 #[test]
+fn channel_names_go_out_in_lower_case_and_are_found_in_any_case() {
+    // The names of the drivers, as the Connect Initial of MS-RDPBCGR 4.1.3 spells them.
+    let mut host = ChannelHost::new();
+    host.attach(SndChannel::NAME, Box::new(snd_client()))
+        .unwrap();
+    host.attach(ClipChannel::NAME, Box::new(clip_client()))
+        .unwrap();
+    assert_eq!(
+        (SndChannel::NAME, ClipChannel::NAME, RailChannel::NAME),
+        ("rdpsnd", "cliprdr", "rail")
+    );
+    assert_eq!(DriveChannel::<NoFiles>::NAME, "rdpdr");
+    assert!(host.endpoint::<SndChannel>("RDPSND").is_some());
+    assert!(host.endpoint_mut::<ClipChannel>("CLIPRDR").is_some());
+    assert!(
+        host.attach("CLIPRDR", Box::new(clip_client())).is_err(),
+        "one channel under two spellings"
+    );
+
+    let mut s = session();
+    assert!(
+        s.set_static_channels(&[("cliprdr", 0), ("CLIPRDR", 0)])
+            .is_err()
+    );
+    host.configure(&mut s).unwrap();
+    let mut h = H::new(s, host);
+    h.feed(&CONNECTION_CONFIRM);
+    assert_eq!(
+        h.requested_channels(),
+        vec![
+            ("rdpsnd".to_string(), DEFAULT_CHANNEL_OPTIONS),
+            ("cliprdr".to_string(), CLIPRDR_CHANNEL_OPTIONS),
+        ]
+    );
+    h.run(&join_packets(&[1004, 1005])[1..]);
+    assert_eq!(h.s.static_channel_id("CLIPRDR"), Some(1005));
+    assert_eq!(h.s.static_channel_id("RdpSnd"), Some(1004));
+}
+
+#[test]
+fn a_caller_s_rail_channel_in_another_case_is_not_requested_twice() {
+    let mut s = session();
+    s.set_static_channels(&[("RAIL", 0)]).unwrap();
+    s.set_remote_programs(rail_caps(), window_caps(), true)
+        .unwrap();
+    let mut h = H::new(s, ChannelHost::new());
+    h.feed(&CONNECTION_CONFIRM);
+    assert_eq!(h.requested_channels(), vec![("RAIL".to_string(), 0)]);
+}
+
+#[test]
 fn two_static_channels_and_a_dynamic_channel_run_end_to_end_through_the_host() {
     let mut s = session();
     let host = host_of_three();
@@ -1256,7 +1307,7 @@ fn remote_programs_adds_the_channel_the_flags_and_the_capability_sets() {
     let requested = h.requested_channels();
     assert_eq!(requested.len(), 2);
     assert_eq!(requested[0], ("other".to_string(), 0));
-    assert_eq!(requested[1].0, "RAIL");
+    assert_eq!(requested[1].0, "rail");
     h.run(&join_packets(&[1004, 1005])[1..]);
     assert_eq!(h.s.static_channel_id("RAIL"), Some(1005));
     h.run(&activation_packets(&da));

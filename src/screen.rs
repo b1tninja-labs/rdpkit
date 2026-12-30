@@ -91,8 +91,8 @@ use crate::provenance::{Pixels, Provenance, Screenshot};
 use crate::rdpedc::CompositionClient;
 use crate::session::Event;
 use crate::update::{
-    ColorPointer, LargePointer, MAX_LARGE_POINTER_DIM, MAX_POINTER_DIM, PointerUpdate, SurfaceBits,
-    SurfaceCommand, and_mask_stride, xor_mask_stride,
+    ColorPointer, ExBitmapData, LargePointer, MAX_LARGE_POINTER_DIM, MAX_POINTER_DIM,
+    PointerUpdate, SurfaceBits, SurfaceCommand, and_mask_stride, xor_mask_stride,
 };
 use crate::{Error, nscodec, progressive, rfx};
 
@@ -200,7 +200,7 @@ pub enum Unsupported {
     CacheOrder,
     /// Set or Stream Surface Bits whose `codecID` is neither configured id nor zero.
     SurfaceBitsUnknownCodec,
-    /// Set or Stream Surface Bits with `codecID` 0: the layout of unencoded data is not stated.
+    /// Set or Stream Surface Bits with `codecID` 0 at a depth other than 32 bpp: its row stride is not stated.
     SurfaceBitsUnencoded,
     /// `RemoteFX` Progressive the screen did not draw: `CAPROGRESSIVE` in Wire To Surface 1, or a
     /// Wire To Surface 2 tile with a zero quantisation factor (Wire To Surface 2 is decoded).
@@ -2035,6 +2035,8 @@ impl Screen {
                 Some(c) => apply_rfx(c, left, top, &b.bitmap.data)?,
                 None => None,
             }
+        } else if id == 0 && b.bitmap.bpp == 32 {
+            self.blit_unencoded(left, top, &b.bitmap)?
         } else {
             self.count(if id == 0 {
                 Unsupported::SurfaceBitsUnencoded
@@ -2045,6 +2047,32 @@ impl Screen {
         };
         self.mark(dirty);
         Ok(())
+    }
+
+    /// Draw 32 bpp surface bits with `codecID` 0: four octets a pixel in B, G, R, unused order, no row padding, the
+    /// bottom row first. MS-RDPBCGR 2.2.9.2.1.1 only says the data needs no decoding; the pixel and row order are
+    /// those of an uncompressed Bitmap Update (2.2.9.1.1.3.1.2.2), a chosen reading (`docs/notes/screen.md`).
+    fn blit_unencoded(
+        &mut self,
+        left: i64,
+        top: i64,
+        bitmap: &ExBitmapData,
+    ) -> Result<Option<Rect>, Error> {
+        let (w, h) = (usize::from(bitmap.width), usize::from(bitmap.height));
+        if px_bytes(w, h) != Some(bitmap.data.len()) {
+            return Err(Error::Invalid("unencoded surface bits length"));
+        }
+        if bitmap.data.is_empty() {
+            return Ok(None);
+        }
+        let mut top_down = Vec::with_capacity(bitmap.data.len());
+        for row in bitmap.data.chunks_exact(w * 4).rev() {
+            top_down.extend_from_slice(row);
+        }
+        Ok(self
+            .canvas
+            .as_mut()
+            .and_then(|c| c.blit(left, top, w, h, &top_down, false)))
     }
 
     /// Apply a pointer update.

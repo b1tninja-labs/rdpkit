@@ -13030,7 +13030,8 @@ mod third {
                 dest_right: 4,
                 dest_bottom: 4,
                 bitmap: ExBitmapData {
-                    bpp: 32,
+                    // 16 bpp: unencoded data at 32 bpp is drawn.
+                    bpp: if codec == 0 { 16 } else { 32 },
                     codec_id: codec,
                     width: 4,
                     height: 4,
