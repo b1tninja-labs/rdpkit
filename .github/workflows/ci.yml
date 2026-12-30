@@ -43,6 +43,9 @@ jobs:
           - { tool: labrun, os: ubuntu-latest }
           # labrun has code for systems that are not Unix, which only a Windows run compiles.
           - { tool: labrun, os: windows-latest }
+          # Smart cards: WinSCard on Windows, pcsc-lite elsewhere, whose integer widths differ.
+          - { tool: rdpkit-pcsc, os: ubuntu-latest }
+          - { tool: rdpkit-pcsc, os: windows-latest }
           - { tool: rdpconnect, os: ubuntu-latest }
           - { tool: rdpserve, os: ubuntu-latest }
           - { tool: rdpweb, os: ubuntu-latest }
@@ -86,6 +89,15 @@ jobs:
           repository: b1tninja-labs/wasihost
           path: wasihost
           persist-credentials: false
+      - uses: actions/checkout@v4
+        if: matrix.tool == 'rdpkit-pcsc'
+        with:
+          repository: b1tninja-labs/pcsckit
+          path: pcsckit
+          persist-credentials: false
+      - name: Install the pcsc-lite development package
+        if: matrix.tool == 'rdpkit-pcsc' && runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libpcsclite-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

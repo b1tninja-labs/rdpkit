@@ -1,0 +1,28 @@
+[package]
+name = "rdpkit-pcsc"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Smart card redirection over the system PC/SC service: rdpkit's SmartCardBackend implemented with pcsckit"
+license = "Apache-2.0"
+repository = "https://github.com/b1tninja-labs/rdpkit"
+publish = false
+
+# Standalone: not a member of any workspace, so `cargo test` in the repository root never builds it and the
+# library's dependency graph (none) is unchanged. Building it is how the system PC/SC library is linked at all.
+[workspace]
+
+[dependencies]
+# The library under test, by path.
+rdpkit = { version = "0.2.0", path = "../.." }
+# The portfolio's own binding of the system PC/SC service (Apache-2.0, first-party, no third-party code), by path to a
+# sibling checkout (owner direction: no third-party dependency).
+pcsckit = { path = "../../../pcsckit/crates/pcsckit" }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }

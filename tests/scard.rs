@@ -20,11 +20,11 @@
 )]
 
 use rdpkit::Error;
-use rdpkit::rdpdr::NtStatus;
+use rdpkit::rdpdr::{DeviceHandler, NtStatus, RequestBody};
 use rdpkit::scard::{
     AtrMask, Blocking, Bytes, Call, CardState, CardStatus, Charset, ControlOutcome, IoRequest,
     Output, PendingToken, Policy, ReaderStateCall, ReaderStateReturn, Return, SCARD_AUTOALLOCATE,
-    ScardClient, ScardCode, ScardContext, ScardHandle, SmartCardBackend, StringOp,
+    ScardClient, ScardCode, ScardContext, ScardDevice, ScardHandle, SmartCardBackend, StringOp,
     TransmitResponse, TwoStringOp, decode_multistring, encode_multistring, ioctl, reader_state,
     scope, value,
 };
@@ -967,6 +967,8 @@ struct Mock {
     release_fails: bool,
     defer: bool,
     cancel_fails: bool,
+    told_pending: Vec<PendingToken>,
+    told_abandoned: Vec<PendingToken>,
 }
 
 impl SmartCardBackend for Mock {
@@ -1056,6 +1058,12 @@ impl SmartCardBackend for Mock {
         } else {
             Blocking::Ready(self.get_status_change(c, t, readers))
         }
+    }
+    fn call_pending(&mut self, token: PendingToken) {
+        self.told_pending.push(token);
+    }
+    fn call_abandoned(&mut self, token: PendingToken) {
+        self.told_abandoned.push(token);
     }
     fn begin_transaction_deferred(&mut self, h: &ScardHandle) -> Blocking<()> {
         self.log.push("begin_deferred");
@@ -2198,4 +2206,50 @@ fn locate_cards_by_atr_encodes_at_most_a_thousand_masks() {
     };
     assert!(call(1000).encode().is_ok());
     assert!(call(1001).encode().is_err());
+}
+
+#[test]
+fn a_backend_is_told_the_token_of_a_pending_call_and_of_one_abandoned() {
+    let mut c = mock();
+    let context = establish(&mut c);
+    let gsc = status_change_call(&context);
+    let begin = Call::BeginTransaction {
+        handle: ScardHandle::new(context.clone(), &HND).unwrap(),
+        disposition: 0,
+    };
+    // A call answered at once has no token.
+    let _ = deferred(&mut c, &gsc);
+    assert!(c.backend().told_pending.is_empty());
+
+    c.backend_mut().defer = true;
+    let a = pending_token(&deferred(&mut c, &gsc));
+    let b = pending_token(&deferred(&mut c, &begin));
+    assert_eq!(c.backend().told_pending, [a, b]);
+    assert!(c.abandon(b));
+    assert!(!c.abandon(b));
+    assert_eq!(c.backend().told_abandoned, [b]);
+}
+
+#[test]
+fn a_device_names_the_request_held_under_a_token() {
+    let mut c = mock();
+    c.backend_mut().defer = true;
+    let context = establish(&mut c);
+    let gsc = status_change_call(&context);
+    let mut device = ScardDevice::new(5, c);
+    let request = rdpkit::rdpdr::IoRequest {
+        device_id: 5,
+        file_id: 1,
+        completion_id: 42,
+        body: RequestBody::DeviceControl {
+            output_buffer_length: 2048,
+            io_control_code: gsc.ioctl(),
+            input: gsc.encode().unwrap(),
+        },
+    };
+    device.handle_io(&request).unwrap();
+    let token = device.client().backend().told_pending[0];
+    assert_eq!(device.completion_of(token), Some(42));
+    device.complete(42, status_return(1)).unwrap();
+    assert_eq!(device.completion_of(token), None);
 }
