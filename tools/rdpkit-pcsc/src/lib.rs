@@ -31,7 +31,8 @@
 //! # What is forwarded
 //!
 //! Establish, release, check and cancel a context; list readers and reader groups; status change; connect, reconnect
-//! and disconnect; begin and end a transaction; state and status; transmit; control; get and set an attribute. On
+//! and disconnect; begin and end a transaction; state and status; transmit; get an attribute; control, for the codes
+//! named below. On
 //! Windows also `LocateCards`, `LocateCardsByATR`, `ReadCache`, `GetTransmitCount`, `GetReaderIcon`,
 //! `GetDeviceTypeId` and `AccessStartedEvent`; `pcsc-lite` has none of these and answers
 //! `SCARD_E_UNSUPPORTED_FEATURE` (`AccessStartedEvent` succeeds).
@@ -42,6 +43,22 @@
 //! `SCARD_E_UNSUPPORTED_FEATURE` (the trait's default): introducing and forgetting a reader group or a reader, adding a
 //! reader to a group and removing it, and `WriteCache`.
 //!
+//! What goes to the reader's driver is limited too, since a driver may do anything with it:
+//!
+//! - `Control` forwards `CM_IOCTL_GET_FEATURE_REQUEST` and, on the same connection afterwards, the codes that answer
+//!   lists for PIN entry, its messages, keys, display and properties (PC/SC Part 10 2.3, tags 1 to 7 and 10 to 18).
+//!   Passing a command to the reader (tags 8 and 9), the CCID escape (19) and every other code are refused, unless the
+//!   owner calls [`PcscBackend::forward_every_control_code`].
+//! - `SetAttrib` is refused unless the owner calls [`PcscBackend::forward_set_attribute`].
+//!
+//! # One reader, several connections
+//!
+//! The session thread makes the card calls, and it is also the thread that would read the `EndTransaction` of a
+//! transaction. So while one connection of this backend holds or waits for a transaction on a reader, calls on its
+//! other connections to that reader answer `SCARD_E_SHARING_VIOLATION` without reaching the service, a
+//! `BeginTransaction` among them; a `Disconnect` among them succeeds and is carried out when the reader is free. A
+//! transaction another application holds can still make a card call wait in the service until that application ends it.
+//!
 //! # What is changed on the way
 //!
 //! - The protocol, card state and control code numbers of the protocol are Windows'; on Linux they are translated.
@@ -51,14 +68,15 @@
 //! - An ATR longer than the 32 octets of `Status_Return` is cut there.
 //! - A card handle must be used with the context it was connected under.
 //! - While a `BeginTransaction` waits on a connection, other calls on that connection answer
-//!   `SCARD_E_SHARING_VIOLATION`.
+//!   `SCARD_E_SHARING_VIOLATION`. A `Disconnect` then succeeds, the pending call is answered `SCARD_E_INVALID_HANDLE`,
+//!   and the connection closes in the service when its wait ends.
 //!
 //! [`ScardDevice`]: rdpkit::scard::ScardDevice
 
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread;
@@ -76,7 +94,7 @@ use rdpkit::scard::{
 
 /// The most card connections held at once (this crate's bound).
 pub const MAX_CARDS: usize = 64;
-/// The most calls waiting on threads at once, those cancelled but not yet ended included (this crate's bound).
+/// The most threads waiting in the service at once, those of cancelled calls included (this crate's bound).
 pub const MAX_WAITING: usize = 128;
 /// How long one wait in the service lasts before the thread looks whether the call was cancelled.
 const SLICE: Duration = Duration::from_millis(250);
@@ -167,6 +185,33 @@ fn local_control_code(code: u32) -> u32 {
     }
 }
 
+/// `CM_IOCTL_GET_FEATURE_REQUEST`'s function number (PC/SC Part 10 2.2).
+const GET_FEATURE_REQUEST: u32 = 3400;
+
+/// The control codes of a feature list (PC/SC Part 10 2.2: tag, length 4, code in big-endian) that a server may use.
+/// Left out: tags 8 and 9 (a command for the reader itself) and 19 (the CCID escape).
+fn permitted_features(mut list: &[u8]) -> Vec<u32> {
+    let mut codes = Vec::new();
+    while let [tag, length, rest @ ..] = list {
+        let Some((value, rest)) = rest.split_at_checked(usize::from(*length)) else {
+            break;
+        };
+        if let (1..=7 | 10..=18, Ok(value)) = (*tag, value.try_into()) {
+            codes.push(u32::from_be_bytes(value));
+        }
+        list = rest;
+    }
+    codes
+}
+
+/// Whether the server's `Control` code goes to the driver: the feature list request, a code that list named, or
+/// anything when the owner asked for that.
+fn may_control(code: u32, every: bool, listed: &[u32]) -> bool {
+    every
+        || local_control_code(code) == pcsckit::control_code(GET_FEATURE_REQUEST)
+        || listed.contains(&code)
+}
+
 fn scope_of(requested: u32) -> Result<Scope, ScardCode> {
     match requested {
         scope::SCARD_SCOPE_USER => Ok(Scope::User),
@@ -220,8 +265,74 @@ struct Held {
     scope: Scope,
 }
 
+/// What the waiting threads and the session thread both see.
+#[derive(Default)]
+struct Shared {
+    /// The reader each transaction, held or waited for, is on. One connection at a time may have one.
+    claims: Mutex<BTreeMap<CString, Claim>>,
+    /// The threads that have not ended yet.
+    live: AtomicUsize,
+}
+
+struct Claim {
+    owner: u64,
+    /// Transactions nest.
+    depth: u32,
+}
+
+impl Shared {
+    fn held_by_other(&self, reader: &CString, link: u64) -> bool {
+        locked(&self.claims)
+            .get(reader)
+            .is_some_and(|claim| claim.owner != link)
+    }
+
+    /// Takes the reader for one more transaction of `link`, unless another connection has it.
+    fn claim(&self, reader: &CString, link: u64) -> Result<(), ScardCode> {
+        let mut claims = locked(&self.claims);
+        let claim = claims.entry(reader.clone()).or_insert(Claim {
+            owner: link,
+            depth: 0,
+        });
+        if claim.owner != link {
+            return Err(ScardCode::E_SHARING_VIOLATION);
+        }
+        claim.depth += 1;
+        Ok(())
+    }
+
+    fn unclaim(&self, reader: &CString, link: u64) {
+        let mut claims = locked(&self.claims);
+        if let Some(claim) = claims.get_mut(reader).filter(|claim| claim.owner == link) {
+            claim.depth = claim.depth.saturating_sub(1);
+            if claim.depth == 0 {
+                claims.remove(reader);
+            }
+        }
+    }
+}
+
+/// Counts a waiting thread for as long as it lives.
+struct Live(Arc<Shared>);
+
+impl Live {
+    fn new(shared: &Arc<Shared>) -> Self {
+        shared.live.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(shared))
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.live.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// One card connection, shared with a thread that waits in `BeginTransaction` on it.
 struct Link {
+    id: u64,
+    reader: CString,
+    shared: Arc<Shared>,
     card: Mutex<Option<Card>>,
     /// The disposition a `Disconnect` asked for while the thread still held the connection.
     parting: Mutex<Option<Disposition>>,
@@ -230,9 +341,20 @@ struct Link {
 impl Drop for Link {
     fn drop(&mut self) {
         let card = locked(&self.card).take();
-        // Without a `Disconnect` the card is dropped, which resets it.
-        if let (Some(card), Some(how)) = (card, *locked(&self.parting)) {
-            let _ = card.disconnect(how);
+        match (card, *locked(&self.parting)) {
+            (Some(card), Some(how)) => {
+                let _ = card.disconnect(how);
+            }
+            // Without a `Disconnect` the card is dropped, which resets it.
+            (card, _) => drop(card),
+        }
+        // Closing the connection ended its transactions.
+        let mut claims = locked(&self.shared.claims);
+        if claims
+            .get(&self.reader)
+            .is_some_and(|claim| claim.owner == self.id)
+        {
+            claims.remove(&self.reader);
         }
     }
 }
@@ -254,6 +376,8 @@ fn on_card<T>(
 struct Connected {
     context: u64,
     link: Arc<Link>,
+    /// The control codes this connection's feature list named.
+    features: Vec<u32>,
 }
 
 enum Waiting {
@@ -305,6 +429,7 @@ fn give_back(link: &Link) {
     if let Some(card) = locked(&link.card).as_mut() {
         let _ = card.end_transaction(Disposition::LeaveCard);
     }
+    link.shared.unclaim(&link.reader, link.id);
 }
 
 /// The smart card calls of an RDP server, served by this computer's PC/SC service.
@@ -315,6 +440,13 @@ pub struct PcscBackend {
     /// The service's own bytes for each reader name shown to the server.
     names: BTreeMap<String, CString>,
     jobs: Vec<Job>,
+    /// Answers decided on the session thread, not yet taken: context, token, answer.
+    ready: Vec<(u64, PendingToken, Return)>,
+    /// Disconnected connections that wait for their reader to be free.
+    parted: Vec<Arc<Link>>,
+    shared: Arc<Shared>,
+    every_control_code: bool,
+    set_attribute: bool,
     last: u64,
     waker: Option<Waker>,
 }
@@ -345,6 +477,23 @@ impl PcscBackend {
         self.waker = Some(Arc::new(waker));
     }
 
+    /// Forwards every `Control` code to the reader's driver, not only the PIN entry features (see the crate
+    /// documentation). A server can then send the driver anything.
+    pub fn forward_every_control_code(&mut self) {
+        self.every_control_code = true;
+    }
+
+    /// Forwards `SetAttrib`, which lets the server write the reader's and its driver's attributes.
+    pub fn forward_set_attribute(&mut self) {
+        self.set_attribute = true;
+    }
+
+    /// The threads still in the service, those of calls already cancelled among them.
+    #[must_use]
+    pub fn live_threads(&self) -> usize {
+        self.shared.live.load(Ordering::SeqCst)
+    }
+
     /// The calls still waiting on the service.
     #[must_use]
     pub fn waiting_calls(&self) -> usize {
@@ -360,7 +509,11 @@ impl PcscBackend {
     /// The answers of the pending calls that have finished, for [`rdpkit::scard::ScardClient::complete`]. With a
     /// [`ScardDevice`] use [`finished_requests`].
     pub fn take_finished(&mut self) -> Vec<(PendingToken, Return)> {
-        let mut finished = Vec::new();
+        self.flush_parted();
+        let mut finished: Vec<_> = std::mem::take(&mut self.ready)
+            .into_iter()
+            .map(|(_, token, answer)| (token, answer))
+            .collect();
         self.jobs.retain(|job| {
             let Some(token) = job.token else {
                 return true;
@@ -421,7 +574,49 @@ impl PcscBackend {
         handle: &ScardHandle,
         call: impl FnOnce(&mut Card) -> Result<T, Error>,
     ) -> Result<T, ScardCode> {
-        on_card(&self.connected(handle)?.1.link, call)
+        let link = &self.connected(handle)?.1.link;
+        // Such a call could wait in the service for a transaction only this thread can end.
+        if self.shared.held_by_other(&link.reader, link.id) {
+            return Err(ScardCode::E_SHARING_VIOLATION);
+        }
+        on_card(link, call)
+    }
+
+    /// Closes a connection now, or once no other connection has its reader.
+    fn close(&mut self, link: Arc<Link>) {
+        if self.shared.held_by_other(&link.reader, link.id) {
+            self.parted.push(link);
+        }
+    }
+
+    fn flush_parted(&mut self) {
+        let shared = &self.shared;
+        self.parted
+            .retain(|link| shared.held_by_other(&link.reader, link.id));
+    }
+
+    /// Closes the connections `which` picks, those that have a reader first.
+    fn close_where(&mut self, which: impl Fn(&Connected) -> bool) {
+        let claims = locked(&self.shared.claims);
+        let mut going: Vec<_> = self
+            .cards
+            .iter()
+            .filter(|(_, card)| which(card))
+            .map(|(&id, card)| {
+                let holds = claims
+                    .get(&card.link.reader)
+                    .is_some_and(|claim| claim.owner == id);
+                (!holds, id)
+            })
+            .collect();
+        drop(claims);
+        going.sort_unstable();
+        for (_, id) in going {
+            if let Some(connected) = self.cards.remove(&id) {
+                self.close(connected.link);
+            }
+        }
+        self.flush_parted();
     }
 
     /// The reader name in the service's bytes.
@@ -446,6 +641,7 @@ impl PcscBackend {
             .partition(|job| job.context == context);
         self.jobs = kept;
         gone.into_iter().for_each(Job::retire);
+        self.ready.retain(|(owner, ..)| *owner != context);
     }
 
     fn wait_for_change(
@@ -454,7 +650,7 @@ impl PcscBackend {
         timeout: u32,
         asked: &[ReaderStateCall],
     ) -> Result<(), ScardCode> {
-        if self.jobs.len() >= MAX_WAITING {
+        if self.jobs.len() >= MAX_WAITING || self.live_threads() >= MAX_WAITING {
             return Err(ScardCode::E_NO_MEMORY);
         }
         // A context of its own: `pcsc-lite` lets one call at a time use a context.
@@ -465,9 +661,11 @@ impl PcscBackend {
         let (send, result) = mpsc::channel();
         let waker = self.waker.clone();
         let (waiting, stop) = (service.clone(), Arc::clone(&cancelled));
+        let live = Live::new(&self.shared);
         thread::Builder::new()
             .name("rdpkit-pcsc-status".into())
             .spawn(move || {
+                let _live = live;
                 let mut states = states(&names, &asked);
                 let deadline = (timeout != NO_LIMIT)
                     .then(|| Instant::now() + Duration::from_millis(timeout.into()));
@@ -506,18 +704,20 @@ impl PcscBackend {
     fn start_transaction(&mut self, handle: &ScardHandle) -> Result<Blocking<()>, ScardCode> {
         let (_, connected) = self.connected(handle)?;
         let (context, link) = (connected.context, Arc::clone(&connected.link));
-        if self.jobs.len() >= MAX_WAITING {
+        if self.jobs.len() >= MAX_WAITING || self.live_threads() >= MAX_WAITING {
             return Err(ScardCode::E_NO_MEMORY);
         }
-        // A second `BeginTransaction` while one waits would only queue behind it.
+        // A second `BeginTransaction` while one waits would only queue behind it, on a thread nothing can stop.
         if link.card.try_lock().is_err() {
             return Err(ScardCode::E_SHARING_VIOLATION);
         }
+        self.shared.claim(&link.reader, link.id)?;
         let abandoned = Arc::new(Mutex::new(false));
         let (send, result) = mpsc::channel();
         let waker = self.waker.clone();
         let (held, gone) = (Arc::clone(&link), Arc::clone(&abandoned));
-        thread::Builder::new()
+        let live = Live::new(&self.shared);
+        let spawned = thread::Builder::new()
             .name("rdpkit-pcsc-begin".into())
             .spawn(move || {
                 // The connection is let go before the answer is sent, so the next call finds it free.
@@ -525,21 +725,30 @@ impl PcscBackend {
                     Some(card) => card.begin_transaction().map_err(code),
                     None => Err(ScardCode::E_INVALID_HANDLE),
                 };
+                if outcome.is_err() {
+                    held.shared.unclaim(&held.reader, held.id);
+                }
                 let abandoned = locked(&gone);
                 if *abandoned {
                     if outcome.is_ok() {
                         give_back(&held);
                     }
+                    drop(held);
+                    drop(live);
                     return;
                 }
                 drop(held);
+                drop(live);
                 let _ = send.send(outcome);
                 drop(abandoned);
                 if let Some(waker) = waker {
                     waker();
                 }
-            })
-            .map_err(|_| ScardCode::E_NO_MEMORY)?;
+            });
+        if spawned.is_err() {
+            link.shared.unclaim(&link.reader, link.id);
+            return Err(ScardCode::E_NO_MEMORY);
+        }
         if let Ok(outcome) = result.recv_timeout(GRACE) {
             return Ok(Blocking::Ready(outcome));
         }
@@ -561,6 +770,7 @@ impl Drop for PcscBackend {
         std::mem::take(&mut self.jobs)
             .into_iter()
             .for_each(Job::retire);
+        self.close_where(|_| true);
     }
 }
 
@@ -601,7 +811,7 @@ impl SmartCardBackend for PcscBackend {
         let (id, _) = self.held(context)?;
         self.retire_context(id);
         // The service closes a context's connections with it; dropping each does the same, with a reset.
-        self.cards.retain(|_, card| card.context != id);
+        self.close_where(|card| card.context == id);
         self.contexts.remove(&id);
         Ok(())
     }
@@ -802,6 +1012,7 @@ impl SmartCardBackend for PcscBackend {
     }
 
     fn call_abandoned(&mut self, token: PendingToken) {
+        self.ready.retain(|(_, ready, _)| *ready != token);
         if let Some(at) = self.jobs.iter().position(|job| job.token == Some(token)) {
             self.jobs.remove(at).retire();
         }
@@ -816,7 +1027,7 @@ impl SmartCardBackend for PcscBackend {
     ) -> Result<(ScardHandle, u32), ScardCode> {
         let (owner, held) = self.held(context)?;
         let scope = held.scope;
-        if self.cards.len() >= MAX_CARDS {
+        if self.cards.len() + self.parted.len() >= MAX_CARDS {
             return Err(ScardCode::E_NO_MEMORY);
         }
         let (share, preferred) = (share_mode(share)?, protocols(preferred)?);
@@ -830,6 +1041,9 @@ impl SmartCardBackend for PcscBackend {
         let handle = ScardHandle::new(context.clone(), &id.to_le_bytes())
             .map_err(|_| ScardCode::F_INTERNAL_ERROR)?;
         let link = Arc::new(Link {
+            id,
+            reader,
+            shared: Arc::clone(&self.shared),
             card: Mutex::new(Some(card)),
             parting: Mutex::new(None),
         });
@@ -838,6 +1052,7 @@ impl SmartCardBackend for PcscBackend {
             Connected {
                 context: owner,
                 link,
+                features: Vec::new(),
             },
         );
         Ok((handle, active))
@@ -864,17 +1079,52 @@ impl SmartCardBackend for PcscBackend {
         let Some(connected) = self.cards.remove(&id) else {
             return Err(ScardCode::E_INVALID_HANDLE);
         };
-        *locked(&connected.link.parting) = Some(how);
+        // A `BeginTransaction` still pending on it is answered now; its thread gives the transaction back.
+        let (ended, kept): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.jobs)
+                .into_iter()
+                .partition(|job| match &job.waiting {
+                    Waiting::Transaction { link, .. } => link.id == id,
+                    Waiting::Change { .. } => false,
+                });
+        self.jobs = kept;
+        for job in ended {
+            if let Some(token) = job.token {
+                let answer = Return::Long {
+                    code: ScardCode::E_INVALID_HANDLE,
+                };
+                self.ready.push((job.context, token, answer));
+                if let Some(waker) = &self.waker {
+                    waker();
+                }
+            }
+            job.retire();
+        }
+        let link = connected.link;
+        *locked(&link.parting) = Some(how);
+        if self.shared.held_by_other(&link.reader, link.id) {
+            self.parted.push(link);
+            return Ok(());
+        }
         // A thread still in `BeginTransaction` holds the connection: it disconnects when it lets go.
-        let Some(link) = Arc::into_inner(connected.link) else {
+        let Some(link) = Arc::into_inner(link) else {
             return Ok(());
         };
         let card = locked(&link.card).take();
-        card.map_or(Ok(()), |card| card.disconnect(how).map_err(code))
+        let outcome = card.map_or(Ok(()), |card| card.disconnect(how).map_err(code));
+        drop(link);
+        self.flush_parted();
+        outcome
     }
 
     fn begin_transaction(&mut self, handle: &ScardHandle) -> Result<(), ScardCode> {
-        self.with_card(handle, Card::begin_transaction)
+        let link = Arc::clone(&self.connected(handle)?.1.link);
+        self.shared.claim(&link.reader, link.id)?;
+        let outcome = self.with_card(handle, Card::begin_transaction);
+        if outcome.is_err() {
+            self.shared.unclaim(&link.reader, link.id);
+        }
+        outcome
     }
 
     fn begin_transaction_deferred(&mut self, handle: &ScardHandle) -> Blocking<()> {
@@ -884,7 +1134,16 @@ impl SmartCardBackend for PcscBackend {
 
     fn end_transaction(&mut self, handle: &ScardHandle, how: u32) -> Result<(), ScardCode> {
         let how = disposition(how)?;
-        self.with_card(handle, |card| card.end_transaction(how))
+        let outcome = self.with_card(handle, |card| card.end_transaction(how));
+        if matches!(
+            outcome,
+            Ok(()) | Err(ScardCode::W_RESET_CARD | ScardCode::W_REMOVED_CARD)
+        ) {
+            let link = &self.connected(handle)?.1.link;
+            self.shared.unclaim(&link.reader, link.id);
+            self.flush_parted();
+        }
+        outcome
     }
 
     fn state(&mut self, handle: &ScardHandle) -> Result<CardState, ScardCode> {
@@ -956,11 +1215,18 @@ impl SmartCardBackend for PcscBackend {
         control_code: u32,
         input: &[u8],
     ) -> Result<Vec<u8>, ScardCode> {
+        let (id, connected) = self.connected(handle)?;
+        let local = local_control_code(control_code);
+        let lists = local == pcsckit::control_code(GET_FEATURE_REQUEST);
+        if !may_control(control_code, self.every_control_code, &connected.features) {
+            return Err(ScardCode::E_UNSUPPORTED_FEATURE);
+        }
         let mut output = vec![0; MAX_CONTROL];
-        let length = self.with_card(handle, |card| {
-            card.control(local_control_code(control_code), input, &mut output)
-        })?;
+        let length = self.with_card(handle, |card| card.control(local, input, &mut output))?;
         output.truncate(length);
+        if let Some(connected) = self.cards.get_mut(&id).filter(|_| lists) {
+            connected.features = permitted_features(&output);
+        }
         Ok(output)
     }
 
@@ -974,6 +1240,10 @@ impl SmartCardBackend for PcscBackend {
         attr_id: u32,
         attr: &[u8],
     ) -> Result<(), ScardCode> {
+        self.connected(handle)?;
+        if !self.set_attribute {
+            return Err(ScardCode::E_UNSUPPORTED_FEATURE);
+        }
         self.with_card(handle, |card| card.set_attribute(attr_id, attr))
     }
 }
@@ -981,8 +1251,8 @@ impl SmartCardBackend for PcscBackend {
 #[cfg(test)]
 mod tests {
     use super::{
-        code, disposition, local_control_code, protocol_value, protocols, share_mode,
-        state_from_bits,
+        code, disposition, local_control_code, may_control, permitted_features, protocol_value,
+        protocols, share_mode, state_from_bits,
     };
     use pcsckit::{Disposition, Error, ProtocolMask, ShareMode};
     use rdpkit::scard::ScardCode;
@@ -1031,6 +1301,29 @@ mod tests {
         };
         assert_eq!(local_control_code(sent), local);
         assert_eq!(local_control_code(0x4233_0006), 0x4233_0006);
+    }
+
+    #[test]
+    fn a_feature_list_names_only_the_pin_entry_codes() {
+        let entry = |tag: u8, code: u8| [tag, 4, 0x42, 0, 0, code];
+        let list: Vec<u8> = [1, 6, 7, 8, 9, 10, 18, 19, 20]
+            .iter()
+            .flat_map(|&tag| entry(tag, tag))
+            .collect();
+        let named: Vec<u32> = [1, 6, 7, 10, 18].iter().map(|n| 0x4200_0000 + n).collect();
+        assert_eq!(permitted_features(&list), named);
+        // A truncated entry ends the list.
+        assert_eq!(permitted_features(&[6, 4, 0x42]), []);
+    }
+
+    #[test]
+    fn the_driver_gets_the_feature_request_and_what_it_listed() {
+        let request = (0x31 << 16) | (3400 << 2);
+        let other = (0x31 << 16) | (2048 << 2);
+        assert!(may_control(request, false, &[]));
+        assert!(!may_control(other, false, &[]));
+        assert!(may_control(other, false, &[other]));
+        assert!(may_control(other, true, &[]));
     }
 
     /// An unsupported feature has one value towards the server, whatever this system calls it.

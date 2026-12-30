@@ -153,8 +153,17 @@ documentation.
   `BeginTransaction` waits on a thread and is answered at once if it returns within 100 ms. A `Cancel`, a release, a file
   close or a drop ends the wait; a transaction that is then granted is ended again.
 - **One context per connection, one per wait.** `pcsc-lite` runs the calls on a context one at a time, so a waiting call
-  must not share one. While a `BeginTransaction` waits on a connection, other calls on it answer
-  `SCARD_E_SHARING_VIOLATION` and do not block the caller.
+  must not share one.
+- **One reader, several connections** (2026-12-29). The thread that makes the card calls is the one that reads
+  `EndTransaction`, so while a connection of this backend holds or waits for a transaction on a reader, calls on its other
+  connections to that reader answer `SCARD_E_SHARING_VIOLATION` at once, `BeginTransaction` among them, and a
+  `Disconnect` among them is carried out when the reader is free. This also means a server cannot make a second wait by
+  cancelling and asking again; `MAX_WAITING` counts the threads still alive. A transaction **another application** holds
+  can still make a card call wait in the service, and with it the session.
+- **A `Disconnect` while `BeginTransaction` waits** answers the pending call `SCARD_E_INVALID_HANDLE` at once; the
+  connection closes in the service when the wait ends, since the wait cannot be interrupted.
+- **The driver gets little by default** (2026-12-29). `Control` passes the feature list request and the codes that list
+  names for PIN entry (PC/SC Part 10 2.3; tags 8, 9 and 19 left out), `SetAttrib` nothing; the owner can allow both.
 - **Not forwarded, by choice** (2026-12-29): the calls that change this computer for a remote server, that is reader and
   reader group administration and `WriteCache`. The read-only calls that only `WinSCard` has are forwarded.
 - **A `BeginTransaction` cannot be interrupted.** Its thread stays until the card is free.

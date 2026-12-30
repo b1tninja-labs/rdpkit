@@ -501,3 +501,159 @@ fn a_device_answers_its_held_request() {
     device.handle_io(&held(12, RequestBody::Close)).unwrap();
     assert_eq!(device.client().backend().waiting_calls(), 0);
 }
+
+fn disconnect(handle: &ScardHandle) -> Call {
+    Call::Disconnect {
+        handle: handle.clone(),
+        disposition: value::SCARD_LEAVE_CARD,
+    }
+}
+
+/// A call that could wait in the service for a transaction this same session holds is refused: the session thread
+/// would never read the `EndTransaction` that ends the wait.
+#[test]
+#[ignore = "needs a PC/SC service and a PIV card: virtual-card.sh"]
+fn a_reader_held_by_one_connection_refuses_the_others() {
+    let (mut c, _) = client();
+    let context = establish(&mut c);
+    let a = connect(&mut c, &context);
+    let b = connect(&mut c, &context);
+    assert_eq!(run(&mut c, &begin(&a)), long(ScardCode::S_SUCCESS));
+    // A second transaction on the same connection nests.
+    assert_eq!(run(&mut c, &begin(&a)), long(ScardCode::S_SUCCESS));
+    assert_eq!(run(&mut c, &end(&a)), long(ScardCode::S_SUCCESS));
+
+    let refused = ScardCode::E_SHARING_VIOLATION;
+    assert_eq!(start(&mut c, &begin(&b)), Ok(long(refused)));
+    assert_eq!(c.backend().waiting_calls(), 0);
+    let calls = [
+        transmit(&b, &SELECT),
+        Call::State {
+            handle: b.clone(),
+            atr_is_null: false,
+            cb_atr_len: SCARD_AUTOALLOCATE,
+        },
+        Call::GetAttrib {
+            handle: b.clone(),
+            attr_id: DRIVER_ATR,
+            attr_is_null: false,
+            cb_attr_len: SCARD_AUTOALLOCATE,
+        },
+        Call::Reconnect {
+            handle: b.clone(),
+            share_mode: value::SCARD_SHARE_SHARED,
+            preferred_protocols: value::SCARD_PROTOCOL_TX,
+            initialization: value::SCARD_LEAVE_CARD,
+        },
+        end(&b),
+    ];
+    for call in &calls {
+        assert_eq!(run(&mut c, call).code(), refused, "{call:?}");
+    }
+    // The holder goes on, and may leave: what was disconnected meanwhile closes then.
+    assert!(response(run(&mut c, &transmit(&a, &SELECT))).ends_with(&[0x90, 0x00]));
+    assert_eq!(run(&mut c, &disconnect(&b)), long(ScardCode::S_SUCCESS));
+    assert_eq!(run(&mut c, &end(&a)), long(ScardCode::S_SUCCESS));
+    let again = connect(&mut c, &context);
+    assert!(response(run(&mut c, &transmit(&again, &SELECT))).ends_with(&[0x90, 0x00]));
+}
+
+/// A `BeginTransaction` cannot be interrupted, so a server that cancels and tries again must not get a new thread.
+#[test]
+#[ignore = "needs a PC/SC service and a PIV card: virtual-card.sh"]
+fn a_cancelled_wait_still_holds_its_reader() {
+    let (mut other, _) = client();
+    let other_context = establish(&mut other);
+    let held = connect(&mut other, &other_context);
+    let (mut c, _) = client();
+    let context = establish(&mut c);
+    let first = connect(&mut c, &context);
+    let second = connect(&mut c, &context);
+    assert_eq!(run(&mut other, &begin(&held)), long(ScardCode::S_SUCCESS));
+
+    start(&mut c, &begin(&first)).unwrap_err();
+    let cancel = Call::Cancel {
+        context: context.clone(),
+    };
+    assert_eq!(run_deferred(&mut c, &cancel), long(ScardCode::S_SUCCESS));
+    assert_eq!(run(&mut c, &disconnect(&first)), long(ScardCode::S_SUCCESS));
+    assert_eq!(
+        start(&mut c, &begin(&second)),
+        Ok(long(ScardCode::E_SHARING_VIOLATION))
+    );
+    assert_eq!(c.backend().live_threads(), 1);
+
+    assert_eq!(run(&mut other, &end(&held)), long(ScardCode::S_SUCCESS));
+    settle();
+    assert_eq!(c.backend().live_threads(), 0);
+    assert_eq!(
+        start(&mut c, &begin(&second)),
+        Ok(long(ScardCode::S_SUCCESS))
+    );
+}
+
+#[test]
+#[ignore = "needs a PC/SC service and a PIV card: virtual-card.sh"]
+fn disconnecting_ends_a_pending_transaction_at_once() {
+    let (mut other, _) = client();
+    let other_context = establish(&mut other);
+    let held = connect(&mut other, &other_context);
+    let (mut c, woken) = client();
+    let context = establish(&mut c);
+    let handle = connect(&mut c, &context);
+    assert_eq!(run(&mut other, &begin(&held)), long(ScardCode::S_SUCCESS));
+
+    let token = start(&mut c, &begin(&handle)).unwrap_err();
+    assert_eq!(
+        run(&mut c, &disconnect(&handle)),
+        long(ScardCode::S_SUCCESS)
+    );
+    let done = finished(&mut c, &woken);
+    assert_eq!(done, [(token, long(ScardCode::E_INVALID_HANDLE))]);
+    c.complete(token, done[0].1.clone()).unwrap();
+
+    assert_eq!(run(&mut other, &end(&held)), long(ScardCode::S_SUCCESS));
+    assert!(woken.recv_timeout(Duration::from_secs(1)).is_err());
+    // The transaction granted to the dead connection was given back.
+    assert_eq!(
+        start(&mut other, &begin(&held)),
+        Ok(long(ScardCode::S_SUCCESS))
+    );
+}
+
+/// The reader's driver gets the PIN entry features of PC/SC Part 10 and nothing else, unless the owner says so.
+#[test]
+#[ignore = "needs a PC/SC service and a PIV card: virtual-card.sh"]
+fn the_driver_is_not_given_every_control_code_or_attribute() {
+    let (mut c, _) = client();
+    let context = establish(&mut c);
+    let holder = connect(&mut c, &context);
+    let handle = connect(&mut c, &context);
+    // The virtual reader's driver answers "unsupported" itself. With another connection holding the reader, a call that
+    // gets past the gate answers "sharing violation" instead, so the two can be told apart.
+    assert_eq!(run(&mut c, &begin(&holder)), long(ScardCode::S_SUCCESS));
+    // `IOCTL_SMARTCARD_VENDOR_IFD_EXCHANGE`'s shape: function 2048.
+    let control = Call::Control {
+        handle: handle.clone(),
+        control_code: (0x31 << 16) | (2048 << 2),
+        input: [0u8; 4].as_slice().into(),
+        out_buffer_is_null: false,
+        cb_out_buffer_size: SCARD_AUTOALLOCATE,
+    };
+    let set = Call::SetAttrib {
+        handle: handle.clone(),
+        attr_id: DRIVER_ATR,
+        attr: [1u8].as_slice().into(),
+    };
+    let refused = ScardCode::E_UNSUPPORTED_FEATURE;
+    assert_eq!(run(&mut c, &control).code(), refused);
+    assert_eq!(run(&mut c, &set).code(), refused);
+
+    // The owner's choice lets each through.
+    let reached = ScardCode::E_SHARING_VIOLATION;
+    c.backend_mut().forward_every_control_code();
+    assert_eq!(run(&mut c, &control).code(), reached);
+    assert_eq!(run(&mut c, &set).code(), refused);
+    c.backend_mut().forward_set_attribute();
+    assert_eq!(run(&mut c, &set).code(), reached);
+}

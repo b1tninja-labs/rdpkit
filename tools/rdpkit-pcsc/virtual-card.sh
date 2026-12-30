@@ -53,5 +53,5 @@ docker run --rm --network none -v "$work:/work" -e FILTER="${1:-}" --entrypoint 
     export PCSC_TEST_REMOVE_CARD="kill \$(cat /tmp/card.pid)
         for _ in \$(seq 100); do opensc-tool -a >/dev/null 2>&1 || exit 0; sleep 0.2; done; exit 1"
     sh -c "$PCSC_TEST_INSERT_CARD"
-    /work/bin/virtual_card --ignored --test-threads=1 $FILTER
+    timeout 120 /work/bin/virtual_card --ignored --test-threads=1 $FILTER
 '
