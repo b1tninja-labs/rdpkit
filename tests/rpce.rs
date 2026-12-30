@@ -13,11 +13,13 @@
 
 use rdpkit::Error;
 use rdpkit::rpce::{
-    AUTHN_LEVEL_PKT_PRIVACY, AUTHN_WINNT, Auth, AuthStep, AuthTrailer, BindAckBody, BindBody,
-    BindState, Body, CallKind, Client, ClientConfig, ContextElement, ContextResult,
-    EXTENDED_ERROR_SIGNATURE, Event, FEATURE_KEEP_CONNECTION_ON_ORPHAN,
-    FEATURE_SECURITY_CONTEXT_MULTIPLEXING, NDR_SYNTAX, PFC_FIRST_FRAG, PFC_LAST_FRAG,
-    PFC_OBJECT_UUID, PTYPE_AUTH3, Pdu, RESULT_ACCEPTANCE, RESULT_NEGOTIATE_ACK, SyntaxId, Uuid,
+    AUTHN_LEVEL_PKT, AUTHN_LEVEL_PKT_INTEGRITY, AUTHN_LEVEL_PKT_PRIVACY, AUTHN_WINNT, Auth,
+    AuthStep, AuthTrailer, BindAckBody, BindBody, BindState, Body, CallKind, Client, ClientConfig,
+    ContextElement, ContextResult, EXTENDED_ERROR_SIGNATURE, Event,
+    FEATURE_KEEP_CONNECTION_ON_ORPHAN, FEATURE_SECURITY_CONTEXT_MULTIPLEXING, NDR_SYNTAX,
+    PFC_FIRST_FRAG, PFC_LAST_FRAG, PFC_OBJECT_UUID, PFC_SUPPORT_HEADER_SIGN, PTYPE_AUTH3, Pdu,
+    RESULT_ACCEPTANCE, RESULT_NEGOTIATE_ACK, RequestFacts, SyntaxId, Uuid,
+    VERIFICATION_TRAILER_SIGNATURE, VerificationHeader2, VerificationTrailer,
 };
 use rdpkit::tsgu_rpc::TS_PROXY_INTERFACE;
 
@@ -551,9 +553,7 @@ fn three_leg_bind_sends_auth3_and_requests_carry_a_trailer() {
         u8::try_from(trailer_at - 16 - (8 + 4 + 44)).unwrap()
     );
 
-    let o = c
-        .feed(&bind_ack_bytes(1, 5840, None, Some(b"CHALLENGE".to_vec())))
-        .unwrap();
+    let o = c.feed(&signing_ack(5840)).unwrap();
     assert!(matches!(o.events[0], Event::Bound { .. }));
     // rpc_auth_3: PTYPE 0x10, a four octet pad then the sec_trailer (2.2.2.10).
     assert_eq!(o.send[2], PTYPE_AUTH3);
@@ -626,6 +626,13 @@ fn three_leg_bind_sends_auth3_and_requests_carry_a_trailer() {
     assert!(c.feed(&response(id, 3, b"plain")).is_err());
 }
 
+/// A bind_ack that agrees header signing, so no verification trailer follows a stub.
+fn signing_ack(max_recv: u16) -> Vec<u8> {
+    let mut ack = bind_ack_bytes(1, max_recv, None, Some(b"CHALLENGE".to_vec()));
+    ack[3] |= PFC_SUPPORT_HEADER_SIGN;
+    ack
+}
+
 fn bound_auth_client() -> Client {
     let mut c = Client::new(
         cfg(),
@@ -654,8 +661,7 @@ fn fragments_with_protection_stay_inside_the_fragment_size() {
     )
     .unwrap();
     c.start().unwrap();
-    c.feed(&bind_ack_bytes(1, 256, None, Some(b"CHALLENGE".to_vec())))
-        .unwrap();
+    c.feed(&signing_ack(256)).unwrap();
     let stub = vec![0x11u8; 1000];
     let (_, bytes) = c.call(1, &stub, CallKind::Normal).unwrap();
     let mut total = 0;
@@ -995,6 +1001,442 @@ fn a_large_read_of_tiny_fragments_is_processed_in_linear_time() {
     assert_eq!(c.feed(&one[5..]).unwrap().events, vec![Event::Shutdown]);
 }
 
+// ---------------------------------------------------------------------------------------------
+// The verification trailer (MS-RPCE 2.2.2.13)
+// ---------------------------------------------------------------------------------------------
+
+/// A provider whose eight-octet token is a position-weighted sum of what it is asked to sign: the
+/// body, and the header and `sec_trailer` only under header signing (MS-RPCE 3.3.1.5.2.2).
+struct Signer {
+    level: u8,
+    supports: bool,
+    signing: bool,
+}
+
+fn weighted_sum(parts: &[&[u8]]) -> [u8; 8] {
+    parts
+        .iter()
+        .flat_map(|p| p.iter())
+        .fold(0u64, |sum, b| {
+            sum.wrapping_mul(31).wrapping_add(u64::from(*b))
+        })
+        .to_le_bytes()
+}
+
+impl Auth for Signer {
+    fn auth_type(&self) -> u8 {
+        AUTHN_WINNT
+    }
+    fn level(&self) -> u8 {
+        self.level
+    }
+    fn context_id(&self) -> u32 {
+        1
+    }
+    fn initiate(&mut self) -> Result<Vec<u8>, Error> {
+        Ok(b"NEGOTIATE".to_vec())
+    }
+    fn step(&mut self, _: &[u8]) -> Result<AuthStep, Error> {
+        Ok(AuthStep::Auth3(b"AUTHENTICATE".to_vec()))
+    }
+    fn supports_header_signing(&self) -> bool {
+        self.supports
+    }
+    fn header_signing(&mut self, supported: bool) {
+        self.signing = supported;
+    }
+    fn token_len(&self) -> usize {
+        8
+    }
+    fn protect(
+        &mut self,
+        header: &[u8],
+        body: &mut [u8],
+        trailer: &[u8],
+        token: &mut [u8],
+    ) -> Result<(), Error> {
+        let sum = if self.signing {
+            weighted_sum(&[header, body, trailer])
+        } else {
+            weighted_sum(&[body])
+        };
+        token.copy_from_slice(&sum);
+        Ok(())
+    }
+}
+
+/// Whether the server's check of a request's token passes without header signing.
+fn body_signature_holds(raw: &[u8]) -> bool {
+    let lay = Pdu::auth_layout(raw).unwrap().unwrap();
+    raw[lay.token_off..] == weighted_sum(&[&raw[lay.fixed_end..lay.trailer_off]])
+}
+
+fn signed_client(
+    level: u8,
+    supports: bool,
+    server_flags: u8,
+    max_frag: u16,
+    context_id: u16,
+) -> Client {
+    let mut cfg = cfg();
+    cfg.max_xmit_frag = max_frag;
+    cfg.context_id = context_id;
+    let auth = Signer {
+        level,
+        supports,
+        signing: false,
+    };
+    let mut c = Client::new(cfg, Some(Box::new(auth))).unwrap();
+    let bind = c.start().unwrap();
+    let offered = bind[3] & PFC_SUPPORT_HEADER_SIGN != 0;
+    assert_eq!(offered, supports, "the flag says what the provider can do");
+    let mut ack = Pdu::decode(&bind_ack_bytes(1, 5840, None, Some(b"CHALLENGE".to_vec()))).unwrap();
+    ack.pfc_flags |= server_flags;
+    c.feed(&ack.encode().unwrap()).unwrap();
+    assert_eq!(c.state(), BindState::Bound);
+    c
+}
+
+/// Each request PDU of a stream, as octets.
+fn split(mut wire: &[u8]) -> Vec<Vec<u8>> {
+    let mut v = Vec::new();
+    while !wire.is_empty() {
+        let n = Pdu::frame_len(wire).unwrap().unwrap();
+        v.push(wire[..n].to_vec());
+        wire = &wire[n..];
+    }
+    v
+}
+
+fn request_stub(raw: &[u8]) -> (u32, Vec<u8>) {
+    let Body::Request {
+        stub, alloc_hint, ..
+    } = Pdu::decode(raw).unwrap().body
+    else {
+        panic!("not a request")
+    };
+    (alloc_hint, stub)
+}
+
+fn has_signature(b: &[u8]) -> bool {
+    b.windows(8).any(|w| w == VERIFICATION_TRAILER_SIGNATURE)
+}
+
+/// What a server reads from the clear header of a request PDU and knows from the bind.
+fn facts(raw: &[u8], context_id: u16) -> RequestFacts {
+    RequestFacts {
+        drep: raw[4..8].try_into().unwrap(),
+        call_id: u32::from_le_bytes(raw[12..16].try_into().unwrap()),
+        context_id: u16::from_le_bytes(raw[20..22].try_into().unwrap()),
+        opnum: u16::from_le_bytes(raw[22..24].try_into().unwrap()),
+        interface: TS_PROXY_INTERFACE,
+        transfer_syntax: NDR_SYNTAX,
+        bind_header_signing: context_id != u16::MAX,
+    }
+}
+
 #[test]
-#[ignore = "not implemented: no verification trailer (MS-RPCE 2.2.2.13) is appended to the last request fragment"]
-fn verification_trailer_protects_a_call_without_header_signing() {}
+fn verification_trailer_protects_a_call_without_header_signing() {
+    let stub = *b"0123456789";
+    for level in [AUTHN_LEVEL_PKT_INTEGRITY, AUTHN_LEVEL_PKT_PRIVACY] {
+        let mut c = signed_client(level, true, 0, 5840, 5);
+        let (id, wire) = c.call(7, &stub, CallKind::Normal).unwrap();
+        assert_eq!(id, 2);
+        // MS-RPCE 2.2.2.13.1 to 2.2.2.13.4, typed by hand: two octets of padding to a four-octet
+        // boundary, the signature, the bitmask, the presentation context and, last, header2.
+        let mut want = stub.to_vec();
+        want.extend_from_slice(&[0, 0]);
+        want.extend_from_slice(&[0x8a, 0xe3, 0x13, 0x71, 0x02, 0xf4, 0x36, 0x71]);
+        want.extend_from_slice(&[0x01, 0x00, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00]);
+        want.extend_from_slice(&[0x02, 0x00, 0x28, 0x00]);
+        want.extend_from_slice(&IFACE_WIRE);
+        want.extend_from_slice(&NDR_WIRE);
+        want.extend_from_slice(&[0x03, 0x40, 0x10, 0x00]);
+        want.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00]);
+        want.extend_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x05, 0x00, 0x07, 0x00]);
+        let (alloc_hint, sent) = request_stub(&wire);
+        assert_eq!(sent, want);
+        assert_eq!(alloc_hint as usize, want.len());
+        // The trailer is inside the signed body and the header is not.
+        assert!(body_signature_holds(&wire));
+        let mut bad = wire.clone();
+        bad[24 + want.len() - 1] ^= 1;
+        assert!(!body_signature_holds(&bad), "a changed trailer is refused");
+
+        // The server's side: find it past the stub and compare it with the header it came under.
+        let (at, trailer) = VerificationTrailer::find(&sent, stub.len())
+            .unwrap()
+            .unwrap();
+        assert_eq!(at, 12);
+        trailer.verify(&facts(&wire, 5)).unwrap();
+        // call_id, p_cont_id and opnum can be changed without breaking the signature; the trailer
+        // is what notices.
+        for octet in [12, 20, 22] {
+            let mut tampered = wire.clone();
+            tampered[octet] ^= 1;
+            assert!(
+                body_signature_holds(&tampered),
+                "octet {octet} is not signed"
+            );
+            assert!(
+                trailer.verify(&facts(&tampered, 5)).is_err(),
+                "octet {octet}"
+            );
+        }
+        // So are the data representation, the bind's choice of syntaxes and its flag.
+        let good = facts(&wire, 5);
+        for wrong in [
+            RequestFacts {
+                drep: [0, 0, 0, 0],
+                ..good
+            },
+            RequestFacts {
+                interface: NDR_SYNTAX,
+                ..good
+            },
+            RequestFacts {
+                transfer_syntax: TS_PROXY_INTERFACE,
+                ..good
+            },
+            RequestFacts {
+                bind_header_signing: false,
+                ..good
+            },
+        ] {
+            assert!(trailer.verify(&wrong).is_err(), "{wrong:?}");
+        }
+    }
+}
+
+/// Only the last fragment has the trailer, whole, whatever the stub length; no fragment grows past
+/// the limit and the stub comes through unchanged.
+#[test]
+fn verification_trailer_goes_whole_in_the_last_fragment() {
+    const MAX: u16 = 160;
+    let mut c = signed_client(AUTHN_LEVEL_PKT_INTEGRITY, true, 0, MAX, 0);
+    for len in 0..400usize {
+        let stub: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let (_, wire) = c.call(3, &stub, CallKind::Normal).unwrap();
+        let parts = split(&wire);
+        let mut all = Vec::new();
+        for (i, raw) in parts.iter().enumerate() {
+            assert!(raw.len() <= usize::from(MAX), "{len}: {}", raw.len());
+            let last = i + 1 == parts.len();
+            assert_eq!(raw[3] & PFC_LAST_FRAG != 0, last, "{len}");
+            assert!(body_signature_holds(raw));
+            let (_, part) = request_stub(raw);
+            assert_eq!(has_signature(&part), last, "{len}: fragment {i}");
+            if last {
+                let at = part
+                    .windows(8)
+                    .position(|w| w == VERIFICATION_TRAILER_SIGNATURE)
+                    .unwrap();
+                // The request's fixed part is 24 octets, so this is four-aligned in the PDU.
+                assert_eq!(at % 4, 0, "{len}");
+                // The last fragment keeps some of the stub with the trailer.
+                assert!(at > 0 || len == 0, "{len}");
+            }
+            all.extend_from_slice(&part);
+        }
+        let (at, trailer) = VerificationTrailer::find(&all, len).unwrap().unwrap();
+        assert_eq!(&all[..len], &stub[..], "{len}");
+        assert!(
+            at - len < 4 && all[len..at].iter().all(|b| *b == 0),
+            "{len}"
+        );
+        trailer.verify(&facts(parts.last().unwrap(), 0)).unwrap();
+        // A new client, as this one's call is still in flight.
+        c = signed_client(AUTHN_LEVEL_PKT_INTEGRITY, true, 0, MAX, 0);
+    }
+}
+
+#[test]
+fn verification_trailer_is_sent_only_when_something_is_left_unprotected() {
+    let stub = [7u8; 9];
+    // Header signing agreed: the signature covers the header.
+    for (level, flags) in [
+        (AUTHN_LEVEL_PKT_INTEGRITY, PFC_SUPPORT_HEADER_SIGN),
+        (AUTHN_LEVEL_PKT_PRIVACY, PFC_SUPPORT_HEADER_SIGN),
+        // Packet level protects no body, so a trailer would be as open as the header.
+        (AUTHN_LEVEL_PKT, 0),
+    ] {
+        let mut c = signed_client(level, true, flags, 5840, 0);
+        let (_, wire) = c.call(1, &stub, CallKind::Normal).unwrap();
+        assert_eq!(request_stub(&wire).1, stub, "level {level} flags {flags}");
+    }
+    // A method may forbid it.
+    let mut c = signed_client(AUTHN_LEVEL_PKT_INTEGRITY, true, 0, 5840, 0);
+    let (_, wire) = c
+        .call_without_verification_trailer(1, &stub, CallKind::Normal)
+        .unwrap();
+    assert_eq!(request_stub(&wire).1, stub);
+    // A provider without header signing: the server's flag does not make it signed, and the
+    // trailer does not claim the bind offered it.
+    let mut c = signed_client(
+        AUTHN_LEVEL_PKT_INTEGRITY,
+        false,
+        PFC_SUPPORT_HEADER_SIGN,
+        5840,
+        0,
+    );
+    let (_, wire) = c.call(1, &stub, CallKind::Normal).unwrap();
+    assert!(body_signature_holds(&wire));
+    let (_, trailer) = VerificationTrailer::find(&request_stub(&wire).1, stub.len())
+        .unwrap()
+        .unwrap();
+    assert_eq!(trailer.bitmask, None);
+    assert!(trailer.header2.is_some() && trailer.pcontext.is_some());
+    let mut cfg = cfg();
+    cfg.require_header_signing = true;
+    let lacking = Signer {
+        level: AUTHN_LEVEL_PKT_INTEGRITY,
+        supports: false,
+        signing: false,
+    };
+    assert!(Client::new(cfg, Some(Box::new(lacking))).is_err());
+}
+
+#[test]
+fn verification_trailer_needs_a_fragment_that_holds_it() {
+    // The fixed part of a protected request takes 55 octets of a fragment (common header 16, request
+    // 8, sec_trailer 8, Signer's token 8, padding up to 15) and the trailer of all three commands is
+    // 80 (signature 8, bitmask 8, pcontext 44, header2 20). The trailer and four more octets are
+    // needed, so 139 is the smallest fragment that serves.
+    for (max, stub_len) in [(128, 1), (138, 0), (138, 1), (138, 200)] {
+        let mut c = signed_client(AUTHN_LEVEL_PKT_INTEGRITY, true, 0, max, 0);
+        let got = c.call(1, &vec![0x22; stub_len], CallKind::Normal);
+        assert!(
+            matches!(
+                got,
+                Err(Error::Invalid(
+                    "fragment too small for the verification trailer"
+                ))
+            ),
+            "{max} {stub_len}: {got:?}"
+        );
+        assert_eq!(c.calls_in_flight(), 0);
+    }
+    for len in 0..200 {
+        let mut c = signed_client(AUTHN_LEVEL_PKT_INTEGRITY, true, 0, 139, 0);
+        let (_, wire) = c.call(1, &vec![0x22; len], CallKind::Normal).unwrap();
+        assert!(split(&wire).iter().all(|f| f.len() <= 139), "{len}");
+    }
+}
+
+/// A stub that fits a fragment when the trailer does not is split, and the fragment before the last
+/// takes a multiple of four octets of it, leaving one to four.
+#[test]
+fn verification_trailer_holds_back_one_to_four_stub_octets() {
+    // At 139 octets a fragment carries 84 of stub data and trailer; the trailer is 80.
+    for (len, first) in [
+        (5, 4),
+        (6, 4),
+        (7, 4),
+        (8, 4),
+        (9, 8),
+        (10, 8),
+        (83, 80),
+        (84, 80),
+    ] {
+        let mut c = signed_client(AUTHN_LEVEL_PKT_INTEGRITY, true, 0, 139, 0);
+        let (_, wire) = c.call(1, &vec![0x22; len], CallKind::Normal).unwrap();
+        let parts = split(&wire);
+        assert_eq!(parts.len(), 2, "{len}");
+        let (hint, stub) = request_stub(&parts[0]);
+        assert_eq!(stub.len(), first, "{len}");
+        let (last_hint, last) = request_stub(&parts[1]);
+        assert_eq!(last.len(), (len - first).next_multiple_of(4) + 80, "{len}");
+        assert_eq!(hint as usize, len.next_multiple_of(4) + 80, "{len}");
+        assert_eq!(last_hint as usize, last.len(), "{len}");
+    }
+}
+
+/// MS-RPCE 2.2.2.13: any order, an unknown command is skipped unless it must be processed, one of
+/// each, fixed lengths, `SEC_VT_COMMAND_END` on the last.
+#[test]
+fn verification_trailer_decoding_follows_the_command_rules() {
+    const SIG: [u8; 8] = [0x8a, 0xe3, 0x13, 0x71, 0x02, 0xf4, 0x36, 0x71];
+    let t = |commands: &[&[u8]]| {
+        let mut v = SIG.to_vec();
+        for c in commands {
+            v.extend_from_slice(c);
+        }
+        v
+    };
+    let bitmask: &[u8] = &[0x01, 0x00, 0x04, 0x00, 0x03, 0x00, 0x00, 0x00];
+    let bitmask_end: &[u8] = &[0x01, 0x40, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00];
+    let unknown: &[u8] = &[0x09, 0x00, 0x04, 0x00, 0xaa, 0xbb, 0xcc, 0xdd];
+    let header2_end: &[u8] = &[
+        0x03, 0x40, 0x10, 0x00, 0x00, 0x55, 0x66, 0x77, 0x10, 0x00, 0x00, 0x00, 0x04, 0x03, 0x02,
+        0x01, 0x06, 0x05, 0x08, 0x07,
+    ];
+    // An unknown command before a known one; unknown bits kept; reserved octets ignored.
+    let got = VerificationTrailer::decode(&t(&[unknown, bitmask, header2_end])).unwrap();
+    assert_eq!(got.bitmask, Some(3));
+    assert_eq!(got.pcontext, None);
+    assert_eq!(
+        got.header2,
+        Some(VerificationHeader2 {
+            ptype: 0,
+            drep: [0x10, 0, 0, 0],
+            call_id: 0x0102_0304,
+            context_id: 0x0506,
+            opnum: 0x0708,
+        })
+    );
+    // Octets past the end command are not read.
+    let mut after = t(&[bitmask_end]);
+    after.extend_from_slice(&[0xff; 7]);
+    assert_eq!(
+        VerificationTrailer::decode(&after).unwrap().bitmask,
+        Some(1)
+    );
+    // Round trip with every command.
+    let all = VerificationTrailer {
+        bitmask: Some(1),
+        pcontext: Some((TS_PROXY_INTERFACE, NDR_SYNTAX)),
+        header2: got.header2,
+    };
+    assert_eq!(VerificationTrailer::decode(&all.encode().unwrap()), Ok(all));
+    assert!(VerificationTrailer::default().encode().is_err());
+
+    let must: &[u8] = &[0x09, 0xc0, 0x00, 0x00];
+    assert!(matches!(
+        VerificationTrailer::decode(&t(&[must])),
+        Err(Error::Unsupported(_))
+    ));
+    // A known command with the must-process bit is processed.
+    let known_must: &[u8] = &[0x01, 0xc0, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00];
+    assert!(VerificationTrailer::decode(&t(&[known_must])).is_ok());
+    for bad in [
+        t(&[bitmask, bitmask_end]),
+        t(&[&[0x01, 0x40, 0x08, 0x00, 1, 0, 0, 0, 0, 0, 0, 0]]),
+        t(&[&[0x09, 0x40, 0x02, 0x00, 1, 2]]),
+        t(&[&[0x02, 0x40, 0x04, 0x00, 0, 0, 0, 0]]),
+    ] {
+        assert!(
+            matches!(VerificationTrailer::decode(&bad), Err(Error::Invalid(_))),
+            "{bad:?}"
+        );
+    }
+    // No end command, and every truncation of a whole trailer.
+    assert!(VerificationTrailer::decode(&t(&[bitmask])).is_err());
+    let whole = all.encode().unwrap();
+    for n in 0..whole.len() {
+        assert!(VerificationTrailer::decode(&whole[..n]).is_err(), "{n}");
+    }
+    let mut other = whole.clone();
+    other[0] ^= 1;
+    assert!(VerificationTrailer::decode(&other).is_err());
+
+    // The search starts at the end of the stub, passes padding and finds nothing before it.
+    let mut stub = vec![9u8; 4];
+    stub.extend_from_slice(&[0; 8]);
+    stub.extend_from_slice(&whole);
+    assert_eq!(
+        VerificationTrailer::find(&stub, 4).unwrap(),
+        Some((12, all))
+    );
+    assert_eq!(VerificationTrailer::find(&stub, 13).unwrap(), None);
+    assert!(VerificationTrailer::find(&stub, stub.len() + 1).is_err());
+}

@@ -4,7 +4,7 @@ Written 2026-12-13. The owner approved on that date a separate Windows host crat
 console; `rdpkit` itself keeps `unsafe` forbidden. `tools/rdpvm` depends on first-party crates only (since the console client,
 `docs/notes/live-rdpvm.md`); `src/sspi/` uses the standard
 library only, so it can move to a crate of its own, and `src/sspi/secur32.rs` holds all of its `unsafe`. The
-repository's CI does not build `tools/`.
+repository's CI builds and tests `tools/rdpvm` on Windows (the `tools` job of `.github/workflows/ci.yml`).
 
 ## Read
 

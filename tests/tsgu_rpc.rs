@@ -762,6 +762,120 @@ fn authorized(c: &mut TsProxyClient, s: &mut Server, caps: u32) {
     assert_eq!(c.state(), State::Authorized);
 }
 
+/// Packet integrity, a token of eight zero octets, and no header signing from the server.
+struct NullAuth;
+
+impl rpce::Auth for NullAuth {
+    fn auth_type(&self) -> u8 {
+        rpce::AUTHN_WINNT
+    }
+    fn level(&self) -> u8 {
+        rpce::AUTHN_LEVEL_PKT_INTEGRITY
+    }
+    fn context_id(&self) -> u32 {
+        1
+    }
+    fn initiate(&mut self) -> Result<Vec<u8>, Error> {
+        Ok(vec![1])
+    }
+    fn step(&mut self, _: &[u8]) -> Result<rpce::AuthStep, Error> {
+        Ok(rpce::AuthStep::Done)
+    }
+    fn token_len(&self) -> usize {
+        8
+    }
+    fn protect(&mut self, _: &[u8], _: &mut [u8], _: &[u8], _: &mut [u8]) -> Result<(), Error> {
+        Ok(())
+    }
+    fn unprotect(&mut self, _: &[u8], _: &mut [u8], _: &[u8], _: &[u8]) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+/// A server PDU with the security context's trailer on it.
+fn secured(pdu: &[u8]) -> Vec<u8> {
+    let mut p = Pdu::decode(pdu).unwrap();
+    p.auth = Some(rpce::AuthTrailer {
+        auth_type: rpce::AUTHN_WINNT,
+        auth_level: rpce::AUTHN_LEVEL_PKT_INTEGRITY,
+        context_id: 1,
+        token: vec![0; 8],
+    });
+    p.encode().unwrap()
+}
+
+/// The call id, the stub of the one request in `bytes` and whether a verification trailer is in it.
+fn trailed(bytes: &[u8]) -> (u32, Vec<u8>, bool) {
+    let p = Pdu::decode(bytes).unwrap();
+    let Body::Request { stub, .. } = p.body else {
+        panic!("not a request")
+    };
+    let found = stub
+        .windows(8)
+        .any(|w| w == rpce::VERIFICATION_TRAILER_SIGNATURE);
+    (p.call_id, stub, found)
+}
+
+/// MS-TSGU 3.6.5: `TsProxySetupReceivePipe` and `TsProxySendToServer` carry no verification
+/// trailer; the other calls of a connection without header signing do (MS-RPCE 2.2.2.13).
+#[test]
+fn the_pipe_and_send_calls_carry_no_verification_trailer() {
+    let mut c = TsProxyClient::new(TsProxyConfig::default(), Some(Box::new(NullAuth))).unwrap();
+    let bind = Pdu::decode(&c.start().unwrap()).unwrap();
+    c.feed(&secured(&bind_ack(bind.call_id))).unwrap();
+    assert_eq!(c.state(), State::Ready);
+    let b = c
+        .create_tunnel(TsgPacket::VersionCaps(VersionCaps::new(CAPS)))
+        .unwrap();
+    let (id, _, found) = trailed(&b);
+    assert!(found, "CreateTunnel");
+    c.feed(&secured(&tunnel_reply(id, CAPS))).unwrap();
+    let b = c.authorize_tunnel(quar_request()).unwrap();
+    let (id, _, found) = trailed(&b);
+    assert!(found, "AuthorizeTunnel");
+    let r = Return::Packet {
+        opnum: 2,
+        packet: Some(TsgPacket::Response(PacketResponse {
+            flags: 0x5152,
+            reserved: 0,
+            response_data: Opaque(vec![]),
+            redirection: RedirectionFlags::default(),
+        })),
+        result: 0,
+    };
+    c.feed(&secured(&reply(id, &r))).unwrap();
+    let b = c.create_channel(endpoint()).unwrap();
+    let (id, _, found) = trailed(&b);
+    assert!(found, "CreateChannel");
+    let r = Return::CreateChannel {
+        channel: handle(2),
+        channel_id: 7,
+        result: 0,
+    };
+    c.feed(&secured(&reply(id, &r))).unwrap();
+    let b = c.setup_receive_pipe().unwrap();
+    let (_, stub, found) = trailed(&b);
+    assert!(!found, "SetupReceivePipe");
+    assert_eq!(
+        stub,
+        Call::SetupReceivePipe { channel: handle(2) }
+            .encode()
+            .unwrap()
+    );
+    let b = c.send_to_server(vec![vec![4, 0, 0, 3]]).unwrap();
+    let (_, stub, found) = trailed(&b);
+    assert!(!found, "SendToServer");
+    assert_eq!(
+        stub,
+        Call::SendToServer {
+            channel: handle(2),
+            buffers: vec![Opaque(vec![4, 0, 0, 3])]
+        }
+        .encode()
+        .unwrap()
+    );
+}
+
 fn quar_request() -> QuarRequest {
     QuarRequest {
         flags: 0,

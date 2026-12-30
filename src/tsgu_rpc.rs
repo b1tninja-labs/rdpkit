@@ -1635,7 +1635,14 @@ impl TsProxyClient {
 
     fn send(&mut self, call: &Call, op: Op, kind: CallKind) -> Result<Vec<u8>, Error> {
         let stub = call.encode()?;
-        let (id, bytes) = self.rpc.call(call.opnum(), &stub, kind)?;
+        let opnum = call.opnum();
+        // MS-TSGU 3.6.5: these two pass their stub as it is, without a verification trailer.
+        let (id, bytes) = if matches!(opnum, OPNUM_SETUP_RECEIVE_PIPE | OPNUM_SEND_TO_SERVER) {
+            self.rpc
+                .call_without_verification_trailer(opnum, &stub, kind)?
+        } else {
+            self.rpc.call(opnum, &stub, kind)?
+        };
         self.pending.insert(id, op);
         Ok(bytes)
     }
