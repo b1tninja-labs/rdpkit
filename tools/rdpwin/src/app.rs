@@ -8,6 +8,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rdpconnect::gfx::Codecs;
 use rdpconnect::trust::Refusal;
 use rdpconnect::view::input::Command;
 use rdpconnect::{Credentials, Fingerprint, Options, TrustPolicy};
@@ -137,6 +138,14 @@ fn session_options(
     options.channels.view_clipboard = clipboard && !args.view_only;
     // `--resize` offers the Display Control endpoint; `Session::start` then lets the Hub take sizes.
     options.channels.disp = args.resize;
+    if args.weston {
+        // The set `rdpconnect` was run with against Weston 9 (FreeRDP 2.4), which closed connections without it.
+        options.channels.egfx = true;
+        options.channels.audio = true;
+        options.channels.clipboard_join = true;
+        options.gfx.codecs = Codecs::Rfx;
+        options.gfx.bpp = Some(32);
+    }
     options
 }
 
@@ -1240,6 +1249,78 @@ mod tests {
         assert!(!offered(&[]));
         assert!(!offered(&["--view-only"]));
         assert!(offered(&["--resize"]));
+    }
+
+    /// `--weston` against `rdpserve` in this process, which offers the graphics pipeline, a tone and the clipboard: the
+    /// client takes the first two and joins the third without sharing through it. Without the option it takes none.
+    #[test]
+    fn weston_takes_the_pipeline_and_audio_and_joins_the_clipboard_without_sharing() {
+        let run = |given: &[&str]| {
+            let generated = cert::generate(
+                &GenerateParams::now("rdpwin weston test", vec![]),
+                &mut OsRandom,
+            )
+            .unwrap();
+            let fingerprint = Fingerprint(generated.identity.fingerprint());
+            let password = "rdpwin-test-password-not-real";
+            let mut serve = ServeOptions::new(Security::Tls {
+                identity: generated.identity,
+                versions: rdpserve::tlsserver::Versions::default(),
+                account: Some(Account::new("lab-user", "LAB", password)),
+            });
+            (serve.width, serve.height) = (320, 240);
+            serve.frames = 0;
+            serve.audio_tone = true;
+            serve.connect_timeout = Duration::from_secs(60);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let server = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                serve_connection(stream, &serve, &Log::capturing())
+            });
+            let args = arguments(given);
+            let credentials = Credentials::new("LAB", "lab-user", password);
+            let options = session_options(&args, credentials, (320, 240), Some(fingerprint), false);
+            assert!(!options.channels.view_clipboard);
+            let s = Session::start(addr, options, args.view_only, Arc::new(|| {}));
+            until(&s, "the desktop", |r| r.active && r.picture.width == 320);
+            // Past the server's wait for the graphics pipeline, so that frames and the tone have gone out.
+            thread::sleep(Duration::from_secs(4));
+            s.hub.request_disconnect();
+            until(&s, "the end", |r| r.ended.is_some());
+            server.join().unwrap()
+        };
+
+        let report = run(&["--weston"]);
+        assert!(
+            report.egfx_frames > 0 && report.egfx_acked > 0,
+            "{report:?}"
+        );
+        assert!(report.audio.confirmed > 0, "{report:?}");
+        assert!(report.clip.format_lists > 0, "{report:?}");
+        assert_eq!((report.clip.received, report.clip.served), (0, 0));
+
+        let report = run(&[]);
+        assert_eq!(
+            (
+                report.egfx_frames,
+                report.audio.confirmed,
+                report.clip.format_lists
+            ),
+            (0, 0, 0)
+        );
+        assert!(report.bitmap_updates > 0, "{report:?}");
+    }
+
+    #[test]
+    fn weston_asks_for_remotefx_at_32_bits() {
+        let gfx = |given: &[&str]| {
+            let credentials = Credentials::new("", "u", "not-a-real-password");
+            let options = session_options(&arguments(given), credentials, (800, 600), None, false);
+            (options.gfx.codecs, options.gfx.bpp)
+        };
+        assert_eq!(gfx(&["--weston"]), (Codecs::Rfx, Some(32)));
+        assert_eq!(gfx(&[]), (Codecs::None, None));
     }
 
     fn arguments(given: &[&str]) -> Args {

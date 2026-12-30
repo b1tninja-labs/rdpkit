@@ -5,7 +5,7 @@ A native Windows window for a **lab RDP session**. The connection, TLS, CredSSP 
 clipboard text. No third-party crate and no GUI library; the Win32 declarations are written out in `src/ffi.rs`.
 
 **Use it only against servers you own or are authorised to test.** It has the limits of `rdpconnect` (classic bitmap
-output; no audio, drives, printers or graphics pipeline; resize only with `--resize`, see "In the window"; reconnect only
+output; no audio playback, drives or printers; the graphics pipeline only with `--weston`; resize only with `--resize`, see "In the window"; reconnect only
 with `--reconnect`, see "Reconnect"). It is not published (`publish = false`).
 
 ## Run
@@ -33,6 +33,15 @@ With the account in the environment and the certificate pinned, it connects at o
 `--credentials prompt` reads user, domain and password as three lines of standard input instead. `--help` lists every
 option. No option takes a user name or password. A password typed in the connect window is not logged and not saved; the
 control is emptied when read and the program's copies are overwritten (the control's own memory is Windows').
+
+### Against a Weston server
+
+    .\target\release\rdpwin.exe --host HOST:PORT --weston
+
+`--weston` (off by default) is the set `rdpconnect` was run with against Weston 9 with FreeRDP 2.4, which closed the
+connection without it: the graphics pipeline, RemoteFX surface commands at 32 bpp, and the clipboard and audio channels.
+Server audio is taken and dropped, and the clipboard is shared only with `--clipboard`. It is not saved in a profile.
+`rdpwin` itself has been run with it only against `tools/rdpserve`.
 
 ### Against the lab server on this machine
 

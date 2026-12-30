@@ -26,6 +26,9 @@ usage: rdpwin [options]
                             certificate (off by default)
   --resize                  resize the remote desktop to the window through Display Control (off by default;
                             not with --view-only)
+  --weston                  for a Weston (FreeRDP) server: the graphics pipeline, RemoteFX surface commands at 32 bpp,
+                            and the clipboard and audio channels joined. Server audio is not played, and the
+                            clipboard is still shared only with --clipboard (off by default)
   --profile NAME            fill host, user, domain, pinned certificate, size and clipboard from a saved profile;
                             an option given here wins over the profile (a password is never stored)
   --list-profiles           print the saved profiles (name, host, user) and exit
@@ -67,6 +70,8 @@ pub struct Args {
     pub resize: bool,
     /// `--reconnect`.
     pub reconnect: bool,
+    /// `--weston`.
+    pub weston: bool,
     /// `--profile`.
     pub profile: Option<String>,
     /// `--list-profiles`.
@@ -170,6 +175,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, Str
         view_only: false,
         resize: false,
         reconnect: false,
+        weston: false,
         profile: None,
         list_profiles: false,
         profiles_file: None,
@@ -206,6 +212,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, Str
             "--view-only" => out.view_only = true,
             "--resize" => out.resize = true,
             "--reconnect" => out.reconnect = true,
+            "--weston" => out.weston = true,
             "--profile" => out.profile = Some(value("--profile")?),
             "--list-profiles" => out.list_profiles = true,
             "--profiles-file" => out.profiles_file = Some(PathBuf::from(value("--profiles-file")?)),

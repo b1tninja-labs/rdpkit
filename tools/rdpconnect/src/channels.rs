@@ -205,6 +205,9 @@ pub struct ChannelOptions {
     pub clipboard_in: Option<PathBuf>,
     /// Host the clipboard for the interactive viewer (`--view-clipboard`): text both ways through the page.
     pub view_clipboard: bool,
+    /// Join the clipboard channel and share nothing through it: no text is fetched or announced. For a server that
+    /// wants the channel there.
+    pub clipboard_join: bool,
     /// Redirect this directory, read only.
     pub share_dir: Option<PathBuf>,
     /// Host audio output: accept, count, confirm and drop samples.
@@ -242,6 +245,7 @@ impl ChannelOptions {
         self.clipboard_out.is_some()
             || self.clipboard_in.is_some()
             || self.view_clipboard
+            || self.clipboard_join
             || self.share_dir.is_some()
             || self.audio
             || self.egfx
@@ -690,7 +694,11 @@ impl Channels {
         let mut share_stats = None;
         let mut clip_in = None;
 
-        if opts.clipboard_out.is_some() || opts.clipboard_in.is_some() || opts.view_clipboard {
+        if opts.clipboard_out.is_some()
+            || opts.clipboard_in.is_some()
+            || opts.view_clipboard
+            || opts.clipboard_join
+        {
             if let Some(p) = &opts.clipboard_in {
                 clip_in = Some(read_clip_in(p)?);
             }

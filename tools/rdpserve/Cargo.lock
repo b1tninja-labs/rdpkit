@@ -7,10 +7,18 @@ name = "berkit"
 version = "0.1.0"
 
 [[package]]
-name = "cryptokit"
+name = "certpath"
 version = "0.1.0"
+dependencies = [
+ "berkit",
+ "x509kit",
+]
+
+[[package]]
+name = "cryptokit"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "205376fa61e9ffa0d7efa4720f45e0613192733aff098e3afe26f741f631819e"
+checksum = "62a0a01f46a32b255cff19e17c1d4f582a1920a5e11e84fa870d7b6397fbca52"
 
 [[package]]
 name = "pemkit"
@@ -64,6 +72,7 @@ dependencies = [
 name = "tlskit-pki"
 version = "0.3.0"
 dependencies = [
+ "certpath",
  "pemkit",
  "tlskit",
  "x509kit",
