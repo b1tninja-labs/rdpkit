@@ -230,10 +230,8 @@ fn build13(identity: &Identity) -> Result<Server13<Signer13Any>, String> {
         #[allow(unreachable_patterns)]
         _ => return Err("the private key type is not supported".into()),
     };
-    let cfg = Config13 {
-        certificate_chain: identity.chain().to_vec(),
-        ..Config13::default()
-    };
+    let mut cfg = Config13::default();
+    cfg.certificate_chain = identity.chain().to_vec();
     let inputs: ServerInputs = random::server_inputs(&cfg.groups)
         .map_err(|e| format!("drawing the TLS secrets: {e:?}"))?;
     Server13::new(cfg, inputs, signer).map_err(|e| format!("TLS 1.3 server: {e:?}"))

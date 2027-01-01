@@ -12,9 +12,9 @@
 //!   be chosen by accident.
 //!
 //! Under every policy that accepts, the server's signature (`CertificateVerify` in TLS 1.3, `ServerKeyExchange` in
-//! TLS 1.2) is verified against the leaf's public key. tlskit's engine does not do it (`docs/usage.md`, section 3, of
-//! tlskit); an authenticator that skipped it would have authenticated nothing, even against a pinned fingerprint,
-//! because the fingerprint is public.
+//! TLS 1.2) is verified against the leaf's public key by the authenticator here, and tlskit's engine accepts the peer
+//! only with the proof that verification returns, bound to this handshake and to a key in the leaf (tlskit D34). An
+//! accept without it would authenticate nothing, even against a pinned fingerprint, //! because the fingerprint is public.
 
 use std::cell::RefCell;
 use std::fmt;
@@ -26,7 +26,7 @@ use tlskit::Alert;
 use tlskit::auth::{Authenticator, ServerAuth, Verdict};
 use tlskit::hash::Hash;
 use tlskit::sha2::Sha256;
-use tlskit::sigverify::{self, PublicKeyMaterial};
+use tlskit::sigverify::{self, Proof, PublicKeyMaterial};
 
 /// A SHA-256 fingerprint of a certificate's DER.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -250,8 +250,9 @@ impl PinAuthenticator {
         )
     }
 
-    /// The decision, without the side effects on the engine.
-    fn judge(&self, a: &ServerAuth<'_>) -> Result<LeafKey, Refusal> {
+    /// The decision, without the side effects on the engine: the leaf key and the proof that the handshake signature
+    /// verifies under it.
+    fn judge(&self, a: &ServerAuth<'_>) -> Result<(LeafKey, Proof), Refusal> {
         let Some(leaf) = a.certificates.first() else {
             return Err(Refusal::EmptyChain);
         };
@@ -266,7 +267,7 @@ impl PinAuthenticator {
             TrustPolicy::InsecureAny => {}
         }
         let key = leaf_key(leaf)?;
-        sigverify::verify(
+        let proof = sigverify::verify(
             a.scheme,
             &key.kind.material(),
             a.signed_content,
@@ -274,7 +275,7 @@ impl PinAuthenticator {
             a.version,
         )
         .map_err(|_| Refusal::BadSignature)?;
-        Ok(key)
+        Ok((key, proof))
     }
 }
 
@@ -293,11 +294,11 @@ impl Authenticator for PinAuthenticator {
         let mut seen = self.observed.borrow_mut();
         seen.chain = chain;
         match result {
-            Ok(key) => {
+            Ok((key, proof)) => {
                 seen.leaf_public_key = key.subject_public_key;
                 seen.accepted = true;
                 seen.refusal = None;
-                Verdict::Accept
+                Verdict::Accept(proof)
             }
             Err(why) => {
                 seen.accepted = false;

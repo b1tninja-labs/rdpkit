@@ -356,13 +356,11 @@ fn tls_config() -> Result<tlskit::tls::Config, Error> {
     // (`docs/notes/live-nla.md`), which tlskit offers only with resumption configured. The store holds nothing, so
     // nothing resumes; the name is an address literal, which is not sent.
     let store = tlskit_io::store::LockedStore::new(MemorySessionStore::new(0, Policy12::default()));
-    let builder = ConfigBuilder {
-        floor: ProtocolVersion::Tls12,
-        session_store: Some(store.handle()),
-        resumption: true,
-        server_name: Some("0.0.0.0".into()),
-        ..ConfigBuilder::default()
-    };
+    let mut builder = ConfigBuilder::default();
+    builder.floor = ProtocolVersion::Tls12;
+    builder.session_store = Some(store.handle());
+    builder.resumption = true;
+    builder.server_name = Some("0.0.0.0".into());
     builder
         .build()
         .map_err(|e| fail(format!("TLS configuration: {e:?}")))
