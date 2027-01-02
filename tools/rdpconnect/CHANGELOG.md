@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `--avc420-record DIR`: offers AVC420 on the graphics pipeline and writes each payload, undecoded, into DIR (the files hold screen content; not in a git repository; with `--reconnect` each connection has its own subdirectory, `first` and `second`). `ChannelOptions` has a new field, `avc420_record`. Not run against a server.
+- `--host-smartcard` redirects a smart card backend supplied by the program (`card::CardSource`, `app::main`, new);
+  `rdpconnect` itself has none and refuses the option. The repository's `tools/rdpconnect-pcsc` supplies this computer's
+  readers. No control buffer of that device is written to `device-trace.txt`. Run against a loopback server and a
+  made-up backend only. The command line program moved from `main.rs` to `app::main`; `devices::DeviceOptions` has
+  two new fields and `devices::DeviceRig::attach` now takes the tool's own drive session.
+
 - `--resize` (with `--view`): the page resizes the remote desktop to its window through Display Control, debounced by 300 ms
   (`POST /resize`; `Hub::request_resize` and `Hub::take_resize` for another front end; `script::monitor_layout_bytes`).
   Off by default because it offers `drdynvc`; refused with `--view-only`. Checked against `rdpserve --disp` only.

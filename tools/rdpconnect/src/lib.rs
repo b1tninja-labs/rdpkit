@@ -25,6 +25,9 @@
 //! integers, never contents: [`wiretrace`]), and every error string is built from static text
 //! and `io::ErrorKind`.
 
+pub mod app;
+pub mod avcrecord;
+pub mod card;
 pub mod channels;
 pub mod cli;
 pub mod devices;

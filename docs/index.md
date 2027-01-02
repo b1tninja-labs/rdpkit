@@ -40,6 +40,7 @@ this crate's own peer has exercised, and the live runs of 2026-12-05 covered the
 | [`dvc`](../src/dvc.rs) | Dynamic virtual channel PDUs and their fragmentation | MS-RDPEDYC | both | built | 3 / 0 | [`dvc.md`](notes/dvc.md) |
 | [`dvc_manager`](../src/dvc_manager.rs) | `drdynvc` client manager: capabilities, channel handlers, soft-sync, compressed data | MS-RDPEDYC | client | built | 8 / 0 | [`dvc.md`](notes/dvc.md) |
 | [`dvc_server`](../src/dvc_server.rs) | `drdynvc` server manager: capabilities, create, data, close, soft-sync | MS-RDPEDYC | server | partly | 5 / 1 | [`dvc-server.md`](notes/dvc-server.md) |
+| [`avc420`](../src/avc420.rs) | AVC420 framing, the caller's H.264 decoder trait and the BT.709 step (no H.264 here) | MS-RDPEGFX | client | partly | 1 / 1 | [`avc420.md`](notes/avc420.md) |
 | [`egfx`](../src/egfx.rs) | Graphics pipeline PDUs, capability sets and the segmented-data wrapper | MS-RDPEGFX | both | built | 2 / 0 | [`egfx.md`](notes/egfx.md) |
 | [`egfx_client`](../src/egfx_client.rs) | Graphics pipeline client driver: surfaces, caches, painting, acknowledgements | MS-RDPEGFX | client | partly | 14 / 2 | [`egfx-client.md`](notes/egfx-client.md) |
 | [`egfx_server`](../src/egfx_server.rs) | Graphics pipeline server driver: negotiation, surfaces, frames, accounting, cache import | MS-RDPEGFX | server | partly | 7 / 1 | [`egfx-server.md`](notes/egfx-server.md) |

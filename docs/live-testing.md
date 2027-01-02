@@ -152,7 +152,7 @@ Against any Windows peer, none of the following has run (some are not reachable 
 - **Kerberos** (a KDC and a domain account), `HYBRID_EX`, RDSTLS and RDS AAD: in progress as of `1400d0b` for Kerberos; none run.
 - **A real licence exchange** (a Remote Desktop licensing server), **auto-reconnect** with the cookie (needs the client random
   as 32 zero octets under Enhanced RDP Security and a second connection; in progress as of `1400d0b`), **server redirection**.
-- **Codecs the server did not send:** classic RemoteFX (Set Surface Bits), NSCodec, AVC (needs a decoder the crate does not
+- **Codecs the server did not send:** classic RemoteFX (Set Surface Bits), NSCodec, AVC (`--avc420-record` captures AVC420 payloads and has not been run; painting needs a decoder the crate does not
   have); the server needs a virtual GPU for the first. Progressive pixels are within 47 of the real framebuffer at worst
   (64.33% exact, PSNR 42.4 dB over 99,840 compared pixels) but lossy; the lifting-rounding and colour questions stay open.
 - **RDP 6.0 (NCRUSH) beyond the first packets:** the first `PACKET_AT_FRONT` packet decodes to the right length with wrong

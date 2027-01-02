@@ -82,6 +82,9 @@ channels (each is off unless its flag is given; none of them is logged beyond co
   --share-dir DIR           redirect DIR as one read-only drive (paths that leave it are refused)
   --audio                   host audio output: accept, count, confirm and drop the samples
   --egfx                    open the graphics pipeline and paint its output on the screen
+  --avc420-record DIR       (implies --egfx) offer AVC420 and write each payload the server sends (metablock and H.264
+                            stream) into DIR, undecoded, so those regions are not painted. THE FILES HOLD SCREEN
+                            CONTENT. DIR must be outside a git repository; nothing in it is overwritten
   --geometry                host the geometry tracking channel and count what the server maps (probe)
   --video                   host the video optimized remoting channels, answer a presentation request, count samples (probe)
   --echo                    host the ECHO channel: return every request (probe)
@@ -101,12 +104,15 @@ channels (each is off unless its flag is given; none of them is logged beyond co
   --channel-trace           also write channel-trace.txt: the header words of the static channel messages, no payload
   --egfx-caps N             offer only graphics pipeline capability version 10, 81 (8.1) or 8 (diagnostics)
 
-devices beyond drives (each is off unless given; see src/devices.rs; fake backends, no hardware is touched):
+devices beyond drives (each is off unless given; see src/devices.rs; fake backends, no hardware is touched, except by
+--host-smartcard):
   --printer NAME            redirect one printer queue called NAME (print data is counted and dropped)
   --printer-driver NAME     the driver name it is announced with (default: Microsoft Print To PDF)
   --printer-xps             announce the printer with the XPS format flag
   --smartcard               redirect a smart card device with one fake reader (no card)
   --smartcard-atr HEX       put one card with this ATR in that reader
+  --host-smartcard          redirect THIS COMPUTER'S smart card readers: the server can use the cards in them and
+                            send them PINs and APDUs. rdpconnect-pcsc only; not with --smartcard
   --serial                  redirect a serial port COM1 (every control is answered with success)
   --parallel                redirect a parallel port LPT1
   --pnp                     redirect one made-up Plug and Play device over PNPDR
@@ -581,6 +587,10 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
             "--share-dir" => cli.channels.share_dir = Some(PathBuf::from(value("--share-dir")?)),
             "--audio" => cli.channels.audio = true,
             "--egfx" => cli.channels.egfx = true,
+            "--avc420-record" => {
+                cli.channels.egfx = true;
+                cli.channels.avc420_record = Some(PathBuf::from(value("--avc420-record")?));
+            }
             "--dvc-trace" => cli.channels.dvc_trace = true,
             "--geometry" => cli.channels.live.geometry = true,
             "--video" => cli.channels.live.video = true,
@@ -687,6 +697,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
             }
             "--printer-xps" => cli.channels.devices.printer_xps = true,
             "--smartcard" => cli.channels.devices.smartcard = true,
+            "--host-smartcard" => cli.channels.devices.host_smartcard = true,
             "--smartcard-atr" => {
                 let v = value("--smartcard-atr")?;
                 let bytes: Option<Vec<u8>> = (v.len() % 2 == 0 && v.len() <= 72 && !v.is_empty())
@@ -799,6 +810,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
     }
     if cli.allow_no_encryption && !cli.standard_security {
         return Err("--allow-no-encryption needs --security rdp".into());
+    }
+    if cli.channels.devices.host_smartcard && cli.channels.devices.smartcard {
+        return Err("--host-smartcard excludes --smartcard and --smartcard-atr".into());
     }
     if cli.gfx.no_fast_path_output && (cli.gfx.codecs != Codecs::None || cli.gfx.surface_commands) {
         return Err("--no-fast-path-output excludes surface commands and codecs".into());
@@ -1079,7 +1093,10 @@ mod tests {
         let c = on(&["--audio"]);
         assert!(c.audio && !c.egfx && c.clipboard_out.is_none() && c.share_dir.is_none());
         let c = on(&["--egfx"]);
-        assert!(c.egfx && !c.audio);
+        assert!(c.egfx && !c.audio && c.avc420_record.is_none());
+        let c = on(&["--avc420-record", "d"]);
+        assert!(c.egfx);
+        assert_eq!(c.avc420_record.as_deref(), Some(std::path::Path::new("d")));
         let c = on(&["--clipboard-out", "f"]);
         assert_eq!(c.clipboard_out.as_deref(), Some(std::path::Path::new("f")));
         assert!(c.clipboard_in.is_none() && !c.audio);
@@ -1107,6 +1124,10 @@ mod tests {
         assert_eq!(d.printer.as_deref(), Some("q"));
         assert_eq!(d.printer_driver.as_deref(), Some("D"));
         assert!(d.printer_xps && !d.smartcard && d.any_rdpdr());
+        let d = on(&["--host-smartcard"]).unwrap().channels.devices;
+        assert!(d.host_smartcard && d.any_rdpdr() && !d.smartcard && d.card_source.is_none());
+        assert!(on(&["--host-smartcard", "--smartcard"]).is_err());
+        assert!(on(&["--smartcard-atr", "3b00", "--host-smartcard"]).is_err());
         let d = on(&["--smartcard-atr", "3b00"]).unwrap().channels.devices;
         assert!(d.smartcard);
         assert_eq!(d.smartcard_atr, Some(vec![0x3b, 0x00]));

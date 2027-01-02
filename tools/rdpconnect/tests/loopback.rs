@@ -24,14 +24,18 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rdpconnect::card::CardSource;
+use rdpconnect::devices::SCARD_ID;
 use rdpconnect::nla::der_sequence_len;
 use rdpconnect::trust::{Fingerprint, Refusal};
 use rdpconnect::{
     Credentials, Options, ScreenFormat, SharedRng, TrustPolicy, monotonic_ms, run, write_outputs,
 };
+use rdpkit::channel::Reassembler;
 use rdpkit::credssp::{
     Credentials as NtlmCredentials, SecretKey, TsCredentials, TsPasswordCreds, ntowf_v2,
     subject_public_key,
@@ -43,6 +47,14 @@ use rdpkit::gcc::{ConferenceCreateResponse, ServerBlock, ServerSecurityData};
 use rdpkit::info::{SEC_LICENSE_PKT, SecurityHeader};
 use rdpkit::mcs::ConnectResponse;
 use rdpkit::preconnect::{PreconnectionPdu, decode_size};
+use rdpkit::rdpdr;
+use rdpkit::rdpdr_server;
+use rdpkit::scard::{
+    Blocking, Bytes, Call, CardState, CardStatus, Charset, IoRequest, PendingToken,
+    ReaderStateCall, ReaderStateReturn, Return, ScardCode, ScardContext, ScardDevice, ScardHandle,
+    SmartCardBackend, TransmitResponse,
+};
+use rdpkit::scard_server::{ScardEvent, ScardServer, ScardServerPolicy, calls as card_calls};
 use rdpkit::session::{EarlyUserAuthorization, McsPdu, State};
 use rdpkit::share::{DataBody, DataPdu, SERVER_CHANNEL_ID};
 use rdpkit::update::{
@@ -154,7 +166,7 @@ fn indication(channel_id: u16, data: &[u8]) -> Vec<u8> {
 
 /// The 4.1.4 response with security none and no static channels, echoing `requested` as the server core data's
 /// `clientRequestedProtocols` (3.2.5.3.4: the client checks that nothing rewrote the negotiation).
-fn connect_response(requested: u32) -> Vec<u8> {
+fn connect_response(requested: u32, channels: &[u16]) -> Vec<u8> {
     let rsp = ConnectResponse::decode(&response_dump()).unwrap();
     let mut gcc = ConferenceCreateResponse::decode(&rsp.user_data).unwrap();
     for b in &mut gcc.blocks {
@@ -167,7 +179,7 @@ fn connect_response(requested: u32) -> Vec<u8> {
                     server_certificate: Vec::new(),
                 });
             }
-            ServerBlock::Network(n) => n.channel_ids.clear(),
+            ServerBlock::Network(n) => n.channel_ids = channels.to_vec(),
             ServerBlock::Core(c) => c.client_requested_protocols = Some(requested),
             _ => {}
         }
@@ -207,15 +219,22 @@ fn data_pdu(pdu_type2: u8, body: Vec<u8>) -> Vec<u8> {
 }
 
 /// Everything the server says after the security upgrade.
-fn rdp_script(requested: u32) -> Vec<u8> {
+fn rdp_script(requested: u32, cards: bool, one_channel: bool) -> Vec<u8> {
     let mut licence = Vec::new();
     SecurityHeader::basic(SEC_LICENSE_PKT).encode_into(&mut licence);
     licence.extend(hex(LICENSE_DECRYPTED));
+    let channel = cards || one_channel;
+    let channels: &[u16] = if channel { &[CARD_CHANNEL] } else { &[] };
     [
-        connect_response(requested),
+        connect_response(requested, channels),
         ATTACH_CONFIRM.to_vec(),
         JOIN_CONF_1007.to_vec(),
         JOIN_CONF_1003.to_vec(),
+        if channel {
+            JOIN_CONF_1004.to_vec()
+        } else {
+            Vec::new()
+        },
         indication(IO, &licence),
         indication(IO, &hex(DEMAND_ACTIVE)),
         indication(IO, &hex(SERVER_SYNC)),
@@ -369,6 +388,7 @@ impl CredentialLookup for Accounts {
 }
 
 /// What the server is to do.
+#[allow(clippy::struct_excessive_bools)] // independent switches of the test server
 #[derive(Clone)]
 struct Plan {
     version: TlsVersion,
@@ -388,6 +408,11 @@ struct Plan {
     direct: bool,
     /// PDUs sent after the script, in the same write.
     tail: Vec<u8>,
+    /// Grant one static channel and serve `RDPDR` on it with a smart card server (`CardPeer`) that ends the
+    /// connection once its calls are answered.
+    cards: bool,
+    /// Accept one static channel and say nothing on it.
+    one_channel: bool,
 }
 
 impl Plan {
@@ -401,6 +426,8 @@ impl Plan {
             alert_in_credssp: false,
             direct: false,
             tail: Vec::new(),
+            cards: false,
+            one_channel: false,
         }
     }
 }
@@ -421,6 +448,9 @@ struct Report {
     preconnection: Option<PreconnectionPdu>,
     /// `Plan::direct`: the `requestedProtocols` of the Connection Request read inside TLS.
     requested_inside_tls: Option<u32>,
+    /// `Plan::cards`: the kinds of the devices announced and the returns the smart card calls got.
+    devices: Vec<u32>,
+    card_returns: Vec<Return>,
 }
 
 struct Server {
@@ -682,8 +712,21 @@ fn serve(
     if let Some(result) = plan.early_auth {
         tls.send(&result.encode());
     }
-    tls.send(&[rdp_script(requested), plan.tail.clone()].concat());
+    tls.send(
+        &[
+            rdp_script(requested, plan.cards, plan.one_channel),
+            plan.tail.clone(),
+        ]
+        .concat(),
+    );
     let _ = conn.write_all(&tls.take_output());
+    let mut cards = plan.cards.then(CardPeer::new);
+    if let Some(peer) = cards.as_mut() {
+        for packet in peer.start() {
+            tls.send(&packet);
+        }
+        let _ = conn.write_all(&tls.take_output());
+    }
 
     // Read until the client goes.
     while !closed && !overdue() {
@@ -695,9 +738,400 @@ fn serve(
         }
         let _ = conn.write_all(&tls.take_output());
         tls.events(&mut plain, &mut report.tls_established, &mut closed);
+        if let Some(peer) = cards.as_mut() {
+            for packet in peer.serve(&mut plain) {
+                tls.send(&packet);
+            }
+            let _ = conn.write_all(&tls.take_output());
+            if peer.done {
+                break;
+            }
+        }
+    }
+    if let Some(peer) = cards {
+        report.devices = peer.devices;
+        report.card_returns = peer.returns;
     }
     report.plain_in = plain;
     report
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The smart card server on `RDPDR`, and a backend that stands where this computer's readers would
+// ---------------------------------------------------------------------------------------------------------------
+
+const CARD_CHANNEL: u16 = 1004;
+const JOIN_CONF_1004: [u8; 15] = [
+    0x03, 0x00, 0x00, 0x0f, 0x02, 0xf0, 0x80, 0x3e, 0x00, 0x00, 0x06, 0x03, 0xec, 0x03, 0xec,
+];
+/// The reader the backend has, and octets of a command and an answer that no output file may hold.
+const READER: &str = "Loopback Reader";
+const APDU: &[u8] = &[0x00, 0x20, 0x00, 0x80, 0x04, 0x37, 0x31, 0x39, 0x35];
+const ANSWER: &[u8] = &[0xC4, 0x9D, 0xE2, 0x5B, 0x90, 0x00];
+const ASK: u32 = 3;
+
+/// `rdpdr_server` and `scard_server` of the library: establish, wait for a status change without limit, connect,
+/// transmit. Each call follows the answer of the one before.
+struct CardPeer {
+    server: rdpdr_server::Server,
+    cards: ScardServer,
+    reassembler: Reassembler,
+    devices: Vec<u32>,
+    returns: Vec<Return>,
+    context: Option<ScardContext>,
+    done: bool,
+}
+
+impl CardPeer {
+    fn new() -> Self {
+        Self {
+            server: rdpdr_server::Server::new(rdpdr_server::ServerPolicy::default()).unwrap(),
+            cards: ScardServer::new(SCARD_ID, ScardServerPolicy::default()).unwrap(),
+            reassembler: Reassembler::new(1 << 20),
+            devices: Vec::new(),
+            returns: Vec::new(),
+            context: None,
+            done: false,
+        }
+    }
+
+    fn wrap(pdus: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        pdus.iter()
+            .flat_map(|p| rdpdr::encode_for_channel(p, 1600).unwrap())
+            .map(|chunk| indication(CARD_CHANNEL, &chunk))
+            .collect()
+    }
+
+    fn start(&mut self) -> Vec<Vec<u8>> {
+        // The client announces its devices after the logon (`rdpdr::Policy::user_logged_on_pdu`).
+        let mut pdus = self.server.start().unwrap().send;
+        pdus.extend(self.server.user_logged_on().unwrap().send);
+        Self::wrap(&pdus)
+    }
+
+    /// Takes the whole packets out of `plain` and answers what the card channel carries.
+    fn serve(&mut self, plain: &mut Vec<u8>) -> Vec<Vec<u8>> {
+        let mut send = Vec::new();
+        while plain.len() >= 4 {
+            let n = usize::from(u16::from_be_bytes([plain[2], plain[3]]));
+            if n < 7 || plain.len() < n {
+                break;
+            }
+            let packet: Vec<u8> = plain.drain(..n).collect();
+            let Ok(McsPdu::SendData {
+                channel_id: CARD_CHANNEL,
+                user_data,
+                ..
+            }) = McsPdu::decode(&packet[7..])
+            else {
+                continue;
+            };
+            let Some(message) = self.reassembler.push(&user_data).unwrap() else {
+                continue;
+            };
+            let out = self.server.receive(&message).unwrap();
+            let mut pdus = out.send;
+            for event in &out.events {
+                if let rdpdr_server::ServerEvent::DeviceAnnounced { device, .. } = event {
+                    self.devices.push(device.device_type);
+                    if device.device_id == SCARD_ID {
+                        pdus.extend(self.cards.open(&mut self.server, 0).unwrap().1.send);
+                    }
+                }
+                let so = self.cards.on_event(&mut self.server, 0, event).unwrap();
+                pdus.extend(so.send);
+                for e in so.events {
+                    match e {
+                        ScardEvent::Opened { .. } => {
+                            pdus.extend(self.call(card_calls::establish_context(2)));
+                        }
+                        ScardEvent::Reply { result, .. } => {
+                            pdus.extend(self.next(result));
+                        }
+                        other => panic!("{other:?}"),
+                    }
+                }
+            }
+            send.extend(Self::wrap(&pdus));
+        }
+        send
+    }
+
+    fn call(&mut self, call: Call) -> Vec<Vec<u8>> {
+        let (_, out) = self.cards.send(&mut self.server, 0, call).unwrap();
+        out.send
+    }
+
+    fn next(&mut self, result: Return) -> Vec<Vec<u8>> {
+        self.returns.push(result.clone());
+        match result {
+            Return::EstablishContext { context, .. } => {
+                self.context = Some(context.clone());
+                let ask = ReaderStateCall {
+                    reader: READER.into(),
+                    current_state: 0,
+                    event_state: 0,
+                    atr: Bytes::default(),
+                };
+                self.call(card_calls::get_status_change(
+                    &context,
+                    u32::MAX,
+                    vec![ask],
+                    Charset::Unicode,
+                ))
+            }
+            Return::StatusChange { .. } => {
+                let context = self.context.clone().unwrap();
+                self.call(card_calls::connect(
+                    &context,
+                    READER,
+                    2,
+                    3,
+                    Charset::Unicode,
+                ))
+            }
+            Return::Connect { handle, .. } => {
+                self.call(card_calls::transmit(&handle, 2, APDU, 256))
+            }
+            _ => {
+                self.done = true;
+                Vec::new()
+            }
+        }
+    }
+}
+
+/// What the backend saw, shared with the test.
+#[derive(Default)]
+struct Seen {
+    made: u32,
+    sent: Vec<u8>,
+    polls_while_held: u32,
+}
+
+struct LoopbackCards {
+    seen: Arc<Mutex<Seen>>,
+    held: Option<PendingToken>,
+}
+
+impl LoopbackCards {
+    /// Answers the held status change on the third turn that asks.
+    fn finished(device: &mut ScardDevice<Self>) -> Vec<(u32, Return)> {
+        let backend = device.client_mut().backend_mut();
+        let Some(token) = backend.held else {
+            return Vec::new();
+        };
+        let mut seen = backend.seen.lock().unwrap();
+        seen.polls_while_held += 1;
+        if seen.polls_while_held < ASK {
+            return Vec::new();
+        }
+        drop(seen);
+        backend.held = None;
+        let answer = Return::StatusChange {
+            code: ScardCode::S_SUCCESS,
+            readers: vec![ReaderStateReturn {
+                current_state: 0,
+                event_state: 0x22,
+                atr: Bytes::from(&[0x3B, 0x00][..]),
+            }],
+        };
+        device
+            .completion_of(token)
+            .map(|id| (id, answer))
+            .into_iter()
+            .collect()
+    }
+}
+
+impl SmartCardBackend for LoopbackCards {
+    fn establish_context(&mut self, _scope: u32) -> Result<ScardContext, ScardCode> {
+        ScardContext::new(&[1, 2, 3, 4]).map_err(|_| ScardCode::E_NO_MEMORY)
+    }
+    fn release_context(&mut self, _c: &ScardContext) -> Result<(), ScardCode> {
+        Ok(())
+    }
+    fn cancel(&mut self, _c: &ScardContext) -> Result<(), ScardCode> {
+        Ok(())
+    }
+    fn list_readers(&mut self, _c: &ScardContext, _g: &[String]) -> Result<Vec<String>, ScardCode> {
+        Ok(vec![READER.into()])
+    }
+    fn get_status_change(
+        &mut self,
+        _c: &ScardContext,
+        _t: u32,
+        _r: &[ReaderStateCall],
+    ) -> Result<Vec<ReaderStateReturn>, ScardCode> {
+        Err(ScardCode::E_TIMEOUT)
+    }
+    fn get_status_change_deferred(
+        &mut self,
+        _c: &ScardContext,
+        _t: u32,
+        _r: &[ReaderStateCall],
+    ) -> Blocking<Vec<ReaderStateReturn>> {
+        Blocking::Pending
+    }
+    fn call_pending(&mut self, token: PendingToken) {
+        self.held = Some(token);
+    }
+    fn connect(
+        &mut self,
+        c: &ScardContext,
+        _reader: &str,
+        _share: u32,
+        _protocols: u32,
+    ) -> Result<(ScardHandle, u32), ScardCode> {
+        let handle =
+            ScardHandle::new(c.clone(), &[9, 9, 9, 9]).map_err(|_| ScardCode::E_NO_MEMORY)?;
+        Ok((handle, 2))
+    }
+    fn reconnect(&mut self, _h: &ScardHandle, _s: u32, _p: u32, _i: u32) -> Result<u32, ScardCode> {
+        Ok(2)
+    }
+    fn disconnect(&mut self, _h: &ScardHandle, _d: u32) -> Result<(), ScardCode> {
+        Ok(())
+    }
+    fn begin_transaction(&mut self, _h: &ScardHandle) -> Result<(), ScardCode> {
+        Ok(())
+    }
+    fn end_transaction(&mut self, _h: &ScardHandle, _d: u32) -> Result<(), ScardCode> {
+        Ok(())
+    }
+    fn state(&mut self, _h: &ScardHandle) -> Result<CardState, ScardCode> {
+        Err(ScardCode::E_UNSUPPORTED_FEATURE)
+    }
+    fn status(&mut self, _h: &ScardHandle) -> Result<CardStatus, ScardCode> {
+        Err(ScardCode::E_UNSUPPORTED_FEATURE)
+    }
+    fn transmit(
+        &mut self,
+        _h: &ScardHandle,
+        _pci: &IoRequest,
+        send: &[u8],
+        _recv_pci: Option<&IoRequest>,
+    ) -> Result<TransmitResponse, ScardCode> {
+        self.seen.lock().unwrap().sent = send.to_vec();
+        Ok(TransmitResponse {
+            recv_pci: None,
+            data: Bytes::from(ANSWER),
+        })
+    }
+    fn control(&mut self, _h: &ScardHandle, _code: u32, _i: &[u8]) -> Result<Vec<u8>, ScardCode> {
+        Err(ScardCode::E_UNSUPPORTED_FEATURE)
+    }
+    fn get_attrib(&mut self, _h: &ScardHandle, _id: u32) -> Result<Vec<u8>, ScardCode> {
+        Err(ScardCode::E_UNSUPPORTED_FEATURE)
+    }
+}
+
+fn card_source(seen: &Arc<Mutex<Seen>>) -> CardSource {
+    let seen = Arc::clone(seen);
+    CardSource::new(
+        move || {
+            seen.lock().unwrap().made += 1;
+            LoopbackCards {
+                seen: Arc::clone(&seen),
+                held: None,
+            }
+        },
+        LoopbackCards::finished,
+    )
+}
+
+#[test]
+fn the_host_readers_serve_the_servers_calls_and_their_buffers_are_not_written() {
+    let mut plan = Plan::new(TlsVersion::V13, 2);
+    plan.cards = true;
+    let server = spawn_server(plan);
+    let mut opts = options(
+        TrustPolicy::Pin(vec![server.cert_fingerprint]),
+        HYBRID_PROTOCOLS,
+    );
+    // The server ends the connection when it has its answers; this is the limit when it never does.
+    opts.hold = Duration::from_secs(15);
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    opts.channels.devices.host_smartcard = true;
+    opts.channels.devices.card_source = Some(card_source(&seen));
+    opts.channels.devices.trace = true;
+    opts.channels.trace = true;
+    opts.wire_trace = true;
+    let out = go(&server, &opts);
+    let report = server.handle.join().unwrap();
+
+    assert_eq!(out.channels.requested, ["RDPDR"]);
+    // One smart card device (RDPDR_DTYP_SMARTCARD, 0x20).
+    assert_eq!(report.devices, [0x20]);
+    // Four answers, the held status change among them: it was collected with nothing arriving from the server.
+    assert_eq!(report.card_returns.len(), 4, "{:?}", out.channels.errors);
+    assert!(matches!(
+        &report.card_returns[1],
+        Return::StatusChange { code, readers } if code.is_success() && readers[0].event_state == 0x22
+    ));
+    let Return::Transmit { code, recv, .. } = &report.card_returns[3] else {
+        panic!("{:?}", report.card_returns[3]);
+    };
+    assert!(code.is_success());
+    assert!(matches!(recv, rdpkit::scard::Output::Data(d) if d.as_slice() == ANSWER));
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!((seen.made, seen.polls_while_held), (1, ASK));
+        assert_eq!(seen.sent, APDU);
+    }
+
+    // The trace names the calls and holds no octet of their buffers.
+    let lines = &out.channels.devices.lines;
+    assert!(
+        lines.iter().any(|l| l.contains("SCARD_IOCTL_TRANSMIT")),
+        "{lines:?}"
+    );
+    for l in lines {
+        assert!(l.ends_with("put=(withheld)"), "{l}");
+    }
+    let dir = temp_dir("cards");
+    let files = write_outputs(&out, &dir, ScreenFormat::None).unwrap();
+    assert!(files.iter().any(|f| f.ends_with("device-trace.txt")));
+    for f in &files {
+        let text = std::fs::read(f).unwrap();
+        for secret in [APDU, ANSWER] {
+            let hex = secret
+                .iter()
+                .fold(String::new(), |s, b| format!("{s}{b:02x}"));
+            assert!(!contains(&text, secret), "{}", f.display());
+            assert!(!contains(&text, hex.as_bytes()), "{}", f.display());
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_card_source_redirects_nothing_unless_the_run_asks() {
+    let server = spawn_server(Plan::new(TlsVersion::V13, 2));
+    let mut opts = options(
+        TrustPolicy::Pin(vec![server.cert_fingerprint]),
+        HYBRID_PROTOCOLS,
+    );
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    opts.channels.devices.card_source = Some(card_source(&seen));
+    let out = go(&server, &opts);
+    let _ = server.handle.join().unwrap();
+    assert_eq!(out.error, None, "{}", out.trace.render());
+    assert!(out.channels.requested.is_empty());
+    assert_eq!(seen.lock().unwrap().made, 0);
+}
+
+#[test]
+fn the_plain_program_refuses_the_host_readers() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rdpconnect"))
+        .args(["--host", "127.0.0.1:1", "--out"])
+        .arg(temp_dir("refused"))
+        .arg("--host-smartcard")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains("rdpconnect-pcsc"), "{err}");
 }
 
 fn filetime() -> u64 {
@@ -1253,6 +1687,55 @@ fn vmconnect_sends_the_preconnection_pdu_then_tls_and_credssp_then_x224() {
         assert!(trace.contains("preconnection"), "{trace}");
         assert!(!trace.contains("8e6b5b27") && !format!("{opts:?}").contains("8e6b5b27"));
     }
+}
+
+/// `--avc420-record` with `--reconnect`: each connection records into its own directory, so the second is not refused
+/// by the index of the first.
+#[test]
+fn a_reconnection_records_each_connection_apart() {
+    let info = SaveSessionInfo::Extended(LogonInfoExtended {
+        auto_reconnect: Some(ArcScPrivatePacket {
+            version: 1,
+            logon_id: 1,
+            arc_random_bits: [5; 16],
+        }),
+        logon_errors: None,
+    });
+    let mut plan = Plan::new(TlsVersion::V13, 2);
+    // The one static channel is `drdynvc`, which the recording asks for.
+    plan.one_channel = true;
+    plan.tail = indication(
+        IO,
+        &data_pdu(PDUTYPE2_SAVE_SESSION_INFO, info.encode().unwrap()),
+    );
+    let first = spawn_server(plan);
+    let mut plan = Plan::new(TlsVersion::V13, 2);
+    plan.one_channel = true;
+    let second = spawn_server(plan);
+    let dir = temp_dir("avc-reconnect");
+    let pins = vec![first.cert_fingerprint, second.cert_fingerprint];
+    let mut opts = options(TrustPolicy::Pin(pins), HYBRID_PROTOCOLS);
+    opts.channels.avc420_record = Some(dir.clone());
+    let mut addrs = [first.addr, second.addr].into_iter();
+    let mut connect = || TcpStream::connect(addrs.next().unwrap()).map_err(|e| e.to_string());
+    let plan = rdpconnect::reconnect::ReconnectPlan {
+        wait: Duration::ZERO,
+        ..Default::default()
+    };
+    let out = rdpconnect::reconnect::run_plan(
+        &mut connect,
+        &opts,
+        &plan,
+        &SharedRng::os(),
+        &mut monotonic_ms(),
+    )
+    .unwrap();
+    let second_out = out.second.expect("a second run");
+    assert_eq!(second_out.error, None, "{}", second_out.trace.render());
+    first.handle.join().unwrap();
+    second.handle.join().unwrap();
+    assert!(dir.join("first").is_dir() && dir.join("second").is_dir());
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// MS-RDPBCGR 3.2.5.6.1: an Auto-Reconnect Status PDU discards the cookie; one issued after it is kept.

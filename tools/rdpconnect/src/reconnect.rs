@@ -155,6 +155,9 @@ pub fn run_plan(
         autologon: plan.autologon,
         ..ReconnectOptions::default()
     };
+    // A recording is per connection, as the other output is: an index is never written into twice.
+    let record_under = |sub: &str| opts.channels.avc420_record.as_ref().map(|d| d.join(sub));
+    first_opts.channels.avc420_record = record_under("first");
     // The first connection ends by itself once the cookie is in; the hold only bounds the wait for it.
     let first = run(connect()?, &first_opts, rng, now_ms);
     let Some(cookie) = first.cookie else {
@@ -167,6 +170,7 @@ pub fn run_plan(
     let mut second_opts = opts.clone();
     // The script (what the first connection opened on the desktop) is not run again.
     second_opts.script = None;
+    second_opts.channels.avc420_record = record_under("second");
     second_opts.reconnect = ReconnectOptions {
         cookie: (!plan.no_cookie).then(|| {
             if plan.wrong_cookie {

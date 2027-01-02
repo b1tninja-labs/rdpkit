@@ -356,7 +356,7 @@ pub fn config(opts: &Options) -> Config {
             opts.height,
             // The graphics pipeline is only created for a client that says it supports it (MS-RDPBCGR 2.2.1.3.2).
             opts.channels.early_flags
-                | if opts.channels.egfx {
+                | if opts.channels.graphics() {
                     rdpkit::channel_host::RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL
                         | rdpkit::channel_host::RNS_UD_CS_SUPPORT_NETCHAR_AUTODETECT
                 } else {
@@ -1398,6 +1398,20 @@ mod tests {
         assert_eq!(gfx.supported_color_depths, Some(15));
         // An extra flag that is not the graphics flag leaves the depths alone.
         assert_eq!(core(0x40).optional.supported_color_depths, Some(7));
+    }
+
+    /// A recording alone asks for the graphics pipeline, so the server is told of it as for `egfx`.
+    #[test]
+    fn a_recording_alone_sets_the_graphics_early_flag() {
+        let mut opts = Options::new(crate::Credentials::new("D", "u", "p"));
+        opts.channels.avc420_record = Some("unused".into());
+        let ci = config(&opts).connect_initial;
+        let req = ConferenceCreateRequest::decode(&ci.user_data).unwrap();
+        let flags = req.blocks.into_iter().find_map(|b| match b {
+            ClientBlock::Core(c) => c.optional.early_capability_flags,
+            _ => None,
+        });
+        assert_eq!(flags.map(|f| f & GFX), Some(GFX));
     }
 
     /// `--bpp` and `--connection-type` change the Client Core Data and nothing else: 32 bpp is the

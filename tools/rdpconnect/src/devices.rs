@@ -1,6 +1,10 @@
 //! Redirected devices other than drives, each an explicit opt-in (`--printer`, `--smartcard`, `--serial`,
 //! `--parallel`, `--pnp`), for measuring what a real server asks of them.
 //!
+//! `--host-smartcard` is the one exception to "fake": it puts the backend of a [`crate::card::CardSource`] on the smart
+//! card device in place of the fake one, and then no octet of that device's buffers is written to a trace (a `Transmit`
+//! can carry a PIN).
+//!
 //! The library's drivers do the protocol: [`rdpkit::rdpepc::PrinterClient`] (MS-RDPEPC),
 //! [`rdpkit::scard::ScardDevice`] (MS-RDPESC), [`rdpkit::rdpesp::PortDevice`] (MS-RDPESP) and
 //! [`rdpkit::rdpepnp::PnpClient`] (MS-RDPEPNP). This file supplies the backends behind them: fakes that touch no
@@ -26,7 +30,7 @@ use std::rc::Rc;
 
 use rdpkit::channel_host::DvcChannel;
 use rdpkit::dvc_manager::DvcManager;
-use rdpkit::rdpdr::{self, DriveBackend, NtStatus};
+use rdpkit::rdpdr::{self, NtStatus};
 use rdpkit::rdpepc::{PrinterAnnounce, PrinterBackend, PrinterClient, flags as prn_flags};
 use rdpkit::rdpepnp::{
     self, CreateFile, DeviceDescription, PnpBackend, PnpClient, PnpDevice, custom_flag,
@@ -38,6 +42,11 @@ use rdpkit::scard::{
     ScardCode, ScardContext, ScardDevice, ScardHandle, SmartCardBackend, TransmitResponse,
     reader_state, value,
 };
+
+use crate::card::{CardSource, DriveSession, Poll};
+
+/// Why [`DeviceOptions::host_smartcard`] without a [`CardSource`] is refused.
+pub const NO_CARD_SOURCE: &str = "--host-smartcard: this program cannot reach a smart card service; run rdpconnect-pcsc (tools/rdpconnect-pcsc)";
 
 /// `DeviceId` of the printer. The drive keeps 1; the other numbers are this tool's choice.
 pub const PRINTER_ID: u32 = 2;
@@ -70,6 +79,12 @@ pub struct DeviceOptions {
     pub smartcard: bool,
     /// The ATR of the one card in the reader (`--smartcard-atr`); no card when `None`.
     pub smartcard_atr: Option<Vec<u8>>,
+    /// Redirect this computer's own readers (`--host-smartcard`), through [`Self::card_source`]. Off by default, and
+    /// not together with [`Self::smartcard`].
+    pub host_smartcard: bool,
+    /// The backend for [`Self::host_smartcard`], from the program that links this crate. Holding one redirects
+    /// nothing.
+    pub card_source: Option<CardSource>,
     /// Announce a serial port named `COM1`.
     pub serial: bool,
     /// Announce a parallel port named `LPT1`.
@@ -90,7 +105,11 @@ impl DeviceOptions {
     /// Whether any device of `RDPDR` is asked for.
     #[must_use]
     pub fn any_rdpdr(&self) -> bool {
-        self.printer.is_some() || self.smartcard || self.serial || self.parallel
+        self.printer.is_some()
+            || self.smartcard
+            || self.host_smartcard
+            || self.serial
+            || self.parallel
     }
 }
 
@@ -143,6 +162,10 @@ pub struct DeviceRig {
     trace: bool,
     /// Device control requests not yet answered: `CompletionId` to the `IoControlCode`.
     open: Rc<RefCell<BTreeMap<u32, u32>>>,
+    /// A device whose control buffers are never written: the one that reaches real cards.
+    withheld: Option<u32>,
+    /// Collects the calls the real backend finished.
+    cards: Option<Rc<RefCell<Poll>>>,
 }
 
 impl std::fmt::Debug for DeviceRig {
@@ -230,11 +253,20 @@ impl DeviceRig {
     /// # Errors
     /// A message when the library refuses a device.
     #[allow(clippy::too_many_lines)] // one flat list of the devices
-    pub fn attach<B: DriveBackend + 'static>(
-        session: &mut rdpdr::Session<B>,
-        opts: &DeviceOptions,
-    ) -> Result<Self, String> {
+    pub fn attach(session: &mut DriveSession, opts: &DeviceOptions) -> Result<Self, String> {
         let shared: Shared = Rc::default();
+        let mut cards = None;
+        if opts.host_smartcard {
+            if opts.smartcard {
+                return Err("--host-smartcard excludes --smartcard and --smartcard-atr".into());
+            }
+            let source = opts.card_source.as_ref().ok_or(NO_CARD_SOURCE)?;
+            cards = Some(Rc::new(RefCell::new(source.attach(session)?)));
+            shared
+                .borrow_mut()
+                .devices
+                .insert(SCARD_ID, ("smartcard (host readers)".into(), None));
+        }
         let refuse = |what: &str, e: &dyn std::fmt::Display| format!("{what}: {e}");
         if let Some(name) = &opts.printer {
             let driver = opts.printer_driver.as_deref().unwrap_or(DEFAULT_DRIVER);
@@ -309,7 +341,29 @@ impl DeviceRig {
             shared,
             trace: opts.trace,
             open: Rc::default(),
+            withheld: opts.host_smartcard.then_some(SCARD_ID),
+            cards,
         })
+    }
+
+    /// The completions of the smart card calls the backend finished since the last turn (none without
+    /// `--host-smartcard`).
+    pub(crate) fn finished_cards(
+        &self,
+        session: &mut DriveSession,
+    ) -> Vec<Result<rdpdr::Output, String>> {
+        self.cards
+            .as_ref()
+            .map_or_else(Vec::new, |poll| (poll.borrow_mut())(session))
+    }
+
+    /// A control buffer as a trace line shows it.
+    fn buffer(&self, device: u32, octets: &[u8]) -> String {
+        if self.withheld == Some(device) {
+            "(withheld)".to_string()
+        } else {
+            hex(octets)
+        }
     }
 
     /// What was recorded so far.
@@ -385,7 +439,7 @@ impl DeviceRig {
         let input = m.get(56..).unwrap_or(&[]);
         self.line(format!(
             "rx device={device} completion={completion} {name} code={code:#010x} out_len={out_len} in_len={in_len} input={}",
-            hex(input)
+            self.buffer(device, input)
         ));
     }
 
@@ -407,7 +461,7 @@ impl DeviceRig {
         self.line(format!(
             "tx device={device} completion={completion} {} status={status:#010x} out_len={out_len} output={}",
             ioctl_name(code),
-            hex(out)
+            self.buffer(device, out)
         ));
     }
 }
@@ -1077,6 +1131,8 @@ mod tests {
             shared: Rc::default(),
             trace: true,
             open: Rc::default(),
+            withheld: None,
+            cards: None,
         };
         let mut m = Vec::new();
         m.extend_from_slice(&[0x72, 0x44, 0x52, 0x49]);

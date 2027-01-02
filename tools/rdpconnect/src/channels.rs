@@ -214,6 +214,9 @@ pub struct ChannelOptions {
     pub audio: bool,
     /// Open the graphics pipeline and paint its output surface on the screen.
     pub egfx: bool,
+    /// Offer `AVC420` on the graphics pipeline and write each payload here without decoding it
+    /// (`--avc420-record`, `src/avcrecord.rs`). The files hold screen content.
+    pub avc420_record: Option<PathBuf>,
     /// Record one content-free line per `drdynvc` message the server sends (command, channel, name, lengths).
     pub dvc_trace: bool,
     /// Extra `earlyCapabilityFlags` for the Client Core Data (`--early-flags`, diagnostics: bisecting what a server
@@ -239,6 +242,12 @@ pub struct ChannelOptions {
 }
 
 impl ChannelOptions {
+    /// Whether the graphics pipeline is asked for: `egfx`, or a recording that needs it.
+    #[must_use]
+    pub fn graphics(&self) -> bool {
+        self.egfx || self.avc420_record.is_some()
+    }
+
     /// Whether any channel is asked for.
     #[must_use]
     pub fn any(&self) -> bool {
@@ -248,7 +257,7 @@ impl ChannelOptions {
             || self.clipboard_join
             || self.share_dir.is_some()
             || self.audio
-            || self.egfx
+            || self.graphics()
             || self.disp
             || self.live.any()
             || self.devices.any()
@@ -765,13 +774,22 @@ impl Channels {
         let mut pnp = None;
         let mut audio_in = None;
         let mut audio_dvc = None;
-        if opts.egfx || opts.live.any() || opts.devices.pnp || opts.audio_input.is_some() {
+        if opts.graphics() || opts.live.any() || opts.devices.pnp || opts.audio_input.is_some() {
             let mut manager = DvcManager::new(DvcLimits::default());
             if opts.devices.pnp {
                 pnp = Some(crate::devices::PnpRig::register(&mut manager)?);
             }
-            if opts.egfx {
-                let client = EgfxClient::new(egfx_config(opts.egfx_caps)?);
+            if opts.graphics() {
+                let config = egfx_config(opts.egfx_caps)?;
+                let client = match &opts.avc420_record {
+                    Some(dir) => {
+                        let recorder = crate::avcrecord::Recorder::create(dir).map_err(|e| {
+                            format!("--avc420-record: cannot use the directory: {}", e.kind())
+                        })?;
+                        EgfxClient::with_avc420_decoder(config, Box::new(recorder))
+                    }
+                    None => EgfxClient::new(config),
+                };
                 manager
                     .register(egfx::CHANNEL_NAME, client.handler_with_initial_messages())
                     .map_err(|e| format!("graphics pipeline registration: {e}"))?;
@@ -1528,6 +1546,16 @@ impl Channels {
         else {
             return;
         };
+        // Smart card calls that finished on a thread of the backend; the answers go out with the next pump.
+        let mut errors = Vec::new();
+        if let Some(r) = &self.rig {
+            for done in r.finished_cards(drive.session_mut()) {
+                match done {
+                    Ok(output) => drive.queue(output),
+                    Err(e) => errors.push(e),
+                }
+            }
+        }
         for ev in drive.take_events() {
             if let Some(r) = &self.rig {
                 r.event(&ev);
@@ -1547,6 +1575,9 @@ impl Channels {
         }
         if let Some(r) = &self.rig {
             self.report.devices = r.report();
+        }
+        for e in errors {
+            self.refuse(&e);
         }
     }
 
@@ -1677,6 +1708,20 @@ mod tests {
     }
 
     #[test]
+    fn the_host_readers_without_a_backend_are_refused_not_faked() {
+        use crate::devices::DeviceOptions;
+        let e = Channels::new(&ChannelOptions {
+            devices: DeviceOptions {
+                host_smartcard: true,
+                ..DeviceOptions::default()
+            },
+            ..ChannelOptions::default()
+        })
+        .unwrap_err();
+        assert!(e.contains("rdpconnect-pcsc"), "{e}");
+    }
+
+    #[test]
     fn each_option_requests_exactly_its_channel() {
         let want = |o: ChannelOptions| -> Vec<String> {
             Channels::new(&o).unwrap().unwrap().report.requested
@@ -1765,6 +1810,40 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(format!("{c:?}").contains("redacted"));
+    }
+
+    #[test]
+    fn recording_avc420_offers_it_and_the_plain_pipeline_does_not() {
+        use rdpkit::egfx::CAPS_FLAG_AVC420_ENABLED;
+        let dir = std::env::temp_dir().join(format!("rdpconnect-avc-offer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let offers = |o: &ChannelOptions| {
+            let c = Channels::new(o).unwrap().unwrap();
+            assert_eq!(c.report.requested, ["drdynvc"]);
+            c.egfx
+                .unwrap()
+                .advertised()
+                .iter()
+                .any(|s| matches!(s, CapSet::V81(f) if f & CAPS_FLAG_AVC420_ENABLED != 0))
+        };
+        assert!(!offers(&ChannelOptions {
+            egfx: true,
+            ..ChannelOptions::default()
+        }));
+        let record = ChannelOptions {
+            avc420_record: Some(dir.clone()),
+            ..ChannelOptions::default()
+        };
+        assert!(offers(&record));
+        // The index of a run in progress is not overwritten, and the message names the option, not the path.
+        let first = Channels::new(&record).unwrap();
+        let e = Channels::new(&record).unwrap_err();
+        assert!(
+            e.contains("--avc420-record") && !e.contains("avc-offer"),
+            "{e}"
+        );
+        drop(first);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// `--dvc-trace` writes the command, the channel and its name and the lengths of what the server sends on

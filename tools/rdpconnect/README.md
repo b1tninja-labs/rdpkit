@@ -145,10 +145,12 @@ monitor); no sound; pointer images larger than the browser's cursor limit show a
 | `--wire-trace`, `--dvc-trace`, `--channel-trace`, `--device-trace` | extra traces: framing, lengths and header words, never payload |
 | `--clipboard-in FILE`, `--clipboard-out FILE` | clipboard text from and to a file (never overwrites) |
 | `--share-dir DIR` | redirect `DIR` as one read-only drive named `rdpshare` |
+| `--avc420-record DIR` | implies `--egfx`: offer AVC420 and write each payload (metablock and H.264 stream) into DIR (with `--reconnect`, DIR/first and DIR/second), undecoded. **The files hold screen content.** Not run against a server |
 | `--audio`, `--egfx`, `--geometry`, `--video`, `--echo` | host one channel (each is off unless given) |
 | `--rail PROGRAM` (with `--rail-args`, `--rail-dir`, `--rail-level`, `--rail-status`, `--rail-flags`, `--rail-hidef`, `--rail-probe`, `--rail-sysparams`, `--rail-exec-delay-ms`, `--rail-build`, `--rail-shell`, `--rail-window-level`) | RemoteApp: start PROGRAM; writes `rail.txt` (every RAIL message in hex, windowing orders, driver events). A Windows Server 2025 answered the handshake and nothing after it (`docs/notes/live-rail.md` in the rdpkit repository) |
 | `--audio-input` (with `--audio-input-refuse HEX`, `--audio-input-version N`, `--audio-input-packets N`), `--compdesk` | the `AUDIO_INPUT` channel with a made-up microphone (`audio-input.txt`); the Desktop Composition capability set and `compdesk.txt`. Neither was offered by the server tried |
 | `--printer NAME`, `--smartcard`, `--serial`, `--parallel`, `--pnp` | redirect a fake device (no hardware is touched) |
+| `--host-smartcard` | redirect this computer's real smart card readers; refused by `rdpconnect`, see below |
 | `--script FILE` | run scripted input, resize and disconnect steps once active |
 | `--view [PORT]`, `--view-only`, `--view-clipboard`, `--resize` | the interactive viewer (see above) |
 | `--update-stats`, `--bpp N`, `--codecs LIST`, `--orders`, `--connection-type N`, `--compression N` | measure the classic output path |
@@ -157,6 +159,17 @@ monitor); no sound; pointer images larger than the browser's cursor limit show a
 | `--allow-inside-repo` | permit an output directory inside a git repository |
 
 With no channel flag the run requests no static channel.
+
+### This computer's smart cards
+
+`rdpconnect` links no smart card library and refuses `--host-smartcard`. The program that takes it is
+[`rdpconnect-pcsc`](https://github.com/b1tninja-labs/rdpkit/tree/main/tools/rdpconnect-pcsc), built from the
+repository: the same program with the system PC/SC service behind the option.
+
+With `--insecure-trust-any`, add `--security nla` so that an interceptor cannot pose as the server and reach the cards;
+the program warns when it could, and leaves the choice to you.
+
+A program of your own can supply a backend the same way: `rdpconnect::card::CardSource` and `rdpconnect::app::main`.
 
 ### Scripted input
 

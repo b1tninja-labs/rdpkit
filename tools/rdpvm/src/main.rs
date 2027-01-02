@@ -13,8 +13,11 @@ mod cli {
     const USAGE: &str =
         "usage: rdpvm --vm VM-ID [--host HOST] [--port N] [--enhanced] [--pin SHA256]
              [--spn-host NAME] [--timeout SECONDS] [--hold SECONDS] [--audio]
+             [--avc420-record DIR]
 
 --audio asks for playback and counts what arrives; the samples are thrown away.
+--avc420-record offers AVC420 and writes what the server sends into DIR, which must be outside a git repository.
+The files hold screen content.
 Without --pin the run prints the server certificate's fingerprint and stops before authenticating.";
 
     fn parse(args: &[String]) -> Result<(Options, Duration), String> {
@@ -40,6 +43,15 @@ Without --pin the run prints the server certificate's fingerprint and stops befo
                 }
                 "--enhanced" => options.enhanced = true,
                 "--audio" => options.audio = true,
+                "--avc420-record" => {
+                    let dir = std::path::PathBuf::from(value()?);
+                    if rdpconnect::inside_git_repo(&dir) {
+                        return Err(
+                            "--avc420-record: the directory is inside a git repository".into()
+                        );
+                    }
+                    options.avc420_record = Some(dir);
+                }
                 "--pin" => options.pin = Some(Fingerprint::parse(&value()?)?),
                 "--spn-host" => options.spn_host = Some(value()?),
                 "--timeout" => options.timeout = seconds(value()?)?,
@@ -133,6 +145,9 @@ Without --pin the run prints the server certificate's fingerprint and stops befo
                 "audio: channel {}, formats agreed {}, {heard} octets, {} dropped, format {:?}",
                 read.channel, read.negotiated, read.dropped, read.format
             ));
+        }
+        for line in console.graphics_summary() {
+            say(&line);
         }
         if let Err(e) = console.disconnect() {
             say(&format_args!("{e}"));

@@ -24,7 +24,7 @@ The list grows with the matrix; the crate documentation in `src/lib.rs` is the m
 | Standard RDP Security | `security`, `x509` |
 | Session drivers | `session`, `server_session` |
 | Updates | `fastpath`, `update`, `orders`, `display`, `input`, `touch`, `update_server` |
-| Codecs | `nscodec`, `planar`, `rfx`, `progressive`, `clearcodec`, `bulk`, `egfx` |
+| Codecs | `nscodec`, `planar`, `rfx`, `progressive`, `clearcodec`, `bulk`, `avc420`, `egfx` |
 | Channels, clients and hosts | `channel`, `channel_host`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `clip`, `clip_session`, `disp`, `webauthn`, `usb`, `rdpsnd`, `rdpdr`, `rail`, `camera`, `rdpeai`, `rdpeeco`, `rdpegt`, `rdpedc`, `rdpev`, `rdpevor`, `scard`, `rdpepc`, `rdpesp`, `rdpepnp`, `rdpexps` |
 | Channels, servers | `server_channel_host`, `dvc_server`, `egfx_server`, `rdpdr_server`, `rail_server`, `camera_server`, `rdpeai_server`, `rdpegt_server`, `rdpev_server`, `rdpevor_server`, `scard_server`, `rdpepc_server`, `rdpesp_server`, `rdpepnp_server`, `rdpexps_server` |
 | Datagram transport | `udp`, `udp2`, `udp2cc` |
@@ -62,7 +62,7 @@ never links it. Do not put other helpers there without the same reason.
 `docs/notes/` is the per-module reading record (what was read, what was not, decisions, open points). Most files are
 named after a module; some cover several modules, a row or a research question. `tools/provenance/` holds the scripts
 that reproduce tables and vectors the crate embeds (not part of the crate or CI; see its `README.md`); `tools/rdpconnect/` runs
-the library against a real server, over TLS or Standard RDP Security (`docs/notes/lab-runner.md`): TLS by `tlskit` (a path dependency), CredSSP and NTLM, a PNG or PPM of the screen (`docs/notes/rdpconnect.md`). `tools/rdpserve/` is its mirror, a lab RDP server: TCP, `ServerSession`, TLS by `tlskit`'s server roles, CredSSP with NTLM, a moving test pattern by Bitmap Updates or EGFX, clipboard echo (`docs/notes/rdpserve.md`). `tools/rdpvm/` is a Hyper-V VM console client for Windows (`docs/notes/rdpvm-sspi.md`, `docs/notes/live-rdpvm.md`), `tools/rdpvm-ffi/` a C ABI over it, `tools/rdpkit-pcsc/` the smart card backend over the system PC/SC service (it needs a `pcsckit` checkout beside this one), and `tools/rdpwin/` a native Windows window around `rdpconnect`'s session (its `README.md`). The generic extension host for WebAssembly in a local browser is not here: it is `wasihost`, a sibling project beside this repository (<https://github.com/b1tninja-labs/wasihost>), and `tools/rdpweb/` is its first user: the client with TLS and CredSSP compiled to wasm32, and the loopback host that relays its TCP connection (`tools/rdpweb/README.md`).
+the library against a real server, over TLS or Standard RDP Security (`docs/notes/lab-runner.md`): TLS by `tlskit` (a path dependency), CredSSP and NTLM, a PNG or PPM of the screen (`docs/notes/rdpconnect.md`). `tools/rdpserve/` is its mirror, a lab RDP server: TCP, `ServerSession`, TLS by `tlskit`'s server roles, CredSSP with NTLM, a moving test pattern by Bitmap Updates or EGFX, clipboard echo (`docs/notes/rdpserve.md`). `tools/rdpvm/` is a Hyper-V VM console client for Windows (`docs/notes/rdpvm-sspi.md`, `docs/notes/live-rdpvm.md`), `tools/rdpvm-ffi/` a C ABI over it, `tools/rdpkit-pcsc/` the smart card backend over the system PC/SC service (it needs a `pcsckit` checkout beside this one), `tools/rdpconnect-pcsc/` `rdpconnect` with that backend behind `--host-smartcard` (a package of its own so that `rdpconnect`, and what depends on it, need no `pcsckit`), and `tools/rdpwin/` a native Windows window around `rdpconnect`'s session (its `README.md`). The generic extension host for WebAssembly in a local browser is not here: it is `wasihost`, a sibling project beside this repository (<https://github.com/b1tninja-labs/wasihost>), and `tools/rdpweb/` is its first user: the client with TLS and CredSSP compiled to wasm32, and the loopback host that relays its TCP connection (`tools/rdpweb/README.md`).
 
 Every file in `docs/notes/`, one line each (checked against the directory on 2026-12-19; keep it in step when a
 notes file is added):
@@ -70,6 +70,7 @@ notes file is added):
 - `audit-codecs.md`: the mutation audit of the codec modules (`nscodec`, `planar`, `clearcodec`, `rfx`, `progressive`, `bulk`, `display`, `egfx`): method, counts, the tests it added and the mutants that are equivalent.
 - `audit-conn.md`: the mutation audit of the connection, security and authentication modules (`tests/audit_conn.rs` and the additions to the module test files).
 - `audit-chan.md`: the mutation audit of the channel drivers and transports: method, counts, equivalent mutants, tests added.
+- `avc420.md`: AVC420 in the graphics pipeline: the framing, the decoder trait, the colour step, what is unverified (`avc420`).
 - `bulk.md`: bulk compression beyond RDP 8.0 (MPPC, NCRUSH, RDP 6.1) and the EGFX wiring.
 - `camera.md`: video capture device redirection, the MS-RDPECAM PDUs and the client driver (`camera`).
 - `camera-server.md`: the video capture server driver, the MS-RDPECAM 3.3 rules the text states and which are chosen (`camera_server`).
