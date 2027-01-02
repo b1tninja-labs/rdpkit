@@ -1060,7 +1060,7 @@ fn the_host_readers_serve_the_servers_calls_and_their_buffers_are_not_written() 
     let out = go(&server, &opts);
     let report = server.handle.join().unwrap();
 
-    assert_eq!(out.channels.requested, ["RDPDR"]);
+    assert_eq!(out.channels.requested, [rdpkit::rdpdr::CHANNEL_NAME]);
     // One smart card device (RDPDR_DTYP_SMARTCARD, 0x20).
     assert_eq!(report.devices, [0x20]);
     // Four answers, the held status change among them: it was collected with nothing arriving from the server.
@@ -1797,7 +1797,7 @@ fn serve_plain(selected: u32) -> (std::net::SocketAddr, thread::JoinHandle<()>) 
         .unwrap();
         let mut said = confirm;
         if selected == 0 {
-            said.extend(rdp_script(0));
+            said.extend(rdp_script(0, false, false));
         }
         conn.write_all(&said).unwrap();
         let _ = conn.read_to_end(&mut Vec::new());
