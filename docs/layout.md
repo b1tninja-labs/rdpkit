@@ -24,7 +24,7 @@ The list grows with the matrix; the crate documentation in `src/lib.rs` is the m
 | Standard RDP Security | `security`, `x509` |
 | Session drivers | `session`, `server_session` |
 | Updates | `fastpath`, `update`, `orders`, `display`, `input`, `touch`, `update_server` |
-| Codecs | `nscodec`, `planar`, `rfx`, `progressive`, `clearcodec`, `bulk`, `egfx` |
+| Codecs | `nscodec`, `planar`, `rfx`, `progressive`, `clearcodec`, `bulk`, `avc420`, `egfx` |
 | Channels, clients and hosts | `channel`, `channel_host`, `dvc`, `dvc_manager`, `tunnel`, `egfx_client`, `clip`, `clip_session`, `disp`, `webauthn`, `usb`, `rdpsnd`, `rdpdr`, `rail`, `camera`, `rdpeai`, `rdpeeco`, `rdpegt`, `rdpedc`, `rdpev`, `rdpevor`, `scard`, `rdpepc`, `rdpesp`, `rdpepnp`, `rdpexps` |
 | Channels, servers | `server_channel_host`, `dvc_server`, `egfx_server`, `rdpdr_server`, `rail_server`, `camera_server`, `rdpeai_server`, `rdpegt_server`, `rdpev_server`, `rdpevor_server`, `scard_server`, `rdpepc_server`, `rdpesp_server`, `rdpepnp_server`, `rdpexps_server` |
 | Datagram transport | `udp`, `udp2`, `udp2cc` |
@@ -70,6 +70,7 @@ notes file is added):
 - `audit-codecs.md`: the mutation audit of the codec modules (`nscodec`, `planar`, `clearcodec`, `rfx`, `progressive`, `bulk`, `display`, `egfx`): method, counts, the tests it added and the mutants that are equivalent.
 - `audit-conn.md`: the mutation audit of the connection, security and authentication modules (`tests/audit_conn.rs` and the additions to the module test files).
 - `audit-chan.md`: the mutation audit of the channel drivers and transports: method, counts, equivalent mutants, tests added.
+- `avc420.md`: AVC420 in the graphics pipeline: the framing, the decoder trait, the colour step, what is unverified (`avc420`).
 - `bulk.md`: bulk compression beyond RDP 8.0 (MPPC, NCRUSH, RDP 6.1) and the EGFX wiring.
 - `camera.md`: video capture device redirection, the MS-RDPECAM PDUs and the client driver (`camera`).
 - `camera-server.md`: the video capture server driver, the MS-RDPECAM 3.3 rules the text states and which are chosen (`camera_server`).

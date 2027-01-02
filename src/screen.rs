@@ -58,7 +58,8 @@
 //! # The driver route
 //!
 //! A session that runs an [`EgfxClient`] gets planar and `RemoteFX` Progressive content decoded by the
-//! driver. [`Screen::apply_egfx_client`] copies the driver's output buffer and damage onto the same
+//! driver, and `AVC420` content when the driver was given a decoder ([`crate::avc420`]); the screen's own route has
+//! none. [`Screen::apply_egfx_client`] copies the driver's output buffer and damage onto the same
 //! canvas and dirty rectangle the Bitmap Update path uses, and [`Screen::count_egfx_events`] counts
 //! what the driver reported it did not draw (AVC, alpha, a progressive tile it could not convert), so
 //! nothing the driver paints is counted as unrendered.
@@ -205,7 +206,7 @@ pub enum Unsupported {
     /// `RemoteFX` Progressive the screen did not draw: `CAPROGRESSIVE` in Wire To Surface 1, or a
     /// Wire To Surface 2 tile with a zero quantisation factor (Wire To Surface 2 is decoded).
     EgfxProgressive,
-    /// An EGFX AVC codec payload.
+    /// An EGFX AVC codec payload that was not drawn.
     EgfxAvc,
     /// An EGFX planar or alpha codec payload.
     EgfxPlanarOrAlpha,
@@ -2349,12 +2350,16 @@ impl Screen {
     }
 
     /// Count what an [`EgfxClient`] reported it did not draw, so a [`Capture`] says so: AVC
-    /// payloads as [`Unsupported::EgfxAvc`], the alpha codec as [`Unsupported::EgfxPlanarOrAlpha`]
+    /// payloads it has no decoder for, or could not paint, as [`Unsupported::EgfxAvc`], the alpha codec as [`Unsupported::EgfxPlanarOrAlpha`]
     /// and a progressive tile that could not be turned into pixels as
     /// [`Unsupported::EgfxProgressive`]. Planar and progressive content the driver paints is not
     /// counted. Other events are ignored.
     pub fn count_egfx_events(&mut self, events: &[egfx_client::Event]) {
         for e in events {
+            if matches!(e, egfx_client::Event::Avc420Failed { .. }) {
+                self.count(Unsupported::EgfxAvc);
+                continue;
+            }
             let egfx_client::Event::Unsupported { codec, .. } = e else {
                 continue;
             };

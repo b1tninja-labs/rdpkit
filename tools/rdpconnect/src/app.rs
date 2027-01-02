@@ -131,6 +131,19 @@ fn real_main(
             );
         }
     }
+    if let Some(dir) = &cli.channels.avc420_record {
+        // Screen content: the same guard. The directory is made first so that the check sees where it really is.
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("--avc420-record directory: {}", e.kind()))?;
+        if !cli.allow_inside_repo && inside_git_repo(dir) {
+            return Err(
+                "the --avc420-record directory is inside a git repository; choose one outside it \
+                        (or pass --allow-inside-repo for a throwaway)"
+                    .into(),
+            );
+        }
+        eprintln!("rdpconnect: --avc420-record: the files written hold screen content");
+    }
     if cli.trust == TrustPolicy::InsecureAny {
         eprintln!("rdpconnect: --insecure-trust-any: the server's identity is NOT checked");
     }

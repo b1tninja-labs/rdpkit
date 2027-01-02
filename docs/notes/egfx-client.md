@@ -22,7 +22,7 @@ Rows `EGFX client driver, ...` in `ROADMAP.md`. Read on 2026-12-03 through `open
 | Capability sets: each type once; confirmation is the highest common set | stated (3.3.5.18, 3.2.5.19) |
 | The confirmation must be an advertised version, carry no flag that was not advertised, and not enable AVC (flag absent on 10 and later, `AVC420_ENABLED` on 8.1) or scaled mapping | chosen (the text says only that the confirmed set is stored and adhered to) |
 | A mismatch ends the driver | chosen (the handler cannot return an error) |
-| The advertisement forces `AVC_DISABLED` (version 10 and later) and `SCALEDMAP_DISABLE` (10.7) and refuses 10.1 | chosen: 10.1 has no flags; "never claim a codec we do not decode" |
+| Without an AVC420 decoder the advertisement of `EgfxConfig::new` forces `AVC_DISABLED` (version 10 and later) and `SCALEDMAP_DISABLE` (10.7) and refuses 10.1 | chosen: 10.1 has no flags; "never claim a codec we do not decode" |
 | Cache: one-based slots, 16 MiB and 4096 slots with `THINCLIENT`, `SMALL_CACHE` or version 10.3, else 100 MiB and 25,600 | stated (3.3.1.4) |
 | RGB only is copied for wire-to-surface bitmaps; destination alpha stays (XRGB surfaces are always 0xFF) | stated as SHOULD for a surface not mapped to a window (3.3.5.1) |
 | Solid fill, surface and cache copies are plain copies | stated (R2_COPYPEN, SRCCOPY) |
@@ -50,7 +50,7 @@ Painted: planar (`planar::decode`, flipped bottom-up; test `planar_wire_to_surfa
 covers the decoder), RemoteFX Progressive (`progressive::Decoder` per surface and codec context, tiles painted from
 `TileState::pixels`).
 
-Not painted, reported as `Event::Unsupported`: alpha, AVC420, AVC444 and AVC444v2, a progressive tile whose region
+Not painted, reported as `Event::Unsupported`: alpha, AVC420 without a decoder (with one see `avc420.md`), AVC444 and AVC444v2, a progressive tile whose region
 quantization factor is zero (`TileState::pixels` refuses it), an unlisted codec id.
 
 Unverified: the progressive tile-to-pixel path (`progressive.md`).

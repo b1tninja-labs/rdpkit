@@ -145,6 +145,7 @@ monitor); no sound; pointer images larger than the browser's cursor limit show a
 | `--wire-trace`, `--dvc-trace`, `--channel-trace`, `--device-trace` | extra traces: framing, lengths and header words, never payload |
 | `--clipboard-in FILE`, `--clipboard-out FILE` | clipboard text from and to a file (never overwrites) |
 | `--share-dir DIR` | redirect `DIR` as one read-only drive named `rdpshare` |
+| `--avc420-record DIR` | implies `--egfx`: offer AVC420 and write each payload (metablock and H.264 stream) into DIR (with `--reconnect`, DIR/first and DIR/second), undecoded. **The files hold screen content.** Not run against a server |
 | `--audio`, `--egfx`, `--geometry`, `--video`, `--echo` | host one channel (each is off unless given) |
 | `--rail PROGRAM` (with `--rail-args`, `--rail-dir`, `--rail-level`, `--rail-status`, `--rail-flags`, `--rail-hidef`, `--rail-probe`, `--rail-sysparams`, `--rail-exec-delay-ms`, `--rail-build`, `--rail-shell`, `--rail-window-level`) | RemoteApp: start PROGRAM; writes `rail.txt` (every RAIL message in hex, windowing orders, driver events). A Windows Server 2025 answered the handshake and nothing after it (`docs/notes/live-rail.md` in the rdpkit repository) |
 | `--audio-input` (with `--audio-input-refuse HEX`, `--audio-input-version N`, `--audio-input-packets N`), `--compdesk` | the `AUDIO_INPUT` channel with a made-up microphone (`audio-input.txt`); the Desktop Composition capability set and `compdesk.txt`. Neither was offered by the server tried |

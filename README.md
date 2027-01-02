@@ -96,7 +96,7 @@ The crate documentation (docs.rs) has the full map with links; by area:
 | Connection | `share`, `info`, `caps`, `redirect`, `session` (client), `server_session` (server) |
 | Security | `security` (Standard RDP Security), `x509`, `credssp`, `credssp_server`, `spnego`, `kerberos`, `rdstls`, `rdsaad`, `licensing_server` |
 | Updates and input | `fastpath`, `update`, `orders`, `display`, `input`, `touch`, `update_server`, `screen` |
-| Codecs | `nscodec`, `planar`, `rfx`, `progressive`, `clearcodec`, `bulk`, `egfx` |
+| Codecs | `nscodec`, `planar`, `rfx`, `progressive`, `clearcodec`, `bulk`, `avc420`, `egfx` |
 | Channels | `channel`, `channel_host`, `dvc`, `dvc_manager`, `dvc_server`, `tunnel`, `clip`, `clip_session`, `disp`, `egfx_client`, `egfx_server`, `rdpsnd`, `rdpdr`, `rail`, `camera`, `scard`, `rdpepc`, `rdpesp`, `rdpepnp`, `rdpexps`, and more |
 | Datagram and gateway | `udp`, `udp2`, `tsgu`, `tsgu_rpc`, `rpce`, `ndr`, `rdgudp` |
 | Support | `provenance`, `trace` |

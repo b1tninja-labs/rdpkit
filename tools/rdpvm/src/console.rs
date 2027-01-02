@@ -12,12 +12,14 @@
 use std::fmt;
 use std::io::{self, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rdpconnect::Fingerprint;
 use rdpconnect::SharedRng;
+use rdpconnect::channels::{ChannelOptions, Channels};
 use rdpconnect::licclient::LicenseClient;
 use rdpconnect::nla::der_sequence_len;
 use rdpconnect::tlschan::{Step, TlsChannel};
@@ -82,6 +84,9 @@ pub struct Options {
     pub read_wait: Duration,
     /// Ask for audio playback ([`Console::take_audio`]). Only the enhanced session has been seen to offer it.
     pub audio: bool,
+    /// Offer `AVC420` on the graphics pipeline and write each payload into this directory without decoding it. The
+    /// files hold screen content. Not together with [`Options::audio`].
+    pub avc420_record: Option<PathBuf>,
 }
 
 impl Options {
@@ -100,6 +105,7 @@ impl Options {
             timeout: Duration::from_secs(30),
             read_wait: READ_TIMEOUT,
             audio: false,
+            avc420_record: None,
         }
     }
 }
@@ -311,6 +317,7 @@ pub struct Console {
     audio: Option<Audio>,
     /// A confirm that failed to go out after audio had been copied; the next `take_audio` reports it.
     audio_failure: Option<Error>,
+    graphics: Option<Channels>,
 }
 
 impl Drop for Console {
@@ -339,7 +346,19 @@ fn new_session(options: &Options) -> Result<Session, rdpkit::Error> {
             }),
             correlation_id: None,
         },
-        connect_initial: rdpconnect::driver::connect_initial(options.width, options.height),
+        connect_initial: rdpconnect::driver::connect_initial_with(
+            options.width,
+            options.height,
+            // The graphics pipeline is only created for a client that says it supports it (MS-RDPBCGR 2.2.1.3.2).
+            if options.avc420_record.is_some() {
+                rdpkit::channel_host::RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL
+                    | rdpkit::channel_host::RNS_UD_CS_SUPPORT_NETCHAR_AUTODETECT
+            } else {
+                0
+            },
+            rdpconnect::driver::METHODS_ALL,
+            &rdpconnect::gfx::GfxOptions::default(),
+        ),
         capabilities: default_capabilities(options.width, options.height),
         source_descriptor: b"RDPVM\0".to_vec(),
     };
@@ -349,6 +368,28 @@ fn new_session(options: &Options) -> Result<Session, rdpkit::Error> {
     session.set_preconnection(&PreconnectionPdu::hyperv(&options.vm_id, options.enhanced)?)?;
     session.set_direct_approach()?;
     Ok(session)
+}
+
+/// The graphics pipeline, when a recording asks for it. One channel host per session, so not together with audio.
+fn graphics_channels(options: &Options, session: &mut Session) -> Result<Option<Channels>, Error> {
+    let Some(dir) = &options.avc420_record else {
+        return Ok(None);
+    };
+    if options.audio {
+        return Err(fail(
+            "audio and AVC420 recording cannot be asked for together",
+        ));
+    }
+    let channels = Channels::new(&ChannelOptions {
+        avc420_record: Some(dir.clone()),
+        ..ChannelOptions::default()
+    })
+    .map_err(fail)?;
+    if let Some(c) = &channels {
+        c.configure(session)
+            .map_err(|e| fail(format!("channels: {e}")))?;
+    }
+    Ok(channels)
 }
 
 fn tls_config() -> Result<tlskit::tls::Config, Error> {
@@ -530,6 +571,7 @@ impl Console {
             .then(|| Audio::new(&mut session))
             .transpose()
             .map_err(fail)?;
+        let graphics = graphics_channels(options, &mut session)?;
 
         let stream = open_stream(options, cancel)?;
         stream
@@ -604,6 +646,7 @@ impl Console {
             uncounted: 0,
             audio,
             audio_failure: None,
+            graphics,
         };
         console.flush()?;
         while console.session.state() != State::Active {
@@ -690,9 +733,17 @@ impl Console {
                     .on_event(&mut self.session, millis, &event)
                     .map_err(fail)?;
             }
+            if let Some(graphics) = self.graphics.as_mut() {
+                if graphics.handle_event(&mut self.session, millis, &event) {
+                    continue;
+                }
+            }
             self.screen
                 .on_event(&event)
                 .map_err(|e| fail(format!("screen: {e}")))?;
+        }
+        if let Some(graphics) = self.graphics.as_mut() {
+            graphics.service(&mut self.session, millis, &mut self.screen);
         }
         fed.map_err(|e| fail(format!("session, state {:?}: {e}", self.session.state())))?;
         if step == Step::Ended {
@@ -745,6 +796,27 @@ impl Console {
                 .and_then(|()| self.flush())
         };
         settle(read, sent, &mut self.audio_failure)
+    }
+
+    /// What the graphics pipeline did, by command and event, when [`Options::avc420_record`] asked for it.
+    #[must_use]
+    pub fn graphics_summary(&self) -> Vec<String> {
+        let Some(graphics) = &self.graphics else {
+            return Vec::new();
+        };
+        let egfx = &graphics.report.egfx;
+        let mut lines = vec![format!("egfx confirmed {}", egfx.confirmed)];
+        lines.extend(
+            egfx.commands
+                .iter()
+                .map(|(k, n)| format!("egfx_command {k} {n}")),
+        );
+        lines.extend(
+            egfx.notes
+                .iter()
+                .map(|(k, n)| format!("egfx_event {k} {n}")),
+        );
+        lines
     }
 
     /// The pixels the server has drawn: BGRA, top down.

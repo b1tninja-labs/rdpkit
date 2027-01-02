@@ -81,6 +81,9 @@ channels (each is off unless its flag is given; none of them is logged beyond co
   --share-dir DIR           redirect DIR as one read-only drive (paths that leave it are refused)
   --audio                   host audio output: accept, count, confirm and drop the samples
   --egfx                    open the graphics pipeline and paint its output on the screen
+  --avc420-record DIR       (implies --egfx) offer AVC420 and write each payload the server sends (metablock and H.264
+                            stream) into DIR, undecoded, so those regions are not painted. THE FILES HOLD SCREEN
+                            CONTENT. DIR must be outside a git repository; nothing in it is overwritten
   --geometry                host the geometry tracking channel and count what the server maps (probe)
   --video                   host the video optimized remoting channels, answer a presentation request, count samples (probe)
   --echo                    host the ECHO channel: return every request (probe)
@@ -579,6 +582,10 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
             "--share-dir" => cli.channels.share_dir = Some(PathBuf::from(value("--share-dir")?)),
             "--audio" => cli.channels.audio = true,
             "--egfx" => cli.channels.egfx = true,
+            "--avc420-record" => {
+                cli.channels.egfx = true;
+                cli.channels.avc420_record = Some(PathBuf::from(value("--avc420-record")?));
+            }
             "--dvc-trace" => cli.channels.dvc_trace = true,
             "--geometry" => cli.channels.live.geometry = true,
             "--video" => cli.channels.live.video = true,
@@ -1073,7 +1080,10 @@ mod tests {
         let c = on(&["--audio"]);
         assert!(c.audio && !c.egfx && c.clipboard_out.is_none() && c.share_dir.is_none());
         let c = on(&["--egfx"]);
-        assert!(c.egfx && !c.audio);
+        assert!(c.egfx && !c.audio && c.avc420_record.is_none());
+        let c = on(&["--avc420-record", "d"]);
+        assert!(c.egfx);
+        assert_eq!(c.avc420_record.as_deref(), Some(std::path::Path::new("d")));
         let c = on(&["--clipboard-out", "f"]);
         assert_eq!(c.clipboard_out.as_deref(), Some(std::path::Path::new("f")));
         assert!(c.clipboard_in.is_none() && !c.audio);

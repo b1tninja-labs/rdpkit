@@ -26,6 +26,7 @@
 //! and `io::ErrorKind`.
 
 pub mod app;
+pub mod avcrecord;
 pub mod card;
 pub mod channels;
 pub mod cli;

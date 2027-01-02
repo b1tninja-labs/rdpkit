@@ -12,18 +12,41 @@
 //!
 //! # Pixels
 //!
-//! Decoded: `Uncompressed`, `ClearCodec` ([`crate::clearcodec`]), `RemoteFX` ([`crate::rfx`]),
+//! Decoded: `AVC420` when the caller supplies a decoder ([`EgfxClient::with_avc420_decoder`], [`crate::avc420`]);
+//! `Uncompressed`, `ClearCodec` ([`crate::clearcodec`]), `RemoteFX` ([`crate::rfx`]),
 //! planar ([`crate::planar`], rows top-down here, unlike the Bitmap Update path) and
 //! `RemoteFX` Progressive ([`crate::progressive`]) for tiles the existing decoder turns into pixels.
-//! Everything else (alpha, `AVC420`, `AVC444`, `AVC444v2`, an unlisted codec id) produces an
+//! Everything else (alpha, `AVC420` without a decoder, `AVC444`, `AVC444v2`, an unlisted codec id) produces an
 //! [`Event::Unsupported`], leaves the surface untouched and marks the frame as not fully decoded.
 //! Scaled output mappings are applied (nearest neighbour); window mappings are recorded
 //! ([`EgfxClient::window_mappings`]). A persistent cache can be offered and imported
 //! ([`EgfxConfig::with_persistent_cache`]), the capabilities re-advertised after a 10.3 or later
 //! confirmation ([`EgfxClient::readvertise`]) and `QoE` acknowledgements sent
 //! ([`EgfxConfig::with_qoe`]).
-//! AVC is never advertised: [`EgfxConfig::new`] forces `AVC_DISABLED` on every capability set that
-//! has the bit and refuses a set that cannot disable AVC (version 10.1) or asks for it.
+//!
+//! # AVC420
+//!
+//! Without a decoder, a configuration made by [`EgfxConfig::new`] does not advertise AVC: it forces `AVC_DISABLED` on
+//! every capability set that has the bit and refuses a set that cannot disable AVC (version 10.1) or asks for it.
+//! [`EgfxConfig::advertise_exactly`] promises what the caller wrote, decoder or not.
+//!
+//! With a decoder the advertisement is derived from the configured sets ([`EgfxDriver::advertised`]): version 8 is
+//! kept as it is; version 8.1 gains `SMALL_CACHE | AVC420_ENABLED` (added when not listed, then with the `THINCLIENT` of a version 8
+//! set), the combinations 2.2.3.2
+//! lists; every version 10 and later set is left out, because the server confirms the highest set it supports
+//! (3.2.5.19) and such a set either carries no AVC (`AVC_DISABLED`) or promises `AVC444`, which is not decoded. So
+//! the bitmap cache is 16 MB, no `QoE` acknowledgement is sent and [`EgfxDriver::readvertise`] is not available. A
+//! caller that wants other sets uses [`EgfxConfig::advertise_exactly`], which sends them unchanged and reports what
+//! is unusual about them as [`Event::CapsWarning`].
+//!
+//! The picture is converted by [`crate::avc420`] and written only inside the region rectangles of the command
+//! (clipped to the surface), RGB only. `destRect` does not place or clip anything. When a command cannot be painted
+//! (a metablock that does not parse, a decoder error, planes too small, a rectangle that is empty or reaches past the
+//! decoded picture, more than [`EgfxLimits::max_rects`] rectangles, the work budget) nothing of it is written: the
+//! surface keeps what it had, the frame counts as not fully decoded and [`Event::Avc420Failed`] says why. With the
+//! default [`EgfxConfig::with_ack_undecoded`] the frame is still acknowledged, so the server believes the client has
+//! it and later frames change only their own regions: the refused regions stay stale until the server paints them
+//! again.
 //!
 //! # Acknowledgement policy
 //!
@@ -58,6 +81,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use crate::Error;
+use crate::avc420::{Avc420Decoder, Avc420Stream, Avc420Unit};
 use crate::bulk::Rdp8Decompressor;
 use crate::clearcodec::ClearCodec;
 use crate::dvc_manager::DvcHandler;
@@ -145,6 +169,8 @@ pub struct EgfxConfig {
     limits: EgfxLimits,
     qoe: bool,
     persistent: Vec<PersistentEntry>,
+    /// The sets go out as given, whatever the decoder ([`Self::advertise_exactly`]).
+    exact: bool,
 }
 
 /// One bitmap of the caller's persistent cache (3.3.1.5, offline storage that outlives the connection).
@@ -193,7 +219,7 @@ pub struct WindowMapping {
 impl EgfxConfig {
     /// Advertise `caps` (versions and flags chosen by the caller).
     ///
-    /// AVC is never claimed: a version 10 or later set gets `AVC_DISABLED` added, a version 10.7
+    /// Without a decoder AVC is not claimed (with one, see the module documentation): a version 10 or later set gets `AVC_DISABLED` added, a version 10.7
     /// set also `SCALEDMAP_DISABLE` (scaled mappings are not applied), and a set that asks for
     /// `AVC420_ENABLED` or `AVC_THINCLIENT` is refused.
     ///
@@ -219,6 +245,34 @@ impl EgfxConfig {
             limits: EgfxLimits::default(),
             qoe: false,
             persistent: Vec::new(),
+            exact: false,
+        })
+    }
+
+    /// Advertise `caps` exactly as given: nothing added, removed or refused for what it asks of the codecs, with or
+    /// without an `AVC420` decoder. The caller then answers for the promise: a version 10 or later set without
+    /// `AVC_DISABLED` lets the server send `AVC444`, which this crate does not decode, and `AVC420` advertised without
+    /// a decoder is not painted. The driver reports such choices as [`Event::CapsWarning`] and goes on.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] for no set or a repeated version, which 3.3.5.18 forbids.
+    pub fn advertise_exactly(caps: Vec<CapSet>) -> Result<Self, Error> {
+        if caps.is_empty() {
+            return Err(Error::Invalid("no capability set"));
+        }
+        for (i, c) in caps.iter().enumerate() {
+            if caps[..i].iter().any(|o| o.version() == c.version()) {
+                return Err(Error::Invalid("capability set listed twice"));
+            }
+        }
+        Ok(Self {
+            caps,
+            queue_depth: QueueDepthPolicy::Unavailable,
+            ack_undecoded: true,
+            limits: EgfxLimits::default(),
+            qoe: false,
+            persistent: Vec::new(),
+            exact: true,
         })
     }
 
@@ -271,7 +325,8 @@ impl EgfxConfig {
         self
     }
 
-    /// The capability sets that will be advertised, after normalisation.
+    /// The configured capability sets, after normalisation. An `AVC420` decoder changes what is sent
+    /// ([`EgfxDriver::advertised`]).
     #[must_use]
     pub fn caps(&self) -> &[CapSet] {
         &self.caps
@@ -315,6 +370,74 @@ fn normalise(c: &CapSet) -> Result<CapSet, Error> {
     })
 }
 
+/// The advertisement of a driver that has an `AVC420` decoder: 8 and 8.1 only, 8.1 offering `AVC420`.
+fn avc420_caps(caps: &[CapSet]) -> Vec<CapSet> {
+    let offer = CAPS_FLAG_SMALL_CACHE | CAPS_FLAG_AVC420_ENABLED;
+    let mut out: Vec<CapSet> = caps
+        .iter()
+        .filter_map(|c| match c {
+            CapSet::V8(f) => Some(CapSet::V8(*f)),
+            CapSet::V81(f) => Some(CapSet::V81(f | offer)),
+            _ => None,
+        })
+        .collect();
+    if !out.iter().any(|c| matches!(c, CapSet::V81(_))) {
+        // The server takes the highest set, so a thin-client choice made on version 8 goes with it (2.2.3.1).
+        let thin = caps
+            .iter()
+            .any(|c| matches!(c, CapSet::V8(f) if f & CAPS_FLAG_THINCLIENT != 0));
+        out.push(CapSet::V81(
+            offer | if thin { CAPS_FLAG_THINCLIENT } else { 0 },
+        ));
+    }
+    out
+}
+
+/// What is unusual about sets the caller chose to send as they are.
+fn caps_warnings(caps: &[CapSet], decoder: bool) -> Vec<&'static str> {
+    let mut v10_avc = false;
+    let mut v10_off = false;
+    let mut avc420 = false;
+    let mut alone = false;
+    for c in caps {
+        match c {
+            CapSet::V8(_) | CapSet::Unknown { .. } => {}
+            CapSet::V81(f) => {
+                if f & CAPS_FLAG_AVC420_ENABLED != 0 {
+                    avc420 = true;
+                    alone |= f & CAPS_FLAG_SMALL_CACHE == 0;
+                }
+            }
+            _ => {
+                if flags_of(c).is_some_and(|f| f & CAPS_FLAG_AVC_DISABLED != 0) {
+                    v10_off = true;
+                } else {
+                    v10_avc = true;
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if v10_avc {
+        out.push(
+            "a version 10 or later set without AVC_DISABLED promises AVC444, which is not decoded",
+        );
+    }
+    if !decoder && (avc420 || v10_avc) {
+        out.push("AVC420 is advertised and there is no decoder");
+    }
+    if decoder && v10_off {
+        out.push("a version 10 or later set with AVC_DISABLED outranks 8.1 and carries no AVC");
+    }
+    if decoder && !avc420 && !v10_avc {
+        out.push("there is a decoder and no set offers AVC420");
+    }
+    if alone {
+        out.push("AVC420_ENABLED without SMALL_CACHE is not a combination 2.2.3.2 lists");
+    }
+    out
+}
+
 fn with_flags(c: &CapSet, f: u32) -> CapSet {
     match c {
         CapSet::V10(_) => CapSet::V10(f),
@@ -349,6 +472,16 @@ fn flags_of(c: &CapSet) -> Option<u32> {
 pub enum Event {
     /// The server's confirmation was accepted.
     CapsConfirmed(CapSet),
+    /// The sets given to [`EgfxConfig::advertise_exactly`] promise something this driver cannot do, or are
+    /// outside what the specification lists. Reported at each advertisement; nothing is refused.
+    CapsWarning(&'static str),
+    /// An `AVC420` command was not painted and the surface keeps what it had (see the module documentation).
+    Avc420Failed {
+        /// The target surface.
+        surface_id: u16,
+        /// Why; a decoder's own text when it failed.
+        reason: &'static str,
+    },
     /// The confirmation did not match what was advertised; the driver has ended.
     CapsMismatch(&'static str),
     /// The output buffer was resized by `RDPGFX_RESET_GRAPHICS_PDU`.
@@ -638,6 +771,9 @@ fn command_name(pdu: &Pdu) -> &'static str {
 /// the channel itself.
 pub struct EgfxDriver {
     cfg: EgfxConfig,
+    /// The sets that go on the wire: the configured ones, or what an `AVC420` decoder derives from them.
+    advertised: Vec<CapSet>,
+    avc420: Option<Box<dyn Avc420Decoder>>,
     channel: Option<u32>,
     confirmed: Option<CapSet>,
     outgoing: Vec<Vec<u8>>,
@@ -687,6 +823,8 @@ impl EgfxDriver {
     #[must_use]
     pub fn new(cfg: EgfxConfig) -> Self {
         Self {
+            advertised: cfg.caps.clone(),
+            avc420: None,
             cfg,
             channel: None,
             confirmed: None,
@@ -719,6 +857,31 @@ impl EgfxDriver {
         }
     }
 
+    /// As [`Self::new`], with a decoder for `AVC420`: the advertisement offers it (see the module documentation).
+    #[must_use]
+    pub fn with_avc420_decoder(cfg: EgfxConfig, decoder: Box<dyn Avc420Decoder>) -> Self {
+        let mut d = Self::new(cfg);
+        if !d.cfg.exact {
+            d.advertised = avc420_caps(&d.cfg.caps);
+        }
+        d.avc420 = Some(decoder);
+        d
+    }
+
+    /// The capability sets the driver puts in its advertisement.
+    #[must_use]
+    pub fn advertised(&self) -> &[CapSet] {
+        &self.advertised
+    }
+
+    fn warn_caps(&mut self) {
+        if self.cfg.exact {
+            for w in caps_warnings(&self.advertised, self.avc420.is_some()) {
+                self.push_event(Event::CapsWarning(w));
+            }
+        }
+    }
+
     /// Change the `queueDepth` policy; a suspended driver acknowledges again from the next
     /// end-frame unless the new policy is [`QueueDepthPolicy::Suspend`].
     pub fn set_queue_depth_policy(&mut self, policy: QueueDepthPolicy) {
@@ -734,11 +897,12 @@ impl EgfxDriver {
         self.reset_state();
         self.channel = Some(channel_id);
         let pdu = Pdu::CapsAdvertise {
-            caps_sets: self.cfg.caps.clone(),
+            caps_sets: self.advertised.clone(),
         };
         match pdu.encode() {
             Ok(b) => {
                 self.outgoing.push(b);
+                self.warn_caps();
                 true
             }
             Err(_) => {
@@ -784,12 +948,13 @@ impl EgfxDriver {
             ));
         }
         let bytes = Pdu::CapsAdvertise {
-            caps_sets: self.cfg.caps.clone(),
+            caps_sets: self.advertised.clone(),
         }
         .encode()?;
         self.reset_state();
         self.outgoing.push(bytes);
         self.push_event(Event::Readvertised);
+        self.warn_caps();
         Ok(())
     }
 
@@ -811,6 +976,9 @@ impl EgfxDriver {
         self.failed = false;
         self.rdp8.reset();
         self.clear = ClearCodec::new();
+        if let Some(d) = self.avc420.as_mut() {
+            d.reset();
+        }
         self.surfaces.clear();
         self.surface_formats.clear();
         self.cache.clear();
@@ -1063,6 +1231,9 @@ impl EgfxDriver {
                 self.touched.remove(&surface_id);
                 self.contexts.retain(|&(s, _), _| s != surface_id);
                 self.prior.remove(&surface_id);
+                if let Some(d) = self.avc420.as_mut() {
+                    d.forget(surface_id);
+                }
             }
             Pdu::MapSurfaceToOutput {
                 surface_id,
@@ -1342,28 +1513,25 @@ impl EgfxDriver {
         if matches!(c, CapSet::Unknown { .. }) {
             return Some("confirmed capability set is not listed");
         }
-        let Some(adv) = self.cfg.caps.iter().find(|a| a.version() == c.version()) else {
+        let Some(adv) = self.advertised.iter().find(|a| a.version() == c.version()) else {
             return Some("confirmed version was not advertised");
         };
         let (Some(got), Some(asked)) = (flags_of(c), flags_of(adv)) else {
-            return Some("confirmed capability set has no flags");
+            // Version 10.1 has no flags; it is advertised only when the caller chose to (`advertise_exactly`).
+            return (*c != CapSet::V101).then_some("confirmed capability set has no flags");
         };
         if got & !asked != 0 {
             return Some("confirmed flags were not advertised");
         }
-        match c {
-            CapSet::V8(_) | CapSet::V81(_) => {
-                if got & CAPS_FLAG_AVC420_ENABLED != 0 {
-                    return Some("confirmation enables AVC");
-                }
-            }
-            _ => {
-                if got & CAPS_FLAG_AVC_DISABLED == 0 || got & CAPS_FLAG_AVC_THINCLIENT != 0 {
-                    return Some("confirmation enables AVC");
-                }
-            }
+        if matches!(c, CapSet::V8(_) | CapSet::V81(_)) {
+            // `AVC420_ENABLED` can only be confirmed when it was advertised (above).
+            return None;
         }
-        if matches!(c, CapSet::V107(_)) && got & CAPS_FLAG_SCALEDMAP_DISABLE == 0 {
+        // What the advertisement turned off stays off.
+        if asked & CAPS_FLAG_AVC_DISABLED & !got != 0 {
+            return Some("confirmation enables AVC");
+        }
+        if matches!(c, CapSet::V107(_)) && asked & CAPS_FLAG_SCALEDMAP_DISABLE & !got != 0 {
             return Some("confirmation enables scaled mapping");
         }
         None
@@ -1432,6 +1600,9 @@ impl EgfxDriver {
         self.surface_formats.insert(id, format);
         self.contexts.retain(|&(s, _), _| s != id);
         self.prior.remove(&id);
+        if let Some(d) = self.avc420.as_mut() {
+            d.forget(id);
+        }
         let full = Area {
             left: 0,
             top: 0,
@@ -1607,6 +1778,10 @@ impl EgfxDriver {
             self.incomplete(Event::Dropped("bitmap for an unknown surface"));
             return;
         }
+        if w.codec == CodecId::Avc420 && self.avc420.is_some() {
+            self.wire_to_surface_avc420(w);
+            return;
+        }
         let r = w.dest_rect;
         let (Some(rw), Some(rh)) = (r.right.checked_sub(r.left), r.bottom.checked_sub(r.top))
         else {
@@ -1685,6 +1860,93 @@ impl EgfxDriver {
             }
         };
         self.touch(id, dirty);
+    }
+
+    /// An `AVC420` command for a surface that exists, with a decoder present.
+    fn wire_to_surface_avc420(&mut self, w: &WireToSurface1) {
+        // Taken out so that the picture may borrow from the decoder while the surfaces change.
+        let Some(mut dec) = self.avc420.take() else {
+            return;
+        };
+        if let Err(reason) = self.paint_avc420(dec.as_mut(), w) {
+            self.incomplete(Event::Avc420Failed {
+                surface_id: w.surface_id,
+                reason,
+            });
+        }
+        self.avc420 = Some(dec);
+    }
+
+    /// Decode, validate everything, then write the region rectangles; an error writes nothing.
+    fn paint_avc420(
+        &mut self,
+        dec: &mut dyn Avc420Decoder,
+        w: &WireToSurface1,
+    ) -> Result<(), &'static str> {
+        let id = w.surface_id;
+        let Ok(stream) = Avc420Stream::decode(&w.bitmap_data) else {
+            dec.rejected(id, &w.bitmap_data);
+            return Err("metablock");
+        };
+        // The decoder sees every frame whose metablock parses: its later pictures refer to this one.
+        let frame = dec
+            .decode(&Avc420Unit {
+                surface_id: id,
+                dest_rect: w.dest_rect,
+                bitmap_data: &w.bitmap_data,
+                regions: &stream.regions,
+                bitstream: stream.bitstream,
+            })
+            .map_err(|e| e.0)?;
+        frame.check().map_err(|_| "decoder planes")?;
+        if stream.regions.len() > self.cfg.limits.max_rects {
+            return Err("too many region rectangles");
+        }
+        let Some(s) = self.surfaces.get(&id) else {
+            return Err("unknown surface");
+        };
+        let mut areas = Vec::with_capacity(stream.regions.len());
+        let mut cost = 0u64;
+        for region in &stream.regions {
+            let r = region.rect;
+            if r.left >= r.right || r.top >= r.bottom {
+                return Err("empty or inverted region rectangle");
+            }
+            let (rw, rh) = (usize::from(r.right - r.left), usize::from(r.bottom - r.top));
+            let Some(a) = s.clip(i64::from(r.left), i64::from(r.top), rw, rh) else {
+                continue;
+            };
+            if a.right > frame.width || a.bottom > frame.height {
+                return Err("region rectangle outside the picture");
+            }
+            cost = cost.saturating_add(a.pixels());
+            areas.push(a);
+        }
+        if !self.charge(cost) {
+            return Err("work budget");
+        }
+        let Some(s) = self.surfaces.get_mut(&id) else {
+            return Err("unknown surface");
+        };
+        let mut dirty = None;
+        for a in areas {
+            for row in a.top..a.bottom {
+                for col in a.left..a.right {
+                    // Picture pixel (x, y) is surface pixel (x, y); inside the picture by the check above.
+                    let Some([r, g, b]) = frame.rgb(col, row) else {
+                        continue;
+                    };
+                    let d = (row * s.w + col) * 4;
+                    s.data[d..d + 3].copy_from_slice(&[b, g, r]);
+                    if s.xrgb {
+                        s.data[d + 3] = 0xFF;
+                    }
+                }
+            }
+            dirty = merge(dirty, Some(a));
+        }
+        self.touch(id, dirty);
+        Ok(())
     }
 
     /// Decode a `RemoteFX` message sequence into surface `id` with the tile grid at `(ox, oy)`,
@@ -2235,6 +2497,24 @@ impl EgfxClient {
         Self {
             inner: Rc::new(RefCell::new(EgfxDriver::new(cfg))),
         }
+    }
+
+    /// A client whose driver has a decoder for `AVC420` and offers it; see the module documentation and
+    /// [`crate::avc420`].
+    #[must_use]
+    pub fn with_avc420_decoder(cfg: EgfxConfig, decoder: Box<dyn Avc420Decoder>) -> Self {
+        Self {
+            inner: Rc::new(RefCell::new(EgfxDriver::with_avc420_decoder(cfg, decoder))),
+        }
+    }
+
+    /// The capability sets the driver advertises; empty while the driver is borrowed.
+    #[must_use]
+    pub fn advertised(&self) -> Vec<CapSet> {
+        self.inner
+            .try_borrow()
+            .map(|d| d.advertised().to_vec())
+            .unwrap_or_default()
     }
 
     /// The handler to register with
