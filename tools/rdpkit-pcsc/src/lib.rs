@@ -55,9 +55,41 @@
 //!
 //! The session thread makes the card calls, and it is also the thread that would read the `EndTransaction` of a
 //! transaction. So while one connection of this backend holds or waits for a transaction on a reader, calls on its
-//! other connections to that reader answer `SCARD_E_SHARING_VIOLATION` without reaching the service, a
-//! `BeginTransaction` among them; a `Disconnect` among them succeeds and is carried out when the reader is free. A
-//! transaction another application holds can still make a card call wait in the service until that application ends it.
+//! other connections to that reader, and `Connect` to it, answer `SCARD_E_SHARING_VIOLATION` without reaching the
+//! service, a `BeginTransaction` among them; a `Disconnect` among them succeeds and is carried out when the reader is
+//! free.
+//!
+//! # Another application's transaction
+//!
+//! `pcsc-lite` (measured with 2.3.3) makes these calls wait, without limit, until the application that holds a
+//! transaction ends it, its connection closes or the card leaves: `Connect` in every share mode, `Reconnect`,
+//! `Status`, `Transmit`, `BeginTransaction` and a `Disconnect` that resets, unpowers or ejects. `GetAttrib`,
+//! `SetAttrib`, `Control`, `EndTransaction`, a `Disconnect` that leaves the card, and calls on a context or on another
+//! reader do not wait. The session thread is the caller, so everything the session does would stop with it.
+//!
+//! Except on Windows the session thread waits at most [`PcscBackend::set_wait_limit`] (2 seconds unless set) for its
+//! turn:
+//!
+//! - `Connect`, `Reconnect`, `Status`, `State` and `Transmit` then answer `SCARD_E_SHARING_VIOLATION`, and nothing is
+//!   done to the card afterwards. The last four take a transaction of their own around the call, so the limit covers
+//!   the wait for that and never the command itself, and no other application can get between.
+//! - A `Disconnect` that resets, unpowers or ejects succeeds, and is carried out when the reader is free; so is the
+//!   reset of a connection that is dropped.
+//! - Until the reader is free, further calls of these kinds on it answer at once, and one thread stays in the service.
+//!
+//! So one transaction of another application delays a session once for each reader, by the limit. A command of another
+//! application that takes longer than the limit inside its transaction makes a call fail that would have waited.
+//!
+//! `pcsc-lite` also makes `Reconnect` to exclusive access wait, transaction or not, while anyone else is connected to
+//! the card. With another connection of this backend it answers `SCARD_E_SHARING_VIOLATION` at once; with another
+//! application's, after the limit. If the other leaves later, the connection is put back to shared access, but what the
+//! `Reconnect` asked to be done to the card has then been done.
+//!
+//! `pcsc-lite` 2.3.3 also leaves a connection that a `Reconnect` takes from exclusive to shared access holding a
+//! transaction. The backend ends it, unless the server itself has a transaction on the connection.
+//!
+//! On Windows none of this applies: the calls go to `WinSCard` on the session thread, and which of them wait for
+//! another application's transaction has not been measured.
 //!
 //! # What is changed on the way
 //!
@@ -77,7 +109,7 @@ use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -100,6 +132,11 @@ pub const MAX_WAITING: usize = 128;
 const SLICE: Duration = Duration::from_millis(250);
 /// How long `BeginTransaction` may take before the request is left pending.
 const GRACE: Duration = Duration::from_millis(100);
+/// How long the session thread waits for its turn on a reader, unless [`PcscBackend::set_wait_limit`] says otherwise.
+const WAIT_LIMIT: Duration = Duration::from_secs(2);
+/// Whether the calls that `pcsc-lite` makes wait for another application are kept off the session thread. Not on
+/// Windows, where which calls wait has not been measured.
+const BOUNDED: bool = !cfg!(windows);
 /// The longest response `Transmit` returns (the `range` of `cbRecvLength`).
 const MAX_RESPONSE: usize = 66_560;
 /// The longest answer read from `Control`.
@@ -270,6 +307,8 @@ struct Held {
 struct Shared {
     /// The reader each transaction, held or waited for, is on. One connection at a time may have one.
     claims: Mutex<BTreeMap<CString, Claim>>,
+    /// The readers a given-up call still waits on because of another application's transaction, and how many do.
+    stuck: Mutex<BTreeMap<CString, usize>>,
     /// The threads that have not ended yet.
     live: AtomicUsize,
 }
@@ -281,6 +320,16 @@ struct Claim {
 }
 
 impl Shared {
+    fn held_by(&self, reader: &CString, link: u64) -> bool {
+        locked(&self.claims)
+            .get(reader)
+            .is_some_and(|claim| claim.owner == link)
+    }
+
+    fn is_stuck(&self, reader: &CString) -> bool {
+        locked(&self.stuck).contains_key(reader)
+    }
+
     fn held_by_other(&self, reader: &CString, link: u64) -> bool {
         locked(&self.claims)
             .get(reader)
@@ -328,11 +377,123 @@ impl Drop for Live {
     }
 }
 
+/// How far a call on a thread of its own has come.
+#[derive(Default, PartialEq)]
+enum Phase {
+    /// It may be given up: nothing asked for has been done.
+    #[default]
+    Waiting,
+    /// The caller waits for its end.
+    Committed,
+    Abandoned,
+}
+
+#[derive(Default)]
+struct Turn(Mutex<Phase>);
+
+impl Turn {
+    /// Whether the caller still wants the call. From a `true` on it waits without limit.
+    fn proceed(&self) -> bool {
+        let mut phase = locked(&self.0);
+        if *phase != Phase::Abandoned {
+            *phase = Phase::Committed;
+        }
+        *phase == Phase::Committed
+    }
+}
+
+/// Runs `work` on a thread and waits `limit` for it to call [`Turn::proceed`] or end; after that the answer is
+/// `SCARD_E_SHARING_VIOLATION`, and `work`, which the service cannot be made to leave, finds that `proceed` is `false`
+/// and answers `None`. With `transaction` the reader counts as stuck for as long as such a thread lives.
+fn bounded<T: Send + 'static>(
+    shared: &Arc<Shared>,
+    reader: &CString,
+    limit: Duration,
+    transaction: bool,
+    work: impl FnOnce(&Turn) -> Option<T> + Send + 'static,
+) -> Result<T, ScardCode> {
+    let turn = Arc::new(Turn::default());
+    let (send, result) = mpsc::channel();
+    let live = Live::new(shared);
+    let (theirs, counted, name) = (Arc::clone(&turn), Arc::clone(shared), reader.clone());
+    thread::Builder::new()
+        .name("rdpkit-pcsc-call".into())
+        .spawn(move || {
+            let outcome = work(&theirs);
+            if transaction && *locked(&theirs.0) == Phase::Abandoned {
+                let mut stuck = locked(&counted.stuck);
+                if let Some(count) = stuck.get_mut(&name) {
+                    *count -= 1;
+                    if *count == 0 {
+                        stuck.remove(&name);
+                    }
+                }
+            }
+            drop(live);
+            if let Some(outcome) = outcome {
+                let _ = send.send(outcome);
+            }
+        })
+        .map_err(|_| ScardCode::E_NO_MEMORY)?;
+    match result.recv_timeout(limit) {
+        Ok(outcome) => return Ok(outcome),
+        Err(RecvTimeoutError::Disconnected) => return Err(ScardCode::F_INTERNAL_ERROR),
+        Err(RecvTimeoutError::Timeout) => {}
+    }
+    {
+        let mut phase = locked(&turn.0);
+        if *phase == Phase::Waiting {
+            *phase = Phase::Abandoned;
+            if transaction {
+                *locked(&shared.stuck).entry(reader.clone()).or_default() += 1;
+            }
+            return Err(ScardCode::E_SHARING_VIOLATION);
+        }
+    }
+    result.recv().map_err(|_| ScardCode::F_INTERNAL_ERROR)
+}
+
+/// Disconnects. Anything but leaving the card waits in `pcsc-lite` for another application's transaction; it is then
+/// carried out later, and the answer is success.
+fn close_card(
+    shared: &Arc<Shared>,
+    reader: &CString,
+    limit: Duration,
+    card: Card,
+    how: Disposition,
+) -> Result<(), ScardCode> {
+    if !BOUNDED || how == Disposition::LeaveCard {
+        return card.disconnect(how).map_err(code);
+    }
+    let limit = if shared.is_stuck(reader) {
+        Duration::ZERO
+    } else {
+        limit
+    };
+    let closed = bounded(shared, reader, limit, true, move |turn| {
+        let outcome = card.disconnect(how).map_err(code);
+        turn.proceed().then_some(outcome)
+    });
+    match closed {
+        Err(ScardCode::E_SHARING_VIOLATION) => Ok(()),
+        other => other?,
+    }
+}
+
+/// `pcsc-lite` 2.3.3 leaves a connection that goes from exclusive to other access holding a transaction nobody asked
+/// for, which keeps every other connection waiting. Only for a connection the server has no transaction on; where
+/// there is none to end, the service says so and nothing changes.
+fn release_left_lock(card: &mut Card) {
+    let _ = card.end_transaction(Disposition::LeaveCard);
+}
+
 /// One card connection, shared with a thread that waits in `BeginTransaction` on it.
 struct Link {
     id: u64,
     reader: CString,
     shared: Arc<Shared>,
+    /// The wait limit of the backend when the connection was made.
+    limit: Duration,
     card: Mutex<Option<Card>>,
     /// The disposition a `Disconnect` asked for while the thread still held the connection.
     parting: Mutex<Option<Disposition>>,
@@ -341,12 +502,10 @@ struct Link {
 impl Drop for Link {
     fn drop(&mut self) {
         let card = locked(&self.card).take();
-        match (card, *locked(&self.parting)) {
-            (Some(card), Some(how)) => {
-                let _ = card.disconnect(how);
-            }
-            // Without a `Disconnect` the card is dropped, which resets it.
-            (card, _) => drop(card),
+        if let Some(card) = card {
+            // Without a `Disconnect` the card is reset.
+            let how = locked(&self.parting).unwrap_or(Disposition::ResetCard);
+            let _ = close_card(&self.shared, &self.reader, self.limit, card, how);
         }
         // Closing the connection ended its transactions.
         let mut claims = locked(&self.shared.claims);
@@ -447,6 +606,7 @@ pub struct PcscBackend {
     shared: Arc<Shared>,
     every_control_code: bool,
     set_attribute: bool,
+    wait_limit: Option<Duration>,
     last: u64,
     waker: Option<Waker>,
 }
@@ -488,7 +648,17 @@ impl PcscBackend {
         self.set_attribute = true;
     }
 
-    /// The threads still in the service, those of calls already cancelled among them.
+    /// How long the session thread may wait for another application before a call is given up (2 seconds unless set;
+    /// see the crate documentation). Connections already made keep the limit they had. No effect on Windows.
+    pub fn set_wait_limit(&mut self, limit: Duration) {
+        self.wait_limit = Some(limit);
+    }
+
+    fn limit(&self) -> Duration {
+        self.wait_limit.unwrap_or(WAIT_LIMIT)
+    }
+
+    /// The threads still in the service, those of calls already cancelled or given up among them.
     #[must_use]
     pub fn live_threads(&self) -> usize {
         self.shared.live.load(Ordering::SeqCst)
@@ -580,6 +750,88 @@ impl PcscBackend {
             return Err(ScardCode::E_SHARING_VIOLATION);
         }
         on_card(link, call)
+    }
+
+    /// [`with_card`](Self::with_card) for a call that waits in `pcsc-lite` while another application has a
+    /// transaction. It runs inside a transaction of its own, and only the wait for that is limited.
+    fn in_turn<T: Send + 'static>(
+        &self,
+        handle: &ScardHandle,
+        call: impl FnOnce(&mut Card) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, ScardCode> {
+        let link = &self.connected(handle)?.1.link;
+        // Under this connection's own transaction nothing is in the way.
+        if !BOUNDED || self.shared.held_by(&link.reader, link.id) {
+            return self.with_card(handle, call);
+        }
+        if self.shared.held_by_other(&link.reader, link.id)
+            || self.shared.is_stuck(&link.reader)
+            || matches!(link.card.try_lock(), Err(TryLockError::WouldBlock))
+        {
+            return Err(ScardCode::E_SHARING_VIOLATION);
+        }
+        if self.live_threads() >= MAX_WAITING {
+            return Err(ScardCode::E_NO_MEMORY);
+        }
+        let held = Arc::clone(link);
+        bounded(&self.shared, &link.reader, link.limit, true, move |turn| {
+            let mut card = locked(&held.card);
+            let Some(card) = card.as_mut() else {
+                return turn.proceed().then_some(Err(ScardCode::E_INVALID_HANDLE));
+            };
+            // Where no transaction can be had (a reset or removed card) the call says so itself.
+            let guarded = card.begin_transaction().is_ok();
+            let outcome = turn.proceed().then(|| call(card).map_err(code));
+            if guarded {
+                let _ = card.end_transaction(Disposition::LeaveCard);
+            }
+            outcome
+        })?
+    }
+
+    /// `Reconnect` to exclusive access, which `pcsc-lite` makes wait while anyone else is connected to the card.
+    fn reconnect_exclusive(
+        &self,
+        handle: &ScardHandle,
+        preferred: ProtocolMask,
+        initialization: Disposition,
+    ) -> Result<ProtocolMask, ScardCode> {
+        let (id, connected) = self.connected(handle)?;
+        let link = &connected.link;
+        let ours = self
+            .cards
+            .iter()
+            .any(|(&other, card)| other != id && card.link.reader == link.reader);
+        if ours
+            || self.shared.held_by_other(&link.reader, link.id)
+            || self.shared.is_stuck(&link.reader)
+            || matches!(link.card.try_lock(), Err(TryLockError::WouldBlock))
+        {
+            return Err(ScardCode::E_SHARING_VIOLATION);
+        }
+        if self.live_threads() >= MAX_WAITING {
+            return Err(ScardCode::E_NO_MEMORY);
+        }
+        let held = Arc::clone(link);
+        bounded(&self.shared, &link.reader, link.limit, false, move |turn| {
+            let mut card = locked(&held.card);
+            let Some(card) = card.as_mut() else {
+                return turn.proceed().then_some(Err(ScardCode::E_INVALID_HANDLE));
+            };
+            let outcome = card
+                .reconnect(ShareMode::Exclusive, preferred, initialization)
+                .map_err(code);
+            if turn.proceed() {
+                return Some(outcome);
+            }
+            // The server was told this failed: it keeps the shared connection it had.
+            if outcome.is_ok() {
+                let any = ProtocolMask::T0.with(ProtocolMask::T1);
+                let _ = card.reconnect(ShareMode::Shared, any, Disposition::LeaveCard);
+                release_left_lock(card);
+            }
+            None
+        })?
     }
 
     /// Closes a connection now, or once no other connection has its reader.
@@ -1032,10 +1284,37 @@ impl SmartCardBackend for PcscBackend {
         }
         let (share, preferred) = (share_mode(share)?, protocols(preferred)?);
         let reader = self.name(reader)?;
+        // `pcsc-lite` would wait for a transaction that only this thread can end.
+        if locked(&self.shared.claims).contains_key(&reader) {
+            return Err(ScardCode::E_SHARING_VIOLATION);
+        }
         // A context per connection: `pcsc-lite` runs the calls on one context one at a time.
-        let card = Context::establish(scope)
-            .and_then(|service| service.connect(&reader, share, preferred))
-            .map_err(code)?;
+        let open = move |reader: &CString| {
+            Context::establish(scope)
+                .and_then(|service| service.connect(reader, share, preferred))
+                .map_err(code)
+        };
+        let card = if BOUNDED {
+            if self.shared.is_stuck(&reader) {
+                return Err(ScardCode::E_SHARING_VIOLATION);
+            }
+            if self.live_threads() >= MAX_WAITING {
+                return Err(ScardCode::E_NO_MEMORY);
+            }
+            let name = reader.clone();
+            bounded(&self.shared, &reader, self.limit(), true, move |turn| {
+                let card = open(&name);
+                if turn.proceed() {
+                    return Some(card);
+                }
+                if let Ok(card) = card {
+                    let _ = card.disconnect(Disposition::LeaveCard);
+                }
+                None
+            })??
+        } else {
+            open(&reader)?
+        };
         let active = protocol_value(card.active_protocol());
         let id = self.next();
         let handle = ScardHandle::new(context.clone(), &id.to_le_bytes())
@@ -1044,6 +1323,7 @@ impl SmartCardBackend for PcscBackend {
             id,
             reader,
             shared: Arc::clone(&self.shared),
+            limit: self.limit(),
             card: Mutex::new(Some(card)),
             parting: Mutex::new(None),
         });
@@ -1067,9 +1347,22 @@ impl SmartCardBackend for PcscBackend {
     ) -> Result<u32, ScardCode> {
         let (share, preferred) = (share_mode(share)?, protocols(preferred)?);
         let initialization = disposition(initialization)?;
-        self.with_card(handle, |card| {
-            card.reconnect(share, preferred, initialization)
-        })
+        if BOUNDED && share == ShareMode::Exclusive {
+            self.reconnect_exclusive(handle, preferred, initialization)
+        } else {
+            let link = &self.connected(handle)?.1.link;
+            let ours = self.shared.held_by(&link.reader, link.id);
+            let outcome = self.in_turn(handle, move |card| {
+                card.reconnect(share, preferred, initialization)
+            });
+            if BOUNDED && !ours && outcome.is_ok() {
+                self.with_card(handle, |card| {
+                    release_left_lock(card);
+                    Ok(())
+                })?;
+            }
+            outcome
+        }
         .map(protocol_value)
     }
 
@@ -1111,7 +1404,9 @@ impl SmartCardBackend for PcscBackend {
             return Ok(());
         };
         let card = locked(&link.card).take();
-        let outcome = card.map_or(Ok(()), |card| card.disconnect(how).map_err(code));
+        let outcome = card.map_or(Ok(()), |card| {
+            close_card(&link.shared, &link.reader, link.limit, card, how)
+        });
         drop(link);
         self.flush_parted();
         outcome
@@ -1148,7 +1443,7 @@ impl SmartCardBackend for PcscBackend {
 
     fn state(&mut self, handle: &ScardHandle) -> Result<CardState, ScardCode> {
         // `SCardState` is `WinSCard`'s alone; `SCardStatus` says the same on both systems.
-        let status = self.with_card(handle, |card| card.status())?;
+        let status = self.in_turn(handle, |card| card.status())?;
         let protocol = protocol_value(status.protocol);
         Ok(CardState {
             state: state_value(status.state, protocol),
@@ -1158,7 +1453,7 @@ impl SmartCardBackend for PcscBackend {
     }
 
     fn status(&mut self, handle: &ScardHandle) -> Result<CardStatus, ScardCode> {
-        let mut status = self.with_card(handle, |card| card.status())?;
+        let mut status = self.in_turn(handle, |card| card.status())?;
         status.atr.truncate(MAX_STATUS_ATR);
         let protocol = protocol_value(status.protocol);
         Ok(CardStatus {
@@ -1189,19 +1484,22 @@ impl SmartCardBackend for PcscBackend {
             protocol: ProtocolMask::UNDEFINED,
             extra: pci.extra.as_slice().to_vec(),
         });
-        let mut data = vec![0; MAX_RESPONSE];
-        let (length, active) = self.with_card(handle, |card| {
+        let send = send.to_vec();
+        let (data, received, active) = self.in_turn(handle, move |card| {
             let active = card.active_protocol();
             let pci = Pci {
                 protocol: named.unwrap_or(active),
                 extra,
             };
-            card.transmit_with(&pci, send, receive.as_mut(), &mut data)
-                .map(|length| (length, active))
+            let mut data = vec![0; MAX_RESPONSE];
+            card.transmit_with(&pci, &send, receive.as_mut(), &mut data)
+                .map(|length| {
+                    data.truncate(length);
+                    (data, receive, active)
+                })
         })?;
-        data.truncate(length);
         Ok(TransmitResponse {
-            recv_pci: receive.map(|pci| IoRequest {
+            recv_pci: received.map(|pci| IoRequest {
                 protocol: protocol_value(active),
                 extra: pci.extra.into(),
             }),
