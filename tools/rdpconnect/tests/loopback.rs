@@ -219,17 +219,18 @@ fn data_pdu(pdu_type2: u8, body: Vec<u8>) -> Vec<u8> {
 }
 
 /// Everything the server says after the security upgrade.
-fn rdp_script(requested: u32, cards: bool) -> Vec<u8> {
+fn rdp_script(requested: u32, cards: bool, one_channel: bool) -> Vec<u8> {
     let mut licence = Vec::new();
     SecurityHeader::basic(SEC_LICENSE_PKT).encode_into(&mut licence);
     licence.extend(hex(LICENSE_DECRYPTED));
-    let channels: &[u16] = if cards { &[CARD_CHANNEL] } else { &[] };
+    let channel = cards || one_channel;
+    let channels: &[u16] = if channel { &[CARD_CHANNEL] } else { &[] };
     [
         connect_response(requested, channels),
         ATTACH_CONFIRM.to_vec(),
         JOIN_CONF_1007.to_vec(),
         JOIN_CONF_1003.to_vec(),
-        if cards {
+        if channel {
             JOIN_CONF_1004.to_vec()
         } else {
             Vec::new()
@@ -410,6 +411,8 @@ struct Plan {
     /// Grant one static channel and serve `RDPDR` on it with a smart card server (`CardPeer`) that ends the
     /// connection once its calls are answered.
     cards: bool,
+    /// Accept one static channel and say nothing on it.
+    one_channel: bool,
 }
 
 impl Plan {
@@ -424,6 +427,7 @@ impl Plan {
             direct: false,
             tail: Vec::new(),
             cards: false,
+            one_channel: false,
         }
     }
 }
@@ -708,7 +712,13 @@ fn serve(
     if let Some(result) = plan.early_auth {
         tls.send(&result.encode());
     }
-    tls.send(&[rdp_script(requested, plan.cards), plan.tail.clone()].concat());
+    tls.send(
+        &[
+            rdp_script(requested, plan.cards, plan.one_channel),
+            plan.tail.clone(),
+        ]
+        .concat(),
+    );
     let _ = conn.write_all(&tls.take_output());
     let mut cards = plan.cards.then(CardPeer::new);
     if let Some(peer) = cards.as_mut() {
@@ -1677,6 +1687,55 @@ fn vmconnect_sends_the_preconnection_pdu_then_tls_and_credssp_then_x224() {
         assert!(trace.contains("preconnection"), "{trace}");
         assert!(!trace.contains("8e6b5b27") && !format!("{opts:?}").contains("8e6b5b27"));
     }
+}
+
+/// `--avc420-record` with `--reconnect`: each connection records into its own directory, so the second is not refused
+/// by the index of the first.
+#[test]
+fn a_reconnection_records_each_connection_apart() {
+    let info = SaveSessionInfo::Extended(LogonInfoExtended {
+        auto_reconnect: Some(ArcScPrivatePacket {
+            version: 1,
+            logon_id: 1,
+            arc_random_bits: [5; 16],
+        }),
+        logon_errors: None,
+    });
+    let mut plan = Plan::new(TlsVersion::V13, 2);
+    // The one static channel is `drdynvc`, which the recording asks for.
+    plan.one_channel = true;
+    plan.tail = indication(
+        IO,
+        &data_pdu(PDUTYPE2_SAVE_SESSION_INFO, info.encode().unwrap()),
+    );
+    let first = spawn_server(plan);
+    let mut plan = Plan::new(TlsVersion::V13, 2);
+    plan.one_channel = true;
+    let second = spawn_server(plan);
+    let dir = temp_dir("avc-reconnect");
+    let pins = vec![first.cert_fingerprint, second.cert_fingerprint];
+    let mut opts = options(TrustPolicy::Pin(pins), HYBRID_PROTOCOLS);
+    opts.channels.avc420_record = Some(dir.clone());
+    let mut addrs = [first.addr, second.addr].into_iter();
+    let mut connect = || TcpStream::connect(addrs.next().unwrap()).map_err(|e| e.to_string());
+    let plan = rdpconnect::reconnect::ReconnectPlan {
+        wait: Duration::ZERO,
+        ..Default::default()
+    };
+    let out = rdpconnect::reconnect::run_plan(
+        &mut connect,
+        &opts,
+        &plan,
+        &SharedRng::os(),
+        &mut monotonic_ms(),
+    )
+    .unwrap();
+    let second_out = out.second.expect("a second run");
+    assert_eq!(second_out.error, None, "{}", second_out.trace.render());
+    first.handle.join().unwrap();
+    second.handle.join().unwrap();
+    assert!(dir.join("first").is_dir() && dir.join("second").is_dir());
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// MS-RDPBCGR 3.2.5.6.1: an Auto-Reconnect Status PDU discards the cookie; one issued after it is kept.

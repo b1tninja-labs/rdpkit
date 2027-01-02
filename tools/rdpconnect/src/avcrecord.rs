@@ -6,7 +6,9 @@
 //! In `DIR`: `NNNNNN.bin` is the `bitmapData` of one command as received (metablock, then the H.264 Annex B byte
 //! stream), and `avc420.txt` has one line per file: the surface, `destRect`, each region rectangle with its `qp`,
 //! progressive bit and quality, and the offset of the byte stream in the file. A payload whose metablock does not
-//! parse is written too and says so. No file is ever overwritten.
+//! parse is written too and says so. No file is ever overwritten. A run that recorded nothing removes its empty index,
+//! so that the directory can be used again. With `--reconnect` each connection has its own, `DIR/first` and
+//! `DIR/second`.
 
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
@@ -66,6 +68,15 @@ impl Recorder {
             .and_then(|mut f| f.write_all(data))
             .and_then(|()| writeln!(self.index, "seq={seq} len={} {detail}", data.len()))
             .map_err(|_| "not recorded: a file could not be written")
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        // Only the index this recorder created, and only while it names nothing. A failure leaves it in place.
+        if self.count == 0 {
+            let _ = std::fs::remove_file(self.dir.join(INDEX));
+        }
     }
 }
 
@@ -158,6 +169,20 @@ mod tests {
         assert!(Recorder::create(&dir).is_err(), "a second run");
         r.count = MAX_PAYLOADS;
         assert!(r.record(&[1], "").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_run_that_recorded_nothing_leaves_the_directory_usable() {
+        let dir = std::env::temp_dir().join(format!("rdpconnect-avc-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        drop(Recorder::create(&dir).unwrap());
+        assert!(!dir.join(INDEX).exists());
+        let mut r = Recorder::create(&dir).unwrap();
+        r.rejected(1, &[1]);
+        drop(r);
+        assert!(dir.join(INDEX).exists());
+        assert!(Recorder::create(&dir).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -7,7 +7,7 @@ in the repository; every live run was against one Windows Server 2025 build (261
 
 ## Unreleased
 
-- `avc420` (new): AVC420 in the graphics pipeline. `Avc420Stream` (the metablock and H.264 byte stream), the `Avc420Decoder` trait the caller implements (the crate has no H.264 code), the BT.709 step, and `EgfxClient::with_avc420_decoder` / `EgfxDriver::with_avc420_decoder`, which offer version 8.1 with `AVC420_ENABLED` and no version 10 set. `EgfxConfig::advertise_exactly` sends the caller's sets unchanged. Breaking: `egfx_client::Event` has the new variants `CapsWarning` and `Avc420Failed`. Without a decoder nothing on the wire changes. Never run against a server.
+- `avc420` (new): AVC420 in the graphics pipeline. `Avc420Stream` (the metablock and H.264 byte stream), the `Avc420Decoder` trait (`Send + Sync`) the caller implements (the crate has no H.264 code), the BT.709 step, and `EgfxClient::with_avc420_decoder` / `EgfxDriver::with_avc420_decoder`, which offer version 8.1 with `AVC420_ENABLED` and no version 10 set. `EgfxConfig::advertise_exactly` sends the caller's sets unchanged. Breaking: `egfx_client::Event` has the new variants `CapsWarning` and `Avc420Failed`. Without a decoder nothing on the wire changes. Never run against a server.
 - `scard`: `SmartCardBackend` gains `call_pending` and `call_abandoned`, both defaulted, and `ScardDevice::completion_of` names the request held under a token. `ScardClient::abandon` now tells the backend.
 - `rdpkit-pcsc` (new, in the repository, not published): the system PC/SC readers for smart card redirection, over `pcsckit`.
 - `rdpconnect-pcsc` (new, in the repository, not published): `rdpconnect` with `--host-smartcard` served by `rdpkit-pcsc`. Not run with a card or against a server.

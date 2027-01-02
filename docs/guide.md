@@ -262,7 +262,7 @@ let damage = client.take_damage();          // OutputRect list: what changed in 
 for ev in client.take_events() { /* Event::CapsConfirmed, Event::FrameAcknowledged, ... */ }
 ```
 
-Without an `AVC420` decoder the driver advertises the sets you chose (AVC is never claimed: `AVC_DISABLED` is forced), answers every frame with an
+Without an `AVC420` decoder the driver advertises the sets you chose (with `EgfxConfig::new` AVC is never claimed: `AVC_DISABLED` is forced; `advertise_exactly` sends them as written), answers every frame with an
 acknowledgement, paints solid fills, surface copies, the cache, uncompressed, planar, ClearCodec and RemoteFX Progressive payloads
 into surfaces, and counts what it could not paint (AVC payloads are then an event, not pixels). `screen::Screen::apply_egfx_client`
 turns its output into the same canvas as the Bitmap Update path. Its rules are `docs/notes/egfx-client.md`; the server

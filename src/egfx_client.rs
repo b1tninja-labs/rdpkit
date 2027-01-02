@@ -26,11 +26,13 @@
 //!
 //! # AVC420
 //!
-//! Without a decoder AVC is not advertised: [`EgfxConfig::new`] forces `AVC_DISABLED` on every capability set that
-//! has the bit and refuses a set that cannot disable AVC (version 10.1) or asks for it.
+//! Without a decoder, a configuration made by [`EgfxConfig::new`] does not advertise AVC: it forces `AVC_DISABLED` on
+//! every capability set that has the bit and refuses a set that cannot disable AVC (version 10.1) or asks for it.
+//! [`EgfxConfig::advertise_exactly`] promises what the caller wrote, decoder or not.
 //!
 //! With a decoder the advertisement is derived from the configured sets ([`EgfxDriver::advertised`]): version 8 is
-//! kept as it is; version 8.1 gains `SMALL_CACHE | AVC420_ENABLED` (added when not listed), the combinations 2.2.3.2
+//! kept as it is; version 8.1 gains `SMALL_CACHE | AVC420_ENABLED` (added when not listed, then with the `THINCLIENT` of a version 8
+//! set), the combinations 2.2.3.2
 //! lists; every version 10 and later set is left out, because the server confirms the highest set it supports
 //! (3.2.5.19) and such a set either carries no AVC (`AVC_DISABLED`) or promises `AVC444`, which is not decoded. So
 //! the bitmap cache is 16 MB, no `QoE` acknowledgement is sent and [`EgfxDriver::readvertise`] is not available. A
@@ -380,7 +382,13 @@ fn avc420_caps(caps: &[CapSet]) -> Vec<CapSet> {
         })
         .collect();
     if !out.iter().any(|c| matches!(c, CapSet::V81(_))) {
-        out.push(CapSet::V81(offer));
+        // The server takes the highest set, so a thin-client choice made on version 8 goes with it (2.2.3.1).
+        let thin = caps
+            .iter()
+            .any(|c| matches!(c, CapSet::V8(f) if f & CAPS_FLAG_THINCLIENT != 0));
+        out.push(CapSet::V81(
+            offer | if thin { CAPS_FLAG_THINCLIENT } else { 0 },
+        ));
     }
     out
 }

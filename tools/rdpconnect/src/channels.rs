@@ -1826,12 +1826,14 @@ mod tests {
             ..ChannelOptions::default()
         };
         assert!(offers(&record));
-        // The index of the first run is not overwritten, and the message names the option, not the path.
+        // The index of a run in progress is not overwritten, and the message names the option, not the path.
+        let first = Channels::new(&record).unwrap();
         let e = Channels::new(&record).unwrap_err();
         assert!(
             e.contains("--avc420-record") && !e.contains("avc-offer"),
             "{e}"
         );
+        drop(first);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

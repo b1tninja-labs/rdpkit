@@ -285,7 +285,9 @@ pub struct Avc420Error(pub &'static str);
 /// as it was and the frame is reported as not fully decoded
 /// ([`Event::Avc420Failed`](crate::egfx_client::Event::Avc420Failed)); the decoder is called again for the next
 /// command and decides for itself when it can resume. A panic in a decoder is not caught.
-pub trait Avc420Decoder {
+///
+/// `Send + Sync`, so that [`EgfxDriver`](crate::egfx_client::EgfxDriver), which owns the decoder, stays both.
+pub trait Avc420Decoder: Send + Sync {
     /// Decode one frame of the byte stream.
     ///
     /// # Errors

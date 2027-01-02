@@ -3,8 +3,7 @@
 //! what a real server does. The metablock octets are DERIVED by hand from the field tables of MS-RDPEGFX 2.2.4.4,
 //! 2.2.4.4.1, 2.2.4.4.2 and 2.2.1.2; the converted colours are worked by hand from the matrices of 3.3.8.3.1.
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use rdpkit::avc420::{
     Avc420Decoder, Avc420Error, Avc420Stream, Avc420Unit, QuantQuality, Region, Yuv420Frame,
@@ -82,16 +81,30 @@ const SIDE: usize = 32;
 const Y_STRIDE: usize = 40;
 const C_STRIDE: usize = 24;
 
+/// The log the test and the decoder (which must be `Send + Sync`) both hold.
+#[derive(Clone, Default)]
+struct Shared(Arc<Mutex<Log>>);
+
+impl Shared {
+    fn borrow(&self) -> MutexGuard<'_, Log> {
+        self.0.lock().unwrap()
+    }
+
+    fn borrow_mut(&self) -> MutexGuard<'_, Log> {
+        self.borrow()
+    }
+}
+
 struct Fake {
-    log: Rc<RefCell<Log>>,
+    log: Shared,
     y: Vec<u8>,
     u: Vec<u8>,
     v: Vec<u8>,
 }
 
 impl Fake {
-    fn boxed() -> (Box<Self>, Rc<RefCell<Log>>) {
-        let log = Rc::new(RefCell::new(Log::default()));
+    fn boxed() -> (Box<Self>, Shared) {
+        let log = Shared::default();
         let mut y = vec![0xEE; Y_STRIDE * SIDE];
         for row in 0..SIDE {
             y[row * Y_STRIDE..row * Y_STRIDE + SIDE].fill(100);
@@ -107,7 +120,7 @@ impl Fake {
         u[C_STRIDE + 1] = 128;
         v[C_STRIDE + 1] = 128;
         let fake = Box::new(Self {
-            log: Rc::clone(&log),
+            log: log.clone(),
             y,
             u,
             v,
@@ -228,7 +241,7 @@ impl Link {
     }
 
     /// With a decoder, AVC on at the server, a 32 by 32 XRGB surface 1 mapped at the origin of the output.
-    fn with_surface() -> (Self, Rc<RefCell<Log>>) {
+    fn with_surface() -> (Self, Shared) {
         let (fake, log) = Fake::boxed();
         let client = EgfxClient::with_avc420_decoder(config(), fake);
         let mut l = Self::new(client, ServerConfig::new().with_avc(true));
@@ -397,6 +410,56 @@ fn a_decoder_changes_the_advertisement_and_none_leaves_it_as_it_was() {
     let thin = EgfxConfig::new(vec![CapSet::V81(CAPS_FLAG_THINCLIENT)]).unwrap();
     let d = EgfxDriver::with_avc420_decoder(thin, Fake::boxed().0);
     assert_eq!(d.advertised(), [CapSet::V81(OFFER | CAPS_FLAG_THINCLIENT)]);
+    // An 8.1 set that is added takes the thin-client choice of version 8 with it.
+    let thin = EgfxConfig::new(vec![CapSet::V8(CAPS_FLAG_THINCLIENT)]).unwrap();
+    let d = EgfxDriver::with_avc420_decoder(thin, Fake::boxed().0);
+    assert_eq!(
+        d.advertised(),
+        [
+            CapSet::V8(CAPS_FLAG_THINCLIENT),
+            CapSet::V81(OFFER | CAPS_FLAG_THINCLIENT)
+        ]
+    );
+}
+
+#[test]
+fn the_driver_stays_send_and_sync() {
+    fn both<T: Send + Sync>() {}
+    both::<EgfxDriver>();
+}
+
+#[test]
+fn the_decoder_is_reset_when_the_channel_opens_and_closes() {
+    let (fake, log) = Fake::boxed();
+    let mut d = EgfxDriver::with_avc420_decoder(config(), fake);
+    assert_eq!(log.borrow().resets, 0);
+    assert!(d.open(1));
+    assert_eq!(log.borrow().resets, 1);
+    d.closed(2);
+    assert_eq!(log.borrow().resets, 1, "another channel");
+    d.closed(1);
+    assert_eq!(log.borrow().resets, 2);
+    assert!(d.open(1));
+    assert_eq!(log.borrow().resets, 3);
+}
+
+#[test]
+fn readvertising_warns_again() {
+    let cfg = EgfxConfig::advertise_exactly(vec![CapSet::V103(0)]).unwrap();
+    let l = Link::new(EgfxClient::new(cfg), ServerConfig::new().with_avc(true));
+    assert_eq!(l.client.confirmed(), Some(CapSet::V103(0)));
+    let first: Vec<Event> = l
+        .events
+        .iter()
+        .filter(|e| matches!(e, Event::CapsWarning(_)))
+        .cloned()
+        .collect();
+    assert_ne!(first, [] as [Event; 0]);
+    let _ = l.client.take_events();
+    l.client.readvertise().unwrap();
+    let mut want = vec![Event::Readvertised];
+    want.extend(first);
+    assert_eq!(l.client.take_events(), want);
 }
 
 #[test]
@@ -514,6 +577,21 @@ fn a_frame_is_decoded_converted_and_written_only_inside_the_regions() {
 }
 
 #[test]
+fn painting_leaves_the_alpha_of_an_argb_surface_alone() {
+    let (mut l, _) = Link::with_surface();
+    l.server.delete_surface(1).unwrap();
+    l.server
+        .create_surface(1, 32, 32, PixelFormat::Argb8888)
+        .unwrap();
+    l.pump();
+    let before = l.pixel(0, 0)[3];
+    assert_ne!(before, 0xFF, "or the test cannot tell");
+    l.frame(rect(0, 0, 8, 8), payload(&[rect(0, 0, 8, 8)], &[1]));
+    assert!(l.failures().is_empty(), "{:?}", l.events);
+    assert_eq!(l.pixel(0, 0), [PLAIN[0], PLAIN[1], PLAIN[2], before]);
+}
+
+#[test]
 fn a_decode_error_or_a_bad_picture_leaves_the_surface_as_it_was() {
     for (answer, want) in [
         (Answer::Fail, "no reference picture"),
@@ -605,7 +683,9 @@ fn bounds_metablocks_and_the_work_budget_are_enforced() {
 #[test]
 fn the_decoder_hears_of_surfaces_that_go_and_of_resets() {
     let (mut l, log) = Link::with_surface();
-    let (resets, before) = (log.borrow().resets, log.borrow().forgotten.clone());
+    // One guard at a time: a second lock in the same statement would never return.
+    let resets = log.borrow().resets;
+    let before = log.borrow().forgotten.clone();
     assert_eq!(before, [1], "the creation");
     l.server.delete_surface(1).unwrap();
     l.pump();
