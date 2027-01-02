@@ -14,7 +14,7 @@ env:
   # repository twice on 2026-12-30, so it is pinned. To move it: put the new commit's full hash here, check the same
   # commit out in a sibling `tlskit`, run `cargo clippy --all-targets -- -D warnings` and `cargo test` in each tool
   # named in the `tools` matrix, and commit the hash together with whatever code it needs.
-  TLSKIT_REF: db150425884dbbb0c58fb81fd41831612b204bd4
+  TLSKIT_REF: 36f66f46346ea00e09df435e9db251e1d4280edc
 jobs:
   check:
     runs-on: ubuntu-latest
