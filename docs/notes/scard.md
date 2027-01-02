@@ -156,10 +156,33 @@ documentation.
   must not share one.
 - **One reader, several connections** (2026-12-29). The thread that makes the card calls is the one that reads
   `EndTransaction`, so while a connection of this backend holds or waits for a transaction on a reader, calls on its other
-  connections to that reader answer `SCARD_E_SHARING_VIOLATION` at once, `BeginTransaction` among them, and a
-  `Disconnect` among them is carried out when the reader is free. This also means a server cannot make a second wait by
-  cancelling and asking again; `MAX_WAITING` counts the threads still alive. A transaction **another application** holds
-  can still make a card call wait in the service, and with it the session.
+  connections to that reader, and `Connect` to it (2027-01-01), answer `SCARD_E_SHARING_VIOLATION` at once,
+  `BeginTransaction` among them, and a `Disconnect` among them is carried out when the reader is free. This also means a
+  server cannot make a second wait by cancelling and asking again; `MAX_WAITING` counts the threads still alive.
+- **Another application's transaction** (measured 2027-01-01, `pcsc-lite` 2.3.3, `vpcd` with two slots, `fakecard`).
+  While one application holds a transaction, another's `SCardConnect` (shared, exclusive, direct), `SCardReconnect`,
+  `SCardStatus`, `SCardTransmit`, `SCardBeginTransaction` and `SCardDisconnect` with a reset did not return until the
+  transaction ended: still blocked after 5 s each, `SCardConnect` after 40 s; an exclusive `Connect` then answered a
+  sharing violation. `SCardGetAttrib`, `SCardSetAttrib`, `SCardControl`, `SCardEndTransaction`, a `Disconnect` that
+  leaves the card, `SCardReleaseContext`, `SCardCancel`, `SCardListReaders` and `SCardGetStatusChange` returned at once,
+  as did connect, transmit and transaction on the second reader, also with three `Connect` calls blocked. The holder
+  ending its process, or the card leaving, released a blocked `Connect`. So the stall is per reader in the service, but
+  the backend made these calls on the session thread, which serves every reader and connection of the session.
+  PC/SC Part 5 3.2.5.2 says a transaction blocks other applications from the card; MS-RDPESC 3.1.4.31 that Begin
+  Transaction must block until it can be met. Neither was read as saying what `Connect` does.
+- **What the backend does about it** (2027-01-01, not on Windows). `Connect`, `Reconnect`, `Status`, `State`,
+  `Transmit` and a resetting `Disconnect` run on a thread, and the session thread waits 2 s (`set_wait_limit`).
+  `Status`, `State`, `Transmit` and shared `Reconnect` first take a transaction: the limit covers only that wait, and a
+  call given up then is never made. `Connect` has no such step: a late connection is disconnected, leaving the card.
+  While a given-up call still waits, further calls on its reader are refused at once. Costs: a thread and a transaction
+  per card call, and a call fails that would have waited out a command of more than 2 s in another application's
+  transaction. A reset or removed card lets no transaction start; the call is then made without one, and if another
+  application's transaction holds it up, it is made late.
+- **`SCardReconnect` under `pcsc-lite` 2.3.3** (observed 2027-01-01). To exclusive access it does not return while
+  another connection to the card exists, transaction or not, even one of the same program: the backend refuses at once
+  when the other is its own and limits the wait otherwise (a late success is turned back to shared). From exclusive to
+  shared access it leaves the connection holding a transaction (one `SCardEndTransaction` succeeds where none was
+  begun), and other applications' `Connect` blocks; the backend ends it.
 - **A `Disconnect` while `BeginTransaction` waits** answers the pending call `SCARD_E_INVALID_HANDLE` at once; the
   connection closes in the service when the wait ends, since the wait cannot be interrupted.
 - **The driver gets little by default** (2026-12-29). `Control` passes the feature list request and the codes that list
@@ -171,7 +194,8 @@ documentation.
   with a protocol reports "negotiable" where the protocol's `SCARD_SPECIFICMODE` is meant; another connection to the card
   does not wake a status change, removing the card does; `SCardGetAttrib` refuses a buffer longer than 264 octets; the
   virtual reader serves `TAG_IFD_ATR` (0x0303) and not `SCARD_ATTR_ATR_STRING`.
-- **Not run.** `WinSCard` with a card, any physical reader, and a Windows server using the backend.
+- **Not run.** `WinSCard` with a card, any physical reader, and a Windows server using the backend. Which `WinSCard`
+  calls wait for another application's transaction is not known here, and nothing is limited on Windows.
 
 ## Not modelled (rows in `ROADMAP.md`, `#[ignore]` stubs)
 

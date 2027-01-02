@@ -5,6 +5,7 @@
 //! The tests share one reader: run them with `--test-threads=1`.
 
 use std::sync::mpsc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use rdpkit::rdpdr::{
@@ -656,4 +657,222 @@ fn the_driver_is_not_given_every_control_code_or_attribute() {
     assert_eq!(run(&mut c, &set).code(), refused);
     c.backend_mut().forward_set_attribute();
     assert_eq!(run(&mut c, &set).code(), reached);
+}
+
+/// Holds a transaction in another application's place, and ends it after `longest` at the latest, so that a call that
+/// waits for it returns and the test fails instead of hanging. Send on the channel to end it sooner.
+fn another_holds_a_transaction(longest: Duration) -> (mpsc::Sender<()>, JoinHandle<()>) {
+    let (mut other, _) = client();
+    let context = establish(&mut other);
+    let held = connect(&mut other, &context);
+    assert_eq!(run(&mut other, &begin(&held)), long(ScardCode::S_SUCCESS));
+    let (release, released) = mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _ = released.recv_timeout(longest);
+        assert_eq!(run(&mut other, &end(&held)), long(ScardCode::S_SUCCESS));
+        // Dropping the client would reset the card under the caller's connections.
+        assert_eq!(
+            run(&mut other, &disconnect(&held)),
+            long(ScardCode::S_SUCCESS)
+        );
+    });
+    (release, holder)
+}
+
+const LIMIT: Duration = Duration::from_secs(1);
+
+/// The code of a call, and how long the session thread was in it.
+fn timed(client: &mut Client, call: &Call) -> (ScardCode, Duration) {
+    let at = Instant::now();
+    let code = run(client, call).code();
+    (code, at.elapsed())
+}
+
+/// `pcsc-lite` would keep the caller until the other application ends its transaction.
+#[test]
+#[ignore = "needs a PC/SC service and a PIV card: virtual-card.sh"]
+fn connect_does_not_wait_out_anothers_transaction() {
+    let (mut c, _) = client();
+    c.backend_mut().set_wait_limit(LIMIT);
+    let context = establish(&mut c);
+    let (release, holder) = another_holds_a_transaction(Duration::from_secs(8));
+    let shared = connect_call(&context, value::SCARD_SHARE_SHARED);
+
+    let (code, took) = timed(&mut c, &shared);
+    assert_eq!(code, ScardCode::E_SHARING_VIOLATION);
+    assert!(took >= LIMIT && took < LIMIT * 3, "{took:?}");
+    // The reader is now known to be taken: no second wait and no second thread.
+    let (code, took) = timed(&mut c, &shared);
+    assert_eq!(code, ScardCode::E_SHARING_VIOLATION);
+    assert!(took < LIMIT / 2, "{took:?}");
+    assert_eq!(c.backend().live_threads(), 1);
+
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    settle();
+    assert_eq!(c.backend().live_threads(), 0);
+    assert_eq!(c.backend().connections(), 0);
+    let handle = connect(&mut c, &context);
+    assert!(response(run(&mut c, &transmit(&handle, &SELECT))).ends_with(&[0x90, 0x00]));
+}
+
+#[test]
+#[ignore = "needs a PC/SC service and a PIV card: virtual-card.sh"]
+fn card_calls_do_not_wait_out_anothers_transaction() {
+    let state = |handle: &ScardHandle| Call::State {
+        handle: handle.clone(),
+        atr_is_null: false,
+        cb_atr_len: SCARD_AUTOALLOCATE,
+    };
+    let reconnect = |handle: &ScardHandle| Call::Reconnect {
+        handle: handle.clone(),
+        share_mode: value::SCARD_SHARE_SHARED,
+        preferred_protocols: value::SCARD_PROTOCOL_TX,
+        initialization: value::SCARD_RESET_CARD,
+    };
+    let calls: [&dyn Fn(&ScardHandle) -> Call; 3] =
+        [&|handle| transmit(handle, &SELECT), &state, &reconnect];
+    for call in calls {
+        let (mut c, _) = client();
+        c.backend_mut().set_wait_limit(LIMIT);
+        let context = establish(&mut c);
+        let handle = connect(&mut c, &context);
+        let (mut witness, _) = client();
+        let witness_context = establish(&mut witness);
+        let watching = connect(&mut witness, &witness_context);
+        let (release, holder) = another_holds_a_transaction(Duration::from_secs(8));
+
+        let (code, took) = timed(&mut c, &call(&handle));
+        assert_eq!(code, ScardCode::E_SHARING_VIOLATION, "{:?}", call(&handle));
+        assert!(took >= LIMIT && took < LIMIT * 3, "{took:?}");
+        let (code, took) = timed(&mut c, &transmit(&handle, &SELECT));
+        assert_eq!(code, ScardCode::E_SHARING_VIOLATION);
+        assert!(took < LIMIT / 2, "{took:?}");
+
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        settle();
+        assert_eq!(c.backend().live_threads(), 0);
+        // The given-up call was not carried out: after a late reset the other connection would be told so.
+        assert!(
+            response(run(&mut witness, &transmit(&watching, &SELECT))).ends_with(&[0x90, 0x00])
+        );
+        assert!(response(run(&mut c, &transmit(&handle, &SELECT))).ends_with(&[0x90, 0x00]));
+    }
+}
+
+/// A reset on the way out waits in `pcsc-lite` too: the server is answered, and it happens later.
+#[test]
+#[ignore = "needs a PC/SC service and a PIV card: virtual-card.sh"]
+fn a_resetting_disconnect_does_not_wait_out_anothers_transaction() {
+    let (mut c, _) = client();
+    c.backend_mut().set_wait_limit(LIMIT);
+    let context = establish(&mut c);
+    let first = connect(&mut c, &context);
+    let second = connect(&mut c, &context);
+    let (release, holder) = another_holds_a_transaction(Duration::from_secs(8));
+
+    let reset = Call::Disconnect {
+        handle: first.clone(),
+        disposition: value::SCARD_RESET_CARD,
+    };
+    let (code, took) = timed(&mut c, &reset);
+    assert_eq!(code, ScardCode::S_SUCCESS);
+    assert!(took >= LIMIT && took < LIMIT * 3, "{took:?}");
+    // Releasing the context resets what is left; the reader is known to be taken, so that does not wait.
+    let release_context = Call::ReleaseContext { context };
+    let (code, took) = timed(&mut c, &release_context);
+    assert_eq!(code, ScardCode::S_SUCCESS);
+    assert!(took < LIMIT / 2, "{took:?}");
+    assert_eq!(
+        run(&mut c, &transmit(&second, &SELECT)).code(),
+        ScardCode::E_INVALID_HANDLE
+    );
+
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    settle();
+    assert_eq!(c.backend().live_threads(), 0);
+}
+
+/// A `Connect` under this backend's own transaction could never return: the same thread reads the `EndTransaction`.
+#[test]
+#[ignore = "needs a PC/SC service and a PIV card: virtual-card.sh"]
+fn connect_is_refused_under_this_backends_own_transaction() {
+    let (mut c, _) = client();
+    let context = establish(&mut c);
+    let holder = connect(&mut c, &context);
+    assert_eq!(run(&mut c, &begin(&holder)), long(ScardCode::S_SUCCESS));
+    let (code, took) = timed(&mut c, &connect_call(&context, value::SCARD_SHARE_SHARED));
+    assert_eq!(code, ScardCode::E_SHARING_VIOLATION);
+    assert!(took < Duration::from_millis(500), "{took:?}");
+    assert_eq!(c.backend().live_threads(), 0);
+}
+
+/// `pcsc-lite` keeps a `Reconnect` to exclusive access waiting while anyone else is connected.
+#[test]
+#[ignore = "needs a PC/SC service and a PIV card: virtual-card.sh"]
+fn an_exclusive_reconnect_does_not_wait_for_the_others_to_leave() {
+    let exclusive = |handle: &ScardHandle| Call::Reconnect {
+        handle: handle.clone(),
+        share_mode: value::SCARD_SHARE_EXCLUSIVE,
+        preferred_protocols: value::SCARD_PROTOCOL_TX,
+        initialization: value::SCARD_LEAVE_CARD,
+    };
+    let (mut c, _) = client();
+    c.backend_mut().set_wait_limit(LIMIT);
+    let context = establish(&mut c);
+    let handle = connect(&mut c, &context);
+    let own = connect(&mut c, &context);
+    let (code, took) = timed(&mut c, &exclusive(&handle));
+    assert_eq!(code, ScardCode::E_SHARING_VIOLATION);
+    assert!(took < LIMIT / 2, "{took:?}");
+    assert_eq!(run(&mut c, &disconnect(&own)), long(ScardCode::S_SUCCESS));
+
+    // Another application stays connected for a while.
+    let (mut other, _) = client();
+    let other_context = establish(&mut other);
+    let theirs = connect(&mut other, &other_context);
+    let (release, released) = mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let _ = released.recv_timeout(Duration::from_secs(8));
+        assert_eq!(
+            run(&mut other, &disconnect(&theirs)),
+            long(ScardCode::S_SUCCESS)
+        );
+        other
+    });
+    let (code, took) = timed(&mut c, &exclusive(&handle));
+    assert_eq!(code, ScardCode::E_SHARING_VIOLATION);
+    assert!(took >= LIMIT && took < LIMIT * 3, "{took:?}");
+
+    release.send(()).unwrap();
+    let mut other = holder.join().unwrap();
+    settle();
+    assert_eq!(c.backend().live_threads(), 0);
+    // The access granted too late was given up again.
+    connect(&mut other, &other_context);
+    assert!(response(run(&mut c, &transmit(&handle, &SELECT))).ends_with(&[0x90, 0x00]));
+}
+
+/// `pcsc-lite` would leave the connection holding a transaction, and every other application waiting for it.
+#[test]
+#[ignore = "needs a PC/SC service and a PIV card: virtual-card.sh"]
+fn a_reconnect_from_exclusive_access_leaves_the_card_to_others() {
+    let (mut c, _) = client();
+    let context = establish(&mut c);
+    let handle = connect(&mut c, &context);
+    for share_mode in [value::SCARD_SHARE_EXCLUSIVE, value::SCARD_SHARE_SHARED] {
+        let again = Call::Reconnect {
+            handle: handle.clone(),
+            share_mode,
+            preferred_protocols: value::SCARD_PROTOCOL_TX,
+            initialization: value::SCARD_LEAVE_CARD,
+        };
+        assert_eq!(run(&mut c, &again).code(), ScardCode::S_SUCCESS);
+    }
+    let (mut other, _) = client();
+    other.backend_mut().set_wait_limit(LIMIT);
+    let other_context = establish(&mut other);
+    connect(&mut other, &other_context);
 }
