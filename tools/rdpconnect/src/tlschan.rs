@@ -156,6 +156,8 @@ impl<S: Read + Write> TlsChannel<S> {
                 Event::AlertSent(a) => self.alerts.sent = Some(a),
                 // Never requested by this tool (`request_certificate_status` is not set), so never reported.
                 Event::CertificateStatus { .. } => {}
+                // A newer `tlskit` may report more; what this tool does not know ends the connection.
+                _ => return Err("the TLS engine reported an event this tool does not know".into()),
             }
         }
         Ok(())

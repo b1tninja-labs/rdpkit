@@ -284,16 +284,12 @@ impl Tls {
     ) -> Self {
         match version {
             TlsVersion::V13 => {
-                let cfg = tls13::ServerConfig {
-                    certificate_chain: vec![chain],
-                    ..tls13::ServerConfig::default()
-                };
-                let inputs = tls13::ServerInputs {
-                    random: rng.array().unwrap(),
-                    x25519_secret: Some(rng.array().unwrap()),
-                    p256_secret: Some(rng.array().unwrap()),
-                    p384_secret: Some(rng.array().unwrap()),
-                };
+                let mut cfg = tls13::ServerConfig::default();
+                cfg.certificate_chain = vec![chain];
+                let mut inputs = tls13::ServerInputs::new(rng.array().unwrap());
+                inputs.x25519_secret = Some(rng.array().unwrap());
+                inputs.p256_secret = Some(rng.array().unwrap());
+                inputs.p384_secret = Some(rng.array().unwrap());
                 Self::V13(Box::new(
                     tls13::Server::new(cfg, inputs, Ec13(signing_key, rng.clone())).unwrap(),
                 ))
@@ -971,15 +967,18 @@ fn the_version_tlskit_reports_decides_the_signature_rules() {
         ] {
             let (mut auth, seen) =
                 rdpconnect::trust::PinAuthenticator::new(TrustPolicy::InsecureAny);
-            let verdict = auth.authenticate_server(&ServerAuth {
+            let verdict = auth.authenticate_server(&ServerAuth::new(
                 version,
-                server_name: None,
-                certificates: vec![&cert],
-                scheme: SignatureScheme::ECDSA_SECP384R1_SHA384,
-                signed_content: &content,
-                signature: &sig,
-            });
-            assert_eq!(verdict == Verdict::Accept, accepted, "{version:?}");
+                vec![&cert],
+                SignatureScheme::ECDSA_SECP384R1_SHA384,
+                &content,
+                &sig,
+            ));
+            assert_eq!(
+                matches!(verdict, Verdict::Accept(_)),
+                accepted,
+                "{version:?}"
+            );
             assert_eq!(seen.borrow().accepted, accepted, "{version:?}");
             if !accepted {
                 assert_eq!(seen.borrow().refusal, Some(Refusal::BadSignature));

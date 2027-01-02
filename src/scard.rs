@@ -3,7 +3,8 @@
 //! sans-I/O [`ScardClient`] that hands each decoded call to a caller-supplied [`SmartCardBackend`] and encodes the answer.
 //!
 //! The crate talks to no card and no reader. The trait is how the caller supplies PC/SC behaviour (a real resource manager,
-//! a software token, a test double); the client only decodes, checks, dispatches and encodes.
+//! a software token, a test double); the client only decodes, checks, dispatches and encodes. The system's resource manager
+//! is served by the separate crate `tools/rdpkit-pcsc`, over `pcsckit`.
 //!
 //! # Layers
 //!
@@ -2893,6 +2894,13 @@ pub trait SmartCardBackend {
     ) -> Blocking<Vec<ReaderStateReturn>> {
         Blocking::Ready(self.get_status_change(context, timeout, readers))
     }
+    /// The client holds the call just answered [`Blocking::Pending`] under `token`: the one to hand back to
+    /// [`ScardClient::complete`] with its result. The default does nothing.
+    fn call_pending(&mut self, token: PendingToken) {}
+    /// The pending call of `token` was dropped without an answer ([`ScardClient::abandon`], as when its file closes):
+    /// stop waiting for it and undo what it may already have taken. A `Cancel` or a release of the context is told to
+    /// the backend through [`Self::cancel`] and [`Self::release_context`] instead. The default does nothing.
+    fn call_abandoned(&mut self, token: PendingToken) {}
     /// The deferred form of [`Self::begin_transaction`] (3.1.4.31: "this call MUST block until the request can be
     /// met"); the default answers at once.
     fn begin_transaction_deferred(&mut self, handle: &ScardHandle) -> Blocking<()> {
@@ -3234,10 +3242,11 @@ impl<B: SmartCardBackend> ScardClient<B> {
                         Dispatched::Done(self.state_return(io, |_| r, asked)),
                         Vec::new(),
                     ),
-                    Blocking::Pending => (
-                        Dispatched::Pending(self.hold(io, context, asked)),
-                        Vec::new(),
-                    ),
+                    Blocking::Pending => {
+                        let token = self.hold(io, context, asked);
+                        self.backend.call_pending(token);
+                        (Dispatched::Pending(token), Vec::new())
+                    }
                 }
             }
             Call::BeginTransaction { handle, .. } => {
@@ -3254,10 +3263,11 @@ impl<B: SmartCardBackend> ScardClient<B> {
                         }),
                         Vec::new(),
                     ),
-                    Blocking::Pending => (
-                        Dispatched::Pending(self.hold(io, handle.context().clone(), 0)),
-                        Vec::new(),
-                    ),
+                    Blocking::Pending => {
+                        let token = self.hold(io, handle.context().clone(), 0);
+                        self.backend.call_pending(token);
+                        (Dispatched::Pending(token), Vec::new())
+                    }
                 }
             }
             other => {
@@ -3333,11 +3343,15 @@ impl<B: SmartCardBackend> ScardClient<B> {
     }
 
     /// Forget a pending call without an answer (its request is gone, for example because the file closed). The backend is
-    /// not told; the caller stops whatever it is waiting on. Returns whether the call was pending.
+    /// told through [`SmartCardBackend::call_abandoned`]. Returns whether the call was pending.
     pub fn abandon(&mut self, token: PendingToken) -> bool {
         let before = self.pending.len();
         self.pending.retain(|p| p.token != token);
-        self.pending.len() != before
+        let was_pending = self.pending.len() != before;
+        if was_pending {
+            self.backend.call_abandoned(token);
+        }
+        was_pending
     }
 
     /// Protocol termination (3.1.6): `Cancel` is called on every context so the outstanding calls are answered, then each
@@ -3977,6 +3991,16 @@ impl<B: SmartCardBackend> ScardDevice<B> {
                 c.out.clone(),
             ));
         }
+    }
+
+    /// The `CompletionId` of the request held under `token`, for a backend that learns only the token of a call it
+    /// left pending ([`SmartCardBackend::call_pending`]).
+    #[must_use]
+    pub fn completion_of(&self, token: PendingToken) -> Option<u32> {
+        self.held
+            .iter()
+            .find(|h| h.token == token)
+            .map(|h| h.completion_id)
     }
 
     /// Finish the held call of `completion_id` with its return structure.

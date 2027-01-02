@@ -332,7 +332,7 @@ host.attach("rdpdr", Box::new(DriveChannel::new(session)))?;
 A request that would escape the share, a write to a `read_only` drive and a message over the policy caps are refused before
 your backend sees them. The server role is `rdpdr_server` (announce, capabilities, device list, I/O requests and matched
 completions). Printers, serial and parallel ports and smart cards are devices on the same `RDPDR` channel, each with its own
-backend trait: `rdpepc::PrinterBackend`, `rdpesp::PortBackend`, `scard::SmartCardBackend`. Plug and Play devices and the XPS
+backend trait: `rdpepc::PrinterBackend`, `rdpesp::PortBackend`, `scard::SmartCardBackend` (`tools/rdpkit-pcsc` implements it with this computer's readers). Plug and Play devices and the XPS
 print channels are dynamic channels with their own drivers over `dvc_manager`: `rdpepnp::PnpBackend`, `rdpexps::XpsBackend`.
 Notes: `docs/notes/rdpdr.md`.
 

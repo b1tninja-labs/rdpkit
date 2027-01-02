@@ -7,6 +7,8 @@ in the repository; every live run was against one Windows Server 2025 build (261
 
 ## Unreleased
 
+- `scard`: `SmartCardBackend` gains `call_pending` and `call_abandoned`, both defaulted, and `ScardDevice::completion_of` names the request held under a token. `ScardClient::abandon` now tells the backend.
+- `rdpkit-pcsc` (new, in the repository, not published): the system PC/SC readers for smart card redirection, over `pcsckit`.
 - `rdpwin`: `--weston` (off by default) takes the graphics pipeline, RemoteFX surface commands at 32 bpp and audio, and joins `cliprdr` without sharing through it (`ChannelOptions::clipboard_join` in `rdpconnect`), for a Weston (FreeRDP) server. Run against `rdpserve` on loopback only.
 - Tools: `labrun` is removed; `rdpconnect --security rdp` does its work. New `--allow-no-encryption` (`Options::allow_no_encryption`); `--accept-unverified-x509` is `--insecure-trust-any` there, and the screen is written with `--screen ppm`.
 - Tools: built against the current `tlskit`, whose random source is fallible in every engine; CI also checks out `certpath`, which `tlskit-pki` now takes by path.

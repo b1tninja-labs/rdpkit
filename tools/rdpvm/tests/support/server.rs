@@ -386,20 +386,13 @@ fn serve(listener: &TcpListener, cert: &[u8], key: p256::SecretKey, mode: Mode) 
     session.expect_preconnection().unwrap();
 
     let rng = SharedRng::os();
-    let tls = tls13::Server::new(
-        tls13::ServerConfig {
-            certificate_chain: vec![cert.to_vec()],
-            ..tls13::ServerConfig::default()
-        },
-        tls13::ServerInputs {
-            random: rng.array().unwrap(),
-            x25519_secret: Some(rng.array().unwrap()),
-            p256_secret: Some(rng.array().unwrap()),
-            p384_secret: Some(rng.array().unwrap()),
-        },
-        Signer(key),
-    )
-    .unwrap();
+    let mut config = tls13::ServerConfig::default();
+    config.certificate_chain = vec![cert.to_vec()];
+    let mut inputs = tls13::ServerInputs::new(rng.array().unwrap());
+    inputs.x25519_secret = Some(rng.array().unwrap());
+    inputs.p256_secret = Some(rng.array().unwrap());
+    inputs.p384_secret = Some(rng.array().unwrap());
+    let tls = tls13::Server::new(config, inputs, Signer(key)).unwrap();
     let mut peer = Peer {
         conn,
         tls,

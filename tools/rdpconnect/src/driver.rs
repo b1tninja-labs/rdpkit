@@ -1457,16 +1457,12 @@ mod tests {
                 let server = tlskit::tls12_server::Server::new(cfg, Box::new(Random12(rng)));
                 return Self::V12(Box::new(server.unwrap()));
             }
-            let cfg = tlskit::tls13::ServerConfig {
-                certificate_chain: chain,
-                ..tlskit::tls13::ServerConfig::default()
-            };
-            let inputs = tlskit::tls13::ServerInputs {
-                random: rng.array().unwrap(),
-                x25519_secret: Some(rng.array().unwrap()),
-                p256_secret: Some(rng.array().unwrap()),
-                p384_secret: Some(rng.array().unwrap()),
-            };
+            let mut cfg = tlskit::tls13::ServerConfig::default();
+            cfg.certificate_chain = chain;
+            let mut inputs = tlskit::tls13::ServerInputs::new(rng.array().unwrap());
+            inputs.x25519_secret = Some(rng.array().unwrap());
+            inputs.p256_secret = Some(rng.array().unwrap());
+            inputs.p384_secret = Some(rng.array().unwrap());
             let server = tlskit::tls13::Server::new(cfg, inputs, Signer(key)).unwrap();
             Self::V13(Box::new(server))
         }

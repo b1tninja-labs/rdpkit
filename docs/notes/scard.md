@@ -140,6 +140,39 @@ id, the device calls `ScardClient::handle_device_control_deferred(io_control_cod
 The smart card capability set (`CAP_SMARTCARD_TYPE`) is claimed in the capability response when a smart card device is
 attached and the server listed the set. The buffer rule applies to a deferred completion as well.
 
+## The system backend (`tools/rdpkit-pcsc`, 2026-12-29)
+
+`PcscBackend` implements `SmartCardBackend` over `pcsckit`, the portfolio's binding of `WinSCard` and `pcsc-lite`. It is a
+member crate with its own workspace and not a feature of `rdpkit`: an optional path dependency on an unpublished crate would
+stop `cargo publish`, and the library keeps its empty dependency graph. It expects a `pcsckit` checkout beside the `rdpkit`
+one. What it forwards, what it refuses with `SCARD_E_UNSUPPORTED_FEATURE` and what it translates are listed in its crate
+documentation.
+
+- **Blocking calls.** `GetStatusChange` is asked first with a zero timeout; only a timeout then waits, on a thread with a
+  context of its own, in slices of 250 ms so that a cancel that arrives before the thread is waiting is not lost.
+  `BeginTransaction` waits on a thread and is answered at once if it returns within 100 ms. A `Cancel`, a release, a file
+  close or a drop ends the wait; a transaction that is then granted is ended again.
+- **One context per connection, one per wait.** `pcsc-lite` runs the calls on a context one at a time, so a waiting call
+  must not share one.
+- **One reader, several connections** (2026-12-29). The thread that makes the card calls is the one that reads
+  `EndTransaction`, so while a connection of this backend holds or waits for a transaction on a reader, calls on its other
+  connections to that reader answer `SCARD_E_SHARING_VIOLATION` at once, `BeginTransaction` among them, and a
+  `Disconnect` among them is carried out when the reader is free. This also means a server cannot make a second wait by
+  cancelling and asking again; `MAX_WAITING` counts the threads still alive. A transaction **another application** holds
+  can still make a card call wait in the service, and with it the session.
+- **A `Disconnect` while `BeginTransaction` waits** answers the pending call `SCARD_E_INVALID_HANDLE` at once; the
+  connection closes in the service when the wait ends, since the wait cannot be interrupted.
+- **The driver gets little by default** (2026-12-29). `Control` passes the feature list request and the codes that list
+  names for PIN entry (PC/SC Part 10 2.3; tags 8, 9 and 19 left out), `SetAttrib` nothing; the owner can allow both.
+- **Not forwarded, by choice** (2026-12-29): the calls that change this computer for a remote server, that is reader and
+  reader group administration and `WriteCache`. The read-only calls that only `WinSCard` has are forwarded.
+- **A `BeginTransaction` cannot be interrupted.** Its thread stays until the card is free.
+- **Observed under `pcsc-lite` 2.3.3 with `vpcd` and `fakecard`** (2026-12-29, not stated by a header): a connected card
+  with a protocol reports "negotiable" where the protocol's `SCARD_SPECIFICMODE` is meant; another connection to the card
+  does not wake a status change, removing the card does; `SCardGetAttrib` refuses a buffer longer than 264 octets; the
+  virtual reader serves `TAG_IFD_ATR` (0x0303) and not `SCARD_ATTR_ATR_STRING`.
+- **Not run.** `WinSCard` with a card, any physical reader, and a Windows server using the backend.
+
 ## Not modelled (rows in `ROADMAP.md`, `#[ignore]` stubs)
 
 - A server's retry after `STATUS_BUFFER_TOO_SMALL` for a blocking call: the call was consumed when it was completed, and the

@@ -366,12 +366,10 @@ impl Run<'_> {
             cookie.len()
         ));
         let (auth, observed) = PinAuthenticator::new(self.opts.trust.clone());
-        let cfg = dtls::Config {
-            tls: tls12::Config::default(),
-            pmtu: 1200,
-            min_pmtu: 1200,
-            ..dtls::Config::default()
-        };
+        let mut cfg = dtls::Config::default();
+        cfg.tls = tls12::Config::default();
+        cfg.pmtu = 1200;
+        cfg.min_pmtu = 1200;
         let t0 = Instant::now();
         let ms = |t0: Instant| u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
         let mut d = dtls::Client::new(cfg, Box::new(self.rng.clone()), auth, 0)
@@ -474,6 +472,12 @@ impl Run<'_> {
                     dtls::Event::Closed => {
                         self.note("UDP: DTLS closed by the peer");
                         finished = true;
+                    }
+                    // A newer `tlskit` may report more; what this tool does not know ends the probe.
+                    _ => {
+                        return Err(
+                            "the DTLS engine reported an event this tool does not know".into()
+                        );
                     }
                 }
             }
