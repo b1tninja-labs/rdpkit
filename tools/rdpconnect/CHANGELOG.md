@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `--avc420-record DIR`: offers AVC420 on the graphics pipeline and writes each payload, undecoded, into DIR (the files hold screen content; not in a git repository). `ChannelOptions` has a new field, `avc420_record`. Not run against a server.
 - `--host-smartcard` redirects a smart card backend supplied by the program (`card::CardSource`, `app::main`, new);
   `rdpconnect` itself has none and refuses the option. The repository's `tools/rdpconnect-pcsc` supplies this computer's
   readers. No control buffer of that device is written to `device-trace.txt`. Run against a loopback server and a

@@ -262,12 +262,17 @@ let damage = client.take_damage();          // OutputRect list: what changed in 
 for ev in client.take_events() { /* Event::CapsConfirmed, Event::FrameAcknowledged, ... */ }
 ```
 
-The driver advertises the sets you chose (AVC is never claimed: `AVC_DISABLED` is forced), answers every frame with an
+Without an `AVC420` decoder the driver advertises the sets you chose (AVC is never claimed: `AVC_DISABLED` is forced), answers every frame with an
 acknowledgement, paints solid fills, surface copies, the cache, uncompressed, planar, ClearCodec and RemoteFX Progressive payloads
-into surfaces, and counts what it could not paint (AVC payloads are an event, not pixels). `screen::Screen::apply_egfx_client`
+into surfaces, and counts what it could not paint (AVC payloads are then an event, not pixels). `screen::Screen::apply_egfx_client`
 turns its output into the same canvas as the Bitmap Update path. Its rules are `docs/notes/egfx-client.md`; the server
 counterpart `egfx_server::EgfxServer` (surfaces, frames, acknowledgement accounting, cache import, optional bulk compression)
 is `docs/notes/egfx-server.md`, and is tested against this client (`tests/egfx_server.rs`).
+
+**AVC420.** The crate decodes no H.264. Implement `avc420::Avc420Decoder` (a byte stream in, borrowed 4:2:0 planes out) and
+make the client with `EgfxClient::with_avc420_decoder(config, Box::new(decoder))`: it then offers version 8.1 with
+`AVC420_ENABLED` instead of any version 10 set, converts the planes and writes the region rectangles of each command.
+Never run against a server; `docs/notes/avc420.md` lists what is inferred.
 
 ## 6. The clipboard
 
@@ -461,7 +466,7 @@ an NTLM exchange.
 | TLS and CredSSP | `--server-name NAME`, `--credssp-version 2..6`, `--no-spnego`, `--lenient-ntlm`, `--allow-no-ems`, `--tls-max 1.2`, `--tls-compat`, `--no-tls-tickets` (Windows Server 2025 ends the connection without `psk_key_exchange_modes`) |
 | Session | `--screen none\|png\|ppm\|both`, `--width N`, `--height N` (default 1024x768), `--connect-timeout-s N` (default 30), `--hold-s N` (keep reading once active; default 5), `--large-pointer 96\|384` |
 | Scripted input | `--script FILE`: `wait`, `pace`, `path`, `key`, `keys`, `text`, `move`, `click`, `down`, `up`, `xclick`, `wheel`, `hwheel`, `sync`, `resize WxH`, `screenshot NAME`, `pause NAME`, `shutdown`, `disconnect`, `close` (the table is in `tools/rdpconnect/src/script.rs`). Input PDUs are spaced 5 ms apart by default because a Windows server lost and repeated input sent in a burst. Writes `events.txt` |
-| Channels (each opt-in) | `--clipboard-out FILE`, `--clipboard-in FILE`, `--share-dir DIR` (one read-only drive, path traversal refused), `--audio`, `--egfx` (the graphics pipeline, painted into the screenshot), and the count-only probes `--geometry`, `--video`, `--echo` |
+| Channels (each opt-in) | `--clipboard-out FILE`, `--clipboard-in FILE`, `--share-dir DIR` (one read-only drive, path traversal refused), `--audio`, `--egfx` (the graphics pipeline, painted into the screenshot), `--avc420-record DIR` (offer AVC420 and write the undecoded payloads, which hold screen content), and the count-only probes `--geometry`, `--video`, `--echo` |
 | Diagnostics | `--wire-trace` (`wire-trace.txt`: TLS record framing and CredSSP structure, contents elided), `--dvc-trace` (one line per server `drdynvc` message), `--channel-trace` (`channel-trace.txt`: header words of static channel messages, no payload), `--early-flags HEX` (extra `earlyCapabilityFlags`), `--egfx-caps 10\|81\|8` (offer one graphics version) |
 | Classic output measurement | `--update-stats` (`update-stats.txt`: counts by kind), `--codecs none\|rfx\|rfx-image\|nsc\|both`, `--surface-commands`, `--orders`, `--render-orders` (another spelling of `--orders`; the library paints the orders), `--bpp 16\|24\|32`, `--connection-type N`, `--compression 0..3` (the Client Info level), `--rdp6-order lsb\|msb`, `--no-fast-path-output` |
 
