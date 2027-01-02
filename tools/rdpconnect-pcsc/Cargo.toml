@@ -1,0 +1,34 @@
+[package]
+name = "rdpconnect-pcsc"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "rdpconnect with this computer's smart card readers: the server can use them when --host-smartcard is given"
+license = "Apache-2.0"
+repository = "https://github.com/b1tninja-labs/rdpkit"
+readme = "README.md"
+publish = false
+
+# Standalone: not a member of any workspace. Building this package is what links the system PC/SC library into a lab
+# client; `rdpconnect` and the tools that depend on it never do, and need no `pcsckit` checkout.
+[workspace]
+
+[dependencies]
+rdpconnect = { version = "0.1.0", path = "../rdpconnect" }
+# The backend over the system PC/SC service, first-party; it needs a `pcsckit` checkout beside this repository.
+rdpkit-pcsc = { path = "../rdpkit-pcsc" }
+
+[dev-dependencies]
+rdpkit = { version = "0.2.0", path = "../.." }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+
+# As in rdpconnect: unoptimised big-number code is slow.
+[profile.dev.package."*"]
+opt-level = 2

@@ -53,6 +53,9 @@ jobs:
           - { tool: rdpkit-pcsc, os: ubuntu-latest }
           - { tool: rdpkit-pcsc, os: windows-latest }
           - { tool: rdpconnect, os: ubuntu-latest }
+          # rdpconnect with the real smart card backend: it links PC/SC, so it needs what rdpkit-pcsc needs.
+          - { tool: rdpconnect-pcsc, os: ubuntu-latest }
+          - { tool: rdpconnect-pcsc, os: windows-latest }
           - { tool: rdpserve, os: ubuntu-latest }
           - { tool: rdpweb, os: ubuntu-latest }
           # rdpvm, rdpvm-ffi and rdpwin compile to almost nothing off Windows.
@@ -103,13 +106,13 @@ jobs:
           path: wasihost
           persist-credentials: false
       - uses: actions/checkout@v4
-        if: matrix.tool == 'rdpkit-pcsc'
+        if: matrix.tool == 'rdpkit-pcsc' || matrix.tool == 'rdpconnect-pcsc'
         with:
           repository: b1tninja-labs/pcsckit
           path: pcsckit
           persist-credentials: false
       - name: Install the pcsc-lite development package
-        if: matrix.tool == 'rdpkit-pcsc' && runner.os == 'Linux'
+        if: (matrix.tool == 'rdpkit-pcsc' || matrix.tool == 'rdpconnect-pcsc') && runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libpcsclite-dev
       - uses: dtolnay/rust-toolchain@stable
         with:

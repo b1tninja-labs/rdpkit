@@ -149,6 +149,7 @@ monitor); no sound; pointer images larger than the browser's cursor limit show a
 | `--rail PROGRAM` (with `--rail-args`, `--rail-dir`, `--rail-level`, `--rail-status`, `--rail-flags`, `--rail-hidef`, `--rail-probe`, `--rail-sysparams`, `--rail-exec-delay-ms`, `--rail-build`, `--rail-shell`, `--rail-window-level`) | RemoteApp: start PROGRAM; writes `rail.txt` (every RAIL message in hex, windowing orders, driver events). A Windows Server 2025 answered the handshake and nothing after it (`docs/notes/live-rail.md` in the rdpkit repository) |
 | `--audio-input` (with `--audio-input-refuse HEX`, `--audio-input-version N`, `--audio-input-packets N`), `--compdesk` | the `AUDIO_INPUT` channel with a made-up microphone (`audio-input.txt`); the Desktop Composition capability set and `compdesk.txt`. Neither was offered by the server tried |
 | `--printer NAME`, `--smartcard`, `--serial`, `--parallel`, `--pnp` | redirect a fake device (no hardware is touched) |
+| `--host-smartcard` | redirect this computer's real smart card readers; refused by `rdpconnect`, see below |
 | `--script FILE` | run scripted input, resize and disconnect steps once active |
 | `--view [PORT]`, `--view-only`, `--view-clipboard`, `--resize` | the interactive viewer (see above) |
 | `--update-stats`, `--bpp N`, `--codecs LIST`, `--orders`, `--connection-type N`, `--compression N` | measure the classic output path |
@@ -157,6 +158,14 @@ monitor); no sound; pointer images larger than the browser's cursor limit show a
 | `--allow-inside-repo` | permit an output directory inside a git repository |
 
 With no channel flag the run requests no static channel.
+
+### This computer's smart cards
+
+`rdpconnect` links no smart card library and refuses `--host-smartcard`. The program that takes it is
+[`rdpconnect-pcsc`](https://github.com/b1tninja-labs/rdpkit/tree/main/tools/rdpconnect-pcsc), built from the
+repository: the same program with the system PC/SC service behind the option.
+
+A program of your own can supply a backend the same way: `rdpconnect::card::CardSource` and `rdpconnect::app::main`.
 
 ### Scripted input
 

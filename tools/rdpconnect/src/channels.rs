@@ -1519,6 +1519,16 @@ impl Channels {
         else {
             return;
         };
+        // Smart card calls that finished on a thread of the backend; the answers go out with the next pump.
+        let mut errors = Vec::new();
+        if let Some(r) = &self.rig {
+            for done in r.finished_cards(drive.session_mut()) {
+                match done {
+                    Ok(output) => drive.queue(output),
+                    Err(e) => errors.push(e),
+                }
+            }
+        }
         for ev in drive.take_events() {
             if let Some(r) = &self.rig {
                 r.event(&ev);
@@ -1538,6 +1548,9 @@ impl Channels {
         }
         if let Some(r) = &self.rig {
             self.report.devices = r.report();
+        }
+        for e in errors {
+            self.refuse(&e);
         }
     }
 
@@ -1665,6 +1678,20 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(!c.report.drive.announced);
+    }
+
+    #[test]
+    fn the_host_readers_without_a_backend_are_refused_not_faked() {
+        use crate::devices::DeviceOptions;
+        let e = Channels::new(&ChannelOptions {
+            devices: DeviceOptions {
+                host_smartcard: true,
+                ..DeviceOptions::default()
+            },
+            ..ChannelOptions::default()
+        })
+        .unwrap_err();
+        assert!(e.contains("rdpconnect-pcsc"), "{e}");
     }
 
     #[test]
