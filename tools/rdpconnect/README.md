@@ -165,6 +165,9 @@ With no channel flag the run requests no static channel.
 [`rdpconnect-pcsc`](https://github.com/b1tninja-labs/rdpkit/tree/main/tools/rdpconnect-pcsc), built from the
 repository: the same program with the system PC/SC service behind the option.
 
+With `--insecure-trust-any`, add `--security nla` so that an interceptor cannot pose as the server and reach the cards;
+the program warns when it could, and leaves the choice to you.
+
 A program of your own can supply a backend the same way: `rdpconnect::card::CardSource` and `rdpconnect::app::main`.
 
 ### Scripted input

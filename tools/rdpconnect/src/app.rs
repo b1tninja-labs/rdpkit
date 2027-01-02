@@ -10,6 +10,7 @@ use std::time::Duration;
 use crate::card::CardSource;
 use crate::cli::{self, CredentialSource};
 use crate::devices::NO_CARD_SOURCE;
+use crate::driver::PROTOCOL_SSL;
 use crate::{
     Credentials, Options, SharedRng, TrustPolicy, fingerprint_report, inside_git_repo,
     monotonic_ms, run, write_outputs,
@@ -68,6 +69,24 @@ fn start_viewer(
     Ok(Some(server))
 }
 
+/// What to tell the user when the options chosen let an interceptor reach this computer's smart cards. It refuses
+/// nothing: which server to trust, and how it must prove itself, is the caller's choice.
+///
+/// With any certificate accepted, what still identifies the server is `CredSSP`: the server proves, with a key from the
+/// sign-in, which TLS public key is its own (MS-CSSP 3.1.5). An interceptor does not meet that requirement, but does
+/// not need to when the options let the server choose TLS alone or Standard RDP Security.
+fn card_warning(cli: &cli::Cli) -> Option<&'static str> {
+    let sign_in_required = cli.vmconnect.is_some()
+        || (!cli.standard_security && cli.protocols != 0 && cli.protocols & PROTOCOL_SSL == 0);
+    (cli.channels.devices.host_smartcard
+        && cli.trust == TrustPolicy::InsecureAny
+        && !sign_in_required)
+        .then_some(
+            "rdpconnect: warning: --host-smartcard with --insecure-trust-any: whoever intercepts this connection can \
+             pose as the server and use your cards; --security nla or --trust-fingerprint prevents that",
+        )
+}
+
 #[allow(clippy::too_many_lines)] // one flat pass over the options
 fn real_main(
     args: impl Iterator<Item = String>,
@@ -114,6 +133,9 @@ fn real_main(
     }
     if cli.trust == TrustPolicy::InsecureAny {
         eprintln!("rdpconnect: --insecure-trust-any: the server's identity is NOT checked");
+    }
+    if let Some(warning) = card_warning(&cli) {
+        eprintln!("{warning}");
     }
 
     let target = cli.target();
@@ -224,4 +246,30 @@ fn real_main(
         return Ok(ExitCode::from(1));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn warns(extra: &[&str]) -> bool {
+        let args = ["--host", "h", "--out", "o"].iter().chain(extra);
+        let cli = cli::parse(args.map(|a| (*a).to_owned())).unwrap();
+        card_warning(&cli).is_some()
+    }
+
+    #[test]
+    fn the_card_warning_follows_what_an_interceptor_can_reach() {
+        let open = ["--host-smartcard", "--insecure-trust-any"];
+        assert!(
+            warns(&open),
+            "by default the server may pick TLS without a sign-in"
+        );
+        assert!(warns(&[&open[..], &["--security", "tls"]].concat()));
+        assert!(warns(&[&open[..], &["--security", "rdp"]].concat()));
+        assert!(!warns(&[&open[..], &["--security", "nla"]].concat()));
+        assert!(!warns(&["--insecure-trust-any"]), "no cards");
+        let pin = "0".repeat(64);
+        assert!(!warns(&["--host-smartcard", "--trust-fingerprint", &pin]));
+    }
 }

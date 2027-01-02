@@ -8,8 +8,12 @@ Two things have to be chosen before a server can touch a card: building this pac
 
 **With `--host-smartcard` the server uses your cards.** It can see the readers and cards, connect to them and send them
 any command, a PIN among them, for as long as the run lasts; a card already unlocked by another program may be usable
-without one. Use it only with a server you trust, pin its certificate (`--trust-fingerprint`; with
-`--insecure-trust-any` whoever is in the middle gets the cards), and take out the cards it does not need. A PIN typed
+without one. Use it only with a server you trust, and take out the cards it does not need.
+
+Which server counts as trusted is your choice, and the program refuses no combination. Pinning the certificate
+(`--trust-fingerprint`) is the strongest. With `--insecure-trust-any`, add `--security nla`: the server then has to pass
+the `CredSSP` sign-in and prove which TLS key is its own. Without that, whoever intercepts the connection can choose TLS
+with no sign-in, pose as the server and use your cards; the program warns you. A PIN typed
 on the server travels to your card through this program.
 
 ## Build
