@@ -100,12 +100,15 @@ channels (each is off unless its flag is given; none of them is logged beyond co
   --channel-trace           also write channel-trace.txt: the header words of the static channel messages, no payload
   --egfx-caps N             offer only graphics pipeline capability version 10, 81 (8.1) or 8 (diagnostics)
 
-devices beyond drives (each is off unless given; see src/devices.rs; fake backends, no hardware is touched):
+devices beyond drives (each is off unless given; see src/devices.rs; fake backends, no hardware is touched, except by
+--host-smartcard):
   --printer NAME            redirect one printer queue called NAME (print data is counted and dropped)
   --printer-driver NAME     the driver name it is announced with (default: Microsoft Print To PDF)
   --printer-xps             announce the printer with the XPS format flag
   --smartcard               redirect a smart card device with one fake reader (no card)
   --smartcard-atr HEX       put one card with this ATR in that reader
+  --host-smartcard          redirect THIS COMPUTER'S smart card readers: the server can use the cards in them and
+                            send them PINs and APDUs. rdpconnect-pcsc only; not with --smartcard
   --serial                  redirect a serial port COM1 (every control is answered with success)
   --parallel                redirect a parallel port LPT1
   --pnp                     redirect one made-up Plug and Play device over PNPDR
@@ -682,6 +685,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
             }
             "--printer-xps" => cli.channels.devices.printer_xps = true,
             "--smartcard" => cli.channels.devices.smartcard = true,
+            "--host-smartcard" => cli.channels.devices.host_smartcard = true,
             "--smartcard-atr" => {
                 let v = value("--smartcard-atr")?;
                 let bytes: Option<Vec<u8>> = (v.len() % 2 == 0 && v.len() <= 72 && !v.is_empty())
@@ -791,6 +795,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
             return Err("--view-only, --view-clipboard and --resize need --view".into());
         }
         cli.out = out.ok_or_else(|| format!("--out is required\n{USAGE}"))?;
+    }
+    if cli.channels.devices.host_smartcard && cli.channels.devices.smartcard {
+        return Err("--host-smartcard excludes --smartcard and --smartcard-atr".into());
     }
     if cli.gfx.no_fast_path_output && (cli.gfx.codecs != Codecs::None || cli.gfx.surface_commands) {
         return Err("--no-fast-path-output excludes surface commands and codecs".into());
@@ -1094,6 +1101,10 @@ mod tests {
         assert_eq!(d.printer.as_deref(), Some("q"));
         assert_eq!(d.printer_driver.as_deref(), Some("D"));
         assert!(d.printer_xps && !d.smartcard && d.any_rdpdr());
+        let d = on(&["--host-smartcard"]).unwrap().channels.devices;
+        assert!(d.host_smartcard && d.any_rdpdr() && !d.smartcard && d.card_source.is_none());
+        assert!(on(&["--host-smartcard", "--smartcard"]).is_err());
+        assert!(on(&["--smartcard-atr", "3b00", "--host-smartcard"]).is_err());
         let d = on(&["--smartcard-atr", "3b00"]).unwrap().channels.devices;
         assert!(d.smartcard);
         assert_eq!(d.smartcard_atr, Some(vec![0x3b, 0x00]));

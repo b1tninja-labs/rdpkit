@@ -7,3 +7,4 @@
 /tools/rdpvm/target
 /tools/rdpvm-ffi/target
 /tools/rdpkit-pcsc/target
+/tools/rdpconnect-pcsc/target

@@ -551,7 +551,9 @@ A section number appears in an Anchor only after it was read; a document name wi
   `pcsckit`, so the library still links nothing. Its card tests run under `pcsc-lite` with a virtual card
   (`tools/rdpkit-pcsc/virtual-card.sh`); CI builds it beside a `pcsckit` checkout and runs only the tests that need no card, `WinSCard` has not been run with a card, and no Windows server
   has used it. It does not forward the calls that would change this computer (reader group and reader administration, `WriteCache`),
-  the calls only `WinSCard` has were not run at all, and no tool attaches it yet.
+  the calls only `WinSCard` has were not run at all. `tools/rdpconnect-pcsc` attaches it to the lab client behind `--host-smartcard`
+  (2027-01-01), tested by `tools/rdpconnect/tests/loopback.rs` (made-up backend) and `tools/rdpconnect-pcsc/tests/wiring.rs`; no run has had a
+  card or a Windows server. The tool tests are not matrix rows: `tests/roadmap_rows.rs` reads the root `tests/` only.
 - **D8, H.264 (AVC) for the graphics pipeline and video redirection** (same provenance as D7). Answered: build natively. Not built: AVC payloads
   are `[open]` rows, and the Windows server in the live runs was told AVC is unavailable and used ClearCodec, Progressive and planar
   (`docs/notes/live-dvc.md`).
